@@ -6,7 +6,7 @@
 //   persona, estado nem a mensagem (truncada em 500 caracteres).
 import type { AgentContext, MemorySnippet, TaskSummary } from '../context.js';
 import { normalizeText } from '../parser/rules/normalize.js';
-import { estimateTokens, hasValidSource, sourceLabel } from './rules.js';
+import { estimateTokens, hasValidSource, neutralize, sourceLabel } from './rules.js';
 import type { DialogueReader, MemoryRecord, MemoryRetriever, SelfStateReader } from './types.js';
 
 export interface ContextAssemblerConfig {
@@ -62,19 +62,25 @@ export class ContextAssembler {
   async assemble(input: AssembleInput): Promise<AgentContext> {
     const npcId = this.citizenId;
     const requesterRef = `citizen:${input.requester_citizen_id}`;
-    const [self, records, dialogue] = await Promise.all([
+    const [self, about, recent, dialogue] = await Promise.all([
       this.self.read(input.now_virtual),
+      // ADR §9.4: fatos do solicitante (até 8) e compromissos à parte, antes do corte por recência.
+      this.memories.aboutRequester(requesterRef, 8),
       this.memories.active(this.cfg.candidateLimit),
       this.dialogue.recent(input.requester_citizen_id, this.cfg.dialogueLimit),
     ]);
+    const seen = new Set<string>();
+    const records = [...about, ...recent].filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)));
 
     // Percepção: só o que é do NPC, com fonte e importância > 0. Defesa em profundidade:
     // um leitor que devolvesse memória alheia não contamina o contexto.
     const own = records.filter((r) => r.citizen_id === npcId && hasValidSource(r.source) && r.importance > 0);
 
     const facts = own.filter((r) => r.kind === 'fact' && r.subject_ref === requesterRef);
-    const knownAs = factValue(facts, 'contact_name') ?? 'contato desconhecido';
-    const relationship = factValue(facts, 'relationship');
+    // Texto vindo do jogador (nome salvo, relação, memórias, diálogo) é dado: sem delimitadores.
+    const knownAs = neutralize(factValue(facts, 'contact_name') ?? 'contato desconhecido');
+    const relationRaw = factValue(facts, 'relation');
+    const relationship = relationRaw ? neutralize(relationRaw) : undefined;
 
     const msgTerms = terms(input.message.text);
     const now = Date.parse(input.now_virtual);
@@ -110,7 +116,7 @@ export class ContextAssembler {
       active_tasks: input.active_tasks ?? [],
       requester: { known_as: knownAs, ...(relationship ? { relationship } : {}) },
       memories: [],
-      recent_dialogue: [...dialogue],
+      recent_dialogue: dialogue.map((t) => ({ ...t, text: neutralize(t.text) })),
       message: { text: input.message.text.slice(0, this.cfg.maxMessageChars), received_at: input.message.received_at },
     };
 
@@ -145,7 +151,7 @@ function snippet(c: Candidate, requesterRef: string): MemorySnippet {
   const d = new Date(c.rec.virtual_time);
   const date = `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
   const uncertain = c.rec.confidence < 1 ? ', incerto' : '';
-  const body = c.short && c.rec.summary ? c.rec.summary : c.rec.content;
+  const body = neutralize(c.short && c.rec.summary ? c.rec.summary : c.rec.content);
   return { text: `[${sourceLabel(c.rec.source, requesterRef)}${uncertain}, ${date}] ${body}`, importance: c.rec.importance };
 }
 

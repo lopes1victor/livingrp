@@ -12,7 +12,9 @@ ALTER TABLE memories
   ADD COLUMN confidence    real NOT NULL DEFAULT 1.0 CHECK (confidence BETWEEN 0 AND 1),
   -- Arquivar nunca apaga (auditabilidade): resumos arquivam as originais.
   ADD COLUMN archived      boolean NOT NULL DEFAULT false,
-  ADD COLUMN superseded_by uuid REFERENCES memories (id),
+  -- DEFERRABLE: o fato vigente aponta para o novo antes de o novo ser inserido (mesma
+  -- transação), para nunca existirem dois fatos ativos (índice memories_one_active_fact).
+  ADD COLUMN superseded_by uuid REFERENCES memories (id) DEFERRABLE INITIALLY DEFERRED,
   ADD CONSTRAINT memories_not_self_superseded CHECK (superseded_by IS DISTINCT FROM id),
   -- Fato sempre diz sobre o quê: sujeito + predicado.
   ADD CONSTRAINT memories_fact_shape CHECK (kind <> 'fact' OR (subject_ref IS NOT NULL AND predicate IS NOT NULL)),
@@ -31,6 +33,19 @@ ALTER TABLE memories
     CHECK (source ~ '^(conversation|witnessed|told_by|rumor|public)(:\S.*)?$' OR source = 'self_summary') NOT VALID,
   ADD CONSTRAINT memories_caused_by_shape CHECK (caused_by IS NULL OR caused_by ~ '^[a-z_]+:\S') NOT VALID;
 
+-- Banco já usado: linhas legadas duplicadas na chave de idempotência impediriam o índice.
+-- A primeira (mais antiga) fica como está; as demais ganham um sufixo em caused_by, que
+-- preserva a causa original para auditoria. Nada é apagado.
+WITH dup AS (
+  SELECT id, row_number() OVER (
+           PARTITION BY citizen_id, caused_by, kind, coalesce(predicate, ''), coalesce(subject_ref, '')
+           ORDER BY created_at, id) AS n
+    FROM memories
+   WHERE caused_by IS NOT NULL
+)
+UPDATE memories m SET caused_by = m.caused_by || '#legado-' || dup.n
+  FROM dup WHERE dup.id = m.id AND dup.n > 1;
+
 -- Idempotência: reprocessar o mesmo evento/decisão não duplica memória.
 -- O sujeito entra na chave (observação da revisão do ADR): dois fatos com o mesmo predicado
 -- no mesmo turno ("o número da minha esposa é X e o da minha mãe é Y") têm sujeitos
@@ -38,6 +53,13 @@ ALTER TABLE memories
 CREATE UNIQUE INDEX memories_idem
   ON memories (citizen_id, caused_by, kind, (coalesce(predicate, '')), (coalesce(subject_ref, '')))
   WHERE caused_by IS NOT NULL;
+
+-- Um único fato VIGENTE por (cidadão, sujeito, predicado). O repositório serializa as escritas
+-- com advisory lock e trata gravação fora de ordem (vale o de maior virtual_time); o índice é
+-- a garantia final, inclusive para outros escritores (TaskEngine, C5).
+CREATE UNIQUE INDEX memories_one_active_fact
+  ON memories (citizen_id, subject_ref, predicate)
+  WHERE kind = 'fact' AND superseded_by IS NULL AND NOT archived;
 
 CREATE INDEX memories_subject_idx ON memories (citizen_id, subject_ref) WHERE NOT archived;
 CREATE INDEX memories_active_idx ON memories (citizen_id, virtual_time DESC)

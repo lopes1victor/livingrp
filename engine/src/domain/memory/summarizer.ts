@@ -1,7 +1,10 @@
 // Resumo de memórias por template (ADR 0004 §9.3; tick lento). Arquiva as originais e NUNCA
 // apaga. Memórias importance ≥ 8, fatos e compromissos nunca são resumidos.
 import { withTransaction, type Pool } from '../../db.js';
+import { neutralize } from '../agent/perception/rules.js';
 import { writeMemory } from './repository.js';
+
+const LABEL_MAX = 60;
 
 export interface SummarizeOptions {
   citizenId: string;
@@ -26,7 +29,6 @@ function ddmm(d: Date): string {
 export async function summarizeMemories(pool: Pool, opts: SummarizeOptions): Promise<SummaryResult[]> {
   const minCount = opts.minCount ?? 10;
   const ageDays = opts.ageDays ?? 7;
-  const day = opts.nowVirtual.slice(0, 10);
   return withTransaction(pool, async (client) => {
     // Um resumo por cidadão por vez (dois ticks concorrentes não arquivam em dobro).
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('memory-summary:' || $1::text))`, [opts.citizenId]);
@@ -36,6 +38,7 @@ export async function summarizeMemories(pool: Pool, opts: SummarizeOptions): Pro
          FROM memories
         WHERE citizen_id = $1 AND kind = 'episodic' AND NOT archived AND superseded_by IS NULL
           AND importance <= 5 AND subject_ref IS NOT NULL
+          AND (source ~ '^(conversation|witnessed|told_by|rumor|public)(:\\S.*)?$' OR source = 'self_summary')
           AND virtual_time < $2::timestamptz - make_interval(days => $3)
         GROUP BY subject_ref
        HAVING count(*) > $4
@@ -54,7 +57,9 @@ export async function summarizeMemories(pool: Pool, opts: SummarizeOptions): Pro
         source: 'self_summary',
         importance: Math.min(10, g.max_imp + 1),
         subject_ref: g.subject_ref,
-        caused_by: `tick:summary:${day}`,
+        // Uma causa por tick (instante virtual): um segundo resumo no mesmo dia cria a própria
+        // linha, com a contagem certa; reprocessar o mesmo tick é idempotente.
+        caused_by: `tick:summary:${opts.nowVirtual}`,
         virtual_time: opts.nowVirtual,
       });
       const res = await client.query(
@@ -76,6 +81,8 @@ async function knownLabel(client: Pick<Pool, 'query'>, citizenId: string, subjec
       ORDER BY virtual_time DESC LIMIT 1`,
     [citizenId, subjectRef],
   );
-  if (rows[0]) return rows[0].content;
+  // O rótulo vem do jogador: sem delimitadores/quebras e curto, para o resumo nunca estourar a
+  // validação (500 caracteres) e travar os resumos daquele NPC.
+  if (rows[0]) return neutralize(rows[0].content).trim().slice(0, LABEL_MAX) || 'essa pessoa';
   return subjectRef.startsWith('place:') ? 'um lugar' : 'essa pessoa';
 }

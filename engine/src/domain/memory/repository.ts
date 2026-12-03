@@ -1,7 +1,8 @@
 // Repositório de memórias (ADR 0004 §9; F2-03). Escrita sempre com fonte e causa, idempotente
 // por `memories_idem`. A hora virtual vem como parâmetro até o relógio do #10 (`clock.stamp`).
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { Pool, PoolClient } from '../../db.js';
+import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { SOURCE_RE } from '../agent/perception/rules.js';
 import type { MemoryKind, MemoryRecord, MemoryRetriever } from '../agent/perception/types.js';
 import { causedBySchema } from '../citizens/schemas.js';
@@ -34,51 +35,90 @@ export interface WriteResult {
   created: boolean;
 }
 
+type Parsed = z.output<typeof memoryInputSchema>;
+
 /**
- * Grava uma memória. Reprocessar a mesma causa não duplica (devolve a existente). Um fato novo
- * substitui (superseded_by) os fatos anteriores do mesmo sujeito+predicado do mesmo cidadão,
- * na mesma instrução (atômico mesmo fora de transação).
+ * Grava uma memória. Reprocessar a mesma causa não duplica (devolve a existente).
+ * Fatos: um só VIGENTE por (cidadão, sujeito, predicado) — vale o de maior `virtual_time`.
+ * Um fato mais novo substitui o vigente; um fato mais antigo que chega depois (fora de ordem)
+ * entra já substituído pelo vigente. As escritas do mesmo fato são serializadas por advisory
+ * lock, e o índice `memories_one_active_fact` é a garantia final.
+ * Com `Pool`, abre a própria transação; com `PoolClient`, o chamador DEVE estar em transação.
  */
 export async function writeMemory(db: Db, input: MemoryInput): Promise<WriteResult> {
   const m = memoryInputSchema.parse(input);
-  const params = [
+  if (m.kind !== 'fact') return insertOne(db, m, randomUUID(), null);
+  if (isPool(db)) return withTransaction(db, (client) => writeFact(client, m));
+  return writeFact(db, m);
+}
+
+function isPool(db: Db): db is Pool {
+  return 'totalCount' in db;
+}
+
+async function writeFact(client: Db, m: Parsed): Promise<WriteResult> {
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext('memory-fact:' || $1 || ':' || $2 || ':' || $3))`, [
     m.citizen_id,
-    m.kind,
-    m.content,
-    m.summary ?? null,
-    m.source,
-    m.importance,
-    m.confidence,
-    m.subject_ref ?? null,
-    m.predicate ?? null,
-    m.caused_by,
-    m.virtual_time,
-  ];
+    m.subject_ref!,
+    m.predicate!,
+  ]);
+  const existing = await findByCause(client, m);
+  if (existing) return { id: existing, created: false };
+  const { rows } = await client.query<{ id: string; virtual_time: Date }>(
+    `SELECT id, virtual_time FROM memories
+      WHERE citizen_id = $1 AND kind = 'fact' AND subject_ref = $2 AND predicate = $3
+        AND superseded_by IS NULL AND NOT archived`,
+    [m.citizen_id, m.subject_ref!, m.predicate!],
+  );
+  const current = rows[0];
+  const id = randomUUID();
+  if (current && current.virtual_time.getTime() > Date.parse(m.virtual_time)) {
+    // Fora de ordem: este fato é mais antigo que o vigente; entra já substituído.
+    return insertOne(client, m, id, current.id);
+  }
+  if (current) {
+    // FK superseded_by é DEFERRABLE: aponta para o novo antes de ele existir (mesma transação).
+    await client.query(`UPDATE memories SET superseded_by = $2 WHERE id = $1`, [current.id, id]);
+  }
+  return insertOne(client, m, id, null);
+}
+
+async function insertOne(db: Db, m: Parsed, id: string, supersededBy: string | null): Promise<WriteResult> {
   const { rows } = await db.query<{ id: string }>(
-    `WITH ins AS (
-       INSERT INTO memories (citizen_id, kind, content, summary, source, importance, confidence,
-                             subject_ref, predicate, caused_by, virtual_time)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       ON CONFLICT (citizen_id, caused_by, kind, (coalesce(predicate, '')), (coalesce(subject_ref, '')))
-         WHERE caused_by IS NOT NULL DO NOTHING
-       RETURNING id
-     ), sup AS (
-       UPDATE memories old SET superseded_by = (SELECT id FROM ins)
-        WHERE $2 = 'fact' AND EXISTS (SELECT 1 FROM ins)
-          AND old.citizen_id = $1 AND old.kind = 'fact' AND old.subject_ref = $8 AND old.predicate = $9
-          AND old.superseded_by IS NULL AND old.virtual_time <= $11
-     )
-     SELECT id FROM ins`,
-    params,
+    `INSERT INTO memories (id, citizen_id, kind, content, summary, source, importance, confidence,
+                           subject_ref, predicate, caused_by, virtual_time, superseded_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+     ON CONFLICT (citizen_id, caused_by, kind, (coalesce(predicate, '')), (coalesce(subject_ref, '')))
+       WHERE caused_by IS NOT NULL DO NOTHING
+     RETURNING id`,
+    [
+      id,
+      m.citizen_id,
+      m.kind,
+      m.content,
+      m.summary ?? null,
+      m.source,
+      m.importance,
+      m.confidence,
+      m.subject_ref ?? null,
+      m.predicate ?? null,
+      m.caused_by,
+      m.virtual_time,
+      supersededBy,
+    ],
   );
   if (rows[0]) return { id: rows[0].id, created: true };
-  const existing = await db.query<{ id: string }>(
+  return { id: (await findByCause(db, m))!, created: false };
+}
+
+async function findByCause(db: Db, m: Parsed): Promise<string | undefined> {
+  const { rows } = await db.query<{ id: string }>(
     `SELECT id FROM memories
       WHERE citizen_id = $1 AND caused_by = $2 AND kind = $3
         AND coalesce(predicate, '') = coalesce($4, '') AND coalesce(subject_ref, '') = coalesce($5, '')`,
     [m.citizen_id, m.caused_by, m.kind, m.predicate ?? null, m.subject_ref ?? null],
   );
-  return { id: existing.rows[0]!.id, created: false };
+  return rows[0]?.id;
 }
 
 interface MemoryRow {
@@ -117,6 +157,28 @@ export class PgMemoryRetriever implements MemoryRetriever {
         ORDER BY virtual_time DESC, id
         LIMIT $2`,
       [this.citizenId, limit],
+    );
+    return rows.map(toRecord);
+  }
+
+  /**
+   * ADR §9.4: fatos vigentes sobre o solicitante (até `factLimit`) e compromissos ativos,
+   * consultados À PARTE — não dependem do corte por recência de `active`.
+   */
+  async aboutRequester(subjectRef: string, factLimit: number): Promise<MemoryRecord[]> {
+    const { rows } = await this.db.query<MemoryRow>(
+      `(SELECT ${COLUMNS} FROM memories
+         WHERE citizen_id = $1 AND kind = 'fact' AND subject_ref = $2
+           AND NOT archived AND superseded_by IS NULL AND importance > 0 AND ${SOURCE_SQL}
+         ORDER BY importance DESC, virtual_time DESC, id
+         LIMIT $3)
+       UNION ALL
+       (SELECT ${COLUMNS} FROM memories
+         WHERE citizen_id = $1 AND kind = 'commitment'
+           AND NOT archived AND superseded_by IS NULL AND importance > 0 AND ${SOURCE_SQL}
+         ORDER BY virtual_time DESC, id
+         LIMIT 20)`,
+      [this.citizenId, subjectRef, factLimit],
     );
     return rows.map(toRecord);
   }

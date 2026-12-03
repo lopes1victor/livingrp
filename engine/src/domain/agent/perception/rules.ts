@@ -7,6 +7,15 @@ export function hasValidSource(source: string): boolean {
   return SOURCE_RE.test(source);
 }
 
+/**
+ * Texto que veio do jogador (memórias, nome salvo, relação, diálogo) é DADO: troca `<`/`>` por
+ * aspas angulares para nunca formar os delimitadores do prompt (`<contexto_do_npc>`,
+ * `<mensagem_do_contato>`) nem marcação. Também achata quebras de linha.
+ */
+export function neutralize(text: string): string {
+  return text.replace(/</g, '‹').replace(/>/g, '›').replace(/[\r\n]+/g, ' ');
+}
+
 /** Rótulo curto da fonte, para o modelo/template não tratar boato como certeza. */
 export function sourceLabel(source: string, requesterRef?: string): string {
   const [type, ref] = source.split(/:(.*)/s);

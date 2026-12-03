@@ -25,6 +25,8 @@ export interface MemoryRetriever {
   readonly citizenId: string;
   /** Memórias ativas (não arquivadas nem substituídas) do próprio cidadão, mais recentes primeiro. */
   active(limit: number): Promise<MemoryRecord[]>;
+  /** Fatos vigentes sobre o solicitante (até `factLimit`) e compromissos ativos (ADR §9.4). */
+  aboutRequester(subjectRef: string, factLimit: number): Promise<MemoryRecord[]>;
 }
 
 export interface SelfView {
