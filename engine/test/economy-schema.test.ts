@@ -211,9 +211,33 @@ describe('atrasos de salário (abstract_wage_arrears)', () => {
     await expect(pool.query(`UPDATE abstract_wage_arrears SET amount_cents = 1 ${where}`)).rejects.toThrow(/imutáveis/);
     await expect(pool.query(`UPDATE abstract_wage_arrears SET household_id = gen_random_uuid() ${where}`)).rejects.toThrow(/imutáveis/);
     await expect(pool.query(`DELETE FROM abstract_wage_arrears ${where}`)).rejects.toThrow(/não é apagado/);
+    // 'paid' sem o pagamento no ledger é recusado no COMMIT; com o valor emitido, aceito.
+    await expect(pool.query(`UPDATE abstract_wage_arrears SET status = 'paid' ${where}`)).rejects.toThrow(/status paid e pago 0 de 5000/);
+    const acc = await ensureOwnerAccount(pool, { owner_kind: 'household', owner_id: randomUUID() });
+    const payArrears = (amount: number, week: string) =>
+      issueFromWorld(pool, { ...base, caused_by: 'tick:slow:2', idempotency_key: `econ:wage:${occ}:0:arrears:${week}`, account: { account_id: acc.id }, amount_cents: amount });
+    await withTransaction(pool, async (c) => {
+      await issueFromWorld(c, { ...base, caused_by: 'tick:slow:2', idempotency_key: `econ:wage:${occ}:0:arrears:2026-W50`, account: { account_id: acc.id }, amount_cents: 3000 });
+      await c.query(`UPDATE abstract_wage_arrears SET caused_by = caused_by ${where}`); // continua open: 3000 de 5000
+    });
+    await payArrears(2000, '2026-W51');
     await pool.query(`UPDATE abstract_wage_arrears SET status = 'paid' ${where}`);
     await expect(pool.query(`UPDATE abstract_wage_arrears SET status = 'open' ${where}`)).rejects.toThrow(/não passa de paid para open/);
     await expect(pool.query(`TRUNCATE abstract_wage_arrears`)).rejects.toThrow(/só acréscimo/);
+  });
+});
+
+describe("places.kind com a lista inteira (ADR 0009 §10)", () => {
+  it("aceita 'police_station' e 'prison' (da 0026) além de 'shelter'; recusa tipo fora da lista", async () => {
+    for (const kind of ['police_station', 'prison']) {
+      await pool.query(
+        `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ($1, 'Teste', $2, 'los_santos', 0, 0, 0, 0, 'teste')`,
+        [`${kind}:teste:${randomUUID()}`, kind],
+      );
+    }
+    await expect(
+      pool.query(`INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('x:teste', 'X', 'castelo', 'los_santos', 0, 0, 0, 0, 'teste')`),
+    ).rejects.toThrow(/places_kind_check/);
   });
 });
 

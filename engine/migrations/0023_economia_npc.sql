@@ -127,6 +127,36 @@ CREATE TRIGGER abstract_wage_arrears_transition BEFORE UPDATE OR DELETE ON abstr
 CREATE TRIGGER abstract_wage_arrears_no_truncate BEFORE TRUNCATE ON abstract_wage_arrears
   FOR EACH STATEMENT EXECUTE FUNCTION lw_economy_append_only();
 
+-- No COMMIT de quem mexe no atraso: o emitido pelas transações econ:wage:<occ>:<n>:arrears:*
+-- (débito de sys:world) não passa do valor, e 'paid' ⇔ emitido = valor. Um pagamento de atraso
+-- gravado sem mexer na linha (atraso que continua 'open') é conferido pela E2/E1 da semana e na
+-- próxima mudança da linha.
+CREATE FUNCTION lw_wage_arrears_check() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  r      abstract_wage_arrears%ROWTYPE;
+  issued bigint;
+BEGIN
+  SELECT * INTO r FROM abstract_wage_arrears WHERE occupation_id = NEW.occupation_id AND period_no = NEW.period_no;
+  SELECT coalesce(-sum(e.amount_cents), 0) INTO issued
+    FROM ledger_transactions x
+    JOIN ledger_entries e ON e.transaction_id = x.id
+    JOIN accounts a ON a.id = e.account_id AND a.code = 'sys:world'
+   WHERE x.idempotency_key LIKE 'econ:wage:' || r.occupation_id::text || ':' || r.period_no::text || ':arrears:%';
+  IF issued > r.amount_cents THEN
+    RAISE EXCEPTION 'economia: atraso %/% com pagamentos (%) acima do valor (%)', r.occupation_id, r.period_no, issued, r.amount_cents
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF (r.status = 'paid') <> (issued = r.amount_cents) THEN
+    RAISE EXCEPTION 'economia: atraso %/% com status % e pago % de %', r.occupation_id, r.period_no, r.status, issued, r.amount_cents
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+CREATE CONSTRAINT TRIGGER abstract_wage_arrears_paid_sum AFTER INSERT OR UPDATE ON abstract_wage_arrears
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION lw_wage_arrears_check();
+
 -- Semanas fechadas por domicílio, em sequência (§5.2).
 CREATE TABLE economy_household_weeks (
   household_id uuid NOT NULL,
@@ -205,7 +235,9 @@ LANGUAGE plpgsql AS $$
 DECLARE
   st text;
 BEGIN
-  SELECT status INTO st FROM household_debts WHERE id = NEW.debt_id;
+  -- FOR SHARE: espera (e depois enxerga) um UPDATE concorrente da dívida para written_off/paid;
+  -- a trava de chave da FK sozinha não conflita com ele.
+  SELECT status INTO st FROM household_debts WHERE id = NEW.debt_id FOR SHARE;
   IF st IS DISTINCT FROM 'open' THEN
     RAISE EXCEPTION 'economia: dívida % está % e não aceita pagamento', NEW.debt_id, coalesce(st, 'inexistente')
       USING ERRCODE = 'check_violation';
@@ -319,9 +351,26 @@ CREATE TABLE economy_checks (
 -- 3. Abrigo (§6.6) e fonte de memória da economia (§6.2)
 -- ===========================================================================
 
+-- Lista INTEIRA (ADR 0009 §10): os tipos da 0003, 'shelter' desta migração e 'police_station' /
+-- 'prison' da 0026. Assim o resultado é o mesmo em qualquer ordem relativa à 0026 (regra 3 do
+-- MIGRATIONS.md). Antes de trocar, confere que nenhum lugar tem tipo fora da lista.
+DO $$
+DECLARE
+  bad text;
+BEGIN
+  SELECT kind INTO bad FROM places
+   WHERE kind NOT IN ('residence', 'government', 'workplace', 'parking', 'commercial', 'landmark', 'other',
+                      'shelter', 'police_station', 'prison')
+   LIMIT 1;
+  IF bad IS NOT NULL THEN
+    RAISE EXCEPTION '0023: lugar com tipo % fora da lista de places.kind', bad;
+  END IF;
+END
+$$;
 ALTER TABLE places DROP CONSTRAINT IF EXISTS places_kind_check;
 ALTER TABLE places ADD CONSTRAINT places_kind_check
-  CHECK (kind IN ('residence', 'government', 'workplace', 'parking', 'commercial', 'landmark', 'other', 'shelter'));
+  CHECK (kind IN ('residence', 'government', 'workplace', 'parking', 'commercial', 'landmark', 'other',
+                  'shelter', 'police_station', 'prison'));
 
 -- Só troca o vocabulário onde a 0011 já criou a restrição (um banco antigo que aplique a 0011
 -- depois desta, como no teste de migração da memória, fica com a lista da 0011).
