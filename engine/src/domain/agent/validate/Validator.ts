@@ -55,6 +55,21 @@ function latestOffer(snap: NpcSnapshot, req: RequesterSnapshot): PendingOffer | 
     .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))[0];
 }
 
+function brl(cents: number): string {
+  const reais = Math.floor(cents / 100)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return `R$ ${reais},${String(cents % 100).padStart(2, '0')}`;
+}
+
+/** Lembrete da oferta em aberto, só com os números gravados nela (whitelist do ReplyGuard). */
+function offerReminder(o: PendingOffer): string {
+  if (o.kind === 'job_wage' && o.amount_cents !== undefined) return `A proposta continua de pé: fechado em ${brl(o.amount_cents)} por dia? (sim ou não)`;
+  if (o.kind === 'overtime_fee' && o.amount_cents !== undefined) return `A hora extra continua de pé: ${brl(o.amount_cents)}. Fechado? (sim ou não)`;
+  if (o.kind === 'delay' && o.delay_minutes !== undefined) return `Ainda dá, com uns ${o.delay_minutes} minutos a mais. Pode ser? (sim ou não)`;
+  return 'A proposta continua de pé. Fechado? (sim ou não)';
+}
+
 function acceptanceOf(o: PendingOffer): NonNullable<Decision['offer_acceptance']> {
   return {
     offer_id: o.id,
@@ -102,9 +117,40 @@ export function validate(
   if (req.turns_last_minute > cfg.maxTurnsPerMinute) {
     return { outcome: 'reply_only', reasons: ['R11_RATE_LIMITED'], plan: [], reply_facts: {}, primary_intent: first };
   }
+  const latestAny = latestOffer(snap, req);
+  const live = latestAny && Date.parse(latestAny.expires_at) > Date.parse(clock.now) ? latestAny : undefined;
+  const confirm = intents.find((r) => r.intent.kind === 'CONFIRM_OFFER');
+  const others = intents.filter((r) => r.intent.kind !== 'CONFIRM_OFFER');
+  if (confirm && others.some((r) => r.intent.kind !== 'SMALL_TALK')) {
+    if (live) {
+      // ADR §4.6, regra 5: com oferta VIVA, confirmação junto com outro pedido (fora conversa
+      // fiada) não resolve a oferta nem executa o pedido: pede uma coisa de cada vez.
+      return {
+        outcome: 'reply_only',
+        reasons: [],
+        plan: [],
+        reply_facts: {
+          status_text: 'Uma coisa de cada vez: primeiro me responde a proposta (sim ou não), depois a gente vê o resto.',
+        },
+        primary_intent: 'CONFIRM_OFFER',
+      };
+    }
+    // Sem oferta viva, o "fechado" não tem a que se referir: ignora e processa o resto do turno.
+    return new TurnValidator({ intents: others, snap, req, clock, cfg, turn }).run();
+  }
+  // Com oferta viva e um turno só de conversa fiada ("valeu"), lembra a proposta em aberto em
+  // vez de "precisa de alguma coisa?": o jogador não pode achar que fechou.
+  if (live && !confirm && intents.every((r) => r.intent.kind === 'SMALL_TALK')) {
+    return {
+      outcome: 'reply_only',
+      reasons: [],
+      plan: [],
+      reply_facts: { status_text: offerReminder(live) },
+      primary_intent: 'CONFIRM_OFFER',
+    };
+  }
   // "Sim" à oferta mais recente de hora extra/atraso que guardou um pedido: o pedido GRAVADO é
   // revalidado agora (estado atual do NPC), com só aquela condição aprovada.
-  const confirm = intents.find((r) => r.intent.kind === 'CONFIRM_OFFER');
   if (confirm?.intent.kind === 'CONFIRM_OFFER' && confirm.intent.answer === 'yes') {
     const latest = latestOffer(snap, req);
     if (

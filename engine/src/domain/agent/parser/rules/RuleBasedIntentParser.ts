@@ -59,6 +59,9 @@ const STATUS_ETA_QUESTION_RE = /\bchegando\b/;
 const NEGOTIATE_RE = /\b(?:quanto (?:voce )?cobra|hora extra|aumento|desconto)\b/;
 const CONFIRM_YES_RE =
   /^(?:sim|fechado|esta fechado|combinado|pode ser|aceito|topo|negocio fechado|ok|okay|feito|beleza|claro|pode fechar|fechou)(?: (?:chefe|carlos|entao|sim|fechado))*$/;
+/** "sim, obrigado", "fechado, valeu" (alinhado ao LLM). "beleza, valeu" segue como agradecimento. */
+const CONFIRM_YES_THANKS_RE =
+  /^(?:sim|fechado|combinado|pode ser|aceito|topo|ok|claro|fechou)(?: (?:chefe|carlos))? (?:obrigado|obrigada|valeu)(?: (?:chefe|carlos))?$/;
 const CONFIRM_NO_RE = /^(?:nao|nao quero|nao topo|negativo|nem pensar|deixa quieto|nao obrigado)(?: (?:chefe|carlos))*$/;
 const SMALL_TALK:ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_TALK' }>['topic']]> = [
   [/\b(?:valeu|obrigad[oa]|agradeco)\b/, 'thanks'],
@@ -227,8 +230,9 @@ export class RuleBasedIntentParser implements IntentParser {
 
     // Resposta curta a uma oferta pendente ("fechado", "não"). Só a cláusula inteira conta.
     const bare = c.replace(/[,]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (CONFIRM_YES_RE.test(bare) || CONFIRM_NO_RE.test(bare)) {
-      const answer = CONFIRM_YES_RE.test(bare) ? 'yes' : 'no';
+    const yes = CONFIRM_YES_RE.test(bare) || CONFIRM_YES_THANKS_RE.test(bare);
+    if (yes || CONFIRM_NO_RE.test(bare)) {
+      const answer = yes ? 'yes' : 'no';
       return { intent: { kind: 'CONFIRM_OFFER', answer, when: { type: 'now' }, ...common }, defaulted: false };
     }
 
