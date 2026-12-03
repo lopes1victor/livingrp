@@ -128,3 +128,15 @@ O LLM fica desligado por padrão (`LW_LLM_ENABLED=false`). Para ligar, defina `L
 (sem padrão no código) e `ANTHROPIC_API_KEY` no ambiente. Os testes do agente não usam rede
 nem chave: o cliente é falso e o teste `test/arch/no-llm-side-effects.test.ts` (ARC-01) garante
 que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP.
+
+## Memória e contexto do agente (ADR 0004 §4.2 e §9, F2-03)
+
+- Migração `0011_memoria.sql`: delta sobre `memories` (tipo, sujeito/predicado, confiança,
+  arquivamento, substituição, vocabulário de `source`, idempotência por
+  `(citizen_id, caused_by, kind, predicate, subject_ref)`).
+- `src/domain/memory/`: `writeMemory` (sempre com fonte e causa; reprocessar não duplica; fato
+  novo substitui o anterior do mesmo sujeito+predicado), `PgMemoryRetriever` e
+  `PgSelfStateReader` fixados no NPC, `summarizeMemories` (resumo por template que arquiva sem
+  apagar).
+- `src/domain/agent/perception/`: `ContextAssembler` puro (só memórias do próprio NPC e com
+  fonte, residência privada, limite de tokens).
