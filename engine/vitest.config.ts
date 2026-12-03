@@ -1,5 +1,5 @@
 import { defineConfig } from 'vitest/config';
-import { HEAVY, MIGRATIONS_HEAVY, parseHeavyMode, parseMaxWorkers, TIMEOUTS } from './test/helpers/suite-groups.js';
+import { HEAVY, MIGRATIONS_HEAVY, parseExcludes, parseHeavyMode, parseMaxWorkers, TIMEOUTS } from './test/helpers/suite-groups.js';
 
 /**
  * Cada arquivo cria e destrói os próprios bancos no MESMO Postgres do docker-compose, e várias
@@ -18,22 +18,24 @@ import { HEAVY, MIGRATIONS_HEAVY, parseHeavyMode, parseMaxWorkers, TIMEOUTS } fr
  * LW_TEST_HEAVY: `on` (padrão: tudo), `off` (só a fase 1, para o ciclo rápido de
  * desenvolvimento) ou `only` (só a fase 2).
  * LW_TEST_MAX_WORKERS: workers da fase 1 (inteiro de 1 a 32, padrão 4).
+ * LW_TEST_EXCLUDE: globs de test/ (vírgula) tirados de todos os projetos; o CI tira os de tempo de parede.
  * Bancos de teste órfãos (> 30 min, sem conexão) são apagados no início (test/helpers/global-setup.ts).
  */
 const mode = parseHeavyMode(process.env.LW_TEST_HEAVY);
 const maxWorkers = parseMaxWorkers(process.env.LW_TEST_MAX_WORKERS);
+const excluded = parseExcludes(process.env.LW_TEST_EXCLUDE);
 
 const rapidos = {
   extends: true,
-  test: { name: 'rapidos', include: ['test/**/*.test.ts'], exclude: [...HEAVY, ...MIGRATIONS_HEAVY], sequence: { groupOrder: 0 } },
+  test: { name: 'rapidos', include: ['test/**/*.test.ts'], exclude: [...HEAVY, ...MIGRATIONS_HEAVY, ...excluded], sequence: { groupOrder: 0 } },
 };
 const migracoes = {
   extends: true,
-  test: { name: 'migracoes', include: MIGRATIONS_HEAVY, ...TIMEOUTS.migracoes, sequence: { groupOrder: 0 } },
+  test: { name: 'migracoes', include: MIGRATIONS_HEAVY, exclude: excluded, ...TIMEOUTS.migracoes, sequence: { groupOrder: 0 } },
 };
 const mundo = {
   extends: true,
-  test: { name: 'mundo', include: HEAVY, ...TIMEOUTS.mundo, maxWorkers: 3, sequence: { groupOrder: 1 } },
+  test: { name: 'mundo', include: HEAVY, exclude: excluded, ...TIMEOUTS.mundo, maxWorkers: 3, sequence: { groupOrder: 1 } },
 };
 
 export default defineConfig({

@@ -1,0 +1,105 @@
+# CI do motor (engine/): lint (tsc --noEmit), build e testes (vitest contra Postgres 16 e Redis 7 reais).
+# Sem segredos: credenciais de teste fixas, válidas só para os containers efêmeros do job, e token
+# da ponte gerado a cada execução.
+name: engine
+
+on:
+  pull_request:
+    paths:
+      - 'engine/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/engine.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/engine.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: engine (lint, build, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: engine
+    services:
+      # Mesmas imagens e portas do docker-compose.yml (55432/56379), que são os padrões de
+      # engine/test/helpers/db.ts e redis.ts; as variáveis LW_TEST_* abaixo deixam isso explícito.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: livingworld
+          POSTGRES_PASSWORD: livingworld
+          POSTGRES_DB: livingworld
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U livingworld -d livingworld"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 56379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      # Valores de teste (não são segredos).
+      LW_TEST_DATABASE_URL: postgres://livingworld:livingworld@127.0.0.1:55432/livingworld
+      LW_TEST_REDIS_URL: redis://127.0.0.1:56379/0
+      LW_DATABASE_URL: postgres://livingworld:livingworld@127.0.0.1:55432/livingworld
+      LW_REDIS_URL: redis://127.0.0.1:56379/0
+      LW_LOG_LEVEL: warn
+      # Suíte completa (fases 1 e 2), 4 workers na fase 1 (o runner tem 4 vCPUs).
+      LW_TEST_HEAVY: 'on'
+      LW_TEST_MAX_WORKERS: '4'
+      # Testes que medem tempo de parede dependem da máquina: ficam de fora do CI.
+      LW_TEST_EXCLUDE: test/activity-perf.test.ts
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+
+      - name: Postgres com max_connections=400 (igual ao docker-compose)
+        # `services` não aceita argumentos do postgres; ajusta e reinicia o container.
+        working-directory: .
+        run: |
+          cid='${{ job.services.postgres.id }}'
+          docker exec "$cid" psql -U livingworld -d livingworld -c 'ALTER SYSTEM SET max_connections = 400'
+          docker restart "$cid"
+          for i in $(seq 1 60); do
+            docker exec "$cid" pg_isready -U livingworld -d livingworld && break
+            sleep 1
+          done
+          docker exec "$cid" psql -U livingworld -d livingworld -tAc 'SHOW max_connections'
+
+      - name: Gerar LW_BRIDGE_TOKEN aleatório
+        # Token descartável por execução; a validação da config recusa placeholders.
+        run: |
+          token="$(openssl rand -hex 32)"
+          echo "::add-mask::$token"
+          echo "LW_BRIDGE_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test

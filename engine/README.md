@@ -219,6 +219,10 @@ na hora da cópia, o erro lista os processos (`pg_stat_activity`) que o seguram.
 
 `LW_TEST_MAX_WORKERS` aceita um inteiro de 1 a 32; outro valor interrompe a suíte com erro.
 
+`LW_TEST_EXCLUDE` tira arquivos de todos os projetos (globs de `test/` separados por vírgula; o
+`--exclude` da CLI não chega aos projetos). O CI (`.github/workflows/engine.yml`) usa isso para deixar
+de fora os testes que medem tempo de parede, como `test/activity-perf.test.ts`.
+
 Os prazos ficam no projeto (`test/helpers/suite-groups.ts`). Um `vi.setConfig` no arquivo
 substitui o prazo do projeto; `test/suite-config.test.ts` falha se um arquivo baixar o prazo do
 seu grupo, e todo padrão das listas de grupos precisa achar arquivos.

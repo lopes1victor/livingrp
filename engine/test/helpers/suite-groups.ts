@@ -47,3 +47,19 @@ export function parseHeavyMode(raw: string | undefined): 'on' | 'off' | 'only' {
   }
   return mode;
 }
+
+/**
+ * LW_TEST_EXCLUDE validado: globs de `test/` separados por vírgula, tirados de TODOS os projetos
+ * (o `--exclude` da CLI não chega aos projetos). Uso: deixar de fora do CI os testes que medem
+ * tempo de parede (ex.: `test/activity-perf.test.ts`), cujo resultado depende da máquina.
+ */
+export function parseExcludes(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim() === '') return [];
+  const globs = raw.split(',').map((g) => g.trim());
+  for (const g of globs) {
+    if (!g.startsWith('test/') || g.includes('..')) {
+      throw new Error(`LW_TEST_EXCLUDE inválido: ${raw} (use globs de test/ separados por vírgula)`);
+    }
+  }
+  return globs;
+}
