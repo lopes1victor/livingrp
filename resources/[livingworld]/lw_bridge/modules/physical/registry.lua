@@ -89,6 +89,18 @@ function Registry:update(citizen_id, fields)
     self:_save()
 end
 
+---Esquece o net id de uma entidade que sumiu sem a ponte apagar (entity_lost): o net id pode
+---ser reaproveitado pelo jogo para a entidade de outro jogador, e a limpeza no start não pode
+---apagá-la por engano.
+---@param citizen_id string
+---@param field 'ped_net'|'veh_net'
+function Registry:clear_net(citizen_id, field)
+    local it = self.items[citizen_id]
+    if not it or it[field] == nil then return end
+    it[field] = nil
+    self:_save()
+end
+
 function Registry:get(citizen_id)
     return self.items[citizen_id]
 end

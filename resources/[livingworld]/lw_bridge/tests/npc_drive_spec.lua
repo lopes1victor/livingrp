@@ -133,13 +133,47 @@ describe('recovery (escada de stuck e rota bloqueada)', function()
         assert.are.equal('reapply', (r2:on_stuck(300000, A)))
     end)
 
-    it('sonda de rota: 3 falhas seguidas -> route_blocked; sucesso zera', function()
+    it('sonda perto do destino: 3 falhas seguidas -> route_blocked; sucesso zera', function()
         local r = Recovery.new()
-        assert.is_nil(r:on_route_probe(false))
-        assert.is_nil(r:on_route_probe(true))
-        assert.is_nil(r:on_route_probe(false))
-        assert.is_nil(r:on_route_probe(false))
-        assert.are.equal('route_blocked', r:on_route_probe(false))
+        assert.is_nil(r:on_route_probe(false, 0, 200))
+        assert.is_nil(r:on_route_probe(true, 0, 200))
+        assert.is_nil(r:on_route_probe(false, 0, 200))
+        assert.is_nil(r:on_route_probe(false, 0, 200))
+        assert.are.equal('route_blocked', r:on_route_probe(false, 0, 200))
+    end)
+
+    it('viagem longa: sonda respondendo 100000 (sem rota) com progresso NUNCA vira route_blocked', function()
+        -- travessia da cidade: destino a 3 km, sonda a cada 10 s falhando por nós não carregados
+        local r = Recovery.new()
+        for i = 1, 60 do
+            assert.is_nil(r:on_route_probe(false, i * 10000, 3000 - i * 40), 'sonda ' .. i)
+        end
+    end)
+
+    it('sonda falhando durante uma escada de stuck recente conta (sem progresso)', function()
+        local r = Recovery.new()
+        r:on_stuck(0, A) -- recover:1, longe do destino
+        assert.is_nil(r:on_route_probe(false, 10000, 3000))
+        assert.is_nil(r:on_route_probe(false, 20000, 3000))
+        assert.are.equal('route_blocked', r:on_route_probe(false, 30000, 3000))
+        -- escada antiga (> 60 s sem novo stuck) não conta mais
+        local r2 = Recovery.new()
+        r2:on_stuck(0, A)
+        for i = 1, 5 do assert.is_nil(r2:on_route_probe(false, 61000 + i * 10000, 3000)) end
+    end)
+
+    it('teto de saltos por comando: depois de 3, o degrau 3 vira give_up; novo comando zera', function()
+        local r = Recovery.new()
+        for _ = 1, 3 do
+            r:on_stuck(0, A); r:on_stuck(0, A)
+            assert.are.equal('jump', (r:on_stuck(0, A)))
+            r:jumped(); r:reset_ladder()
+        end
+        r:on_stuck(0, A); r:on_stuck(0, A)
+        assert.are.equal('give_up', (r:on_stuck(0, A)))
+        r:reset_drive()
+        r:on_stuck(0, A); r:on_stuck(0, A)
+        assert.are.equal('jump', (r:on_stuck(0, A)))
     end)
 
     it('salto: só 40–80 m, dentro do mapa e em direção ao destino', function()
@@ -246,6 +280,23 @@ describe('reinício: limpeza só do que está no registro do servidor', function
 
     it('registro vazio: nada é apagado', function()
         local del, ignored = Registry.cleanup_plan({ { ent = 1, cid = CID, net = 101 } }, {})
+        assert.are.same({}, del)
+        assert.are.equal(1, ignored)
+    end)
+end)
+
+describe('registro: entity_lost esquece o net id', function()
+    it('clear_net remove só o campo pedido e persiste', function()
+        local data = {}
+        local store = { get = function(k) return data[k] end, set = function(k, v) data[k] = v end }
+        local reg = Registry.new({ store = store })
+        reg:put(CID, { task_id = 't', ped_net = 101, veh_net = 102 })
+        reg:clear_net(CID, 'veh_net')
+        local again = Registry.new({ store = store })
+        assert.is_nil(again:get(CID).veh_net)
+        assert.are.equal(101, again:get(CID).ped_net)
+        -- a entidade que reaproveitar o net id 102 não é apagada no start
+        local del, ignored = Registry.cleanup_plan({ { ent = 5, cid = CID, net = 102 } }, again:drain())
         assert.are.same({}, del)
         assert.are.equal(1, ignored)
     end)

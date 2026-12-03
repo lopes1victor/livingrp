@@ -141,6 +141,10 @@ local function apply_event(entry, event, detail, extra)
     entry.state = r.next
     if r.broken then entry.broken = true end
     if r.terminal then entry.terminal = true end
+    -- entidade sumiu sem a ponte apagar: esquece o net id (pode ser reaproveitado pelo jogo)
+    if detail == 'entity_lost' and (event == 'ped_dead' or event == 'vehicle_destroyed') then
+        registry:clear_net(entry.citizen_id, event == 'ped_dead' and 'ped_net' or 'veh_net')
+    end
     if r.emit then emit_state(entry, r.emit, r.detail, extra) end
     if r.fail and entry.job then finish(entry, entry.job, 'failed', r.fail) end
     if r.stop and entry.ped then

@@ -248,10 +248,19 @@ end)
 ---------------------------------------------------------------------------
 -- Espera (npc.wait_for_player): opção "Entrar como passageiro" no ox_target
 ---------------------------------------------------------------------------
+-- canInteract roda a cada frame do ox_target: citizenid em cache (renovado a cada 5 s e
+-- ao carregar/trocar de personagem), sem chamar o export do qbx_core por frame.
+local cached_cid, cached_at = nil, -math.huge
 local function my_citizenid()
-    local ok, pd = pcall(function() return exports.qbx_core:GetPlayerData() end)
-    return ok and type(pd) == 'table' and pd.citizenid or nil
+    if GetGameTimer() - cached_at > 5000 then
+        local ok, pd = pcall(function() return exports.qbx_core:GetPlayerData() end)
+        cached_cid = ok and type(pd) == 'table' and pd.citizenid or nil
+        cached_at = GetGameTimer()
+    end
+    return cached_cid
 end
+RegisterNetEvent('QBCore:Client:OnPlayerLoaded', function() cached_at = -math.huge end)
+RegisterNetEvent('QBCore:Client:OnPlayerUnload', function() cached_cid, cached_at = nil, -math.huge end)
 
 local function free_seat(veh, seats)
     for _, s in ipairs(type(seats) == 'table' and seats or { 1, 2, 0 }) do

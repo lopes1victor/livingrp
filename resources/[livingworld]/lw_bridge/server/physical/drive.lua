@@ -90,7 +90,7 @@ function M.run_drive(C, entry, job, p)
     if do_park == nil then do_park = p.target_citizenid ~= nil end
 
     entry.recovery = entry.recovery or Recovery.new()
-    entry.recovery:reset_ladder()
+    entry.recovery:reset_drive() -- novo comando: escada, sondas e saltos do zero
     publish(C, entry, dest, st, p.arrive_radius_m)
     entry.health:start_drive(GetGameTimer(), st.stuck_window_ms)
     entry.stuck_window_ms = st.stuck_window_ms
@@ -190,7 +190,8 @@ function M.run_wait(C, entry, job, p, has_seat)
         end
         Wait(500)
     end
-    done_waiting(false)
+    -- encerrado de fora: se não for seguir viagem (ped morto, jogador caiu...), tranca de novo
+    done_waiting(entry.state ~= Fsm.S.CARRYING and entry.state ~= Fsm.S.DRIVING and entry.state ~= Fsm.S.WAITING)
 end
 
 ---------------------------------------------------------------------------
@@ -250,6 +251,7 @@ function M.on_stuck(C, entry)
                 local jump = try_jump(C, entry)
                 if jump then
                     C.emit_state(entry, 'stuck', detail, { jump = jump })
+                    entry.recovery:jumped()
                     entry.recovery:reset_ladder() -- outra posição: próxima parada é escada nova
                 else
                     -- com testemunha (ou salto não confirmado): o degrau falhou; o próximo é desistir
@@ -270,7 +272,10 @@ end
 function M.on_route_probe(C, entry, ok)
     if not Fsm.is_moving(entry.state) then return end
     entry.recovery = entry.recovery or Recovery.new()
-    if entry.recovery:on_route_probe(ok) == 'route_blocked' then
+    -- 100000 em viagem longa = desconhecido: a recovery só conta perto do destino ou em escada
+    local snap = entry.drive_dest and Spawn.snapshot(entry.ped, entry.veh)
+    local dist = snap and geo.dist(snap.coords, entry.drive_dest) or math.huge
+    if entry.recovery:on_route_probe(ok, GetGameTimer(), dist) == 'route_blocked' then
         C.apply_event(entry, 'route_blocked')
     end
 end
