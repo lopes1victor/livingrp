@@ -107,6 +107,11 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
   - **Captura abstrata também termina na cela:** o preso preso fora de cena ocupa uma vaga real na penitenciária, como o preso pela cena física.
   - **Condução até a delegacia abstrata no MVP:** com o jogador vendo, o policial algema e leva o preso a pé até a viatura; a viatura sai e os dois desaparecem fora da visão, sem NPC passageiro. A custódia começa na chegada abstrata, contando a viagem. A condução física (`npc.transport_prisoner`) fica para a v0.4.
   - **Telefone:** mensagens para o preso ficam sem resposta durante a custódia; depois da soltura, ele responde o que ainda fizer sentido.
+- **Fase 5, governador condenado (decisão do usuário, 03/12/2026; ADR 0009 §7, Emenda 1):** o governador condenado vai preso e cumpre uma pena curta "estilo RP": alguns minutos reais na cela, com timer, enquanto o mundo segue no ritmo normal. A conversão da pena em minutos é determinística, com piso e teto configuráveis.
+  - **Cargo (padrão revisável pelo usuário):** com o trânsito em julgado, o governador é afastado e o vice assume até o fim do mandato. O jogador pode disputar a próxima eleição.
+  - **Nunca inelegível:** nenhuma condenação, ficha, impeachment ou cassação bloqueia a candidatura do jogador (regra E1).
+  - **Tarefa F5, pena do jogador:** custódia do jogador com timer persistente, `player.jail`/`player.release` na ponte, afastamento com posse do vice e regra E1, com os testes 32–36 do ADR 0009.
+  - **Futuro:** pular a pena inteira com a simulação avançando pelo tempo da pena. Precisa de um avanço rápido da simulação, ainda sem desenho.
 
 ## Pendências registradas
 
