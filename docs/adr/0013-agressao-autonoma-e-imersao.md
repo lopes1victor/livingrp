@@ -561,6 +561,21 @@ Imersão: IMM-01..08 (§3.4).
 
 O pedido do usuário começa pela briga com o jogador, pela prisão do agressor e pela imersão: são as fatias AGR-01 a AGR-05.
 
+### 12.1 Notas de implementação da AGR-02 (migração 0035)
+
+Decisões tomadas ao implementar, para a AGR-03 e a AGR-04 partirem delas:
+
+- **Tabela `aggression_triggers`** (não estava no §10): guarda os gatilhos do §4.2 até o job `agr_eval` rodar. O job lê os que ainda não foram consumidos (`seq` maior que o `trigger_seq` da última avaliação do NPC), usa o de maior `P` e grava `trigger_seq` na avaliação. A migração também cria `player_down_episodes` (só o esquema; a AGR-04 grava, a AGR-02 só lê o episódio aberto ou recém-encerrado como estado protegido).
+- **`LW_BRIDGE_CONTRACT_VERSION`** (padrão `0.2`) e a porta `ConfrontEmitter` (`domain/aggression/confront.ts`): a regra cria a tarefa CONFRONT e entrega o comando à porta, que a AGR-03 implementa (tipo no CHECK de `bridge_commands`, payload do §7.1, ponte Lua). Sem a v0.7 ou sem emissor, a avaliação fica `blocked` com `bridge_unsupported`, nenhuma cena nasce e o alerta `agr.bridge_unsupported` sai uma vez por versão (AGR-T17).
+- **Tempo real injetável** (`AggressionConfig.realNowMs`): o tempo mínimo por degrau, a duração da cena, o intervalo mínimo entre cenas com contato e a carência são em tempo real e entram como parâmetro, o que deixa os testes determinísticos. A hora virtual vem do job, como no ADR 0010.
+- **Tetos:** a cena nasce (D1) se não há cena ativa no mundo e se o NPC e o par estão fora de cooldown. Os tetos por dia virtual (mundo e contra o jogador) e o intervalo real valem na SUBIDA a D2 (contato). O teto semanal da escala letal vale na entrada do D3: com ele estourado, o sorteio do freio é gravado, mas a briga segue COM freio.
+- **Estados protegidos lidos hoje:** episódio de queda aberto, episódio encerrado dentro da carência (respawn e hospital), `player.loaded` dentro da carência, NPC em tarefa de deslocamento com o jogador e NPC em veículo. "Em veículo" é: último `npc.entity.state` `player_entered_vehicle`, ou deslocamento ativo e materializado sem `params.on_foot = true`. A custódia (jogador ou NPC) não existe no `main` (a 0026 é só a base legal): `Rec = 0` e nenhum estado de custódia, como o §4.3 prevê.
+- **`Pol`:** policial cidadão (lista fechada de títulos de `publicRoleOf`) materializado a até `LW_AGR_POLICE_RADIUS_M`, ou `places.kind = 'police_station'` a essa distância. **`Pub`:** o alvo tem cargo público vigente e o NPC tem memória `public:` (ou `witnessed` com predicado `public_office`) sobre ele.
+- **CONFRONT:** nasce `in_progress`, `is_movement = false`, com `physical = materialized` e a região física herdada da tarefa mais recente do NPC (a vaga da densidade continua dele). A tarefa de deslocamento da rotina (a pé, sem o jogador) termina `failed` com `interrupted_by_confront` pelo `TaskEngine` (sinal `interrupt`), na mesma transação. No fim, o sinal `scene_end` conclui o CONFRONT e enfileira `npc.dematerialize` com `mode: when_hidden`.
+- **Fechamento (`agr_close`) nesta fatia:** conclui a tarefa, grava `aggression_done` (raiva −50%) e a memória do NPC por template. O incidente, as percepções, o carma, as testemunhas e a notícia do hospital são da AGR-04.
+- **Gatilhos ligados:** `provocation` (ato `insult`/`threat` confirmado no turno, pelo gancho do `SocialActRules`) e `encounter` (`npc.entity.state` `materialized`). O `scene_step` tem `registerSceneStep` e `recordSceneResult`, que a AGR-03 chama com o resultado do `npc.confront`.
+- **Métricas:** `aggression.agr_evaluations_total` (`none`, `verbal`, `contact`, `blocked_limit`, `blocked_state`) e `aggression.agr_scenes_active` em `/v1/admin/metrics`, sem pessoa nem degrau por pessoa.
+
 ## 13. Padrões do guardião, revisáveis pelo usuário
 
 - **Inventário apagado no hospital:** o `qbx_ambulancejob` vem com `wipeInvOnRespawn = true`. Para o único jogador, cada queda apaga o inventário. Mudar isso é editar a configuração de um recurso de terceiros, o que as regras do repositório proíbem sem decisão do usuário. **Padrão:** fica como está, e o freio em HP absoluto (§4.4) faz a briga do MVP não derrubar, salvo no ramo raro sem freio.

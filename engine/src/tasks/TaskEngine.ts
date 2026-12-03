@@ -1072,7 +1072,7 @@ export class TaskEngine {
         if (physical !== 'materialize_sent' && physical !== 'materialized') return physical;
         u.commands.push({
           type: 'npc.dematerialize',
-          payload: { citizen_id: task.assignee_citizen_id, task_id: task.id },
+          payload: { citizen_id: task.assignee_citizen_id, task_id: task.id, ...(e.mode ? { mode: e.mode } : {}) },
           causedBy: `task:${task.id}`,
           idempotencyKey: key('npc.dematerialize'),
           taskId: task.id,

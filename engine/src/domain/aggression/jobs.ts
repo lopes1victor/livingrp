@@ -1,0 +1,396 @@
+// Jobs da camada A da agressão (ADR 0013 §4.1, §4.5, §10): `agr_eval` monta o snapshot, chama a
+// regra pura, grava a avaliação e, se for o caso, abre/sobe/encerra a cena e cria a tarefa
+// CONFRONT; `agr_close` fecha a cena. Nenhum dos dois chama LLM (o contexto nem tem cliente de IA).
+// Ordem de travas: advisory `agr:world` (externa, tomada pelo worker) → cidadão NPC → linha de
+// camada → cena/tarefa/par. A contagem dos limites acontece sob a advisory.
+import type { Logger } from 'pino';
+import type { PoolClient } from '../../db.js';
+import type { Signal } from '../../tasks/stateMachine.js';
+import { writeMemory } from '../memory/index.js';
+import { stableUuid } from '../population/random.js';
+import { currentTemperament, readPair, writeEntry } from '../relations/repository.js';
+import { ZERO } from '../relations/math.js';
+import { contractAtLeast, type AggressionConfig } from './config.js';
+import { barkFor, createConfrontTask, physicalInheritance, setConfrontStep, type ConfrontEmitter } from './confront.js';
+import { nearness, protectedState, resolveTarget, worldContext, type TargetInfo } from './context.js';
+import { decide, stepName, type AggressionInputs } from './rules.js';
+import {
+  contactLimit,
+  ensureAgrRulesVersion,
+  insertEvaluation,
+  lethalThisWeek,
+  openSceneOf,
+  otherActiveScene,
+  recordAgrEvent,
+  startCooldown,
+  unconsumedTriggers,
+  type SceneRow,
+  type TriggerRow,
+} from './store.js';
+
+/** O que os jobs precisam do motor de tarefas (a AGR-02 só encerra o deslocamento e conclui a cena). */
+export interface AgrTaskPort {
+  signal(client: PoolClient, taskId: string, signal: Signal, causedBy: string): Promise<unknown>;
+}
+
+/** Dependências injetadas pelo runtime (no `main`, a ponte e o motor de tarefas já existem). */
+export interface AgrDeps {
+  cfg: AggressionConfig;
+  tasks: AgrTaskPort;
+  /** Implementada pela AGR-03. Sem ela, nenhuma cena nasce (`bridge_unsupported`). */
+  emitter?: ConfrontEmitter;
+  /** Timeout de presença das camadas (testemunhas e polícia pelo último sinal recente). */
+  presenceTimeoutMs: number;
+}
+
+export interface AgrJobContext {
+  client: PoolClient;
+  citizenId: string;
+  /** Hora virtual atual (o worker calcula pela hora atual, não pelo `virtual_time` do job). */
+  now: Date;
+  deps: AgrDeps;
+  log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+}
+
+/** Causa dos efeitos da cena (`caused_by`): `agr:<scene_id>`. */
+const sceneCause = (id: string) => `agr:${id}`;
+
+/** Alerta `agr.bridge_unsupported` uma vez por versão do contrato instalada (§7.1, AGR-T17). */
+async function alertBridgeUnsupported(ctx: AgrJobContext): Promise<void> {
+  const { client, deps, now } = ctx;
+  const version = `${deps.cfg.bridgeContract.major}.${deps.cfg.bridgeContract.minor}`;
+  const seen = await client.query(`SELECT 1 FROM world_events WHERE type = 'agr.bridge_unsupported' AND payload ->> 'contract' = $1 LIMIT 1`, [version]);
+  if ((seen.rowCount ?? 0) > 0) return;
+  await recordAgrEvent(client, 'agr.bridge_unsupported', { contract: version, emitter: deps.emitter !== undefined }, now, `job:agr_eval`);
+  ctx.log.warn({ alert: 'agr.bridge_unsupported', contract: version }, 'agressão: ponte sem o contrato v0.7; nenhuma cena é criada');
+}
+
+function inputsJson(i: AggressionInputs, t: TriggerRow, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ...i, trigger_kind: t.kind, trigger_p: t.p_milli / 1000, ...extra };
+}
+
+/** Job `agr_eval`. Devolve o que foi decidido (para teste e log), sem efeito além do banco. */
+export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string } | null> {
+  const { client, citizenId: npcId, now, deps, log } = ctx;
+  const cfg = deps.cfg;
+  if (!cfg.enabled) return null;
+  const triggers = await unconsumedTriggers(client, npcId);
+  const chosen = triggers[0];
+  if (!chosen) return null;
+  const maxSeq = triggers.reduce((m, t) => Math.max(m, t.seq), 0);
+  const version = await ensureAgrRulesVersion(client, cfg);
+  const scene = await openSceneOf(client, npcId);
+  const targetRef = scene?.target_ref ?? chosen.target_ref;
+  const sceneId = scene?.id ?? stableUuid(`agr:scene:${chosen.event_id}`);
+  const empty: AggressionInputs = { anger: 0, grudge: 0, affection: 0, provocation: chosen.p_milli / 1000, temper: 0, warmth: 0, witnesses: 0, police: 0, authority: 0, custody: 0 };
+
+  const record = (o: {
+    action: 'none' | 'start' | 'rise' | 'hold' | 'disengage' | 'blocked';
+    inputs: Record<string, unknown>;
+    netMilli?: number | null;
+    allowedStep?: number;
+    rollMilli?: number | null;
+    decidedStep?: number;
+    blockedReason?: string | null;
+    sceneId?: string | null;
+  }) =>
+    insertEvaluation(client, {
+      key: `agr_eval:${npcId}:${chosen.event_id}`,
+      npcId,
+      targetRef,
+      sceneId: o.sceneId === undefined ? (scene?.id ?? null) : o.sceneId,
+      trigger: chosen.kind,
+      triggerSeq: maxSeq,
+      inputs: o.inputs,
+      netMilli: o.netMilli ?? null,
+      allowedStep: o.allowedStep ?? 0,
+      rollMilli: o.rollMilli ?? null,
+      decidedStep: o.decidedStep ?? 0,
+      action: o.action,
+      blockedReason: o.blockedReason ?? null,
+      virtualTime: now,
+      causedBy: chosen.caused_by,
+      rulesVersion: version,
+    });
+  const blocked = async (reason: string, extra: Record<string, unknown> = {}) => {
+    await record({ action: 'blocked', blockedReason: reason, inputs: inputsJson(empty, chosen, extra) });
+    return { action: `blocked:${reason}` };
+  };
+
+  const target = await resolveTarget(client, targetRef);
+  if (!target) return blocked('unknown_target');
+  if (scene?.status === 'closing') return blocked('scene_closing');
+
+  const prot = await protectedState(client, cfg, npcId, target);
+  if (prot.reason) return blocked('protected_state', { protected: prot.reason });
+
+  const near = await nearness(client, npcId, target, cfg.triggerRadiusM);
+  if (!near.near || !near.npc) {
+    if (scene) {
+      await closeRequest(ctx, scene, 'target_left');
+      await record({ action: 'disengage', inputs: inputsJson(empty, chosen, { reason: 'target_left' }), decidedStep: 0 });
+      return { action: 'disengage' };
+    }
+    return blocked('not_near', { materialized: near.materialized });
+  }
+
+  // Snapshot (§4.3): relação esfriada até a hora do job, temperamento, contexto pela proximidade.
+  const pair = await readPair(client, cfg.rel, npcId, target.citizenId, now);
+  const temp = await currentTemperament(client, npcId, cfg.rel.rules.temperamentVersion);
+  const world = await worldContext(client, cfg, npcId, near.npc, target, deps.presenceTimeoutMs);
+  const inputs: AggressionInputs = {
+    anger: pair.axes.anger / 1000,
+    grudge: pair.axes.grudge / 1000,
+    affection: pair.axes.affection / 1000,
+    provocation: chosen.p_milli / 1000,
+    temper: temp.temper,
+    warmth: temp.warmth,
+    witnesses: world.witnesses,
+    police: world.police,
+    authority: world.authority,
+    custody: world.custody,
+  };
+  const realNow = cfg.realNowMs();
+  const d = decide({
+    inputs,
+    scene: scene
+      ? { step: scene.step, dwellS: Math.max(0, (realNow - scene.step_since_real.getTime()) / 1000), rolls: scene.rolls, unrestrainedDrawn: 'unrestrained' in scene.rolls }
+      : null,
+    sceneId,
+    worldSeed: cfg.worldSeed,
+    params: { maxStep: cfg.maxStep, lethalP: cfg.lethalP, firearmP: cfg.firearmP, stepDwellS: cfg.stepDwellS, hysteresis: cfg.hysteresis },
+  });
+  const common = { inputs: inputsJson(inputs, chosen), netMilli: d.netMilli, allowedStep: d.allowedStep, rollMilli: d.roll?.milli ?? null };
+  const blockedBy = async (reason: string) => {
+    await record({ ...common, action: 'blocked', blockedReason: reason, decidedStep: scene?.step ?? 0 });
+    return { action: `blocked:${reason}` };
+  };
+
+  switch (d.action) {
+    case 'none':
+      await record({ ...common, action: 'none', decidedStep: 0 });
+      return { action: 'none' };
+
+    case 'start': {
+      if (await otherActiveScene(client, npcId)) return blockedBy('scene_active');
+      const cd = await startCooldown(client, cfg, npcId, targetRef, now);
+      if (cd) return blockedBy(cd);
+      if (!contractAtLeast(cfg, 0, 7) || !deps.emitter) {
+        await alertBridgeUnsupported(ctx);
+        return blockedBy('bridge_unsupported');
+      }
+      await startScene(ctx, { sceneId, target, trigger: chosen, version, interruptible: prot.interruptible.map((t) => t.id) });
+      await record({ ...common, action: 'start', decidedStep: 1, sceneId });
+      log.info({ scene_id: sceneId, step: 1 }, 'agressão: cena aberta');
+      return { action: 'start' };
+    }
+
+    case 'rise': {
+      const next = d.decidedStep;
+      if (next === 2) {
+        const lim = await contactLimit(client, cfg, targetRef, now, scene!.id);
+        if (lim) return blockedBy(lim);
+      }
+      let unrestrained = scene!.unrestrained;
+      const newRolls: Record<string, number> = { [String(next)]: d.roll!.milli };
+      if (d.unrestrainedRoll) {
+        newRolls.unrestrained = d.unrestrainedRoll.milli;
+        // Teto semanal da escala letal: o ramo sem freio só vale dentro dele.
+        unrestrained = d.unrestrainedRoll.passed && (await lethalThisWeek(client, now, scene!.id)) < cfg.lethalMaxPerWeek;
+      }
+      await riseScene(ctx, scene!, next, newRolls, unrestrained, target);
+      await record({ ...common, action: 'rise', decidedStep: next });
+      log.info({ scene_id: scene!.id, step: next }, 'agressão: cena subiu de degrau');
+      return { action: 'rise' };
+    }
+
+    case 'hold':
+      // Sorteio novo que falhou: grava na cena (as avaliações seguintes reusam, §4.4).
+      if (scene && d.roll && !d.roll.reused) {
+        await client.query(`UPDATE aggression_scenes SET rolls = rolls || $2::jsonb WHERE id = $1`, [scene.id, JSON.stringify({ [String(d.roll.step)]: d.roll.milli })]);
+      }
+      await record({ ...common, action: 'hold', decidedStep: scene?.step ?? 0 });
+      return { action: 'hold' };
+
+    case 'disengage':
+      await closeRequest(ctx, scene!, 'disengage');
+      await record({ ...common, action: 'disengage', decidedStep: 0 });
+      log.info({ scene_id: scene!.id }, 'agressão: cena encerrada (disengage)');
+      return { action: 'disengage' };
+  }
+}
+
+/** Abre a cena em D1: linha, CONFRONT (encerrando o deslocamento da rotina), job de fechamento e comando. */
+async function startScene(
+  ctx: AgrJobContext,
+  s: { sceneId: string; target: TargetInfo; trigger: TriggerRow; version: number; interruptible: string[] },
+): Promise<void> {
+  const { client, citizenId: npcId, now, deps } = ctx;
+  const cfg = deps.cfg;
+  const realNow = new Date(cfg.realNowMs());
+  await client.query(
+    `INSERT INTO aggression_scenes (id, npc_citizen_id, target_ref, status, step, max_step, started_virtual, started_real, step_since_real, caused_by, rules_version)
+     VALUES ($1, $2, $3, 'active', 1, 1, $4, $5, $5, $6, $7) ON CONFLICT (id) DO NOTHING`,
+    [s.sceneId, npcId, s.target.ref, now, realNow, s.trigger.caused_by, s.version],
+  );
+  // A tarefa de deslocamento da rotina (a pé, sem o jogador) termina `failed` com
+  // `interrupted_by_confront`, na mesma transação, na ordem de travas de sempre (cidadão → tarefas).
+  const inherit = await physicalInheritance(client, npcId);
+  for (const taskId of s.interruptible) await deps.tasks.signal(client, taskId, { kind: 'interrupt', reason: 'interrupted_by_confront' }, sceneCause(s.sceneId));
+  const taskId = await createConfrontTask(client, {
+    sceneId: s.sceneId,
+    npcId,
+    requesterCitizenId: s.target.citizenId,
+    targetRef: s.target.ref,
+    step: 1,
+    at: now,
+    ...(inherit ? { inherit } : {}),
+  });
+  await client.query(`UPDATE aggression_scenes SET task_id = $2 WHERE id = $1`, [s.sceneId, taskId]);
+  // O fechamento por tempo: o job `agr_close` da cena, depois de LW_AGR_SCENE_MAX_S reais.
+  await client.query(
+    `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by, not_before)
+     VALUES ($1, $2, 'agr_close', $3, $4, now() + make_interval(secs => $5::float8)) ON CONFLICT DO NOTHING`,
+    [`agr_close:${s.sceneId}`, npcId, now, sceneCause(s.sceneId), cfg.sceneMaxS],
+  );
+  await emitConfront(ctx, s.sceneId, taskId, 1, false, s.target);
+  await recordAgrEvent(client, 'agr.scene_started', { scene_id: s.sceneId, task_id: taskId, step: 1 }, now, sceneCause(s.sceneId));
+}
+
+async function riseScene(ctx: AgrJobContext, scene: SceneRow, next: number, newRolls: Record<string, number>, unrestrained: boolean, target: TargetInfo): Promise<void> {
+  const { client, now, deps } = ctx;
+  const realNow = new Date(deps.cfg.realNowMs());
+  await client.query(
+    `UPDATE aggression_scenes
+        SET step = $2, max_step = greatest(max_step, $2), rolls = rolls || $3::jsonb, unrestrained = $4,
+            step_since_real = $5, contact_real = CASE WHEN $2 >= 2 THEN coalesce(contact_real, $5) ELSE contact_real END
+      WHERE id = $1`,
+    [scene.id, next, JSON.stringify(newRolls), unrestrained, realNow],
+  );
+  if (scene.task_id) await setConfrontStep(client, scene.task_id, next);
+  await emitConfront(ctx, scene.id, scene.task_id!, next, unrestrained, target);
+  await recordAgrEvent(client, 'agr.scene_step', { scene_id: scene.id, step: next }, now, sceneCause(scene.id));
+}
+
+/** Pede o fechamento: a cena vira `closing` e o job `agr_close` pendente passa a rodar já. */
+async function closeRequest(ctx: AgrJobContext, scene: SceneRow, outcome: string): Promise<void> {
+  const { client, citizenId: npcId } = ctx;
+  await client.query(`UPDATE aggression_scenes SET status = 'closing', outcome = coalesce(outcome, $2) WHERE id = $1 AND status = 'active'`, [scene.id, outcome]);
+  await client.query(`UPDATE activity_jobs SET not_before = now() WHERE citizen_id = $1 AND kind = 'agr_close' AND status = 'pending'`, [npcId]);
+}
+
+async function emitConfront(ctx: AgrJobContext, sceneId: string, taskId: string, step: number, unrestrained: boolean, target: TargetInfo): Promise<void> {
+  const { client, citizenId: npcId, deps } = ctx;
+  const cfg = deps.cfg;
+  if (!deps.emitter || !target.qboxCitizenid) return;
+  await deps.emitter.confront(
+    client,
+    {
+      sceneId,
+      taskId,
+      npcId,
+      targetCitizenid: target.qboxCitizenid,
+      step: stepName(step),
+      weapon: 'none',
+      bark: barkFor(sceneId, step),
+      // Em D3: freio em HP absoluto (130 por padrão); 0 no ramo sem freio. Só vale em `brawl`.
+      stopHp: step === 3 ? (unrestrained ? 0 : cfg.fallHp + cfg.brawlStopMarginHp) : 0,
+      maxDistanceM: cfg.triggerRadiusM * 2,
+      timeoutS: cfg.sceneMaxS,
+    },
+    `agr:${sceneId}:step:${step}`,
+  );
+}
+
+/**
+ * Resultado da cena (o `npc.confront` devolvido pela ponte; a AGR-03 chama). Grava o desfecho,
+ * e pede o fechamento (o job `agr_close` pendente passa a rodar já). O gatilho `scene_step` do golpe
+ * do jogador é `registerSceneStep` (triggers.ts). Roda numa transação do evento, FORA da avaliação:
+ * só a cena é travada.
+ */
+export async function recordSceneResult(
+  client: PoolClient,
+  r: {
+    sceneId: string;
+    outcome: 'done' | 'target_down' | 'target_floor' | 'target_left' | 'npc_hurt';
+    hitsDealt: number;
+    hitsTaken: number;
+    firstHitBy: 'npc' | 'target' | null;
+  },
+): Promise<{ closing: boolean }> {
+  const upd = await client.query<{ npc_citizen_id: string; target_ref: string }>(
+    `UPDATE aggression_scenes
+        SET status = 'closing', outcome = $2, hits_dealt = $3, hits_taken = $4, first_hit_by = $5
+      WHERE id = $1 AND status = 'active' RETURNING npc_citizen_id, target_ref`,
+    [r.sceneId, r.outcome, r.hitsDealt, r.hitsTaken, r.firstHitBy],
+  );
+  const row = upd.rows[0];
+  if (!row) return { closing: false };
+  await client.query(`UPDATE activity_jobs SET not_before = now() WHERE citizen_id = $1 AND kind = 'agr_close' AND status = 'pending'`, [row.npc_citizen_id]);
+  return { closing: true };
+}
+
+const MEMORY_TEXT: Record<number, (name: string) => string> = {
+  1: (n) => `Ameacei ${n} na rua e deixei por isso mesmo.`,
+  2: (n) => `Perdi a cabeça e empurrei ${n}.`,
+  3: (n) => `Saí no braço com ${n}.`,
+};
+const MEMORY_IMPORTANCE: Record<number, number> = { 1: 4, 2: 6, 3: 7 };
+
+/** Job `agr_close`: fecha a cena (por resultado, `disengage` ou duração máxima). */
+export async function runAgrClose(ctx: AgrJobContext): Promise<{ closed: boolean } | null> {
+  const { client, citizenId: npcId, now, deps, log } = ctx;
+  const cfg = deps.cfg;
+  const scene = await openSceneOf(client, npcId);
+  if (!scene) return null;
+  if (scene.status === 'active') {
+    const remainingMs = scene.started_real.getTime() + cfg.sceneMaxS * 1000 - cfg.realNowMs();
+    if (remainingMs > 0) {
+      // Rodou antes da hora (o relógio real do job é o do banco): reagenda para o que falta.
+      await client.query(
+        `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by, not_before)
+         VALUES ($1, $2, 'agr_close', $3, $4, now() + make_interval(secs => $5::float8)) ON CONFLICT DO NOTHING`,
+        [`agr_close:${scene.id}:r${Math.ceil(cfg.realNowMs() / 1000)}`, npcId, now, sceneCause(scene.id), remainingMs / 1000],
+      );
+      return { closed: false };
+    }
+    await client.query(`UPDATE aggression_scenes SET status = 'closing', outcome = coalesce(outcome, 'timeout') WHERE id = $1`, [scene.id]);
+    scene.outcome ??= 'timeout';
+  }
+  const outcome = scene.outcome ?? 'done';
+  await client.query(`UPDATE aggression_scenes SET status = 'closed', outcome = $2, closed_virtual = $3 WHERE id = $1`, [scene.id, outcome, now]);
+  const cause = sceneCause(scene.id);
+  // Conclui o CONFRONT e manda o NPC embora fora da visão (`npc.dematerialize when_hidden`).
+  if (scene.task_id) await deps.tasks.signal(client, scene.task_id, { kind: 'scene_end' }, `${cause}:close`);
+  const target = await resolveTarget(client, scene.target_ref);
+  if (target) {
+    const version = await ensureAgrRulesVersion(client, cfg);
+    // `aggression_done` (§5.4): o agressor desabafa, e a raiva dele cai pela metade. O rancor não muda.
+    await writeEntry(client, cfg.rel, {
+      subject: npcId,
+      object: target.citizenId,
+      kind: 'aggression_done',
+      source: 'task',
+      idempotencyKey: `${cause}:done:${npcId}:${target.citizenId}`,
+      causedBy: cause,
+      at: now,
+      rulesVersion: version,
+      delta: (cur) => ({ ...ZERO, anger: -Math.round(cur.anger * 0.5) }),
+    });
+    const text = MEMORY_TEXT[Math.min(scene.max_step, 3)]!;
+    await writeMemory(client, {
+      citizen_id: npcId,
+      kind: 'episodic',
+      content: text(target.firstName),
+      source: `witnessed:${cause}`,
+      importance: MEMORY_IMPORTANCE[Math.min(scene.max_step, 3)]!,
+      subject_ref: `citizen:${target.citizenId}`,
+      predicate: 'aggression_scene',
+      caused_by: cause,
+      virtual_time: now.toISOString(),
+    });
+  }
+  await recordAgrEvent(client, 'agr.scene_closed', { scene_id: scene.id, outcome, max_step: scene.max_step }, now, cause);
+  log.info({ scene_id: scene.id, outcome, max_step: scene.max_step }, 'agressão: cena fechada');
+  return { closed: true };
+}

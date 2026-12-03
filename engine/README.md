@@ -39,6 +39,15 @@ Relações, atos sociais e carma (ADR 0010; validadas em `src/domain/relations/c
 reputação conhecida `LW_REP_HALFLIFE_D` (120), `LW_REP_MEMORY_SCALE` (10), `LW_REP_PAIR_WEIGHT` (0,6) e
 prazo padrão de compromisso `LW_COMMITMENT_DEFAULT_DEADLINE_H` (72).
 
+Agressão autônoma de NPC (ADR 0013, fatia AGR-02; validadas em `src/domain/aggression/config.ts`;
+**desligada por padrão**): `LW_AGR_ENABLED` (false), `LW_AGR_MAX_STEP` (3), `LW_AGR_TRIGGER_RADIUS_M`/
+`_WITNESS_RADIUS_M`/`_POLICE_RADIUS_M` (15/30/80), `LW_AGR_ENCOUNTER_CHECK_S` (30), `LW_AGR_STEP_DWELL_S`
+(8), `LW_AGR_HYSTERESIS` (10), `LW_AGR_FALL_HP`/`_BRAWL_STOP_MARGIN_HP` (100/30), `LW_AGR_NPC_COOLDOWN_H`/
+`_PAIR_COOLDOWN_H`/`_PAIR_COOLDOWN_VERBAL_H` (24/72/2), `LW_AGR_MAX_SCENES_PER_DAY`/`_MAX_VS_PLAYER_PER_DAY`
+(2/1), `LW_AGR_MIN_REAL_GAP_MIN` (20), `LW_AGR_LETHAL_P`/`_LETHAL_MAX_PER_WEEK` (0,03/1), `LW_AGR_FIREARM_P`
+(0,02), `LW_AGR_GRACE_MIN` (30), `LW_AGR_SCENE_MAX_S` (90) e `LW_BRIDGE_CONTRACT_VERSION` (0.2; a cena só
+nasce com a v0.7 e um emissor do `npc.confront`, que chegam na AGR-03).
+
 ## Rodar
 
 ```bash
