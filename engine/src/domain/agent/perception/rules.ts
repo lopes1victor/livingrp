@@ -1,7 +1,8 @@
 // Regras puras de percepção (PLAN §5.5; ADR 0004 §3.3, §4.2, §9.4).
 
 /** Vocabulário de `source` (mesmo CHECK da migração 0011). Fora dele = sem fonte. */
-export const SOURCE_RE = /^(?:(?:conversation|witnessed|told_by|rumor|public)(?::\S.*)?|self_summary)$/;
+// 'economy:<domicílio>:<semana>': memórias do fechamento semanal da economia (ADR 0008 §6.2, 0023).
+export const SOURCE_RE = /^(?:(?:conversation|witnessed|told_by|rumor|public|economy)(?::\S.*)?|self_summary)$/;
 
 export function hasValidSource(source: string): boolean {
   return SOURCE_RE.test(source);

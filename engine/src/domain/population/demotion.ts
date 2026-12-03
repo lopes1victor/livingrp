@@ -100,7 +100,9 @@ export async function demotionLocks(
              THEN 'player_conversation' END,
         CASE WHEN EXISTS (SELECT 1 FROM tasks t WHERE (t.assignee_citizen_id = c.id OR t.requester_citizen_id = c.id)
                              AND t.status NOT IN ('completed', 'failed', 'cancelled')) THEN 'active_task' END,
-        CASE WHEN EXISTS (SELECT 1 FROM accounts a WHERE a.owner_kind = 'citizen' AND a.owner_id = c.id
+        -- ADR 0008 §6.4: só a conta pessoal de quem está vivo/desaparecido trava; a de um morto fica
+        -- congelada à parte (herança) e não impede o rebaixamento do domicílio.
+        CASE WHEN c.status IN ('alive', 'missing') AND EXISTS (SELECT 1 FROM accounts a WHERE a.owner_kind = 'citizen' AND a.owner_id = c.id
                              AND coalesce((SELECT sum(amount_cents) FROM ledger_entries le WHERE le.account_id = a.id), 0) <> 0)
              THEN 'nonzero_balance' END,
         CASE WHEN EXISTS (SELECT 1 FROM memories m WHERE m.citizen_id = c.id AND m.importance >= 8

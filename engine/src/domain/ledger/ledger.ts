@@ -6,6 +6,7 @@ import {
   postTransactionSchema,
   SETTLEMENT_KEY_PREFIX,
   SYSTEM_ACCOUNTS,
+  WORLD_TICK_ISSUE_KEY_RE,
   WORLD_ISSUE_CAUSE_PREFIXES,
   worldMovementSchema,
   type AccountRef,
@@ -265,6 +266,11 @@ export async function issueFromWorld(db: Db, input: WorldMovementInput): Promise
   if (!WORLD_ISSUE_CAUSE_PREFIXES.some((p) => m.caused_by.startsWith(p))) {
     throw new LedgerValidationError(
       `ledger: emissão exige caused_by com prefixo ${WORLD_ISSUE_CAUSE_PREFIXES.join(', ')} (recebido '${m.caused_by}')`,
+    );
+  }
+  if (m.caused_by.startsWith('tick:') && !WORLD_TICK_ISSUE_KEY_RE.test(m.idempotency_key)) {
+    throw new LedgerValidationError(
+      `ledger: emissão com tick: só para as famílias econ:wage:/econ:endow: (chave '${m.idempotency_key}')`,
     );
   }
   return postTransactionInternal(
