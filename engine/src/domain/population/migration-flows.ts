@@ -36,7 +36,7 @@ import { prng } from './random.js';
  *    migrante leva os vínculos; nada é apagado).
  *  - Migração interna: só unidade sem emprego vigente (quem trabalha fica perto do trabalho) e
  *    com casa livre no destino; via `migrateIndividuals` (evento `internal_migration`, região do
- *    domicílio e dos membros, casa nova). A posição lógica não muda: o deslocamento é da rotina.
+ *    domicílio e dos membros, casa nova) e viagem abstrata de cada membro até a casa nova.
  *  - Cada unidade é sorteada com PRNG por (semente, N, unidade); sob a trava (`FOR UPDATE SKIP
  *    LOCKED`, ordem de id) as condições são reconferidas, como no óbito do F3-03.
  *

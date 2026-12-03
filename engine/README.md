@@ -494,7 +494,12 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
   morrer de novo). NPC `aggregated` só entra com evento `demotion`/`adjustment` da transação.
 - Migração de região (`migrateIndividuals`, evento `internal_migration`): se o domicílio inteiro
   migra, o domicílio vai junto (região nova e casa livre do catálogo de lá, ou sem casa); se migra
-  só parte, quem migra sai do domicílio (`left_at`). A posição lógica não muda aqui.
+  só parte, quem migra sai do domicílio (`left_at`). Cada membro que migra parte, no mesmo
+  COMMIT, numa viagem abstrata (`in_transit`, causa `demographic:<evento>`) até a casa nova (sem casa:
+  ponto de chegada da região, primeiro lugar não residencial por código), com ETA de carro
+  (`travelSeconds`) igual para o domicílio; quem tem carro no mesmo lugar leva o carro. A chegada é
+  fechada no ETA pela camada A (ADR 0007) ou, sem camadas, por `runRoutineArrivals`. Membro em
+  deslocamento recusa a migração; reprocessar a mesma chave não faz nada.
 - Reconciliação R1–R3: o tick `demographic` só enfileira (`tick:demographic:<n>`, idempotente);
   o `ReconciliationWorker` roda fora do tick (REPEATABLE READ READ ONLY). Divergência →
   `ok = false` + alerta `population.reconciliation_failed`; erro → alerta, nunca derruba o tick.
