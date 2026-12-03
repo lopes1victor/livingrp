@@ -102,6 +102,11 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
   - **Abuso de poder:** se o governador pressionar a polícia a prender sem base, a pressão é um ato político possível, mas gera escândalo, custo de aprovação e carma, e pode virar investigação ou impeachment (documento §10).
   - **Alvo fora de cena:** os alvos são NPCs. Se o alvo não está materializado perto do jogador, a captura é resolvida pela simulação abstrata, com chance por regras conforme esconderijo, ajuda de terceiros e recursos da polícia, e o resultado é registrado do mesmo jeito. Se o jogador está por perto ou quer acompanhar, a prisão acontece fisicamente, com abordagem, fuga ou perseguição e condução.
   - **Resultado sempre rastreável:** mandado, tarefa, tentativas, prisão ou fuga são eventos com `caused_by`, e a custódia entra no estado do cidadão.
+- **Fase 5, custódia persistente com visita (decisão do usuário, 03/12/2026; ADR 0009 §6):** o preso fica em custódia como estado persistente do cidadão, num lugar real (delegacia na triagem, depois a penitenciária), com rotina prisional da camada A (cela, refeitório, pátio, oficina).
+  - **Visita:** o jogador pode visitar o preso. O preso materializa num **ponto de entrada escondido** dentro da prisão e anda até a cela, o pátio ou a sala de visita. O raio que dispara a materialização fica antes da linha de visão do jogador, então ele nunca vê um preso surgir.
+  - **Captura abstrata também termina na cela:** o preso preso fora de cena ocupa uma vaga real na penitenciária, como o preso pela cena física.
+  - **Condução até a delegacia abstrata no MVP:** com o jogador vendo, o policial algema e leva o preso a pé até a viatura; a viatura sai e os dois desaparecem fora da visão, sem NPC passageiro. A custódia começa na chegada abstrata, contando a viagem. A condução física (`npc.transport_prisoner`) fica para a v0.4.
+  - **Telefone:** mensagens para o preso ficam sem resposta durante a custódia; depois da soltura, ele responde o que ainda fizer sentido.
 
 ## Pendências registradas
 
