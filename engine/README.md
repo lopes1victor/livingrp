@@ -112,6 +112,25 @@ Cada arquivo de teste cria um banco `lw_test_*` próprio no Postgres do compose,
 migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_TEST_DATABASE_URL`.
 O Redis dos testes pode ser trocado com `LW_TEST_REDIS_URL`.
 
+## Ponta a ponta sem FXServer (`test/e2e/`)
+
+`FakeBridge` (`test/e2e/fake-bridge.ts`) simula a `lw_bridge` falando o `docs/CONTRACT.md` por HTTP
+de verdade contra o motor completo (`startEngine`) num banco descartável (`test/e2e/harness.ts`):
+
+- emite `player.loaded`, `player.position`, `phone.message.inbound` e `npc.entity.state` (com `state_seq`);
+- consome comandos por long-poll e responde por **roteiro** (`bridge.script(tipo, fn)`): ok, `failed`
+  (com `uncertain`), `rejected player_offline`, atraso, sem resposta, resultado repetido ou divergente;
+- reproduz as garantias da ponte real: dedupe por id (journal que sobrevive a `restart()`), carteira
+  Qbox falsa idempotente por `idempotency_key`, `after=0` depois de reiniciar, `restart({ crash: true })`
+  → `failed bridge_restart` na reentrega;
+- valida cada comando com as **regras da ponte real** (`test/e2e/bridge-rules.ts`: mesmos `detail`), aplica o `deadline` (com `lw_deadline_grace_s`) e, no crash, responde como os journals da ponte (dinheiro: `failed` + `uncertain`);
+- `world.stopEngine()`/`startAgain()` derrubam e religam o motor na mesma porta e no mesmo banco;
+- `installNpcAutopilot(bridge)`: roteiros físicos plausíveis para `npc.*` (gancho para os cenários do Carlos, C3).
+
+```bash
+npx vitest run test/e2e   # com o docker-compose no ar
+```
+
 ## Migrações
 
 - Arquivos `migrations/NNNN_nome.sql`, aplicados em ordem; cada um numa transação junto com
