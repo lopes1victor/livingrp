@@ -345,3 +345,55 @@ describe('OFR-05: confirmação junto com outro pedido no mesmo turno', () => {
     expect(d.job_action).toMatchObject({ kind: 'accept_job', wage_cents_per_day: 30_000 });
   });
 });
+
+describe('OFR-05: sem oferta viva e conversa fiada com oferta viva (revisão do #29)', () => {
+  it('sem oferta pendente, "fechado. me busca na prefeitura" processa o pedido normalmente', async () => {
+    const text = 'fechado. me busca na prefeitura';
+    const turn = rules.parseText(text, { now: NOW });
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER', 'PICKUP_PLAYER']);
+    const cityHall = { kind: 'place', place_id: 'p1', code: 'city_hall', label: 'Prefeitura', coords: { x: 1000, y: 0, z: 0 }, heading: 0 } as const;
+    const resolvedIntents = turn.intents.map((intent) => (intent.kind === 'PICKUP_PLAYER' ? { intent, location: cityHall } : { intent }));
+    const d = validate(resolvedIntents, makeSnap({ pending_offers: [] }), makeReq(), { now: NOW }, CFG, { message_text: text });
+    expect(d).toMatchObject({ outcome: 'accept', primary_intent: 'PICKUP_PLAYER' });
+    expect(d.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
+    expect(reply(d)).not.toMatch(/uma coisa de cada vez/i);
+  });
+
+  it('oferta EXPIRADA conta como sem oferta: o pedido junto é processado', async () => {
+    const first = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia');
+    const turn = rules.parseText('fechado. me busca na prefeitura', { now: NOW });
+    const cityHall = { kind: 'place', place_id: 'p1', code: 'city_hall', label: 'Prefeitura', coords: { x: 1000, y: 0, z: 0 }, heading: 0 } as const;
+    const d = validate(
+      turn.intents.map((intent) => (intent.kind === 'PICKUP_PLAYER' ? { intent, location: cityHall } : { intent })),
+      makeSnap({ employer_citizen_id: PLAYER, pending_offers: [first.d.pending_offer!] }),
+      makeReq(),
+      { now: '2026-12-03T15:00:00.000Z' }, // oferta criada às 14:00, TTL de 30 min
+      CFG,
+    );
+    expect(d.job_action).toBeUndefined();
+    expect(d.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
+  });
+
+  it.each(['sim, obrigado', 'sim, valeu', 'fechado, valeu', 'ok obrigada'])('"%s" confirma pelas regras (alinhado ao LLM)', async (text) => {
+    const store = new InMemoryPendingOfferStore();
+    const first = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia');
+    await store.save(first.d.pending_offer!);
+    const { d, turn } = await decide(rules, text, { offers: await store.open(CARLOS, PLAYER) });
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER']);
+    expect(d.job_action).toMatchObject({ kind: 'accept_job', wage_cents_per_day: 30_000 });
+  });
+
+  it('com oferta viva, só conversa fiada lembra a proposta (não "precisa de alguma coisa?")', async () => {
+    const store = new InMemoryPendingOfferStore();
+    const first = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia');
+    await store.save(first.d.pending_offer!);
+    const { d } = await decide(rules, 'valeu', { offers: await store.open(CARLOS, PLAYER) });
+    expect(d).toMatchObject({ outcome: 'reply_only', plan: [] });
+    expect(d.job_action).toBeUndefined();
+    expect(d.offer_resolution).toBeUndefined();
+    expect(reply(d)).toBe('A proposta continua de pé: fechado em R$ 300,00 por dia? (sim ou não)');
+    expect(checkReply(reply(d), d)).toEqual([]);
+    // sem oferta, "valeu" segue como agradecimento
+    expect(reply((await decide(rules, 'valeu')).d)).not.toMatch(/proposta/);
+  });
+});
