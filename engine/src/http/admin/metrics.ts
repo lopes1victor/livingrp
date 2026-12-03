@@ -236,6 +236,22 @@ export async function collectMetrics(
     ),
   ]);
 
+  // Agressão (ADR 0013 §8): só contagens globais, sem pessoa, região nem degrau por pessoa. Com um
+  // único jogador, um rótulo de degrau por cena diria o que aconteceu com ele: o rótulo é só
+  // `contact` (D2 ou mais). Nenhum eixo, valor de impulso ou texto de fala.
+  const [agrEvals, agrActive] = await Promise.all([
+    q<{ result: string; n: string }>(
+      `SELECT CASE WHEN action = 'blocked' AND blocked_reason IN ('protected_state', 'not_near', 'unknown_target') THEN 'blocked_state'
+                   WHEN action = 'blocked' THEN 'blocked_limit'
+                   WHEN decided_step >= 2 THEN 'contact'
+                   WHEN decided_step = 1 THEN 'verbal'
+                   ELSE 'none' END AS result, count(*) AS n
+         FROM aggression_evaluations WHERE ${win} GROUP BY 1 ORDER BY 1`,
+      [w],
+    ),
+    q<{ n: string }>(`SELECT count(*) AS n FROM aggression_scenes WHERE status IN ('active', 'closing')`),
+  ]);
+
   const rate = eventRates[0]!;
   const proc = opts.metrics?.snapshot();
   const stuck = stuckRate[0]!;
@@ -336,6 +352,11 @@ export async function collectMetrics(
       // Aproximados (maior seq; a sequência pode ter buracos): para tendência, não para auditoria.
       social_acts_total_approx: num(totals[0]?.acts),
       relationship_entries_total_approx: num(totals[0]?.entries),
+    },
+    aggression: {
+      window_s: w,
+      agr_evaluations_total: Object.fromEntries(agrEvals.map((r) => [r.result, num(r.n)])),
+      agr_scenes_active: num(agrActive[0]?.n),
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {

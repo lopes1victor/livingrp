@@ -2,7 +2,8 @@ import type { Logger } from 'pino';
 import { withTransaction, type Pool, type PoolClient } from '../db.js';
 import type { AiBudget, AiReservation } from '../domain/agent/budget/AiBudget.js';
 import type { ActivityConfig } from './config.js';
-import { runLayerA, runLayerC, runRelevance, type JobContext, type JobRow } from './jobs.js';
+import { AGR_WORLD_LOCK } from '../domain/aggression/store.js';
+import { runAgrCloseJob, runAgrEvalJob, runLayerA, runLayerC, runRelevance, type AgrRuntime, type JobContext, type JobRow } from './jobs.js';
 import { planDueEventId, RulePlanner, type Planner } from './plan.js';
 import { runLayerBPlan, type PlanHooks } from './planJob.js';
 import { PassCache } from './relevance.js';
@@ -22,7 +23,7 @@ import { getActivity, lockCitizen } from './store.js';
 
 export type JobKind = JobRow['kind'];
 
-const PRIORITY: Record<JobKind, number> = { layer_c_step: 0, relevance: 1, layer_a: 2, layer_b_plan: 3 };
+const PRIORITY: Record<JobKind, number> = { agr_close: 0, agr_eval: 0, layer_c_step: 0, relevance: 1, layer_a: 2, layer_b_plan: 3 };
 
 /**
  * Jobs curtos (A, C, relevância) reivindicados por vaga de worker numa passada (follow-up do #46).
@@ -63,6 +64,8 @@ export interface WorkerDeps {
   planHooks?: PlanHooks;
   /** Runner substituto por tipo (testes: job que sempre falha, ACT-04). */
   overrideRunners?: Partial<Record<JobKind, (ctx: JobContext) => Promise<void>>>;
+  /** Ligações da agressão (motor de tarefas, emissor do comando; ADR 0013). */
+  agr?: AgrRuntime;
 }
 
 export class LeaseLost extends Error {
@@ -105,7 +108,7 @@ export class ActivityWorker {
            WHERE p.status = 'pending' AND p.not_before <= now() AND p.kind = ANY($3::text[])
              AND NOT EXISTS (SELECT 1 FROM activity_jobs r
                               WHERE r.citizen_id = p.citizen_id AND r.kind = p.kind AND r.status = 'running')
-           ORDER BY CASE p.kind WHEN 'layer_c_step' THEN 0 WHEN 'relevance' THEN 1 WHEN 'layer_a' THEN 2 ELSE 3 END,
+           ORDER BY CASE p.kind WHEN 'agr_close' THEN 0 WHEN 'agr_eval' THEN 0 WHEN 'layer_c_step' THEN 0 WHEN 'relevance' THEN 1 WHEN 'layer_a' THEN 2 ELSE 3 END,
                     p.virtual_time, p.id
            LIMIT $4
            FOR UPDATE SKIP LOCKED)
@@ -155,13 +158,16 @@ export class ActivityWorker {
         // Relevância trava por conta própria (só pega a trava de C se for subir; ver runRelevance):
         // aqui a linha é lida sem trava. Os outros tipos travam a linha do cidadão já. A camada A
         // move o cidadão: trava o cidadão ANTES da linha (ordem cidadão → camada, store.ts).
-        if (job.kind === 'layer_a') await lockCitizen(client, job.citizen_id);
+        // Agressão: a advisory do mundo vem ANTES de qualquer trava de cidadão (ADR 0013 §4.5): a
+        // contagem dos limites é feita sob ela, e duas avaliações em paralelo nunca passam do teto.
+        if (job.kind === 'agr_eval' || job.kind === 'agr_close') await client.query(AGR_WORLD_LOCK);
+        if (job.kind === 'layer_a' || job.kind === 'agr_eval' || job.kind === 'agr_close') await lockCitizen(client, job.citizen_id);
         const activity = await getActivity(client, job.citizen_id, job.kind !== 'relevance');
         if (!activity) {
           await this.finish(client, job.id, 'skipped'); // rebaixado: sem linha, sem trabalho
           return 'skipped' as const;
         }
-        const ctx: JobContext = { client, job, activity, now: this.deps.clock.now(), cfg: this.deps.cfg, log, ...(pass ? { pass } : {}) };
+        const ctx: JobContext = { client, job, activity, now: this.deps.clock.now(), cfg: this.deps.cfg, log, ...(pass ? { pass } : {}), ...(this.deps.agr ? { agr: this.deps.agr } : {}) };
         const runner = this.deps.overrideRunners?.[job.kind] ?? RUNNERS[job.kind];
         await runner(ctx);
         await this.finish(client, job.id, 'done');
@@ -328,6 +334,7 @@ export class ActivityWorker {
     const pass = new PassCache(this.deps.pool);
     const w = this.deps.cfg.workers;
     const groups: { kinds: JobKind[]; n: number; perSlot: number }[] = [
+      { kinds: ['agr_close', 'agr_eval'], n: w.C, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_c_step', 'relevance'], n: w.C, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_a'], n: w.A, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_b_plan'], n: this.deps.cfg.bEnabled ? w.B : 0, perSlot: 1 },
@@ -398,6 +405,8 @@ const RUNNERS: Record<Exclude<JobKind, 'layer_b_plan'>, (ctx: JobContext) => Pro
   layer_a: runLayerA,
   relevance: runRelevance,
   layer_c_step: runLayerC,
+  agr_eval: runAgrEvalJob,
+  agr_close: runAgrCloseJob,
   layer_b_plan: async () => {
     throw new Error('layer_b_plan roda por runLayerBPlan');
   },

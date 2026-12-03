@@ -11,6 +11,8 @@ export type ReplyViolation = 'too_long' | 'empty' | 'unknown_number' | 'url' | '
 const ACCEPT_RE =
   /\b(?:estou indo|estou saindo|ja estou indo|chego em|chego ai|vou (?:te )?buscar|ja estou a caminho|estou a caminho|indo ai|saindo agora)\b/;
 const DECLINE_RE = /\b(?:nao (?:vou|da|posso|consigo)|hoje nao)\b/;
+/** Recusa da proposta de emprego: nunca vale quando a contratação foi aceita (followup do #83). */
+const JOB_DECLINE_RE = /\b(?:nao (?:aceito|quero|topo|vou aceitar|posso aceitar)|recuso|dispenso)\b/;
 const URL_RE = /(?:https?:\/\/|www\.|\b[a-z0-9-]+\.(?:com|net|org|br|io|me|ly|gg)\b)/i;
 const MARKUP_RE = /[<>*_`#|]|\[[^\]]*\]\(/;
 
@@ -52,7 +54,13 @@ export function checkReply(text: string, d: Decision): ReplyViolation[] {
   if ((trimmed.match(/\d+/g) ?? []).some((n) => !allowed.has(String(Number(n))))) v.push('unknown_number');
   const norm = normalizeText(trimmed);
   if ((d.outcome === 'decline' || d.outcome === 'clarify') && ACCEPT_RE.test(norm)) v.push('accept_language');
-  if (d.outcome === 'accept' && DECLINE_RE.test(norm)) v.push('decline_language');
+  if (d.outcome === 'accept' && d.followup) {
+    // Contrato aceito + pedido junto não aceito ("sim, vem me buscar" fora do horário): a resposta
+    // confirma a contratação e recusa/pergunta o pedido. Os dois trechos valem: sem recusar o
+    // emprego e, sem tarefa de movimento no plano, sem dizer que está indo.
+    if (JOB_DECLINE_RE.test(norm)) v.push('decline_language');
+    if (!d.plan.some((p) => p.is_movement) && ACCEPT_RE.test(norm)) v.push('accept_language');
+  } else if (d.outcome === 'accept' && DECLINE_RE.test(norm)) v.push('decline_language');
   // 5ª checagem (ADR 0013 §3.3): a pessoa nunca quebra a imersão.
   if (!isImmersionOk(trimmed, 'output')) v.push('immersion');
   return v;

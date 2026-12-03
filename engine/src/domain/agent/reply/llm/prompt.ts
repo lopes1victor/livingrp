@@ -58,6 +58,12 @@ const OUTCOME_PT: Record<Decision['outcome'], string> = {
   reply_only: 'só conversa (nenhum pedido aceito ou recusado)',
 };
 
+const FOLLOWUP_PT: Record<NonNullable<Decision['followup']>['outcome'], string> = {
+  decline: 'ela recusa esse pedido',
+  clarify: 'ela pede a informação que falta para esse pedido',
+  negotiate: 'ela faz uma contraproposta para esse pedido',
+};
+
 const TONE_PT = {
   affection: { hostile: 'não gosta dele', cold: 'fria com ele', neutral: 'neutra', warm: 'gosta dele', close: 'muito próxima' },
   trust: { distrust: 'desconfia muito', wary: 'desconfiada', neutral: 'neutra', trusting: 'confia' },
@@ -96,6 +102,8 @@ function decisionView(input: ReplyComposeInput): Record<string, unknown> {
   const f = d.reply_facts;
   return {
     resultado: OUTCOME_PT[d.outcome],
+    // Contrato aceito junto com um pedido que NÃO foi aceito (#83): os dois trechos precisam aparecer.
+    ...(d.followup ? { pedido_junto: `aceita o emprego, mas o pedido que veio junto não foi aceito: ${FOLLOWUP_PT[d.followup.outcome]}` } : {}),
     sentido: input.template,
     ...(f.place_label ? { lugar: f.place_label } : {}),
     ...(f.contact_label ? { pessoa_a_avisar: f.contact_label } : {}),

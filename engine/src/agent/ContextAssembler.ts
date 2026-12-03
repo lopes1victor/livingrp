@@ -1,6 +1,6 @@
 // ContextAssembler (ADR 0004 §4.2). Interface do C3; a implementação completa (memórias
 // com fonte, diálogo recente, corte por orçamento de tokens) é do C1 (migração 0007).
-import type { AgentContext } from '../domain/agent/index.js';
+import type { AgentContext, DialogueTurn, PendingOfferSummary } from '../domain/agent/context.js';
 import type { PoolClient } from '../db.js';
 
 export interface AssembleInput {
@@ -12,6 +12,46 @@ export interface AssembleInput {
   received_at: string;
   now_virtual: string;
   self_state: AgentContext['self_state'];
+  /** Proposta viva do NPC para este solicitante (a mais recente), lida pelo motor. */
+  pending_offer?: PendingOfferSummary;
+}
+
+/** Trocas recentes do par lidas para o contexto (mensagem do contato + resposta do NPC). */
+export const DIALOGUE_TURNS = 4;
+/** Janela do histórico em minutos VIRTUAIS (a conversa do mundo, não do relógio da máquina). */
+export const DIALOGUE_WINDOW_MINUTES = 120;
+
+/**
+ * Últimas trocas DESTE NPC com ESTE solicitante (o que o próprio NPC leu e respondeu): texto da
+ * mensagem de entrada e da resposta enfileirada de cada decisão, da mais antiga para a mais nova.
+ * Leitura única do histórico do par: o parser (contexto do turno) e o LlmReplyComposer (resposta
+ * de uma decisão já gravada, que passa `excludeDecisionId` para não ler a própria mensagem).
+ */
+export async function readRecentDialogue(
+  client: PoolClient,
+  npcId: string,
+  requesterId: string,
+  nowVirtual: string | Date,
+  opts: { excludeDecisionId?: string } = {},
+): Promise<DialogueTurn[]> {
+  const { rows } = await client.query<{ at: Date; inbound: string | null; reply: string | null }>(
+    `SELECT d.virtual_time AS at, e.payload->>'text' AS inbound, c.payload->>'text' AS reply
+       FROM agent_decisions d
+       JOIN world_events e ON e.id = d.inbound_event_id
+       LEFT JOIN bridge_commands c ON c.idempotency_key = 'decision:' || d.id::text || ':reply'
+      WHERE d.citizen_id = $1 AND d.requester_citizen_id = $2 AND ($6::uuid IS NULL OR d.id <> $6::uuid)
+        AND d.virtual_time > $4::timestamptz - make_interval(mins => $5) AND d.virtual_time <= $4::timestamptz
+      ORDER BY d.virtual_time DESC, d.created_at DESC, d.id DESC
+      LIMIT $3`,
+    [npcId, requesterId, DIALOGUE_TURNS, nowVirtual, DIALOGUE_WINDOW_MINUTES, opts.excludeDecisionId ?? null],
+  );
+  const turns: DialogueTurn[] = [];
+  for (const r of rows.reverse()) {
+    const at = r.at.toISOString();
+    if (r.inbound) turns.push({ from: 'contact', text: r.inbound.slice(0, 300), at });
+    if (r.reply) turns.push({ from: 'npc', text: r.reply.slice(0, 300), at });
+  }
+  return turns;
 }
 
 /**
@@ -24,7 +64,7 @@ export interface ContextAssembler {
 
 /**
  * Implementação mínima até o C1: persona a partir de citizens.traits do NPC, estado
- * próprio, sem memórias nem diálogo. Suficiente para o RuleBasedIntentParser, que só lê
+ * próprio, as últimas trocas com o solicitante e a proposta viva, sem memórias. Suficiente para o RuleBasedIntentParser, que só lê
  * a mensagem.
  */
 export class BasicContextAssembler implements ContextAssembler {
@@ -49,7 +89,8 @@ export class BasicContextAssembler implements ContextAssembler {
       active_tasks: [],
       requester: { known_as: input.requester_label },
       memories: [],
-      recent_dialogue: [],
+      recent_dialogue: await readRecentDialogue(client, input.npc_citizen_id, input.requester_citizen_id, input.now_virtual),
+      ...(input.pending_offer ? { pending_offer: input.pending_offer } : {}),
       message: { text: input.message_text.slice(0, 500), received_at: input.received_at },
     };
   }

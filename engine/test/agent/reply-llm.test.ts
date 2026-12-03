@@ -194,6 +194,51 @@ describe('finalizeReply: cada guarda rejeita e cai no template', () => {
   });
 });
 
+describe('contrato aceito com pedido junto não aceito (Decision.followup)', () => {
+  // "sim, vem me buscar" fora do horário: contrata, mas a corrida é recusada (R03).
+  const hired: Decision = {
+    outcome: 'accept',
+    reasons: [],
+    plan: [],
+    reply_facts: { shift_ends_at: '2026-12-03T18:00:00.000Z' },
+    primary_intent: 'CONFIRM_OFFER',
+    job_action: { kind: 'accept_job', wage_cents_per_day: 30_000, offer_id: 'of-1' },
+    followup: { outcome: 'decline', reasons: ['R03_OFF_SHIFT'] },
+  };
+  const ok = (text: string): ReplyCandidate => ({ ok: true, text });
+  const always = () => true;
+
+  it('o template com os dois trechos passa no próprio ReplyGuard', () => {
+    const text = templateReply(hired, ctx);
+    expect(finalizeReply(hired, ctx, ok(text), always).source).toBe('llm');
+  });
+
+  it('o LLM pode confirmar a contratação e recusar o pedido', () => {
+    const r = finalizeReply(hired, ctx, ok('Fechado, pode contar comigo por R$ 300,00 por dia! Mas hoje não dá pra te buscar, meu expediente acabou às 18:00.'), always);
+    expect(r).toMatchObject({ source: 'llm' });
+  });
+
+  it('dizer que está indo no pedido recusado é rejeitado', () => {
+    const r = finalizeReply(hired, ctx, ok('Fechado, contratado! Já tô a caminho, chego aí rapidinho.'), always);
+    expect(r).toMatchObject({ source: 'template', violations: expect.arrayContaining(['accept_language']) });
+  });
+
+  it('recusar o emprego já aceito é rejeitado', () => {
+    const r = finalizeReply(hired, ctx, ok('Não aceito o emprego, e hoje não dá.'), always);
+    expect(r).toMatchObject({ source: 'template', violations: expect.arrayContaining(['decline_language']) });
+  });
+
+  it('número fora dos fatos vale nos dois trechos', () => {
+    expect(finalizeReply(hired, ctx, ok('Fechado por R$ 450,00! Mas hoje não dá.'), always).violations).toContain('unknown_number');
+    expect(finalizeReply(hired, ctx, ok('Fechado! Mas hoje não dá, saio às 19.'), always).violations).toContain('unknown_number');
+  });
+
+  it('o prompt avisa que o pedido junto não foi aceito', () => {
+    const p = renderReplyPrompt(input({ decision: hired, template: templateReply(hired, ctx) }));
+    expect(p.user).toContain('"pedido_junto": "aceita o emprego, mas o pedido que veio junto não foi aceito: ela recusa esse pedido"');
+  });
+});
+
 describe('configuração', () => {
   const on = {
     LW_LLM_ENABLED: 'true',

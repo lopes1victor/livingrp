@@ -11,6 +11,11 @@ const EXPECTED_TABLES = [
   'activity_jobs',
   'admin_actions',
   'agent_decisions',
+  'agent_offers',
+  'aggression_evaluations',
+  'aggression_scenes',
+  'aggression_triggers',
+  'agr_rules_versions',
   'ai_budget_counters',
   'ai_usage',
   'bridge_commands',
@@ -66,6 +71,7 @@ const EXPECTED_TABLES = [
   'perceptions',
   'place_aliases',
   'places',
+  'player_down_episodes',
   'population_cohorts',
   'population_reconciliations',
   'promotion_requests',
@@ -199,6 +205,68 @@ describe('runner de migrações', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
       await late.drop();
+    }
+  });
+
+  it('0035 (AGR-02) em qualquer ordem relativa à 0033 e à 0034 (regra 3): o mesmo esquema', async () => {
+    // A 0033 (governo, #80) é a real; a 0034 (justiça, etapa 2) ainda não existe: uma substituta que
+    // mexe em objetos alheios à 0035, na posição em que ela chegará.
+    const standIn34 = `CREATE TABLE standin_0034 (id uuid PRIMARY KEY DEFAULT gen_random_uuid());
+ALTER TABLE tasks ADD COLUMN standin_0034 text;
+`;
+    const shape = async (pool: TestDatabase['pool']) =>
+      (
+        await pool.query<{ t: string }>(
+          `SELECT string_agg(x, E'
+' ORDER BY x) AS t FROM (
+             SELECT r.relname || ':' || c.conname || ':' || pg_get_constraintdef(c.oid) AS x
+               FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid
+              WHERE r.relname IN ('activity_jobs', 'aggression_triggers', 'aggression_scenes', 'aggression_evaluations', 'agr_rules_versions', 'player_down_episodes')
+             UNION ALL
+             SELECT tablename || ':' || indexname || ':' || indexdef FROM pg_indexes
+              WHERE schemaname = 'public' AND tablename IN ('activity_jobs', 'aggression_triggers', 'aggression_scenes', 'aggression_evaluations', 'agr_rules_versions', 'player_down_episodes')
+             UNION ALL
+             SELECT table_name || '.' || column_name || ':' || data_type || ':' || is_nullable FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name IN ('aggression_triggers', 'aggression_scenes', 'aggression_evaluations', 'agr_rules_versions', 'player_down_episodes')) s`,
+        )
+      ).rows[0]!.t;
+    const dirs: string[] = [];
+    const dbs: TestDatabase[] = [];
+    try {
+      const mk = async (files: Record<string, string>, skip: string[]) => {
+        const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
+        dirs.push(dir);
+        await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
+        for (const s of skip) await rm(join(dir, s));
+        for (const [name, sql] of Object.entries(files)) await writeFile(join(dir, name), sql);
+        return dir;
+      };
+      const standIns = { '0034_standin.sql': standIn34 };
+      const no35 = '0035_agressao_regras_briga.sql';
+      const no33 = '0033_governo_nucleo.sql';
+      // Ordem normal: 0033, 0034, 0035.
+      const normal = await createTestDatabase('migrate_0035n');
+      dbs.push(normal);
+      await runMigrations(normal.pool, { dir: await mk(standIns, []) });
+      const full = await mk(standIns, []);
+      // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
+      const early = await createTestDatabase('migrate_0035e');
+      dbs.push(early);
+      await runMigrations(early.pool, { dir: await mk({}, [no33]) });
+      const second = await runMigrations(early.pool, { dir: full });
+      expect(second.applied).toEqual([no33, '0034_standin.sql']);
+      expect(await shape(early.pool)).toBe(await shape(normal.pool));
+      // 0033 e 0035 aplicadas, 0034 por último.
+      const mid = await createTestDatabase('migrate_0035m');
+      dbs.push(mid);
+      await runMigrations(mid.pool, { dir: await mk({}, []) });
+      const last = await runMigrations(mid.pool, { dir: full });
+      expect(last.applied).toEqual(['0034_standin.sql']);
+      expect(await shape(mid.pool)).toBe(await shape(normal.pool));
+      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'/);
+    } finally {
+      for (const d of dirs) await rm(d, { recursive: true, force: true });
+      for (const d of dbs) await d.drop();
     }
   });
 

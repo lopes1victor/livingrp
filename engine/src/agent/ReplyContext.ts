@@ -3,11 +3,8 @@
 // par. Só leitura; nada aqui muda estado.
 import type { PoolClient } from '../db.js';
 import type { DialogueTurn, ReplyPersona, ReplySpeaker, Tone } from '../domain/agent/index.js';
+import { readRecentDialogue } from './ContextAssembler.js';
 
-/** Trocas anteriores do par lidas para a resposta (mensagem do contato + resposta do NPC). */
-export const REPLY_DIALOGUE_TURNS = 4;
-/** Janela do histórico em minutos VIRTUAIS. */
-export const REPLY_DIALOGUE_WINDOW_MINUTES = 120;
 
 type Role = 'head' | 'spouse' | 'child' | 'parent' | 'relative' | 'other';
 
@@ -134,31 +131,6 @@ export async function readReplyContext(
   }
   if (args.tone) speaker.tone = args.tone;
 
-  return { persona, speaker, dialogue: await readPairDialogue(client, npcId, requesterId, args.decisionId, virtualTime) };
-}
-
-/**
- * Trocas anteriores DESTE NPC com ESTE contato, pelo tempo virtual, sem a decisão atual: texto da
- * mensagem de entrada e da resposta enfileirada de cada decisão, da mais antiga para a mais nova.
- * Mesma leitura do histórico do ContextAssembler do PR #83 (quando entrar, as duas se juntam).
- */
-export async function readPairDialogue(client: PoolClient, npcId: string, requesterId: string, decisionId: string, virtualTime: Date): Promise<DialogueTurn[]> {
-  const { rows } = await client.query<{ at: Date; inbound: string | null; reply: string | null }>(
-    `SELECT d.virtual_time AS at, e.payload->>'text' AS inbound, c.payload->>'text' AS reply
-       FROM agent_decisions d
-       JOIN world_events e ON e.id = d.inbound_event_id
-       LEFT JOIN bridge_commands c ON c.idempotency_key = 'decision:' || d.id::text || ':reply'
-      WHERE d.citizen_id = $1 AND d.requester_citizen_id = $2 AND d.id <> $3
-        AND d.virtual_time > $4::timestamptz - make_interval(mins => $5) AND d.virtual_time <= $4::timestamptz
-      ORDER BY d.virtual_time DESC, d.created_at DESC, d.id DESC
-      LIMIT $6`,
-    [npcId, requesterId, decisionId, virtualTime, REPLY_DIALOGUE_WINDOW_MINUTES, REPLY_DIALOGUE_TURNS],
-  );
-  const turns: DialogueTurn[] = [];
-  for (const r of rows.reverse()) {
-    const at = r.at.toISOString();
-    if (r.inbound) turns.push({ from: 'contact', text: r.inbound.slice(0, 300), at });
-    if (r.reply) turns.push({ from: 'npc', text: r.reply.slice(0, 300), at });
-  }
-  return turns;
+  // Mesma leitura do contexto do parser (#83), sem a própria decisão.
+  return { persona, speaker, dialogue: await readRecentDialogue(client, npcId, requesterId, virtualTime, { excludeDecisionId: args.decisionId }) };
 }
