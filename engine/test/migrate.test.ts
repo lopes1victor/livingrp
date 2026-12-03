@@ -1,0 +1,133 @@
+import { appendFile, cp, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DEFAULT_MIGRATIONS_DIR, loadMigrations, runMigrations } from '../src/migrate.js';
+import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+const EXPECTED_TABLES = [
+  'accounts',
+  'bridge_commands',
+  'citizens',
+  'household_members',
+  'households',
+  'ledger_entries',
+  'ledger_transactions',
+  'memories',
+  'occupations',
+  'schema_migrations',
+  'tasks',
+  'world_clock',
+  'world_events',
+];
+
+describe('runner de migrações', () => {
+  let db: TestDatabase;
+
+  beforeAll(async () => {
+    db = await createTestDatabase('migrate');
+  });
+
+  afterAll(async () => {
+    await db?.drop();
+  });
+
+  it('lê os arquivos NNNN_nome.sql em ordem', async () => {
+    const migrations = await loadMigrations();
+    expect(migrations.length).toBeGreaterThan(0);
+    expect(migrations[0]?.filename).toBe('0001_esquema_base.sql');
+    const versions = migrations.map((m) => m.version);
+    expect(versions).toEqual([...versions].sort((a, b) => a - b));
+  });
+
+  it('aplica do zero e cria o esquema base', async () => {
+    const result = await runMigrations(db.pool);
+    expect(result.applied).toContain('0001_esquema_base.sql');
+    expect(result.skipped).toEqual([]);
+
+    const { rows } = await db.pool.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`,
+    );
+    expect(rows.map((r) => r.table_name)).toEqual(EXPECTED_TABLES);
+
+    const clock = await db.pool.query('SELECT virtual_time, time_scale FROM world_clock');
+    expect(clock.rowCount).toBe(1);
+  });
+
+  it('é reexecutável sem efeito', async () => {
+    const before = await db.pool.query('SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version');
+    const second = await runMigrations(db.pool);
+    const third = await runMigrations(db.pool);
+    expect(second.applied).toEqual([]);
+    expect(third.applied).toEqual([]);
+    expect(second.skipped).toContain('0001_esquema_base.sql');
+    const after = await db.pool.query('SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version');
+    expect(after.rows).toEqual(before.rows);
+    const clock = await db.pool.query('SELECT count(*)::int AS n FROM world_clock');
+    expect(clock.rows[0].n).toBe(1);
+  });
+
+  it('execuções concorrentes não aplicam a mesma migração duas vezes', async () => {
+    const fresh = await createTestDatabase('migrate_conc');
+    try {
+      const results = await Promise.all([runMigrations(fresh.pool), runMigrations(fresh.pool)]);
+      const appliedTotal = results.flatMap((r) => r.applied);
+      expect(appliedTotal.filter((f) => f === '0001_esquema_base.sql')).toHaveLength(1);
+    } finally {
+      await fresh.drop();
+    }
+  });
+
+  it('world_clock só admite uma linha', async () => {
+    await expect(
+      db.pool.query(`INSERT INTO world_clock (id, virtual_time) VALUES (false, now())`),
+    ).rejects.toMatchObject({ code: '23514' });
+    await expect(
+      db.pool.query(`INSERT INTO world_clock (id, virtual_time) VALUES (true, now())`),
+    ).rejects.toMatchObject({ code: '23505' });
+  });
+
+  it('recusa migração já aplicada cujo arquivo foi alterado', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
+    try {
+      await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
+      await appendFile(join(dir, '0001_esquema_base.sql'), '\n-- alteração indevida\n');
+      await expect(runMigrations(db.pool, { dir })).rejects.toThrow(/checksum/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('checksum ignora diferença CRLF/LF (core.autocrlf do clone)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
+    try {
+      const original = (await loadMigrations())[0]!;
+      const lf = original.sql.replace(/\r\n/g, '\n');
+      await writeFile(join(dir, original.filename), lf.replace(/\n/g, '\r\n'));
+      const crlf = (await loadMigrations(dir))[0]!;
+      expect(crlf.checksum).toBe(original.checksum);
+      await expect(runMigrations(db.pool, { dir })).resolves.toMatchObject({ applied: [] });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('migração com erro é revertida por inteiro e não é registrada', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
+    try {
+      await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
+      await writeFile(
+        join(dir, '9999_quebrada.sql'),
+        'CREATE TABLE lw_tmp_quebrada (id int);\nSELECT * FROM tabela_que_nao_existe;\n',
+      );
+      await expect(runMigrations(db.pool, { dir })).rejects.toThrow(/9999_quebrada/);
+      const t = await db.pool.query(`SELECT to_regclass('public.lw_tmp_quebrada') AS t`);
+      expect(t.rows[0].t).toBeNull();
+      const m = await db.pool.query('SELECT 1 FROM schema_migrations WHERE version = 9999');
+      expect(m.rowCount).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

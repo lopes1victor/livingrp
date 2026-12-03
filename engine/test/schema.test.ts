@@ -1,0 +1,259 @@
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { withTransaction, type Pool } from '../src/db.js';
+import { runMigrations } from '../src/migrate.js';
+import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+let db: TestDatabase;
+let pool: Pool;
+
+beforeAll(async () => {
+  db = await createTestDatabase('schema');
+  pool = db.pool;
+  await runMigrations(pool);
+});
+
+afterAll(async () => {
+  await db?.drop();
+});
+
+async function newNpc(name = 'Carlos'): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO citizens (kind, first_name, last_name) VALUES ('npc', $1, 'Teste') RETURNING id`,
+    [name],
+  );
+  return rows[0]!.id;
+}
+
+async function newAccount(code?: string): Promise<string> {
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO accounts (owner_kind, type, code) VALUES ('system', 'clearing', $1) RETURNING id`,
+    [code ?? null],
+  );
+  return rows[0]!.id;
+}
+
+interface Entry {
+  account: string;
+  amount: number;
+}
+
+async function postTransaction(key: string, entries: Entry[]): Promise<string> {
+  return withTransaction(pool, async (client) => {
+    const { rows } = await client.query<{ id: string }>(
+      `INSERT INTO ledger_transactions (idempotency_key, description, caused_by, virtual_time)
+       VALUES ($1, 'teste', 'test:schema', now()) RETURNING id`,
+      [key],
+    );
+    const txId = rows[0]!.id;
+    for (const e of entries) {
+      await client.query(
+        'INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, $3)',
+        [txId, e.account, e.amount],
+      );
+    }
+    return txId;
+  });
+}
+
+describe('ledger de dupla entrada', () => {
+  let a: string;
+  let b: string;
+  let c: string;
+
+  beforeAll(async () => {
+    a = await newAccount('ext:qbox');
+    b = await newAccount();
+    c = await newAccount();
+  });
+
+  it('aceita transação balanceada (soma zero)', async () => {
+    const txId = await postTransaction(`ok-${randomUUID()}`, [
+      { account: a, amount: -1500 },
+      { account: b, amount: 1000 },
+      { account: c, amount: 500 },
+    ]);
+    const { rows } = await pool.query('SELECT sum(amount_cents)::bigint AS s FROM ledger_entries WHERE transaction_id = $1', [txId]);
+    expect(rows[0].s).toBe('0');
+  });
+
+  it('rejeita transação desbalanceada no COMMIT e não deixa rastro', async () => {
+    const key = `desbalanceada-${randomUUID()}`;
+    await expect(
+      postTransaction(key, [
+        { account: a, amount: -1000 },
+        { account: b, amount: 999 },
+      ]),
+    ).rejects.toThrow(/desbalanceada/);
+    const { rowCount } = await pool.query('SELECT 1 FROM ledger_transactions WHERE idempotency_key = $1', [key]);
+    expect(rowCount).toBe(0);
+  });
+
+  it('rejeita transação com menos de 2 lançamentos', async () => {
+    await expect(postTransaction(`vazia-${randomUUID()}`, [])).rejects.toThrow(/pelo menos 2/);
+    await expect(postTransaction(`uma-${randomUUID()}`, [{ account: a, amount: 100 }])).rejects.toThrow(/pelo menos 2/);
+  });
+
+  it('rejeita lançamento acrescentado depois que a transação foi fechada', async () => {
+    const txId = await postTransaction(`fechada-${randomUUID()}`, [
+      { account: a, amount: -200 },
+      { account: b, amount: 200 },
+    ]);
+    await expect(
+      pool.query('INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, 50)', [txId, c]),
+    ).rejects.toThrow(/desbalanceada/);
+  });
+
+  it('rejeita lançamento de valor zero', async () => {
+    await expect(
+      postTransaction(`zero-${randomUUID()}`, [
+        { account: a, amount: 0 },
+        { account: b, amount: 0 },
+      ]),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('rejeita idempotency_key duplicada', async () => {
+    const key = `dup-${randomUUID()}`;
+    await postTransaction(key, [
+      { account: a, amount: -700 },
+      { account: b, amount: 700 },
+    ]);
+    await expect(
+      postTransaction(key, [
+        { account: a, amount: -700 },
+        { account: b, amount: 700 },
+      ]),
+    ).rejects.toMatchObject({ code: '23505' });
+    const { rows } = await pool.query('SELECT count(*)::int AS n FROM ledger_transactions WHERE idempotency_key = $1', [key]);
+    expect(rows[0].n).toBe(1);
+  });
+
+  it('é só de acréscimo: UPDATE/DELETE em lançamentos e transações são bloqueados', async () => {
+    const txId = await postTransaction(`imutavel-${randomUUID()}`, [
+      { account: a, amount: -300 },
+      { account: b, amount: 300 },
+    ]);
+    await expect(pool.query('UPDATE ledger_entries SET amount_cents = 1 WHERE transaction_id = $1', [txId])).rejects.toThrow(
+      /só aceita inserções/,
+    );
+    await expect(pool.query('DELETE FROM ledger_entries WHERE transaction_id = $1', [txId])).rejects.toThrow(
+      /só aceita inserções/,
+    );
+    await expect(pool.query(`UPDATE ledger_transactions SET description = 'x' WHERE id = $1`, [txId])).rejects.toThrow(
+      /só aceita inserções/,
+    );
+    await expect(pool.query('TRUNCATE ledger_entries, ledger_transactions')).rejects.toThrow(/só aceita inserções/);
+  });
+
+  it('código de conta é único (ex.: ext:qbox)', async () => {
+    await expect(newAccount('ext:qbox')).rejects.toMatchObject({ code: '23505' });
+  });
+});
+
+describe('tarefas', () => {
+  async function newTask(citizenId: string, opts: { movement: boolean; status?: string }): Promise<string> {
+    const finished = ['completed', 'failed', 'cancelled'].includes(opts.status ?? 'pending');
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by, finished_at)
+       VALUES ($1, $2, $3, $4, 'test:schema', $5) RETURNING id`,
+      [opts.movement ? 'DRIVE_TO' : 'SMALL_TALK', opts.movement, citizenId, opts.status ?? 'pending', finished ? new Date() : null],
+    );
+    return rows[0]!.id;
+  }
+
+  it('rejeita segunda tarefa de deslocamento ativa para o mesmo cidadão', async () => {
+    const carlos = await newNpc();
+    await newTask(carlos, { movement: true });
+    await expect(newTask(carlos, { movement: true })).rejects.toMatchObject({
+      code: '23505',
+      constraint: 'tasks_one_active_movement_per_citizen',
+    });
+    await expect(newTask(carlos, { movement: true, status: 'in_progress' })).rejects.toMatchObject({ code: '23505' });
+  });
+
+  it('permite novo deslocamento depois que o anterior terminou, e tarefas não-deslocamento em paralelo', async () => {
+    const npc = await newNpc('Rita');
+    const first = await newTask(npc, { movement: true, status: 'in_progress' });
+    await newTask(npc, { movement: false });
+    await newTask(npc, { movement: false });
+    await pool.query(`UPDATE tasks SET status = 'completed', finished_at = now() WHERE id = $1`, [first]);
+    await expect(newTask(npc, { movement: true })).resolves.toBeTypeOf('string');
+    // Outro cidadão não é afetado.
+    const other = await newNpc('Outro');
+    await expect(newTask(other, { movement: true })).resolves.toBeTypeOf('string');
+  });
+
+  it('status inválido é rejeitado pelo CHECK', async () => {
+    const npc = await newNpc('Status');
+    await expect(newTask(npc, { movement: false, status: 'inventado' })).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('tarefa exige caused_by', async () => {
+    const npc = await newNpc('Causa');
+    await expect(
+      pool.query(`INSERT INTO tasks (type, assignee_citizen_id, caused_by) VALUES ('DRIVE_TO', $1, '')`, [npc]),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+});
+
+describe('cidadãos', () => {
+  it('jogador exige qbox_citizenid e NPC não pode ter', async () => {
+    await expect(
+      pool.query(`INSERT INTO citizens (kind, first_name) VALUES ('player', 'Sem Id')`),
+    ).rejects.toMatchObject({ code: '23514' });
+    await expect(
+      pool.query(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('npc', 'Npc', 'ABC123')`),
+    ).rejects.toMatchObject({ code: '23514' });
+    await expect(
+      pool.query(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Jogador', 'ABC123')`),
+    ).resolves.toBeDefined();
+    await expect(
+      pool.query(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Clone', 'ABC123')`),
+    ).rejects.toMatchObject({ code: '23505' });
+  });
+
+  it('phone_number é único quando presente e opcional', async () => {
+    await pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'A', '555-0100')`);
+    await pool.query(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'B'), ('npc', 'C')`);
+    await expect(
+      pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'D', '555-0100')`),
+    ).rejects.toMatchObject({ code: '23505' });
+  });
+
+  it('cidadão mora em no máximo uma residência ao mesmo tempo', async () => {
+    const npc = await newNpc('Morador');
+    const h = await pool.query<{ id: string }>(`INSERT INTO households (address) VALUES ('Casa 1'), ('Casa 2') RETURNING id`);
+    const [h1, h2] = h.rows.map((r) => r.id);
+    await pool.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'head')`, [h1, npc]);
+    await expect(
+      pool.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'head')`, [h2, npc]),
+    ).rejects.toMatchObject({ code: '23505' });
+  });
+});
+
+describe('eventos e comandos', () => {
+  it('world_events é idempotente pelo id', async () => {
+    const id = randomUUID();
+    const insert = () =>
+      pool.query(
+        `INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'player.loaded', '{}', now())
+         ON CONFLICT (id) DO NOTHING`,
+        [id],
+      );
+    expect((await insert()).rowCount).toBe(1);
+    expect((await insert()).rowCount).toBe(0);
+  });
+
+  it('bridge_commands numera por seq crescente e valida status/resultado', async () => {
+    const r = await pool.query<{ seq: string }>(
+      `INSERT INTO bridge_commands (type, payload, caused_by) VALUES
+         ('npc.drive_to', '{}', 'task:t1'), ('npc.dematerialize', '{}', 'task:t1') RETURNING seq`,
+    );
+    const [s1, s2] = r.rows.map((row) => BigInt(row.seq));
+    expect(s2! > s1!).toBe(true);
+    await expect(
+      pool.query(`INSERT INTO bridge_commands (type, status, caused_by) VALUES ('x', 'ok', 'task:t1')`),
+    ).rejects.toMatchObject({ code: '23514' });
+  });
+});
