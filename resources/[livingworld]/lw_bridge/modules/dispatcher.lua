@@ -1,6 +1,7 @@
 -- Roteia comandos do motor para handlers registrados por tipo.
 -- Garante: dedupe por id (nunca reexecuta), deadline vencido -> failed, tipo do contrato
 -- sem handler -> rejected "não implementado", erro no handler -> failed.
+-- Handlers assíncronos (register_async): o comando fica pendente no ledger até complete().
 -- Lógica pura: relógio e handlers injetados.
 local validate = require 'modules.validate'
 local time = require 'modules.time'
@@ -34,6 +35,23 @@ end
 function Dispatcher:register(cmd_type, handler, opts)
     self.handlers[cmd_type] = handler
     self.replays[cmd_type] = opts and opts.replay or nil
+    self.async = self.async or {}
+    self.async[cmd_type] = opts and opts.async or nil
+end
+
+---Registra um handler ASSÍNCRONO (comandos físicos de longa duração). handler(cmd, complete):
+--- - pode devolver status, detail?, data? na hora (ex.: rejected por payload inválido);
+--- - ou devolver nil e chamar complete(status, detail?, data?) depois, de qualquer thread.
+---Enquanto não completa, o comando fica "pendente" no ledger: conta para o dedupe (reentrega
+---não reexecuta) mas não é reportado. complete só vale na primeira chamada.
+---opts.on_pending(cmd) / opts.on_done(cmd, result): ganchos para persistir (journal em KVP);
+---opts.replay: como em register (resultado gravado vence o deadline).
+---@param cmd_type string
+---@param handler fun(cmd: table, complete: fun(status: string, detail?: string, data?: table): boolean): string?, string?, table?
+---@param opts? { replay?: function, on_pending?: fun(cmd: table), on_done?: fun(cmd: table, r: table) }
+function Dispatcher:register_async(cmd_type, handler, opts)
+    opts = opts or {}
+    self:register(cmd_type, handler, { replay = opts.replay, async = opts })
 end
 
 ---Ordena um lote de comandos por seq (sem confiar na ordem recebida).
@@ -56,10 +74,13 @@ local function result(status, detail, data)
     return { status = status, detail = detail, data = data }
 end
 
+local PENDING = { status = 'pending' } -- resultado ainda não existe (comando assíncrono em execução)
+
 ---Processa um comando.
 ---@param cmd table
----@return string action 'report' (novo resultado), 'resend' (já executado; reenviar resultado), 'skip' (sem id válido)
----@return table? result
+---@return string action 'report' (novo resultado), 'resend' (já executado; reenviar resultado),
+---  'pending' (assíncrono aceito, resultado ainda não existe), 'skip' (sem id válido)
+---@return table? result ({status='pending'} quando action == 'pending')
 function Dispatcher:process(cmd)
     if type(cmd) == 'table' and type(cmd.seq) == 'number' then
         self.ledger:observe_seq(cmd.seq)
@@ -68,9 +89,11 @@ function Dispatcher:process(cmd)
     local ok, err = validate.command(cmd)
     if not ok then
         if type(cmd) == 'table' and uuid.is_valid(cmd.id) then
-            if self.ledger:get(cmd.id) then
+            local rec = self.ledger:get(cmd.id)
+            if rec then
+                if rec.pending then return 'pending', PENDING end
                 self.ledger:requeue(cmd.id)
-                return 'resend', self.ledger:get(cmd.id).result
+                return 'resend', rec.result
             end
             local r = result('rejected', err)
             self.ledger:put(cmd.id, r)
@@ -82,23 +105,60 @@ function Dispatcher:process(cmd)
 
     local existing = self.ledger:get(cmd.id)
     if existing then
+        -- Ainda em execução (assíncrono): reentrega não reexecuta e não há o que reenviar.
+        if existing.pending then return 'pending', PENDING end
         -- O motor reentregou: nunca reexecuta, só reenvia o mesmo resultado (idempotente no motor).
         self.ledger:requeue(cmd.id)
         return 'resend', existing.result
     end
 
+    local hooks = self.async and self.async[cmd.type]
     local r = self:_replay(cmd)
     if r == nil then
         if self:expired(cmd) then
             r = result('failed', 'deadline')
+        elseif hooks and self.handlers[cmd.type] then
+            return self:_run_async(cmd, hooks)
         else
             r = self:_run(cmd)
         end
     end
 
     self.ledger:put(cmd.id, r)
+    if hooks and hooks.on_done then pcall(hooks.on_done, cmd, r) end
     return 'report', r
 end
+
+-- Handler assíncrono: o comando fica pendente (dedupe) até complete().
+function Dispatcher:_run_async(cmd, hooks)
+    local id = cmd.id
+    self.ledger:put_pending(id)
+    if hooks.on_pending then pcall(hooks.on_pending, cmd) end
+
+    local function complete(status, detail, data)
+        if not STATUS[status] then
+            self.log('error', ('handler de %s completou com status inválido'):format(cmd.type))
+            status, detail, data = 'failed', 'erro interno da ponte', nil
+        end
+        local r = result(status, detail, data)
+        if not self.ledger:resolve(id, r) then return false end
+        if hooks.on_done then pcall(hooks.on_done, cmd, r) end
+        return true
+    end
+
+    local okh, status, detail, data = pcall(self.handlers[cmd.type], cmd, complete)
+    if not okh then
+        self.log('error', ('handler de %s falhou: %s'):format(cmd.type, tostring(status)))
+        complete('failed', 'erro interno da ponte')
+    elseif status ~= nil then
+        complete(status, detail, data)
+    end
+
+    local rec = self.ledger:get(id)
+    if rec and not rec.pending then return 'report', rec.result end
+    return 'pending', PENDING
+end
+
 
 ---O deadline do comando já passou (com a tolerância de relógio)?
 ---@param cmd table
