@@ -9,6 +9,7 @@ const EXPECTED_TABLES = [
   'accounts',
   'bridge_commands',
   'citizen_position_log',
+  'citizen_status_log',
   'citizens',
   'household_members',
   'households',
