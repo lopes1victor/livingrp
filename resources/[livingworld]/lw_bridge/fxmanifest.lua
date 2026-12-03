@@ -18,7 +18,10 @@ server_scripts {
     'server/main.lua',
 }
 
--- Cliente mínimo da telefonia: sugestão de contato via exports.npwd:fillNewContact.
+-- Cliente: telefonia (sugestão de contato via npwd) e orquestrador físico (ADR 0002: sondas de
+-- spawn/visibilidade e aplicação de 'lw:drive' no dono). O ox_lib é usado pelo físico (lib.callback, cache).
 client_scripts {
+    '@ox_lib/init.lua',
     'client/phone.lua',
+    'client/physical/main.lua',
 }

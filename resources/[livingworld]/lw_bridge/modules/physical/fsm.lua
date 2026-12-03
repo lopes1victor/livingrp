@@ -1,0 +1,153 @@
+-- Máquina de estados física por citizen_id (ADR 0002 §3.7, versão do main).
+-- Lógica pura: o orquestrador (server/physical) consulta a FSM e executa os efeitos.
+--
+-- Invariantes:
+--  * TODO comando recebe exatamente um resultado. Comando que não faz sentido no estado atual
+--    vira rejected (`not_materialized` em IDLE, `invalid_state` nos demais); nunca é ignorado.
+--  * No máximo um comando físico ativo por cidadão: comando ACEITO encerra o anterior com
+--    failed "superseded" (o orquestrador faz isso quando `supersede = true`).
+--  * npc.dematerialize vale em qualquer estado (inclusive FAILED, para não sobrar zumbi);
+--    sem entidade responde ok {detail:"already_gone"} na hora.
+--  * FAILED (ped morto, carro destruído, stuck definitivo) só aceita npc.dematerialize: depois
+--    de disconnect/prazo continua FAILED (nunca volta a dirigir sem rematerializar).
+--  * GONE ≡ IDLE: depois de apagar, aceita npc.materialize de novo.
+--  * SPAWNING e DESPAWNING também reagem a destruição/morte/prazo.
+local M = {}
+
+local S = {
+    IDLE = 'idle',             -- nada no GTA
+    SPAWNING = 'spawning',     -- procurando ponto escondido / criando entidades
+    STOPPED = 'stopped',       -- entidade viva, parada
+    DRIVING = 'driving',       -- entidade viva, com tarefa de direção
+    DESPAWNING = 'despawning', -- esperando ficar escondida para apagar
+    FAILED = 'failed',         -- entidade viva mas inutilizada: só dematerialize
+}
+M.S = S
+
+local HAS_ENTITY = { stopped = true, driving = true, despawning = true, failed = true }
+
+---O estado tem entidade (possivelmente) no mundo?
+function M.has_entity(state)
+    return HAS_ENTITY[state] == true
+end
+
+local function reject(detail) return { accept = false, status = 'rejected', detail = detail } end
+local function accept(next_state, extra)
+    local d = { accept = true, next_state = next_state, supersede = true }
+    for k, v in pairs(extra or {}) do d[k] = v end
+    return d
+end
+
+local COMMANDS = {
+    ['npc.materialize'] = function(state)
+        -- em SPAWNING, o novo materialize substitui a busca em curso
+        if state == S.IDLE or state == S.SPAWNING then return accept(S.SPAWNING) end
+        return reject('invalid_state')
+    end,
+    ['npc.drive_to'] = function(state)
+        if state == S.STOPPED or state == S.DRIVING then return accept(S.DRIVING) end
+        if state == S.IDLE then return reject('not_materialized') end
+        return reject('invalid_state')
+    end,
+    ['npc.dematerialize'] = function(state)
+        if state == S.IDLE or state == S.SPAWNING then
+            -- nada no mundo (a materialização em curso, se houver, é encerrada e limpa o que criou)
+            return accept(S.IDLE, { immediate_ok = 'already_gone' })
+        end
+        return accept(S.DESPAWNING)
+    end,
+}
+
+---Decide o que fazer com um comando físico no estado atual.
+---@param state string
+---@param cmd_type string
+---@return { accept: boolean, next_state?: string, supersede?: boolean, immediate_ok?: string, status?: string, detail?: string }
+function M.on_command(state, cmd_type)
+    state = state or S.IDLE
+    local f = COMMANDS[cmd_type]
+    if not f then return reject(state == S.IDLE and 'not_materialized' or 'invalid_state') end
+    return f(state)
+end
+
+-- Morte do ped / destruição do carro.
+local function fatal(emit_state, fail_detail)
+    return function(state, detail)
+        if state == S.DESPAWNING then
+            -- já está saindo: informa e apaga direto (o comando de dematerialize segue e responde ok)
+            return { next = S.DESPAWNING, emit = emit_state, detail = detail, broken = true, delete_now = true }
+        end
+        if state == S.SPAWNING then
+            return { next = S.SPAWNING, fail = 'spawn_error' } -- a criação apaga o que fez
+        end
+        if not HAS_ENTITY[state] then return { next = state } end
+        return { next = S.FAILED, emit = emit_state, detail = detail, fail = fail_detail, broken = true }
+    end
+end
+
+local EVENTS = {
+    spawned = function(state)
+        if state ~= S.SPAWNING then return { next = state } end
+        return { next = S.STOPPED, emit = 'materialized' }
+    end,
+    spawn_failed = function(state)
+        if state ~= S.SPAWNING then return { next = state } end
+        return { next = S.IDLE }
+    end,
+    arrived = function(state, detail)
+        if state ~= S.DRIVING then return { next = state } end
+        return { next = S.STOPPED, emit = 'arrived', detail = detail }
+    end,
+    deleted = function(_, detail)
+        return { next = S.IDLE, emit = 'dematerialized', detail = detail }
+    end,
+    ped_dead = fatal('ped_dead', 'ped_dead'),
+    vehicle_destroyed = fatal('vehicle_destroyed', 'vehicle_destroyed'),
+    stuck = function(state, detail)
+        -- sem escada de recuperação nesta versão: stuck é definitivo (ADR: a escada termina em FAILED)
+        if state ~= S.DRIVING then return { next = state } end
+        return { next = S.FAILED, emit = 'stuck', detail = detail, fail = 'stuck', stop = true }
+    end,
+    player_dropped = function(state)
+        if state == S.DRIVING or state == S.STOPPED then
+            return { next = S.STOPPED, emit = 'player_unreachable', detail = 'dropped', fail = 'player_dropped', stop = true }
+        end
+        if state == S.SPAWNING then return { next = S.SPAWNING, fail = 'player_unreachable' } end
+        if state == S.FAILED then
+            return { next = S.FAILED, emit = 'player_unreachable', detail = 'dropped', fail = 'player_dropped' }
+        end
+        return { next = state }
+    end,
+    left_relevance = function(state)
+        if not HAS_ENTITY[state] then return { next = state } end
+        return { next = state, emit = 'left_relevance' }
+    end,
+    safety_ttl = function(state)
+        if state == S.STOPPED or state == S.FAILED then return { next = S.DESPAWNING, internal_despawn = true } end
+        return { next = state }
+    end,
+    ---@param ctx { broken?: boolean }
+    deadline = function(state, _, ctx)
+        if state == S.DRIVING then return { next = S.STOPPED, fail = 'deadline', stop = true } end
+        if state == S.DESPAWNING then
+            -- desistiu de esperar ficar escondido: entidade continua (motor pode mandar de novo;
+            -- o safety TTL limpa se esquecerem). Carro quebrado continua FAILED.
+            return { next = (ctx and ctx.broken) and S.FAILED or S.STOPPED, fail = 'deadline' }
+        end
+        if state == S.SPAWNING then return { next = S.SPAWNING, fail = 'deadline' } end
+        return { next = state, fail = 'deadline' }
+    end,
+}
+
+---Aplica um evento interno.
+---@param state string
+---@param event string
+---@param detail? string
+---@param ctx? { broken?: boolean }
+---@return { next: string, emit?: string, detail?: string, fail?: string, broken?: boolean, delete_now?: boolean, stop?: boolean, internal_despawn?: boolean }
+function M.on_event(state, event, detail, ctx)
+    local f = EVENTS[event]
+    if not f then return { next = state } end
+    return f(state or S.IDLE, detail, ctx)
+end
+
+return M
