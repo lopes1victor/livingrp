@@ -4,6 +4,7 @@
 > Visão completa do produto: [`docs/LIVING_WORLD_CONTEXT.md`](docs/LIVING_WORLD_CONTEXT.md) (o "documento").
 > Backlog priorizado: [`docs/BACKLOG.md`](docs/BACKLOG.md). Contrato motor ↔ ponte: [`docs/CONTRACT.md`](docs/CONTRACT.md).
 > Fluxo de trabalho (branches, PR, revisão, merge): [`docs/WORKFLOW.md`](docs/WORKFLOW.md).
+> Reserva de números de migração: [`docs/MIGRATIONS.md`](docs/MIGRATIONS.md).
 
 ## 1. Objetivo atual
 
