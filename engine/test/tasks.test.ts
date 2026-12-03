@@ -216,6 +216,9 @@ describe('encadeamento PICKUP_PLAYER → DRIVE_TO (CON-03, CON-06)', () => {
     // accepted → en_route com materialize + drive_to (task_id e chave determinística)
     expect(await status(p!)).toMatchObject({ status: 'en_route' });
     expect(await status(d!)).toMatchObject({ status: 'pending' });
+    // encadeado pelos resultados: primeiro só o materialize; drive_to quando a entidade existir
+    expect((await commands(p!)).map((c) => c.type)).toEqual(['npc.materialize']);
+    await entity(npc, p!, 'materialized');
     expect((await commands(p!)).map((c) => c.type)).toEqual(['npc.materialize', 'npc.drive_to']);
     expect((await lastCommand(p!, 'npc.drive_to')).payload).toMatchObject({ target_citizenid: 'ABC123', driving_style: 'normal' });
     expect(await activeMovements(npc)).toBe(1);
@@ -290,6 +293,7 @@ describe('física (FIS)', () => {
   it('FIS-02: stuck 3 vezes → 2 drive_to careful e depois failed(stuck)', async () => {
     const npc = await newNpc();
     const [p] = await insertPlan(npc, [pickup()]);
+    await entity(npc, p!, 'materialized'); // drive_to só sai com a entidade criada
     await entity(npc, p!, 'stuck');
     await entity(npc, p!, 'stuck');
     expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 2 });
@@ -352,6 +356,7 @@ describe('física (FIS)', () => {
     // (a) drive_to failed/deadline
     let npc = await newNpc();
     let [p] = await insertPlan(npc, [pickup()]);
+    await entity(npc, p!, 'materialized'); // drive_to só sai com a entidade criada
     let drive = await lastCommand(p!, 'npc.drive_to');
     await outbox.report(drive.id, { status: 'failed', detail: 'deadline', data: {} });
     expect(await status(p!)).toMatchObject({ status: 'failed', failure_reason: 'command_deadline' });
@@ -362,6 +367,7 @@ describe('física (FIS)', () => {
     // (b) drive_to rejected
     npc = await newNpc();
     [p] = await insertPlan(npc, [pickup()]);
+    await entity(npc, p!, 'materialized'); // drive_to só sai com a entidade criada
     drive = await lastCommand(p!, 'npc.drive_to');
     await outbox.report(drive.id, { status: 'rejected', detail: 'coords fora do mapa' });
     expect(await status(p!)).toMatchObject({ status: 'failed', failure_reason: 'bridge_rejected' });
@@ -429,6 +435,7 @@ describe('persistência (PER)', () => {
   it('PER-01: reinício com drive_to pendente; long-poll devolve o mesmo comando; ok reenviado leva a arrived uma vez', async () => {
     const npc = await newNpc();
     const [p] = await insertPlan(npc, [pickup()]);
+    await entity(npc, p!, 'materialized'); // drive_to só sai com a entidade criada
     const drive = await lastCommand(p!, 'npc.drive_to');
     await boot(); // reinício
     expect(await status(p!)).toMatchObject({ status: 'en_route' });

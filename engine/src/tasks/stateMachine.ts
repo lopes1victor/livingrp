@@ -11,7 +11,11 @@ export const TERMINAL: ReadonlySet<TaskStatus> = new Set(['completed', 'failed',
 export const ACTIVE: ReadonlySet<TaskStatus> = new Set(['accepted', 'en_route', 'arrived', 'in_progress']);
 
 /** Situação física do NPC do ponto de vista da tarefa (gravada em tasks.params.physical). */
-export type PhysicalState = 'none' | 'materialize_sent' | 'materialized' | 'dematerialized';
+// 'queued' = a materialização espera o comando físico em voo do cidadão terminar (ex.: o
+// dematerialize da tarefa anterior): a ponte só aceita um comando físico por cidadão.
+// 'dematerialize_sent' = pedido enviado; só o resultado ok (ou o estado dematerialized) vira
+// 'dematerialized' (sem entidade).
+export type PhysicalState = 'none' | 'queued' | 'materialize_sent' | 'materialized' | 'dematerialize_sent' | 'dematerialized';
 
 export interface TaskView {
   type: TaskType;
@@ -58,7 +62,9 @@ export type Signal =
   | { kind: 'requester_dropped' }
   | { kind: 'npc_unavailable' }
   | { kind: 'cancel'; reason: 'predecessor_failed' | 'requester_cancel' | 'contract_ended' }
-  | { kind: 'deadline' };
+  | { kind: 'deadline' }
+  /** O comando físico em voo do cidadão terminou: a materialização enfileirada pode sair. */
+  | { kind: 'physical_free' };
 
 export type NoticeKind = 'pickup_arrived' | 'destination_arrived' | 'no_show' | 'stuck_failed' | 'delayed';
 
@@ -102,18 +108,29 @@ function start(t: TaskView): TransitionResult {
   switch (t.type) {
     case 'PICKUP_PLAYER':
     case 'DRIVE_TO': {
-      // C4 (rotina fora de cena) substituirá a materialização imediata por viagem abstrata
-      // até o raio de materialização; no slice, materializa já na posição lógica do NPC.
-      const effects: Effect[] = [];
-      if (!physicallyPresent(t)) effects.push({ kind: 'materialize' });
-      effects.push({ kind: 'drive_to', careful: false }, { kind: 'set_eta' });
-      return { steps: ['en_route'], effects };
+      // Comandos físicos ENCADEADOS pelos resultados (a ponte decide cada comando pela FSM no
+      // momento em que chega: drive_to só é aceito com a entidade utilizável). Sem entidade:
+      // só materialize; o drive_to sai quando ela existir (onMaterialized). Com entidade
+      // (herdada do PICKUP): drive_to direto.
+      // C4/#30 substituirão a materialização imediata por viagem abstrata até o raio.
+      return physicallyPresent(t) && t.physical === 'materialized'
+        ? { steps: ['en_route'], effects: [{ kind: 'drive_to', careful: false }, { kind: 'set_eta' }] }
+        : { steps: ['en_route'], effects: [{ kind: 'materialize' }, { kind: 'set_eta' }] };
     }
     case 'NOTIFY_CONTACT':
       return t.contactKind === 'npc'
         ? { steps: ['in_progress', 'completed'], effects: [{ kind: 'notify_npc' }] }
         : { steps: ['in_progress'], effects: [{ kind: 'notify_player' }] };
   }
+}
+
+/** Entidade criada (resultado ok do materialize ou estado materialized): agora sim, drive_to. */
+function onMaterialized(t: TaskView): TransitionResult {
+  if (t.physical === 'materialize_sent' && isMovement(t) && t.status === 'en_route') {
+    return { steps: [], effects: [{ kind: 'physical', state: 'materialized' }, { kind: 'drive_to', careful: false }] };
+  }
+  if (t.physical === 'materialized') return { ignored: 'entidade já materializada' };
+  return { steps: [], effects: [{ kind: 'physical', state: 'materialized' }] };
 }
 
 function arrived(t: TaskView): TransitionResult {
@@ -142,7 +159,7 @@ function commandFailure(t: TaskView, s: CommandResultSignal): TransitionResult {
 function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineConfig): TransitionResult {
   switch (s.command) {
     case 'npc.materialize':
-      if (s.status === 'ok') return { steps: [], effects: [{ kind: 'physical', state: 'materialized' }] };
+      if (s.status === 'ok') return onMaterialized(t);
       if (!isMovement(t) || !ACTIVE.has(t.status)) return { ignored: `materialize ${s.status} em ${t.status}` };
       if (t.attempts + 1 < cfg.maxAttempts) {
         return { steps: [], effects: [{ kind: 'attempt' }, { kind: 'physical', state: 'none' }, { kind: 'materialize' }] };
@@ -158,7 +175,10 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
       if (s.status === 'failed' && s.detail === 'timeout') return noShow(t);
       return commandFailure(t, s);
     case 'npc.dematerialize':
-      return { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }] };
+      // Só um ok do comando corrente (o engine descarta os antigos) marca "sem entidade".
+      return s.status === 'ok'
+        ? { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }] }
+        : { ignored: `dematerialize ${s.status}` };
     case 'phone.send_message':
       if (s.purpose === 'notify') {
         if (t.type !== 'NOTIFY_CONTACT' || t.status !== 'in_progress') return { ignored: `notify em ${t.status}` };
@@ -174,7 +194,7 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
 function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig): TransitionResult {
   switch (state) {
     case 'materialized':
-      return { steps: [], effects: [{ kind: 'physical', state: 'materialized' }] };
+      return onMaterialized(t);
     case 'dematerialized':
       return { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }] };
     case 'en_route':
@@ -249,5 +269,9 @@ export function transition(t: TaskView, s: Signal, cfg: StateMachineConfig): Tra
     }
     case 'deadline':
       return fail(t, 'timeout');
+    case 'physical_free':
+      return t.physical === 'queued' && isMovement(t) && t.status === 'en_route'
+        ? { steps: [], effects: [{ kind: 'materialize' }] }
+        : { ignored: `physical_free com ${t.physical}/${t.status}` };
   }
 }

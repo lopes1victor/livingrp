@@ -64,6 +64,12 @@ export interface TaskParams {
   topic?: NotifyTopic;
   eta_minutes?: number;
   physical?: PhysicalState;
+  /**
+   * idempotency_key do comando físico CORRENTE da tarefa. Resultado de comando físico que não
+   * seja o corrente (ex.: o drive_to substituído pelo retry, que a ponte encerra com
+   * failed/superseded) é ignorado.
+   */
+  current_cmd?: string;
 }
 
 interface TaskRow {
@@ -180,6 +186,24 @@ export class TaskEngine {
     );
     const taskId = rows[0]?.task_id;
     if (!taskId) return;
+    const physicalCmd = ctx.command.type.startsWith('npc.');
+    if (physicalCmd) {
+      // Só o resultado do comando físico CORRENTE da tarefa conta; os antigos são ignorados.
+      const cur = await ctx.client.query<{ current: string | null }>(`SELECT params->>'current_cmd' AS current FROM tasks WHERE id = $1`, [
+        taskId,
+      ]);
+      if (cur.rows[0]?.current !== rows[0]?.idempotency_key) {
+        await this.recordEvent(ctx.client, await this.deps.clock.peek(ctx.client), 'task.signal_ignored', `command:${ctx.command.id}`, {
+          task_id: taskId,
+          reason: 'stale_command',
+          command_type: ctx.command.type,
+          status: ctx.result.status,
+          detail: ctx.result.detail,
+        });
+        await this.releaseQueued(ctx.client, (ctx.command.payload as { citizen_id: string }).citizen_id, `command:${ctx.command.id}`);
+        return;
+      }
+    }
     const signal: CommandResultSignal = {
       kind: 'command_result',
       command: ctx.command.type as CommandResultSignal['command'],
@@ -191,6 +215,9 @@ export class TaskEngine {
         : {}),
     };
     await this.signal(ctx.client, taskId, signal, `command:${ctx.command.id}`);
+    if (physicalCmd) {
+      await this.releaseQueued(ctx.client, (ctx.command.payload as { citizen_id: string }).citizen_id, `command:${ctx.command.id}`);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -419,6 +446,7 @@ export class TaskEngine {
 
     // 2) Efeitos. Falhar outras tarefas do NPC fica por último (depois de cancelar sucessores).
     const patch: Partial<TaskParams> = {};
+    const currentBefore = task.params.current_cmd;
     let physical: PhysicalState = view.physical;
     const deferred: Effect[] = [];
     for (const e of r.effects) {
@@ -429,6 +457,7 @@ export class TaskEngine {
       physical = await this.applyEffect(u, task, e, causedBy, physical);
     }
     if (physical !== view.physical) patch.physical = physical;
+    if (task.params.current_cmd !== currentBefore && task.params.current_cmd) patch.current_cmd = task.params.current_cmd;
     if (Object.keys(patch).length > 0) {
       await u.client.query('UPDATE tasks SET params = params || $2::jsonb WHERE id = $1', [taskId, JSON.stringify(patch)]);
       task.params = { ...task.params, ...patch };
@@ -482,6 +511,9 @@ export class TaskEngine {
     const params = task.params;
     switch (e.kind) {
       case 'materialize': {
+        // Um comando físico em voo por cidadão (regra da ponte): se ainda há um (ex.: o
+        // dematerialize da tarefa anterior), espera o resultado dele (sinal physical_free).
+        if (await this.physicalInFlight(u, task.assignee_citizen_id)) return 'queued';
         const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
         const at = npc.coords;
         if (!at) throw new Error(`NPC ${task.assignee_citizen_id} sem posição lógica`); // barrado antes, em process()
@@ -503,6 +535,7 @@ export class TaskEngine {
           idempotencyKey: key('npc.materialize'),
           taskId: task.id,
         });
+        task.params.current_cmd = key('npc.materialize');
         return 'materialize_sent';
       }
       case 'drive_to': {
@@ -523,6 +556,7 @@ export class TaskEngine {
           idempotencyKey: key(`npc.drive_to:${task.attempts}`),
           taskId: task.id,
         });
+        task.params.current_cmd = key(`npc.drive_to:${task.attempts}`);
         return physical;
       }
       case 'wait_for_player': {
@@ -535,10 +569,11 @@ export class TaskEngine {
           idempotencyKey: key('npc.wait_for_player'),
           taskId: task.id,
         });
+        task.params.current_cmd = key('npc.wait_for_player');
         return physical;
       }
       case 'dematerialize':
-        if (physical === 'dematerialized' || physical === 'none') return physical;
+        if (physical !== 'materialize_sent' && physical !== 'materialized') return physical;
         u.commands.push({
           type: 'npc.dematerialize',
           payload: { citizen_id: task.assignee_citizen_id, task_id: task.id },
@@ -546,7 +581,8 @@ export class TaskEngine {
           idempotencyKey: key('npc.dematerialize'),
           taskId: task.id,
         });
-        return 'dematerialized';
+        task.params.current_cmd = key('npc.dematerialize');
+        return 'dematerialize_sent';
       case 'notice': {
         const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
         // Contrato v0.2: phone.send_message exige to_number (número npwd do jogador).
@@ -658,6 +694,37 @@ export class TaskEngine {
       case 'fail_other_npc_tasks':
         return physical;
     }
+  }
+
+  /** Há comando físico (npc.*) pendente para o cidadão, gravado ou ainda nesta unidade? */
+  private async physicalInFlight(u: Unit, citizenId: string): Promise<boolean> {
+    if (u.commands.some((c) => c.type.startsWith('npc.') && (c.payload as { citizen_id?: string }).citizen_id === citizenId)) {
+      return true;
+    }
+    const { rowCount } = await u.client.query(
+      `SELECT 1 FROM bridge_commands
+        WHERE status = 'pending' AND type LIKE 'npc.%' AND payload->>'citizen_id' = $1 LIMIT 1`,
+      [citizenId],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  /** Libera a materialização enfileirada do cidadão quando não há mais comando físico em voo. */
+  private async releaseQueued(client: PoolClient, citizenId: string, causedBy: string): Promise<void> {
+    const { rows } = await client.query<{ id: string }>(
+      `SELECT id FROM tasks
+        WHERE assignee_citizen_id = $1 AND status NOT IN ('completed', 'failed', 'cancelled')
+          AND params->>'physical' = 'queued'
+        ORDER BY created_at LIMIT 1`,
+      [citizenId],
+    );
+    if (!rows[0]) return;
+    const busy = await client.query(
+      `SELECT 1 FROM bridge_commands WHERE status = 'pending' AND type LIKE 'npc.%' AND payload->>'citizen_id' = $1 LIMIT 1`,
+      [citizenId],
+    );
+    if (busy.rowCount) return;
+    await this.signal(client, rows[0].id, { kind: 'physical_free' }, `${causedBy}:free`);
   }
 
   private async flush(u: Unit): Promise<void> {
