@@ -29,7 +29,8 @@ const secretToken = (name: string) =>
     )
     .refine((value) => new Set(value).size >= 8, `${name} tem pouca variedade de caracteres`);
 
-export const configSchema = z
+/** Campos da configuração, sem as regras entre campos (use este para .pick() nas CLIs). */
+export const configFields = z
   .object({
     LW_DATABASE_URL: urlWithProtocol(['postgres:', 'postgresql:']),
     LW_REDIS_URL: urlWithProtocol(['redis:', 'rediss:']),
@@ -71,11 +72,13 @@ export const configSchema = z
     LW_MONEY_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(29),
     LW_CLOCK_CHECKPOINT_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
     LW_LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
-  })
-  .refine((c) => c.LW_ADMIN_TOKEN === undefined || c.LW_ADMIN_TOKEN !== c.LW_BRIDGE_TOKEN, {
-    path: ['LW_ADMIN_TOKEN'],
-    message: 'LW_ADMIN_TOKEN tem de ser diferente de LW_BRIDGE_TOKEN',
   });
+
+// zod 4 recusa .pick() num objeto com refinamento: as CLIs recortam configFields.
+export const configSchema = configFields.refine(
+  (c) => c.LW_ADMIN_TOKEN === undefined || c.LW_ADMIN_TOKEN !== c.LW_BRIDGE_TOKEN,
+  { path: ['LW_ADMIN_TOKEN'], message: 'LW_ADMIN_TOKEN tem de ser diferente de LW_BRIDGE_TOKEN' },
+);
 
 export type Config = z.infer<typeof configSchema>;
 

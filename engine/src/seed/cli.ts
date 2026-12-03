@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { configSchema } from '../config.js';
+import { configFields } from '../config.js';
 import { createPool } from '../db.js';
 import { loadDotEnv } from '../env.js';
 import { createLogger } from '../logger.js';
@@ -7,7 +7,7 @@ import { seedCarlos } from './carlos.js';
 import { seedSlicePlaces } from './slice-places.js';
 
 // `npm run seed` — popula o Carlos e a família Ramos. Idempotente; exige `npm run migrate` antes.
-const seedConfig = configSchema.pick({ LW_DATABASE_URL: true, LW_LOG_LEVEL: true });
+const seedConfig = configFields.pick({ LW_DATABASE_URL: true, LW_LOG_LEVEL: true });
 
 async function main(): Promise<void> {
   loadDotEnv();
