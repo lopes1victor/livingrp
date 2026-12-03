@@ -1,6 +1,8 @@
 import type { Logger } from 'pino';
 import type { TickContext, TickRegistry } from '../../clock/scheduler.js';
 import type { Pool, PoolClient } from '../../db.js';
+import { demotionsTickHandler } from './demotion.js';
+import { promotionsTickHandler } from './promotion.js';
 
 /**
  * Reconciliação demográfica (ADR 0006 §5, F3-05):
@@ -160,7 +162,10 @@ export async function reconcileTickHandler(ctx: TickContext): Promise<void> {
   }
 }
 
+/** Handlers do tick demographic, na ordem do ADR §9: promoções, rebaixamentos, reconciliação. */
 export function registerPopulation(registry: TickRegistry): void {
+  registry.register('demographic', 'population.promotions', promotionsTickHandler());
+  registry.register('demographic', 'population.demotions', demotionsTickHandler());
   registry.register('demographic', RECONCILE_HANDLER_NAME, reconcileTickHandler);
 }
 

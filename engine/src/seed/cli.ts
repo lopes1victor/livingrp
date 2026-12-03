@@ -8,7 +8,7 @@ import { seedSlicePlaces } from './slice-places.js';
 import { generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
 
 // `npm run seed` — popula o Carlos e a família Ramos, os lugares do slice e a população do MVP. Idempotente; exige `npm run migrate` antes.
-const seedConfig = configFields.pick({ LW_DATABASE_URL: true, LW_LOG_LEVEL: true });
+const seedConfig = configFields.pick({ LW_DATABASE_URL: true, LW_LOG_LEVEL: true, LW_POP_INDIVIDUAL_RATIO: true });
 
 async function main(): Promise<void> {
   loadDotEnv();
@@ -23,13 +23,13 @@ async function main(): Promise<void> {
     const report = await seedCarlos(pool);
     logger.info(report, 'seed do Carlos concluído');
     logger.info(await seedSlicePlaces(pool), 'lugares do slice e apelidos semeados');
-    // População do MVP (ADR 0006): 1.000 no estado = individualizados vivos + coortes; o gerador promove até 10%
+    // População do MVP (ADR 0006): 1.000 no estado = individualizados vivos + coortes; o gerador promove até LW_POP_INDIVIDUAL_RATIO (padrão 10%)
     // por região (semente LW_POP_SEED, padrão 'mvp'). Idempotente.
     logger.info(await seedPopulationMvp(pool), 'coortes e residências do MVP semeadas');
     const seed = process.env.LW_POP_SEED ?? 'mvp';
     for (const region of REGIONS) {
       const virtualTime = await worldVirtualTime(pool);
-      logger.info({ region, ...(await generateIndividuals(pool, { seed, region, virtualTime })) }, 'individualizados gerados');
+      logger.info({ region, ...(await generateIndividuals(pool, { seed, region, virtualTime, targetRatio: parsed.data.LW_POP_INDIVIDUAL_RATIO })) }, 'individualizados gerados');
     }
   } finally {
     await pool.end();

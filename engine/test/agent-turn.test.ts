@@ -3,7 +3,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AgentService, errorFingerprint, TURN_FAILED_REPLY } from '../src/agent/DecisionCommitter.js';
+import { AgentService, AGGREGATED_REPLY, errorFingerprint, TURN_FAILED_REPLY } from '../src/agent/DecisionCommitter.js';
+import { listNpcNumbers } from '../src/domain/citizens/repository.js';
+import { ensureCell, moveCell, moveCitizen, openEvent } from '../src/domain/population/index.js';
 import type { IntentParser } from '../src/domain/agent/index.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
@@ -358,5 +360,31 @@ describe('(e) memória shared_location', () => {
     await send(inbound(npc, boss, 'vem me buscar na prefeitura'));
     const fact = await db.pool.query(`SELECT 1 FROM memories WHERE citizen_id = $1 AND predicate = 'shared_location'`, [npc.id]);
     expect(fact.rowCount).toBe(0);
+  });
+});
+
+describe('NPC rebaixado (agregado) fora da camada ativa (ADR 0006 §8, revisão do #44)', () => {
+  it('sai da agenda da ponte; mensagem para ele é recusada com R04, sem turno, decisão nem tarefa', async () => {
+    const npc = await newNpc({ employers: [] });
+    const player = await newPlayer();
+    expect((await listNpcNumbers(db.pool)).map((n) => n.citizen_id)).toContain(npc.id);
+    await withTransaction(db.pool, async (c) => {
+      const ev = await openEvent(c, { idempotency_key: `agg:${npc.id}`, type: 'demotion', caused_by: 'admin:teste', virtual_time: new Date() });
+      const cell = await ensureCell(c, { region_code: 'los_santos', age_band: '25_34', sex: 'm', income_band: 'none', work_status: 'unemployed' });
+      await moveCitizen(c, ev!, npc.id, 'los_santos', -1);
+      await moveCell(c, ev!, cell, 1);
+      await c.query(`UPDATE citizens SET population_tier = 'aggregated', aggregated_in_cohort = $2 WHERE id = $1`, [npc.id, cell]);
+    });
+    expect((await listNpcNumbers(db.pool)).map((n) => n.citizen_id)).not.toContain(npc.id);
+
+    const ev = inbound(npc, player, 'vem me buscar no aeroporto, urgente');
+    await send(ev);
+    await send(ev); // reentrega: nada duplicado
+    expect(await decisionOf(ev.id)).toEqual([]);
+    expect(await tasksOf(npc)).toEqual([]);
+    const cmds = await commandsOf(npc);
+    expect(cmds).toEqual([{ type: 'phone.send_message', payload: expect.objectContaining({ text: AGGREGATED_REPLY, to_citizenid: player.citizenid }) }]);
+    const ignored = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.inbound_ignored' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(ignored.rows).toEqual([{ payload: expect.objectContaining({ reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE', citizen_id: npc.id }) }]);
   });
 });

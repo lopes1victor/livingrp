@@ -8,6 +8,7 @@ import type { Pool } from '../db.js';
 import { EventHandlerRegistry } from '../events/registry.js';
 import type { EngineMetrics } from '../observability/metrics.js';
 import { adminMetrics } from './admin/metrics.js';
+import { populationAdmin } from './admin/population.js';
 import { worldListings } from './admin/world-listings.js';
 import type { AdminRateLimitOptions } from './plugins/admin-auth.js';
 import { adminRoutes } from './routes/admin.js';
@@ -97,7 +98,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       token: deps.config.LW_ADMIN_TOKEN,
       pool: deps.pool,
       // Leitura de eventos, tarefas e comandos (#10, #26) pelo gancho de extensões.
-      extensions: [worldListings, adminMetrics(deps.metrics)],
+      extensions: [worldListings, adminMetrics(deps.metrics), populationAdmin],
       ...(deps.adminRateLimit ? { rateLimit: deps.adminRateLimit } : {}),
     });
   }

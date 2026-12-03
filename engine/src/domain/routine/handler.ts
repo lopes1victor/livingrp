@@ -186,6 +186,7 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
     const { rows } = await client.query<{ id: string }>(
       `SELECT id FROM citizens
         WHERE kind = 'npc' AND status = 'alive' AND schedule <> '{}'::jsonb
+          AND population_tier = 'individual' -- rebaixado (aggregated) sai das camadas de atividade (ADR 0006 §8)
         ORDER BY id`,
     );
     ids = rows.map((r) => r.id);

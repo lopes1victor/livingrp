@@ -7,6 +7,8 @@ import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
+import { configurePopulation } from './domain/population/config.js';
+import { PromotionWorker } from './domain/population/promotion.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
@@ -91,6 +93,16 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
   // População híbrida (ADR 0006): reconciliação enfileirada no tick demographic; o worker roda o job.
+  configurePopulation({
+    ratio: config.LW_POP_INDIVIDUAL_RATIO,
+    margin: config.LW_POP_RATIO_MARGIN,
+    threshold: config.LW_POP_PROMOTION_THRESHOLD,
+    mandatoryPoints: config.LW_POP_PROMOTION_MANDATORY,
+    windowDays: config.LW_POP_PROMOTION_WINDOW_DAYS,
+    promotionsPerDay: config.LW_POP_PROMOTIONS_PER_DAY,
+    demotionsPerDay: config.LW_POP_DEMOTIONS_PER_DAY,
+    demotionRecentDays: config.LW_POP_DEMOTION_RECENT_DAYS,
+  });
   registerPopulation(tickRegistry);
 
   // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
@@ -149,6 +161,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   scheduler.start();
   const reconciliations = new ReconciliationWorker(pool, logger);
   reconciliations.start();
+  const promotions = new PromotionWorker(pool, logger);
+  promotions.start();
 
   const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox, metrics });
   app.addHook('preClose', () => notifier.close());
@@ -173,6 +187,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       stopped = true;
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
+      await promotions.stop();
       outbox.stopExpiry();
       await app.close();
       redis.disconnect();
