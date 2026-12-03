@@ -112,9 +112,16 @@ local function supersede(entry)
     entry.job = nil
 end
 
+local last_known = {} -- citizen_id -> { coords, heading } da última entidade apagada (already_gone)
+
 local function drop_entry(entry)
-    if entries[entry.citizen_id] == entry then entries[entry.citizen_id] = nil end
+    local cur = entries[entry.citizen_id]
+    if cur ~= nil and cur ~= entry then return end -- outra entrada (nova) já assumiu o cidadão
+    entries[entry.citizen_id] = nil
     registry:remove(entry.citizen_id)
+    if entry.last_coords and entry.ped then
+        last_known[entry.citizen_id] = { coords = entry.last_coords, heading = entry.last_heading }
+    end
 end
 
 local function set_drive(entry, intent)
@@ -126,9 +133,11 @@ local start_internal_despawn -- declarado adiante
 
 ---Aplica um evento interno na FSM e executa os efeitos (emitir, falhar o comando ativo).
 local function apply_event(entry, event, detail, extra)
-    local r = Fsm.on_event(entry.state, event, detail, { broken = entry.broken })
+    local prev = entry.state
+    local r = Fsm.on_event(entry.state, event, detail, { broken = entry.broken, terminal = entry.terminal })
     entry.state = r.next
     if r.broken then entry.broken = true end
+    if r.terminal then entry.terminal = true end
     if r.delete_now then entry.delete_now = true end
     if r.emit then emit_state(entry, r.emit, r.detail, extra) end
     if r.fail and entry.job then finish(entry, entry.job, 'failed', r.fail) end
@@ -137,7 +146,21 @@ local function apply_event(entry, event, detail, extra)
         set_drive(entry, { op = 'stop' })
     end
     if r.internal_despawn then start_internal_despawn(entry, event) end
+    -- Falha durante SPAWNING (jogador caiu, prazo...): sem entrada zumbi nem capacidade ocupada.
+    -- A thread do materialize (agora stale) apaga o que tiver criado.
+    if prev == Fsm.S.SPAWNING and r.next == Fsm.S.IDLE then drop_entry(entry) end
+    -- Saiu de DESPAWNING sem apagar (prazo): rearma o safety TTL.
+    if prev == Fsm.S.DESPAWNING and Fsm.has_entity(r.next) and r.next ~= Fsm.S.DESPAWNING and entry.health then
+        entry.health:rearm_ttl(GetGameTimer())
+    end
     return r
+end
+
+---Desmaterialização que não apagou (prazo / passenger_aboard): volta a STOPPED, ou FAILED se a
+---entidade é terminal; rearma o safety TTL para não deixar entidade esquecida viva para sempre.
+local function despawn_aborted(entry)
+    entry.state = Fsm.after_despawn_abort({ broken = entry.broken, terminal = entry.terminal })
+    if entry.health then entry.health:rearm_ttl(GetGameTimer()) end
 end
 
 -- deadline do comando (com a tolerância lw_deadline_grace_s do dispatcher)
@@ -170,6 +193,13 @@ local function run_materialize(entry, job, p)
         apply_event(entry, 'spawn_failed')
         if entry.state == Fsm.S.IDLE then drop_entry(entry) end
     end
+    -- Saída por job encerrado de fora (supersede / evento): se ninguém assumiu a entrada, libera.
+    local function release_if_orphan()
+        if entry.job == nil and entry.state == Fsm.S.SPAWNING then
+            entry.state = Fsm.S.IDLE
+            drop_entry(entry)
+        end
+    end
 
     local src = deps.get_source(p.relevant_citizenid)
     if not src then return abort('failed', 'player_unreachable') end
@@ -180,7 +210,7 @@ local function run_materialize(entry, job, p)
         vehicle_type = Spawn.vehicle_type(p.vehicle.model)
         if not vehicle_type then return abort('rejected', 'vehicle_type_unknown') end
         local taken = Spawn.plate_taken(p.vehicle.plate)
-        if stale(job) then return end
+        if stale(job) then return release_if_orphan() end
         if taken == nil then return abort('failed', 'plate_check_unavailable') end
         if taken then return abort('rejected', 'plate_conflict') end
     end
@@ -193,7 +223,7 @@ local function run_materialize(entry, job, p)
     end
 
     local raw = client_call('lw_bridge:physical:probe', src, cfg.probe_timeout_ms, { anchor = p.anchor, n = 30 })
-    if stale(job) then return end
+    if stale(job) then return release_if_orphan() end
     if type(raw) ~= 'table' then return abort('failed', 'probe_timeout') end
 
     local everyone = players_in_bucket(bucket)
@@ -230,7 +260,7 @@ local function run_materialize(entry, job, p)
     })
     if stale(job) then
         if ents then Spawn.delete(ents.ped, ents.veh) end
-        return
+        return release_if_orphan()
     end
     if not ents then
         return abort('failed', (err == 'cancelled' and deadline_passed(job)) and 'deadline' or (err or 'spawn_error'))
@@ -355,7 +385,7 @@ local function run_dematerialize(entry, job, p)
             -- jogador a bordo: nunca apagar com ele dentro (seria teleporte visível). Espera sair.
             if timed_out then
                 finish(entry, job, 'failed', 'passenger_aboard')
-                entry.state = entry.broken and Fsm.S.FAILED or Fsm.S.STOPPED
+                despawn_aborted(entry)
                 return
             end
         elseif not snap or entry.delete_now or entry.broken then
@@ -460,8 +490,16 @@ local function make_handler(cmd_type)
         entry.state = d.next_state
         if d.immediate_ok then
             if entry.state == Fsm.S.IDLE then drop_entry(entry) end
-            return 'ok', d.immediate_ok, { hidden = true }
+            -- coords/heading só quando a ponte conhece a última posição física (senão ausentes)
+            local lk = last_known[p.citizen_id]
+            local data = { hidden = true }
+            if lk then
+                data.coords = { x = geo.round(lk.coords.x), y = geo.round(lk.coords.y), z = geo.round(lk.coords.z) }
+                data.heading = geo.round(lk.heading or 0.0, 1)
+            end
+            return 'ok', d.immediate_ok, data
         end
+        if cmd_type == 'npc.materialize' then last_known[p.citizen_id] = nil end
         entries[p.citizen_id] = entry
         if cmd_type == 'npc.materialize' then entry.anchor = p.anchor end
         if entry.ped then
@@ -569,29 +607,32 @@ end
 ---------------------------------------------------------------------------
 -- Reinício da ponte
 ---------------------------------------------------------------------------
+-- Só o registro do SERVIDOR (KVP) decide para quem emitir e com quais ids: state bags de entidade
+-- podem ser escritos pelo cliente dono (ou por um cliente que criou a própria entidade e a marcou),
+-- então servem apenas para achar o que apagar, nunca como fonte de citizen_id/task_id/coords.
 local function recover_after_restart()
     local known = registry:drain()
-    local tagged = Spawn.scan_tagged()
-    for cid, it in pairs(tagged) do
+    local deleted, unknown = 0, 0
+    for cid, it in pairs(Spawn.scan_tagged()) do
         for _, e in ipairs(it.ents) do
-            if DoesEntityExist(e) then DeleteEntity(e) end
+            if DoesEntityExist(e) then DeleteEntity(e); deleted = deleted + 1 end
         end
-        known[cid] = known[cid] or {}
-        local k = known[cid]
-        k.task_id = k.task_id or it.task_id
-        k.command_id = k.command_id or it.command_id
-        k.coords = it.coords or k.coords
-        k.heading = it.heading or k.heading
+        if not known[cid] then unknown = unknown + 1 end
     end
-    local n = 0
-    for cid, k in pairs(known) do
-        n = n + 1
+    if unknown > 0 then
+        log('warn', ('%d marca(s) lw:citizen_id fora do registro do servidor: entidades apagadas, sem evento'):format(unknown))
+    end
+    local events, invalid = Registry.restart_events(known)
+    for _, ev in ipairs(events) do
         emit_state({
-            citizen_id = cid, task_id = k.task_id or 'unknown', last_cmd_id = k.command_id,
-            last_coords = k.coords, last_heading = k.heading,
+            citizen_id = ev.citizen_id, task_id = ev.task_id, last_cmd_id = ev.command_id,
+            last_coords = ev.coords, last_heading = ev.heading,
         }, 'dematerialized', 'bridge_restart')
     end
-    if n > 0 then log('warn', ('%d entidade(s) física(s) de antes do reinício limpas (bridge_restart)'):format(n)) end
+    if invalid > 0 then log('warn', ('%d registro(s) físico(s) inválido(s) no KVP ignorado(s)'):format(invalid)) end
+    if #events > 0 or deleted > 0 then
+        log('warn', ('reinício: %d entidade(s) apagada(s), %d bridge_restart emitido(s)'):format(deleted, #events))
+    end
 end
 
 ---------------------------------------------------------------------------

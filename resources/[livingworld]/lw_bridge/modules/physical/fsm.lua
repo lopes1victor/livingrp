@@ -74,13 +74,13 @@ local function fatal(emit_state, fail_detail)
     return function(state, detail)
         if state == S.DESPAWNING then
             -- já está saindo: informa e apaga direto (o comando de dematerialize segue e responde ok)
-            return { next = S.DESPAWNING, emit = emit_state, detail = detail, broken = true, delete_now = true }
+            return { next = S.DESPAWNING, emit = emit_state, detail = detail, broken = true, terminal = true, delete_now = true }
         end
         if state == S.SPAWNING then
-            return { next = S.SPAWNING, fail = 'spawn_error' } -- a criação apaga o que fez
+            return { next = S.IDLE, fail = 'spawn_error' } -- a criação (cancelada) apaga o que fez
         end
         if not HAS_ENTITY[state] then return { next = state } end
-        return { next = S.FAILED, emit = emit_state, detail = detail, fail = fail_detail, broken = true }
+        return { next = S.FAILED, emit = emit_state, detail = detail, fail = fail_detail, broken = true, terminal = true }
     end
 end
 
@@ -105,13 +105,14 @@ local EVENTS = {
     stuck = function(state, detail)
         -- sem escada de recuperação nesta versão: stuck é definitivo (ADR: a escada termina em FAILED)
         if state ~= S.DRIVING then return { next = state } end
-        return { next = S.FAILED, emit = 'stuck', detail = detail, fail = 'stuck', stop = true }
+        return { next = S.FAILED, emit = 'stuck', detail = detail, fail = 'stuck', stop = true, terminal = true }
     end,
     player_dropped = function(state)
         if state == S.DRIVING or state == S.STOPPED then
             return { next = S.STOPPED, emit = 'player_unreachable', detail = 'dropped', fail = 'player_dropped', stop = true }
         end
-        if state == S.SPAWNING then return { next = S.SPAWNING, fail = 'player_unreachable' } end
+        -- sem zumbi: volta a IDLE (o orquestrador libera a entrada e a capacidade)
+        if state == S.SPAWNING then return { next = S.IDLE, fail = 'player_unreachable' } end
         if state == S.FAILED then
             return { next = S.FAILED, emit = 'player_unreachable', detail = 'dropped', fail = 'player_dropped' }
         end
@@ -125,25 +126,35 @@ local EVENTS = {
         if state == S.STOPPED or state == S.FAILED then return { next = S.DESPAWNING, internal_despawn = true } end
         return { next = state }
     end,
-    ---@param ctx { broken?: boolean }
+    ---@param ctx { broken?: boolean, terminal?: boolean }
     deadline = function(state, _, ctx)
         if state == S.DRIVING then return { next = S.STOPPED, fail = 'deadline', stop = true } end
         if state == S.DESPAWNING then
             -- desistiu de esperar ficar escondido: entidade continua (motor pode mandar de novo;
-            -- o safety TTL limpa se esquecerem). Carro quebrado continua FAILED.
-            return { next = (ctx and ctx.broken) and S.FAILED or S.STOPPED, fail = 'deadline' }
+            -- o safety TTL limpa se esquecerem). Terminal (stuck/morto/destruído) continua FAILED.
+            return { next = M.after_despawn_abort(ctx), fail = 'deadline' }
         end
-        if state == S.SPAWNING then return { next = S.SPAWNING, fail = 'deadline' } end
+        if state == S.SPAWNING then return { next = S.IDLE, fail = 'deadline' } end
         return { next = state, fail = 'deadline' }
     end,
 }
+
+---Estado depois de uma desmaterialização que NÃO apagou (prazo, passenger_aboard).
+---Entidade terminal (stuck, ped morto, carro destruído) ou quebrada continua FAILED: só um
+---dematerialize bem-sucedido seguido de novo materialize a faz dirigir de novo.
+---@param ctx? { broken?: boolean, terminal?: boolean }
+---@return string
+function M.after_despawn_abort(ctx)
+    if ctx and (ctx.terminal or ctx.broken) then return S.FAILED end
+    return S.STOPPED
+end
 
 ---Aplica um evento interno.
 ---@param state string
 ---@param event string
 ---@param detail? string
----@param ctx? { broken?: boolean }
----@return { next: string, emit?: string, detail?: string, fail?: string, broken?: boolean, delete_now?: boolean, stop?: boolean, internal_despawn?: boolean }
+---@param ctx? { broken?: boolean, terminal?: boolean }
+---@return { next: string, emit?: string, detail?: string, fail?: string, broken?: boolean, terminal?: boolean, delete_now?: boolean, stop?: boolean, internal_despawn?: boolean }
 function M.on_event(state, event, detail, ctx)
     local f = EVENTS[event]
     if not f then return { next = state } end

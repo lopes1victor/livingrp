@@ -5,10 +5,36 @@
 --
 -- Também gera o `state_seq` dos eventos npc.entity.state: inteiro crescente por citizen_id
 -- que continua crescendo depois de um reinício (base no relógio em ms).
+local uuid = require 'modules.uuid'
+local geo = require 'modules.physical.geo'
+
 local Registry = {}
 Registry.__index = Registry
 
 local KEY = 'lw:phys_entities'
+
+---Eventos bridge_restart a emitir a partir do registro drenado. Só cidadãos com citizen_id UUID e
+---task_id string; ids e posição vêm SÓ do registro do servidor (nunca de state bag de entidade).
+---@param items table<string, table> resultado de :drain()
+---@return { citizen_id: string, task_id: string, command_id?: string, coords?: table, heading: number }[], integer invalid
+function Registry.restart_events(items)
+    local out, invalid = {}, 0
+    for cid, k in pairs(items or {}) do
+        if uuid.is_valid(cid) and type(k) == 'table' and type(k.task_id) == 'string' and #k.task_id <= 64 then
+            out[#out + 1] = {
+                citizen_id = cid,
+                task_id = k.task_id,
+                command_id = uuid.is_valid(k.command_id) and k.command_id or nil,
+                coords = type(k.coords) == 'table' and geo.coords(k.coords) or nil,
+                heading = geo.finite(k.heading) and k.heading or 0.0,
+            }
+        else
+            invalid = invalid + 1
+        end
+    end
+    table.sort(out, function(a, b) return a.citizen_id < b.citizen_id end)
+    return out, invalid
+end
 
 ---@param opts { store: { get: fun(k: string): table?, set: fun(k: string, v: table) }, key?: string }
 function Registry.new(opts)

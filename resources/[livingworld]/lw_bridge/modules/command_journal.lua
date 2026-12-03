@@ -35,10 +35,22 @@ function Journal.new(opts)
     return self
 end
 
+---Despeja as entradas mais antigas JÁ RESOLVIDAS acima do limite. Pendentes nunca saem
+---(um comando longo despejado seria reexecutado após reinício); o limite pode ser excedido
+---enquanto houver mais pendentes que `max`.
 function Journal:_save()
-    while #self.entries > self.max do
-        local old = table.remove(self.entries, 1)
-        self.index[old.id] = nil
+    local excess = #self.entries - self.max
+    if excess > 0 then
+        local kept = {}
+        for _, e in ipairs(self.entries) do
+            if excess > 0 and e.r then
+                self.index[e.id] = nil
+                excess = excess - 1
+            else
+                kept[#kept + 1] = e
+            end
+        end
+        self.entries = kept
     end
     self.store.set(self.key, { v = 1, entries = self.entries })
 end

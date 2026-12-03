@@ -58,11 +58,11 @@ function M.plate_taken(plate)
 end
 
 ---Tipo do veículo para CreateVehicleServerSetter, derivado do modelo como o qbx_core faz
----(exports.qbx_core:GetVehiclesByHash(hash).type). Sem tipo conhecido -> nil (a ponte recusa).
+---(exports.qbx_core:GetVehiclesByHash(joaat(model)).type). Sem tipo conhecido -> nil (a ponte recusa).
 ---@param model string
 ---@return string?
 function M.vehicle_type(model)
-    local ok, info = pcall(function() return exports.qbx_core:GetVehiclesByHash(GetHashKey(model)) end)
+    local ok, info = pcall(function() return exports.qbx_core:GetVehiclesByHash(joaat(model)) end)
     if ok and type(info) == 'table' and type(info.type) == 'string' and info.type ~= '' then
         return info.type
     end
@@ -82,34 +82,57 @@ function M.create(o)
     local x, y, z, h = o.coords.x, o.coords.y, o.coords.z, o.heading
 
     if o.vehicle then
-        -- 1. veículo: existe no servidor e algum cliente assume a posse (5 s)
-        veh = CreateVehicleServerSetter(GetHashKey(o.vehicle.model), o.vehicle_type or 'automobile', x, y, z + 0.5, h)
+        -- 1. veículo: bucket do jogador ANTES de esperar o dono (senão a posse/RPC cairia em clientes
+        --    do bucket 0, onde a revalidação de "ninguém perto" não olhou); depois existe + dono (5 s).
+        veh = CreateVehicleServerSetter(joaat(o.vehicle.model), o.vehicle_type or 'automobile', x, y, z + 0.5, h)
+        if exists(veh) then
+            SetEntityRoutingBucket(veh, o.bucket)
+            SetEntityOrphanMode(veh, 2)
+        end
         local ok = wait_until(function()
             return exists(veh) and NetworkGetEntityOwner(veh) ~= -1
         end, 5000, o.alive)
         if not o.alive() then return fail('cancelled') end
         if not ok then return fail('spawn_error:vehicle') end
-        SetEntityOrphanMode(veh, 2)
         SetEntityRoutingBucket(veh, o.bucket)
-        SetVehicleNumberPlateText(veh, o.vehicle.plate)
+        SetEntityOrphanMode(veh, 2)
+        -- placa e cor são RPC: confirmar (a placa é identidade e base do plate_conflict)
+        local plate_ok = false
+        for _ = 1, 6 do
+            SetVehicleNumberPlateText(veh, o.vehicle.plate)
+            if wait_until(function() return M.plate_matches(GetVehicleNumberPlateText(veh), o.vehicle.plate) end, 500, o.alive) then
+                plate_ok = true
+                break
+            end
+        end
+        if not o.alive() then return fail('cancelled') end
+        if not plate_ok then return fail('spawn_error:plate') end
         if o.vehicle.color then
-            SetVehicleColours(veh, o.vehicle.color.primary, o.vehicle.color.secondary)
+            local c = o.vehicle.color
+            for _ = 1, 4 do -- cor é cosmética: tenta confirmar, mas não derruba o spawn
+                SetVehicleColours(veh, c.primary, c.secondary)
+                if wait_until(function()
+                    local p1, p2 = GetVehicleColours(veh)
+                    return p1 == c.primary and p2 == c.secondary
+                end, 500, o.alive) then break end
+            end
         end
         tag(veh, o)
-        local fuel = o.vehicle.condition and o.vehicle.condition.fuel_pct or 60.0
-        Entity(veh).state:set('fuel', fuel + 0.0, true)
+        local fuel = M.clamp_fuel(o.vehicle.condition and o.vehicle.condition.fuel_pct) or 60.0
+        Entity(veh).state:set('fuel', fuel, true)
         pcall(function() exports.qbx_core:CreateSessionId(veh) end)
         -- tranca explícita: evita o sorteio do qbx_vehiclekeys no cliente; destranca para a viagem
         M.set_locked(veh, false)
     end
 
     -- 2. ped (RPC: só roda com cliente com o ponto no escopo) — 3 s
-    ped = CreatePed(PED_TYPE_CIVMALE, GetHashKey(o.ped_model), x, y, z + 1.0, h, true, true)
+    ped = CreatePed(PED_TYPE_CIVMALE, joaat(o.ped_model), x, y, z + 1.0, h, true, true)
+    if exists(ped) then SetEntityRoutingBucket(ped, o.bucket) end -- bucket antes de esperar
     local ok = wait_until(function() return exists(ped) end, 3000, o.alive)
     if not o.alive() then return fail('cancelled') end
     if not ok then return fail('spawn_error:ped') end
-    SetEntityOrphanMode(ped, 2)
     SetEntityRoutingBucket(ped, o.bucket)
+    SetEntityOrphanMode(ped, 2)
     tag(ped, o)
 
     if exists(veh) then
@@ -151,6 +174,21 @@ function M.occupants(veh, player_peds)
     end
     return out
 end
+---Placa do GTA (o jogo completa com espaços até 8) bate com a pedida?
+function M.plate_matches(actual, wanted)
+    if type(actual) ~= 'string' then return false end
+    return actual:upper():gsub('^%s+', ''):gsub('%s+$', '') == wanted:upper():gsub('^%s+', ''):gsub('%s+$', '')
+end
+
+---Combustível em % finito entre 0 e 100 (o state bag 'fuel' pode ser escrito por cliente).
+---@return number?
+function M.clamp_fuel(v)
+    v = tonumber(v)
+    if not v or v ~= v or v == math.huge or v == -math.huge then return nil end
+    if v < 0 then return 0.0 end
+    if v > 100 then return 100.0 end
+    return v + 0.0
+end
 
 ---Estado físico atual (getters de servidor funcionam com qualquer dono).
 function M.snapshot(ped, veh)
@@ -164,13 +202,14 @@ function M.snapshot(ped, veh)
     }
     if exists(veh) then
         s.vehicle_condition = {
-            fuel_pct = tonumber(Entity(veh).state.fuel),
+            fuel_pct = M.clamp_fuel(Entity(veh).state.fuel),
             engine_health = GetVehicleEngineHealth(veh),
             body_health = GetVehicleBodyHealth(veh),
         }
     end
     return s
 end
+
 
 ---Publica a intenção de direção no state bag do ped (aplicada pelo cliente dono).
 ---@param ped integer
@@ -184,8 +223,9 @@ function M.set_drive(ped, veh, intent, rev)
     Entity(ped).state:set('lw:drive', intent, true)
 end
 
----Todas as entidades marcadas pela ponte (para limpeza no start).
----@return table<string, { ents: integer[], task_id?: string, command_id?: string }>
+---Entidades marcadas com lw:citizen_id (para APAGAR no start). A marca pode ter sido escrita por
+---um cliente: o chamador só usa a lista para limpeza, nunca como fonte de ids ou posição.
+---@return table<string, { ents: integer[] }>
 function M.scan_tagged()
     local out = {}
     local function visit(list)
@@ -194,13 +234,6 @@ function M.scan_tagged()
             if type(cid) == 'string' then
                 local it = out[cid] or { ents = {} }
                 it.ents[#it.ents + 1] = e
-                it.task_id = it.task_id or Entity(e).state['lw:task_id']
-                it.command_id = it.command_id or Entity(e).state['lw:command_id']
-                if not it.coords then
-                    local c = GetEntityCoords(e)
-                    it.coords = { x = c.x, y = c.y, z = c.z }
-                    it.heading = GetEntityHeading(e)
-                end
                 out[cid] = it
             end
         end

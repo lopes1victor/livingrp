@@ -44,6 +44,14 @@ function M:stop_drive()
     self.drive = nil
 end
 
+---Rearma o safety TTL (ex.: desmaterialização interna desistiu por passenger_aboard/prazo):
+---a contagem recomeça e o veredito pode sair de novo.
+---@param now_ms integer
+function M:rearm_ttl(now_ms)
+    self.idle_since = now_ms
+    self.fired.ttl = nil
+end
+
 ---@class HealthSample
 ---@field now_ms integer
 ---@field ped_exists boolean

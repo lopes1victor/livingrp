@@ -8,7 +8,8 @@ M.DEFAULT_PED_MODELS = table.concat({
     'a_f_m_business_02', 's_m_m_gentransport',
 }, ',')
 
--- Só automóveis: o spawn usa CreateVehicleServerSetter(..., 'automobile', ...).
+-- O tipo do veículo vem do modelo (qbx_core GetVehiclesByHash); modelo fora da tabela do qbx é
+-- recusado com vehicle_type_unknown. Padrão: só automóveis comuns.
 M.DEFAULT_VEHICLE_MODELS = table.concat({
     'asea', 'premier', 'stanier', 'primo', 'intruder', 'emperor', 'washington',
     'glendale', 'ingot', 'taxi',

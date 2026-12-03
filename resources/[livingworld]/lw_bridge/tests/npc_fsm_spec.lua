@@ -157,3 +157,42 @@ describe('fsm física: invariante "exatamente um resultado por comando"', functi
         end
     end)
 end)
+
+describe('fsm física: correções da revisão do PR #11', function()
+    it('B3: falha em SPAWNING (jogador caiu, prazo, morte) volta a IDLE — sem entrada zumbi', function()
+        for _, ev in ipairs({ 'player_dropped', 'deadline', 'ped_dead', 'vehicle_destroyed' }) do
+            local r = Fsm.on_event(S.SPAWNING, ev)
+            assert.are.equal(S.IDLE, r.next, ev)
+            assert.is_not_nil(r.fail, ev) -- o materialize em curso recebe resultado
+        end
+        assert.are.equal('player_unreachable', Fsm.on_event(S.SPAWNING, 'player_dropped').fail)
+    end)
+
+    it('B4: stuck é terminal — stuck → dematerialize → prazo → drive_to = rejected invalid_state', function()
+        local r = Fsm.on_event(S.DRIVING, 'stuck')
+        assert.is_true(r.terminal)
+        local ctx = { terminal = true, broken = r.broken }
+        local d = Fsm.on_command(r.next, 'npc.dematerialize')
+        assert.are.equal(S.DESPAWNING, d.next_state)
+        local dl = Fsm.on_event(S.DESPAWNING, 'deadline', nil, ctx)
+        assert.are.equal(S.FAILED, dl.next)
+        assert.are.equal('deadline', dl.fail)
+        local again = Fsm.on_command(dl.next, 'npc.drive_to')
+        assert.are.same({ false, 'invalid_state' }, { again.accept, again.detail })
+    end)
+
+    it('B4: passenger_aboard (desistência sem apagar) mantém terminal em FAILED', function()
+        assert.are.equal(S.FAILED, Fsm.after_despawn_abort({ terminal = true }))
+        assert.are.equal(S.FAILED, Fsm.after_despawn_abort({ broken = true }))
+        assert.are.equal(S.STOPPED, Fsm.after_despawn_abort({}))
+        assert.are.equal(S.STOPPED, Fsm.after_despawn_abort(nil))
+    end)
+
+    it('ped morto/carro destruído também são terminais; só rematerializar volta a dirigir', function()
+        assert.is_true(Fsm.on_event(S.STOPPED, 'ped_dead').terminal)
+        assert.is_true(Fsm.on_event(S.DESPAWNING, 'vehicle_destroyed').terminal)
+        -- dematerialize bem-sucedido (deleted) -> IDLE -> materialize aceito de novo
+        local g = Fsm.on_event(S.DESPAWNING, 'deleted')
+        assert.are.equal(S.SPAWNING, Fsm.on_command(g.next, 'npc.materialize').next_state)
+    end)
+end)

@@ -194,7 +194,8 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 | F6 | Supersede | `drive --to ...` e, antes de chegar, outro `drive --to ...` | 1º `failed superseded`, 2º segue; um comando ativo por NPC |
 | F7 | Dirigir até o jogador | `drive --follow CID`; ande 50 m | `en_route` a cada 5 s com `distance_remaining_m`; destino acompanha; `arrived` + `ok {parked:false}`; pisca-alerta |
 | F8 | Migração de posse | 2º jogador perto da rota, 1º se afasta | carro continua dirigindo (o novo dono reaplica `lw:drive` pela `rev`) |
-| F9 | Stuck | bloqueie a rua com 2 carros | após ~20 s parado: `stuck` + `failed stuck`; depois só `dematerialize` é aceito (`drive` → `rejected invalid_state`) |
+| F9 | Stuck | bloqueie a rua com 2 carros | após ~20 s parado: `stuck` + `failed stuck`; depois só `dematerialize` é aceito (`drive` → `rejected invalid_state`). Mande `dematerialize --timeout 10` e entre no carro: o `failed passenger_aboard` (ou o prazo) não "revive" — `drive` continua `rejected invalid_state` até um dematerialize que apague + novo `materialize` |
+| F9b | Queda no spawn | mande `materialize` e desconecte antes do `ok` | `failed player_unreachable`; repita 11 vezes com `lw_npc_max_physical 10`: nenhum `rejected capacity` (sem entrada zumbi) |
 | F10 | Destruído / morto | exploda o carro / mate o motorista | `vehicle_destroyed` / `ped_dead` + `failed` do comando ativo; `drive` → `rejected invalid_state`; `dematerialize` apaga direto |
 | F11 | Desmaterializar escondido | `dematerialize` com você olhando o carro | NPC sai vagando; some só fora da sua visão e a ≥ 120 m: `dematerialized` + `ok {hidden:true, vehicle_condition}` |
 | F12 | Desmaterializar forçado | `dematerialize --timeout 10` e siga o carro de longe (> 120 m), olhando | após 10 s: `ok` com `detail:"forced"`, `hidden:false` |
@@ -202,7 +203,7 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 | F14 | Passageiro a bordo | entre no carro do NPC (está destrancado) e mande `dematerialize` | `rejected passenger_aboard`; eventos `player_entered_vehicle`/`player_left_vehicle`; ao sair, o carro tranca |
 | F15 | Jogador cai | `drive --follow CID` e desconecte | `player_unreachable {detail:"dropped"}` + `failed player_dropped`; o carro para |
 | F16 | Fora do escopo | `/tp` para 2 km | após 10 s: `left_relevance`; `dematerialize` apaga direto (órfão) |
-| F17 | Reinício da ponte | com o NPC no mundo: `restart lw_bridge` | nenhuma entidade sobra; `dematerialized {detail:"bridge_restart"}` com `task_id`/`command_id`; comando que estava em execução, se reentregue, recebe `failed bridge_restart` (nunca reexecuta) |
+| F17 | Reinício da ponte | com o NPC no mundo: `restart lw_bridge` | nenhuma entidade sobra; `dematerialized {detail:"bridge_restart"}` com `task_id`/`command_id` do registro do servidor (KVP); comando que estava em execução, se reentregue, recebe `failed bridge_restart` (nunca reexecuta). Uma entidade sua marcada à mão com `lw:citizen_id` (via script de cliente) é apagada **sem** evento |
 | F18 | Reinício do servidor | idem, reiniciando o FXServer | mesmo `bridge_restart` (lido do KVP `lw:phys_entities`) |
 | F19 | TTL | `set lw_npc_idle_ttl_s 30`, materialize e espere 30 s sem comandos | `dematerialized {detail:"safety_ttl"}` (quando escondido) |
 | F20 | Combustível | `Entity(veh).state.fuel` = 60 (o `fuel_pct` do comando); viagem longa | anotar se o carro fica sem combustível nativo (o dono aplica `SetVehicleFuelLevel` a cada `rev`) |

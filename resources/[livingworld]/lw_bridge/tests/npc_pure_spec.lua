@@ -271,3 +271,57 @@ describe('geo', function()
         assert.is_true(math.abs(geo.heading_to({ x = 0, y = 0 }, { x = -10, y = 0 }) - 90) < 1e-9)
     end)
 end)
+
+describe('correções da revisão do PR #11 (lógica pura)', function()
+    local CID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    local CMD = '11111111-1111-4111-8111-111111111111'
+
+    it('B2: bridge_restart só para cidadãos do registro do servidor, com ids do registro', function()
+        local events, invalid = Registry.restart_events({
+            [CID] = { task_id = 't-1', command_id = CMD, coords = { x = 1, y = 2, z = 3 }, heading = 90 },
+            ['nao-uuid'] = { task_id = 't' },                       -- cid inválido
+            ['bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'] = { },          -- sem task_id
+            ['cccccccc-cccc-4ccc-8ccc-cccccccccccc'] = { task_id = 't', command_id = 'lixo',
+                coords = { x = 1e9, y = 0, z = 0 }, heading = 0 / 0 },
+        })
+        assert.are.equal(2, invalid)
+        assert.are.equal(2, #events)
+        assert.are.same({ citizen_id = CID, task_id = 't-1', command_id = CMD,
+            coords = { x = 1.0, y = 2.0, z = 3.0 }, heading = 90 }, events[1])
+        assert.is_nil(events[2].command_id)  -- command_id que não é UUID é descartado
+        assert.is_nil(events[2].coords)      -- coords fora do mapa descartadas
+        assert.are.equal(0.0, events[2].heading)
+    end)
+
+    it('safety TTL rearma depois de uma desmaterialização que desistiu', function()
+        local h = Health.new({ idle_ttl_ms = 1000 }, 0)
+        local s = { ped_exists = true, has_vehicle = false, veh_exists = false, owner = 1, active = false }
+        s.now_ms = 1000
+        assert.are.same({ { state = 'safety_ttl' } }, h:observe(s))
+        h:rearm_ttl(5000)
+        s.now_ms = 5500
+        assert.are.same({}, h:observe(s))
+        s.now_ms = 6000
+        assert.are.same({ { state = 'safety_ttl' } }, h:observe(s))
+    end)
+end)
+
+describe('spawn: placa e combustível (funções sem natives)', function()
+    local Spawn = require 'server.physical.spawn'
+
+    it('placa confere ignorando o preenchimento com espaços do jogo', function()
+        assert.is_true(Spawn.plate_matches(' LW 001 ', 'LW 001'))
+        assert.is_true(Spawn.plate_matches('lw001   ', 'LW001'))
+        assert.is_false(Spawn.plate_matches('LW 002', 'LW 001'))
+        assert.is_false(Spawn.plate_matches(nil, 'LW 001'))
+    end)
+
+    it('fuel limitado a 0..100 e sem NaN/inf (state bag pode vir do cliente)', function()
+        assert.are.equal(100.0, Spawn.clamp_fuel(9999))
+        assert.are.equal(0.0, Spawn.clamp_fuel(-5))
+        assert.are.equal(42.5, Spawn.clamp_fuel('42.5'))
+        assert.is_nil(Spawn.clamp_fuel(0 / 0))
+        assert.is_nil(Spawn.clamp_fuel(math.huge))
+        assert.is_nil(Spawn.clamp_fuel('x'))
+    end)
+end)
