@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { economyPricesOverrideSchema } from './domain/economy/prices.js';
 import { migrationRatesOverrideSchema } from './domain/population/migration-rates.js';
 import { populationRatesOverrideSchema } from './domain/population/rates.js';
 
@@ -131,6 +132,48 @@ export const configFields = z
     // filho pelo fluxo automático enquanto o slice estiver em teste. Além disso, quem tem
     // demotion_locked_reason = 'slice_protagonist' (#44) é sempre protegido.
     LW_POP_PROTECT_SLICE: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((v) => v === 'true' || v === '1'),
+    // Economia dos NPCs (ADR 0008 §10). DESLIGADA por padrão até a calibração de preços, salários
+    // e renda mínima (decisão de produto no #58): sem ela, os domicílios sem renda são despejados
+    // em poucas semanas. Valores ilustrativos; tabela de preços em JSON parcial.
+    LW_ECON_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    LW_ECON_PRICES: z
+      .string()
+      .default('{}')
+      .transform((value, ctx) => {
+        try {
+          return economyPricesOverrideSchema.parse(JSON.parse(value));
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'JSON de preços da economia inválido (rent, food, transportPerDay, fuelPerLiter, litersPer100Km, cohortOther)' });
+          return z.NEVER;
+        }
+      }),
+    LW_ECON_WAGE_CAP_PER_WORKER_WEEK: z.coerce.number().int().min(0).max(100_000_000).default(250_000),
+    // Faixa da emissão líquida por pessoa e semana (centavos), "mín,máx".
+    LW_ECON_NET_ISSUE_BAND: z
+      .string()
+      .default('-20000,20000')
+      .transform((value, ctx) => {
+        const parts = value.split(',').map((x) => Number(x.trim()));
+        if (parts.length !== 2 || parts.some((x) => !Number.isFinite(x)) || parts[0]! > parts[1]!) {
+          ctx.addIssue({ code: 'custom', message: 'LW_ECON_NET_ISSUE_BAND deve ser "mín,máx" em centavos' });
+          return z.NEVER;
+        }
+        return [parts[0]!, parts[1]!] as [number, number];
+      }),
+    LW_ECON_ENDOWMENT_WEEKS: z.coerce.number().min(0).max(52).default(4),
+    LW_ECON_EVICTION_WEEKS: z.coerce.number().int().min(1).max(52).default(4),
+    LW_ECON_HARDSHIP_WEEKS: z.coerce.number().int().min(1).max(52).default(6),
+    LW_ECON_ROUTE_FACTOR: z.coerce.number().min(1).max(5).default(1.3),
+    LW_ECON_MAX_WEEKS_PER_RUN: z.coerce.number().int().min(1).max(520).default(8),
+    // Domicílio com slice_protagonist: fecha a semana, mas sem despejo, perdão de dívida,
+    // indicador de aperto nem memórias (ADR 0008 §6.3).
+    LW_ECON_PROTECT_SLICE: z
       .enum(['true', 'false', '1', '0'])
       .default('true')
       .transform((v) => v === 'true' || v === '1'),

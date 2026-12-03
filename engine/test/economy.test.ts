@@ -1,0 +1,788 @@
+// Economia dos NPCs (ADR 0008; F4-01), parte 2: fechamento semanal, coortes e conferências.
+// ECO-01 a ECO-12 e ECO-14 a ECO-20 (ECO-13 e ECO-21 estão em economy-schema.test.ts).
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
+import { loadConfig } from '../src/config.js';
+import { Intent } from '../src/domain/agent/intent.js';
+import { markCitizenDead } from '../src/domain/citizens/repository.js';
+import {
+  closeCohortWeek,
+  computeEconomyCheck,
+  economyOptions,
+  resolveEconomyPrices,
+  runEconomyPass,
+  type EconomyOptions,
+  type EconomyUnit,
+  type WeekSummary,
+} from '../src/domain/economy/index.js';
+import {
+  applyBridgeMoneyResult,
+  cancelMoneyRequest,
+  ensureCitizenAccount,
+  ensureOwnerAccount,
+  getBalance,
+  getGlobalSum,
+  issueFromWorld,
+  LedgerValidationError,
+  requestChargePlayer,
+  requestPayPlayer,
+  sinkToWorld,
+} from '../src/domain/ledger/index.js';
+import { demote, generateIndividuals, moveCell, moveCitizen, openEvent, seedPopulationMvp } from '../src/domain/population/index.js';
+import { runMigrations } from '../src/migrate.js';
+import { seedCarlos } from '../src/seed/carlos.js';
+import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 });
+
+const DAY = 86_400_000;
+const WEEK = 7 * DAY;
+/** Segunda-feira, início da semana ISO 2027-W01. */
+const W0 = new Date('2027-01-04T00:00:00.000Z');
+const at = (weeks: number, days = 0, ms = 0) => new Date(W0.getTime() + weeks * WEEK + days * DAY + ms);
+const P = (n: number) => `2027-W${String(n).padStart(2, '0')}`;
+const cause = (n: number) => `tick:econ:${P(n)}`;
+
+/**
+ * Nos cenários, o teto do dote por faixa de renda (§3.4) fica alto para não mascarar o que cada
+ * teste confere; o teto em si é conferido no teste "dote limitado pela faixa de renda".
+ */
+const BIG_CAPS = resolveEconomyPrices({ endowmentCap: { none: 10_000_000, low: 10_000_000, mid: 10_000_000, high: 10_000_000 } });
+const eo = (over: Partial<EconomyOptions> = {}) => economyOptions({ prices: BIG_CAPS, ...over });
+const OPT = eo();
+const NO_ENDOW = eo({ endowmentWeeks: 0 });
+
+let db: TestDatabase;
+let pool: Pool;
+
+async function prepare(d: TestDatabase): Promise<void> {
+  await runMigrations(d.pool);
+  await d.pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [W0]);
+  await seedPopulationMvp(d.pool);
+}
+
+beforeAll(async () => {
+  db = await createTestDatabase('econ');
+  pool = db.pool;
+  await prepare(db);
+});
+
+afterAll(async () => {
+  await db?.drop();
+});
+
+interface PersonSpec {
+  birth?: string;
+  salary?: number;
+  locked?: string;
+}
+interface HouseholdSpec {
+  vt?: Date;
+  people: PersonSpec[];
+  place?: boolean;
+  region?: string;
+  cause?: string;
+  ids?: { hh?: string; people?: string[]; occ?: string[]; place?: string };
+}
+interface Household {
+  hh: string;
+  ids: string[];
+  occs: string[];
+  place: string | null;
+  unit: EconomyUnit;
+}
+
+/** Domicílio de teste, contado no livro demográfico na hora virtual dada (padrão: quarta da W01). */
+async function mkHousehold(p: Pool, spec: HouseholdSpec): Promise<Household> {
+  const vt = spec.vt ?? at(0, 2);
+  const region = spec.region ?? 'los_santos';
+  return withTransaction(p, async (c) => {
+    let place: string | null = null;
+    if (spec.place !== false) {
+      place = spec.ids?.place ?? randomUUID();
+      await c.query(
+        `INSERT INTO places (id, code, name, kind, region, x, y, z, heading, source) VALUES ($1, $2, 'Casa de teste', 'residence', $3, 0, 0, 0, 0, 'teste')`,
+        [place, `eco:${place}`, region],
+      );
+    }
+    const hh = spec.ids?.hh ?? randomUUID();
+    await c.query(`INSERT INTO households (id, address, region, place_id) VALUES ($1, 'Rua de Teste', $2, $3)`, [hh, region, place]);
+    const ev = await openEvent(c, { idempotency_key: `seed:eco:${hh}`, type: spec.cause?.startsWith('event:') ? 'promotion' : 'seed', caused_by: spec.cause ?? 'seed:eco', virtual_time: vt });
+    const ids: string[] = [];
+    const occs: string[] = [];
+    for (const [i, person] of spec.people.entries()) {
+      const id = spec.ids?.people?.[i] ?? randomUUID();
+      await c.query(
+        `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, sex, region, population_tier, demotion_locked_reason)
+         VALUES ($1, 'npc', $2, 'Economia', $3, 'm', $4, 'individual', $5)`,
+        [id, `Pessoa${i}`, person.birth ?? '1990-01-01', region, person.locked ?? null],
+      );
+      await c.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, $3)`, [hh, id, i === 0 ? 'head' : 'relative']);
+      await moveCitizen(c, ev!, id, region, 1);
+      if (spec.cause?.startsWith('event:')) {
+        // Promoção: a pessoa sai de uma célula agregada da região (o evento fecha a conta da região).
+        const cell = await c.query<{ id: string }>('SELECT id FROM population_cohorts WHERE region_code = $1 AND size > 0 ORDER BY id LIMIT 1', [region]);
+        await moveCell(c, ev!, cell.rows[0]!.id, -1);
+      }
+      if (person.salary) {
+        const occ = spec.ids?.occ?.[i] ?? randomUUID();
+        await c.query(
+          `INSERT INTO occupations (id, citizen_id, title, salary_cents, pay_period, valid_from, caused_by, employment_type)
+           VALUES ($1, $2, 'Atendente', $3, 'weekly', $4, 'seed:eco', 'employee')`,
+          [occ, id, person.salary, vt],
+        );
+        occs.push(occ);
+      }
+      ids.push(id);
+    }
+    return { hh, ids, occs, place, unit: { key: hh, kind: 'household' } };
+  });
+}
+
+/** Pessoa nova (nascimento/chegada) num domicílio existente. */
+async function addPerson(p: Pool, hh: string, vt: Date, region = 'los_santos'): Promise<string> {
+  return withTransaction(p, async (c) => {
+    const id = randomUUID();
+    await c.query(
+      `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, sex, region, population_tier)
+       VALUES ($1, 'npc', 'Chegada', 'Economia', '1995-05-05', 'f', $2, 'individual')`,
+      [id, region],
+    );
+    await c.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'relative')`, [hh, id]);
+    const ev = await openEvent(c, { idempotency_key: `seed:eco:add:${id}`, type: 'seed', caused_by: 'seed:eco', virtual_time: vt });
+    await moveCitizen(c, ev!, id, region, 1);
+    return id;
+  });
+}
+
+/** Re-promoção (volta de agregado a individual) pelo livro demográfico, na hora virtual dada. */
+async function repromote(p: Pool, ids: string[], vt: Date): Promise<void> {
+  await withTransaction(p, async (c) => {
+    const ev = await openEvent(c, { idempotency_key: `repromote:${ids.join(',')}:${vt.toISOString()}`, type: 'promotion', caused_by: 'event:teste', virtual_time: vt });
+    for (const id of ids) {
+      const r = (await c.query<{ cell: string; region: string }>('SELECT aggregated_in_cohort AS cell, region FROM citizens WHERE id = $1', [id])).rows[0]!;
+      await moveCell(c, ev!, r.cell, -1);
+      await moveCitizen(c, ev!, id, r.region, 1);
+      await c.query(`UPDATE citizens SET population_tier = 'individual', aggregated_in_cohort = NULL WHERE id = $1`, [id]);
+    }
+  });
+}
+
+const pass = (p: Pool, now: Date, units: EconomyUnit[], o: EconomyOptions = OPT) => runEconomyPass(p, o, { now, units });
+
+async function hhAccount(p: Pool, hh: string): Promise<string> {
+  return (await ensureOwnerAccount(p, { owner_kind: 'household', owner_id: hh })).id;
+}
+
+async function balanceOf(p: Pool, accountId: string): Promise<number> {
+  return (await getBalance(p, { account_id: accountId })).balance_cents;
+}
+
+async function txByKey(p: Pool, key: string): Promise<{ caused_by: string; virtual_time: Date; description: string; amount: number } | null> {
+  const { rows } = await p.query<{ caused_by: string; virtual_time: Date; description: string; amount: string }>(
+    `SELECT x.caused_by, x.virtual_time, x.description, max(abs(e.amount_cents)) AS amount
+       FROM ledger_transactions x JOIN ledger_entries e ON e.transaction_id = x.id
+      WHERE x.idempotency_key = $1 GROUP BY x.id`,
+    [key],
+  );
+  const r = rows[0];
+  return r ? { caused_by: r.caused_by, virtual_time: r.virtual_time, description: r.description, amount: Number(r.amount) } : null;
+}
+
+async function markers(p: Pool, hh: string): Promise<Array<{ period: string; seq: number; status: string; summary: WeekSummary }>> {
+  return (
+    await p.query<{ period: string; seq: number; status: string; summary: WeekSummary }>(
+      'SELECT period, seq, status, summary FROM economy_household_weeks WHERE household_id = $1 ORDER BY seq',
+      [hh],
+    )
+  ).rows;
+}
+
+async function debts(p: Pool, hh: string): Promise<Array<{ id: string; category: string; period: string; amount_cents: number; status: string; resolved_by: string | null; resolved_reason: string | null }>> {
+  return (
+    await p.query(
+      `SELECT id, category, period, amount_cents::int AS amount_cents, status, resolved_by, resolved_reason
+         FROM household_debts WHERE household_id = $1 ORDER BY period, category`,
+      [hh],
+    )
+  ).rows;
+}
+
+async function counts(p: Pool): Promise<Record<string, number>> {
+  const { rows } = await p.query<Record<string, string>>(
+    `SELECT (SELECT count(*) FROM ledger_transactions) AS tx, (SELECT count(*) FROM household_debts) AS debts,
+            (SELECT count(*) FROM household_debt_payments) AS payments, (SELECT count(*) FROM memories) AS memories,
+            (SELECT count(*) FROM economy_household_weeks) AS markers, (SELECT count(*) FROM economy_endowments) AS endowments,
+            (SELECT count(*) FROM abstract_wage_arrears) AS arrears`,
+  );
+  return Object.fromEntries(Object.entries(rows[0]!).map(([k, v]) => [k, Number(v)]));
+}
+
+describe('ECO-01/02: fechamento de um domicílio com dois adultos empregados', () => {
+  let h: Household;
+  beforeAll(async () => {
+    h = await mkHousehold(pool, { people: [{ salary: 50_000 }, { salary: 50_000 }] });
+  });
+
+  it('ECO-01: salários econ:wage: com causa tick:, despesas por categoria, marcador seq 1 e soma global zero', async () => {
+    const r = await pass(pool, at(2), [h.unit]);
+    expect(r).toMatchObject({ closed: 1, failed: 0 });
+    for (const occ of h.occs) {
+      expect(await txByKey(pool, `econ:wage:${occ}:0`)).toMatchObject({ caused_by: cause(2), amount: 50_000, virtual_time: new Date(at(2).getTime() - 1) });
+    }
+    // Dote: 4 semanas × (comida de adulto + metade do aluguel de 2), por pessoa.
+    expect(await txByKey(pool, `econ:endow:${h.hh}:${P(2)}`)).toMatchObject({ caused_by: cause(2), amount: 2 * 4 * (8_000 + 16_000) });
+    expect(await txByKey(pool, `econ:expense:${h.hh}:food:${P(2)}`)).toMatchObject({ amount: 16_000 });
+    expect(await txByKey(pool, `econ:expense:${h.hh}:rent:${P(2)}`)).toMatchObject({ amount: 32_000 });
+    expect(await txByKey(pool, `econ:expense:${h.hh}:transport:${P(2)}`)).toMatchObject({ amount: 2 * 5 * 600 });
+    expect(await txByKey(pool, `econ:expense:${h.hh}:fuel:${P(2)}`)).toBeNull();
+    const m = await markers(pool, h.hh);
+    expect(m).toHaveLength(1);
+    expect(m[0]).toMatchObject({ period: P(2), seq: 1, status: 'closed' });
+    expect(m[0]!.summary.version).toMatch(/^[0-9a-f]{12}$/);
+    expect(await balanceOf(pool, await hhAccount(pool, h.hh))).toBe(100_000 + 192_000 - 16_000 - 32_000 - 6_000);
+    expect(await getGlobalSum(pool)).toBe(0);
+  });
+
+  it('ECO-02: rodar de novo (ou recuperar depois de reinício) não grava nada', async () => {
+    const before = await counts(pool);
+    const r = await pass(pool, at(2), [h.unit]);
+    expect(r).toMatchObject({ closed: 0, frozen: 0, failed: 0 });
+    expect(await counts(pool)).toEqual(before);
+  });
+});
+
+describe('ECO-03: saldo menor que a comida', () => {
+  it('paga o que der (múltiplo de 100), abre dívida, grava memória; com renda, a dívida é paga antes', async () => {
+    const h = await mkHousehold(pool, { people: [{}], place: false });
+    const acc = await hhAccount(pool, h.hh);
+    await issueFromWorld(pool, { idempotency_key: `test:eco3:${h.hh}:1`, description: 'teste', caused_by: 'seed:eco3', virtual_time: at(1, 1), account: { account_id: acc }, amount_cents: 3_050 });
+    await pass(pool, at(2), [h.unit], NO_ENDOW);
+    expect(await txByKey(pool, `econ:expense:${h.hh}:food:${P(2)}`)).toMatchObject({ amount: 3_000 });
+    const d = await debts(pool, h.hh);
+    expect(d).toEqual([expect.objectContaining({ category: 'food', period: P(2), amount_cents: 5_000, status: 'open' })]);
+    expect(await balanceOf(pool, acc)).toBe(50);
+    const mem = await pool.query('SELECT content, caused_by FROM memories WHERE source = $1', [`economy:${h.hh}:${P(2)}`]);
+    expect(mem.rows).toEqual([{ content: 'Ficaram contas da semana em aberto.', caused_by: `econ:${h.hh}:${P(2)}:arrears` }]);
+
+    await issueFromWorld(pool, { idempotency_key: `test:eco3:${h.hh}:2`, description: 'teste', caused_by: 'seed:eco3', virtual_time: at(2, 1), account: { account_id: acc }, amount_cents: 20_000 });
+    await pass(pool, at(3), [h.unit], NO_ENDOW);
+    const paid = await txByKey(pool, `econ:debt:${d[0]!.id}:${P(3)}`);
+    expect(paid).toMatchObject({ amount: 5_000, caused_by: cause(3) });
+    const payments = await pool.query('SELECT amount_cents::int AS amount FROM household_debt_payments WHERE debt_id = $1', [d[0]!.id]);
+    expect(payments.rows).toEqual([{ amount: 5_000 }]);
+    expect((await debts(pool, h.hh))[0]).toMatchObject({ status: 'paid', resolved_by: cause(3) });
+    expect(await txByKey(pool, `econ:expense:${h.hh}:food:${P(3)}`)).toMatchObject({ amount: 8_000 });
+    expect(await balanceOf(pool, acc)).toBe(50 + 20_000 - 5_000 - 8_000);
+  });
+});
+
+describe('ECO-04: despejo depois de 4 semanas de aluguel', () => {
+  it('place_id nulo, dívida de aluguel written_off com causa tick:, casa livre', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    await pass(pool, at(5), [h.unit], NO_ENDOW);
+    const m = await markers(pool, h.hh);
+    expect(m.map((x) => x.summary.eviction)).toEqual(['none', 'none', 'none', 'done']);
+    expect((await pool.query('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0].place_id).toBeNull();
+    const rent = (await debts(pool, h.hh)).filter((x) => x.category === 'rent');
+    expect(rent).toHaveLength(4);
+    for (const r of rent) expect(r).toMatchObject({ status: 'written_off', resolved_by: cause(5), resolved_reason: 'despejo' });
+    expect((await pool.query('SELECT count(*)::int AS n FROM households WHERE place_id = $1', [h.place])).rows[0].n).toBe(0);
+    const ev = await pool.query('SELECT importance FROM memories WHERE caused_by = $1', [`econ:${h.hh}:${P(5)}:eviction`]);
+    expect(ev.rows).toEqual([{ importance: 8 }]);
+    // Depois do despejo, sem casa, não há aluguel novo.
+    await pass(pool, at(6), [h.unit], NO_ENDOW);
+    expect(await txByKey(pool, `econ:expense:${h.hh}:rent:${P(6)}`)).toBeNull();
+    expect((await debts(pool, h.hh)).filter((x) => x.period === P(6)).map((x) => x.category)).toEqual(['food']);
+  });
+});
+
+describe('ECO-05: salário da ponte na conta pessoal', () => {
+  it('repasse com o disponível (reserva de pay_player fica); depois o domicílio rebaixa sem nonzero_balance', async () => {
+    const h = await mkHousehold(pool, { people: [{}], place: false });
+    const personal = (await ensureCitizenAccount(pool, h.ids[0]!)).id;
+    const key = `eco5-${h.ids[0]}`.slice(0, 60);
+    await requestChargePlayer(pool, { idempotency_key: `${key}:c`, citizenid: 'QB-ECO5', account: { account_id: personal }, amount_cents: 10_000, reason: 'Salário', caused_by: 'task:eco5', virtual_time: at(1, 1) });
+    await applyBridgeMoneyResult(pool, { idempotency_key: `${key}:c`, status: 'ok', virtual_time: at(1, 1) });
+    const pay = await requestPayPlayer(pool, { idempotency_key: `${key}:p`, citizenid: 'QB-ECO5', account: { account_id: personal }, amount_cents: 3_000, reason: 'Troco', caused_by: 'task:eco5', virtual_time: at(1, 2) });
+    await pass(pool, at(2), [h.unit]);
+    expect(await txByKey(pool, `econ:transfer:${h.ids[0]}:${P(2)}`)).toMatchObject({ amount: 7_000, caused_by: cause(2) });
+    expect(await getBalance(pool, { account_id: personal })).toMatchObject({ balance_cents: 3_000, available_cents: 0 });
+
+    await cancelMoneyRequest(pool, { request_id: pay.request.id, caused_by: 'admin:eco5', note: 'teste' });
+    await pass(pool, at(3), [h.unit]);
+    expect(await txByKey(pool, `econ:transfer:${h.ids[0]}:${P(3)}`)).toMatchObject({ amount: 3_000 });
+    expect(await balanceOf(pool, personal)).toBe(0);
+    const out = await demote(pool, { householdId: h.hh, source: 'tick:eco5', causedBy: 'tick:eco5', virtualTime: at(3, 1) });
+    expect(out.outcome).toBe('demoted');
+  });
+});
+
+describe('ECO-06: membro morre no meio da semana', () => {
+  it('períodos encerrados antes são pagos; o seguinte não; comida e transporte sem ele', async () => {
+    const h = await mkHousehold(pool, { people: [{ salary: 40_000 }, { salary: 40_000 }] });
+    await markCitizenDead(pool, { citizenId: h.ids[1]!, causedBy: 'tick:demographic:eco6', virtualTime: at(2, 1) });
+    await pass(pool, at(3), [h.unit]);
+    expect(await txByKey(pool, `econ:wage:${h.occs[0]}:0`)).toMatchObject({ amount: 40_000, caused_by: cause(2) });
+    expect(await txByKey(pool, `econ:wage:${h.occs[1]}:0`)).toMatchObject({ amount: 40_000, caused_by: cause(2) });
+    expect(await txByKey(pool, `econ:wage:${h.occs[0]}:1`)).toMatchObject({ amount: 40_000, caused_by: cause(3) });
+    expect(await txByKey(pool, `econ:wage:${h.occs[1]}:1`)).toBeNull();
+    expect((await pool.query('SELECT count(*)::int AS n FROM abstract_wage_arrears WHERE occupation_id = $1', [h.occs[1]])).rows[0].n).toBe(0);
+    expect(await txByKey(pool, `econ:expense:${h.hh}:food:${P(3)}`)).toMatchObject({ amount: 8_000 });
+    expect(await txByKey(pool, `econ:expense:${h.hh}:transport:${P(3)}`)).toMatchObject({ amount: 3_000 });
+    expect(await txByKey(pool, `econ:expense:${h.hh}:rent:${P(3)}`)).toMatchObject({ amount: 25_000 });
+    expect((await markers(pool, h.hh)).map((x) => x.summary.members)).toEqual([2, 1]);
+  });
+});
+
+describe('ECO-07: combustível pelos trechos com o carro próprio', () => {
+  it('fuel = km × fator de rota × consumo × preço, arredondado para dólar, sem nomes na descrição', async () => {
+    const h = await mkHousehold(pool, { people: [{ salary: 30_000 }], place: false });
+    const v = await pool.query<{ id: string }>(`INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', 'ECO7', 'ok') RETURNING id`, [h.ids[0]]);
+    const vehicle = v.rows[0]!.id;
+    const leg = (from: object, to: object, dep: Date) => ({
+      kind: 'in_transit',
+      from,
+      to,
+      departed_at_virtual: dep.toISOString(),
+      eta_virtual: new Date(dep.getTime() + 600_000).toISOString(),
+      vehicle_id: vehicle,
+    });
+    const legs = [
+      leg({ x: 0, y: 0, z: 0 }, { x: 6000, y: 0, z: 0 }, at(1, 1)),
+      leg({ x: 0, y: 0, z: 0 }, { x: 6000, y: 0, z: 0 }, at(1, 1)), // mesmo trecho registrado duas vezes
+      leg({ x: 6000, y: 0, z: 0 }, { x: 6000, y: 6000, z: 0 }, at(1, 3)),
+      leg({ x: 0, y: 0, z: 0 }, { x: 50000, y: 0, z: 0 }, at(2, 1)), // semana seguinte
+    ];
+    for (const l of legs) {
+      await pool.query(`INSERT INTO citizen_position_log (citizen_id, to_position, caused_by) VALUES ($1, $2::jsonb, 'test:eco7')`, [h.ids[0], JSON.stringify(l)]);
+    }
+    await pass(pool, at(2), [h.unit]);
+    const fuel = await txByKey(pool, `econ:expense:${h.hh}:fuel:${P(2)}`);
+    expect(fuel?.amount).toBe(Math.round((12 * 1.3 * (9 / 100) * 180) / 100) * 100);
+    expect(fuel?.description).toContain('12.0 km');
+    expect(fuel?.description).not.toMatch(/Pessoa|Economia/);
+    // Dono de veículo não paga transporte.
+    expect(await txByKey(pool, `econ:expense:${h.hh}:transport:${P(2)}`)).toBeNull();
+  });
+});
+
+describe('ECO-08: promoção por event:', () => {
+  it('o dote só aparece no fechamento seguinte, com causa tick:; issueFromWorld com event: é recusado', async () => {
+    const h = await mkHousehold(pool, { people: [{}], place: false, cause: 'event:festa', vt: at(1, 3) });
+    const acc = await hhAccount(pool, h.hh);
+    expect(await balanceOf(pool, acc)).toBe(0);
+    await expect(
+      issueFromWorld(pool, { idempotency_key: `econ:endow:${h.hh}:x`, description: 'dote', caused_by: 'event:festa', virtual_time: at(1, 3), account: { account_id: acc }, amount_cents: 100 }),
+    ).rejects.toBeInstanceOf(LedgerValidationError);
+    await pass(pool, at(2), [h.unit]);
+    expect(await markers(pool, h.hh)).toEqual([]); // entrou na W02: a primeira semana inteira é a W03
+    await pass(pool, at(3), [h.unit]);
+    expect(await txByKey(pool, `econ:endow:${h.hh}:${P(3)}`)).toMatchObject({ caused_by: cause(3), amount: 4 * (8_000 + 25_000) });
+    const ev = await pool.query(`SELECT count(*)::int AS n FROM ledger_transactions WHERE caused_by LIKE 'event:%' AND idempotency_key LIKE 'econ:%'`);
+    expect(ev.rows[0].n).toBe(0);
+  });
+});
+
+describe('ECO-09: domicílio rebaixado com saldo', () => {
+  it('não fecha enquanto agregado; saldo intacto; re-promovido, volta a fechar daquela semana, sem dote novo', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    const acc = await hhAccount(pool, h.hh);
+    await pass(pool, at(2), [h.unit]);
+    const after2 = await balanceOf(pool, acc);
+    expect(after2).toBe(4 * 33_000 - 33_000);
+    expect(await demote(pool, { householdId: h.hh, source: 'tick:eco9', causedBy: 'tick:eco9', virtualTime: at(2, 1) })).toMatchObject({ outcome: 'demoted' });
+    await pass(pool, at(5), [h.unit]);
+    expect((await markers(pool, h.hh)).map((x) => [x.period, x.status, x.summary.frozen ?? null])).toEqual([
+      [P(2), 'closed', null],
+      [P(3), 'frozen', 'demoted'],
+    ]);
+    expect(await balanceOf(pool, acc)).toBe(after2);
+
+    await repromote(pool, h.ids, at(5, 3));
+    await pass(pool, at(7), [h.unit]);
+    expect((await markers(pool, h.hh)).map((x) => [x.period, x.seq, x.status])).toEqual([
+      [P(2), 1, 'closed'],
+      [P(3), 2, 'frozen'],
+      [P(6), 3, 'closed'],
+      [P(7), 4, 'closed'],
+    ]);
+    const endows = await pool.query(`SELECT idempotency_key FROM ledger_transactions WHERE idempotency_key LIKE $1`, [`econ:endow:${h.hh}:%`]);
+    expect(endows.rows).toEqual([{ idempotency_key: `econ:endow:${h.hh}:${P(2)}` }]);
+    expect(await balanceOf(pool, acc)).toBe(after2 - 2 * 33_000);
+  });
+});
+
+describe('ECO-10: coortes', () => {
+  it('cohort_consumption por categoria, nenhuma transação no ledger', async () => {
+    const before = (await pool.query('SELECT count(*)::int AS n FROM ledger_transactions')).rows[0].n;
+    let w;
+    do {
+      w = await withTransaction(pool, (c: PoolClient) => closeCohortWeek(c, 'los_santos', at(10), OPT));
+    } while (w);
+    expect((await pool.query('SELECT count(*)::int AS n FROM ledger_transactions')).rows[0].n).toBe(before);
+    const rows = await pool.query<{ category: string; people: number; amount_cents: string; caused_by: string }>(
+      `SELECT category, people, amount_cents, caused_by FROM cohort_consumption WHERE region_code = 'los_santos' AND period = $1 ORDER BY category`,
+      [P(2)],
+    );
+    expect(rows.rows.map((r) => r.category)).toEqual(['food', 'fuel', 'other', 'rent', 'transport']);
+    expect(rows.rows.find((r) => r.category === 'food')!.people).toBeGreaterThan(0);
+    expect(rows.rows.every((r) => r.caused_by === cause(2))).toBe(true);
+  });
+});
+
+describe('ECO-11: valor entre NPCs não vem de IA', () => {
+  it('a intenção de pagar o aluguel do vizinho não passa no esquema Intent', () => {
+    expect(Intent.safeParse({ kind: 'PAY', target: 'vizinho', amount_cents: 25_000 }).success).toBe(false);
+    expect(Intent.safeParse({ kind: 'NEGOTIATE', topic: 'rent', proposed_amount_cents: 25_000 }).success).toBe(false);
+    expect(Intent.safeParse({ kind: 'SMALL_TALK', amount_cents: 25_000 }).success).toBe(false);
+  });
+});
+
+describe('ECO-14: salário acima do teto', () => {
+  it('emite até o teto, excedente em abstract_wage_arrears com alerta; E2/E5 exatas; faixa baixa estoura o alerta', async () => {
+    const h = await mkHousehold(pool, { people: [{ salary: 300_000 }] });
+    await pass(pool, at(3), [h.unit]);
+    const occ = h.occs[0]!;
+    expect(await txByKey(pool, `econ:wage:${occ}:0`)).toMatchObject({ amount: 250_000 });
+    expect(await txByKey(pool, `econ:wage:${occ}:0:arrears:${P(3)}`)).toMatchObject({ amount: 50_000, caused_by: cause(3) });
+    expect(await txByKey(pool, `econ:wage:${occ}:1`)).toMatchObject({ amount: 200_000 });
+    const arrears = await pool.query(
+      `SELECT period_no, period, amount_cents::int AS amount, status FROM abstract_wage_arrears WHERE occupation_id = $1 ORDER BY period_no`,
+      [occ],
+    );
+    expect(arrears.rows).toEqual([
+      { period_no: 0, period: P(2), amount: 50_000, status: 'paid' },
+      { period_no: 1, period: P(3), amount: 100_000, status: 'open' },
+    ]);
+    const alerts = await pool.query(`SELECT detail FROM system_alerts WHERE kind = 'economy.wage_cap_exceeded' AND detail->>'occupation_id' = $1`, [occ]);
+    expect(alerts.rows).toHaveLength(2);
+    for (const period of [P(2), P(3)]) {
+      const check = await computeEconomyCheck(pool, period, OPT);
+      expect(check.detail.e1).toEqual([]);
+      expect(check.detail.e2).toEqual([]);
+      expect(check.detail.e4).toEqual([]);
+      expect(check.detail.e5.other).toBe(0);
+    }
+    const tight = await computeEconomyCheck(pool, P(2), eo({ netIssueBand: [-100, 100] }));
+    expect(tight.detail.e5.in_band).toBe(false);
+    expect(tight.ok).toBe(false);
+  });
+});
+
+describe('ECO-16: dote é por pessoa', () => {
+  it('pessoas que já receberam dote, num domicílio novo, não recebem de novo; a pessoa nova recebe só a parte dela', async () => {
+    const old = await mkHousehold(pool, { people: [{}] });
+    await pass(pool, at(2), [old.unit]);
+    const x = old.ids[0]!;
+    expect(await demote(pool, { householdId: old.hh, source: 'tick:eco16', causedBy: 'tick:eco16', virtualTime: at(2, 1) })).toMatchObject({ outcome: 'demoted' });
+    // Recriado como domicílio novo (outro id) com a mesma pessoa, re-promovida, e uma pessoa nova.
+    const hh = randomUUID();
+    await pool.query(`INSERT INTO households (id, address, region) VALUES ($1, 'Rua Nova', 'los_santos')`, [hh]);
+    await pool.query('UPDATE household_members SET left_at = now() WHERE household_id = $1', [old.hh]);
+    await pool.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'head')`, [hh, x]);
+    await repromote(pool, [x], at(3, 2));
+    const y = await addPerson(pool, hh, at(3, 2));
+    await pass(pool, at(5), [{ key: hh, kind: 'household' }]);
+    const m = await markers(pool, hh);
+    expect(m.map((k) => [k.period, k.status])).toEqual([
+      [P(3), 'frozen'],
+      [P(4), 'closed'],
+      [P(5), 'closed'],
+    ]);
+    expect(await txByKey(pool, `econ:endow:${hh}:${P(4)}`)).toMatchObject({ amount: 4 * (8_000 + 16_000) });
+    const e = await pool.query('SELECT citizen_id, household_id FROM economy_endowments WHERE citizen_id = ANY($1::uuid[]) ORDER BY period', [[x, y]]);
+    expect(e.rows).toEqual([
+      { citizen_id: x, household_id: old.hh },
+      { citizen_id: y, household_id: hh },
+    ]);
+  });
+});
+
+describe('§3.4: dote limitado pela faixa de renda', () => {
+  it('cada pessoa recebe min(parte na despesa × semanas, teto da faixa dela)', async () => {
+    const h = await mkHousehold(pool, { people: [{}, { salary: 50_000 }, { birth: '1955-01-01' }] });
+    await pass(pool, at(2), [h.unit], economyOptions());
+    // Parte: 4 × (comida de adulto + aluguel de 3 ÷ 3) = 85.300; tetos: none 20.000, low 60.000.
+    const rows = await pool.query<{ citizen_id: string; amount: number }>(
+      'SELECT citizen_id, amount_cents::int AS amount FROM economy_endowments WHERE household_id = $1',
+      [h.hh],
+    );
+    const by = Object.fromEntries(rows.rows.map((r) => [r.citizen_id, r.amount]));
+    expect(by).toEqual({ [h.ids[0]!]: 20_000, [h.ids[1]!]: 60_000, [h.ids[2]!]: 60_000 });
+    expect(await txByKey(pool, `econ:endow:${h.hh}:${P(2)}`)).toMatchObject({ amount: 140_000 });
+  });
+});
+
+describe('LW_ECON_ENABLED', () => {
+  const env = { LW_DATABASE_URL: 'postgres://u:p@127.0.0.1:55432/db', LW_REDIS_URL: 'redis://127.0.0.1:56379/0', LW_BRIDGE_TOKEN: 'token-da-ponte-de-teste-com-mais-de-32-caracteres' };
+  it('a economia vem desligada por padrão até a calibração', () => {
+    expect(loadConfig(env).LW_ECON_ENABLED).toBe(false);
+    expect(loadConfig({ ...env, LW_ECON_ENABLED: 'true' }).LW_ECON_ENABLED).toBe(true);
+    expect(loadConfig({ ...env, LW_ECON_PRICES: '{"endowmentCap":{"none":0}}' }).LW_ECON_PRICES).toEqual({ endowmentCap: { none: 0 } });
+  });
+});
+
+describe('ECO-17: domicílio protegido do recorte', () => {
+  it('com LW_ECON_PROTECT_SLICE: dívida registrada, sem despejo, sem written_off, sem hardship e sem memória', async () => {
+    const h = await mkHousehold(pool, { people: [{ locked: 'slice_protagonist' }] });
+    await pass(pool, at(7), [h.unit], eo({ endowmentWeeks: 0, protectSlice: true }));
+    const m = await markers(pool, h.hh);
+    expect(m).toHaveLength(6);
+    expect(m.map((x) => x.summary.eviction)).toEqual(['none', 'none', 'none', 'protected', 'protected', 'protected']);
+    expect(m.every((x) => x.summary.protected && !x.summary.hardship)).toBe(true);
+    const d = await debts(pool, h.hh);
+    expect(d.filter((x) => x.category === 'rent' && x.status === 'open')).toHaveLength(6);
+    expect(d.some((x) => x.status === 'written_off')).toBe(false);
+    expect((await pool.query('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0].place_id).toBe(h.place);
+    expect((await pool.query(`SELECT count(*)::int AS n FROM memories WHERE source LIKE $1`, [`economy:${h.hh}:%`])).rows[0].n).toBe(0);
+  });
+
+  it('sem a proteção, o despejo acontece', async () => {
+    const h = await mkHousehold(pool, { people: [{ locked: 'slice_protagonist' }] });
+    await pass(pool, at(5), [h.unit], eo({ endowmentWeeks: 0, protectSlice: false }));
+    expect((await markers(pool, h.hh)).at(-1)!.summary.eviction).toBe('done');
+    expect((await pool.query('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0].place_id).toBeNull();
+  });
+});
+
+describe('ECO-18: despejo adiado com membro ocupado', () => {
+  it('adia sem reiniciar a contagem e despeja no primeiro fechamento depois que a tarefa termina', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    const t = await pool.query<{ id: string }>(
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by) VALUES ('SMALL_TALK', false, $1, 'pending', 'test:eco18') RETURNING id`,
+      [h.ids[0]],
+    );
+    await pass(pool, at(6), [h.unit], NO_ENDOW);
+    expect((await markers(pool, h.hh)).map((x) => x.summary.eviction)).toEqual(['none', 'none', 'none', 'deferred', 'deferred']);
+    expect((await pool.query('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0].place_id).toBe(h.place);
+    await pool.query(`UPDATE tasks SET status = 'cancelled', finished_at = now() WHERE id = $1`, [t.rows[0]!.id]);
+    await pass(pool, at(7), [h.unit], NO_ENDOW);
+    expect((await markers(pool, h.hh)).at(-1)!.summary.eviction).toBe('done');
+    const rent = (await debts(pool, h.hh)).filter((x) => x.category === 'rent');
+    expect(rent).toHaveLength(6);
+    expect(rent.every((x) => x.status === 'written_off' && x.resolved_by === cause(7))).toBe(true);
+  });
+});
+
+describe('ECO-19: pagamento de dívida reprocessado', () => {
+  it('falha depois do sinkToWorld e antes do COMMIT volta tudo; reprocessar depois do COMMIT não paga em dobro', async () => {
+    const h = await mkHousehold(pool, { people: [{}], place: false });
+    const acc = await hhAccount(pool, h.hh);
+    await pass(pool, at(2), [h.unit], NO_ENDOW);
+    const [debt] = await debts(pool, h.hh);
+    expect(debt).toMatchObject({ category: 'food', amount_cents: 8_000, status: 'open' });
+    await issueFromWorld(pool, { idempotency_key: `test:eco19:${h.hh}`, description: 'teste', caused_by: 'seed:eco19', virtual_time: at(2, 1), account: { account_id: acc }, amount_cents: 20_000 });
+
+    let fail = true;
+    const failing = eo({
+      endowmentWeeks: 0,
+      hooks: {
+        afterDebtPayment: async () => {
+          if (fail) {
+            fail = false;
+            throw new Error('falha injetada');
+          }
+        },
+      },
+    });
+    const r1 = await pass(pool, at(3), [h.unit], failing);
+    expect(r1.failed).toBe(1);
+    expect(await txByKey(pool, `econ:debt:${debt!.id}:${P(3)}`)).toBeNull();
+    expect((await pool.query('SELECT count(*)::int AS n FROM household_debt_payments WHERE debt_id = $1', [debt!.id])).rows[0].n).toBe(0);
+    expect((await markers(pool, h.hh)).map((x) => x.period)).toEqual([P(2)]);
+
+    const r2 = await pass(pool, at(3), [h.unit], failing);
+    expect(r2).toMatchObject({ closed: 1, failed: 0 });
+    await pass(pool, at(3), [h.unit], failing);
+    const payments = await pool.query('SELECT amount_cents::int AS amount FROM household_debt_payments WHERE debt_id = $1', [debt!.id]);
+    expect(payments.rows).toEqual([{ amount: 8_000 }]);
+    // Depois do COMMIT: a mesma chave devolve a transação existente, sem pagar de novo.
+    const again = await sinkToWorld(pool, { idempotency_key: `econ:debt:${debt!.id}:${P(3)}`, description: 'Pagamento de dívida com fornecedor abstrato', caused_by: cause(3), virtual_time: new Date(at(3).getTime() - 1), account: { account_id: acc }, amount_cents: 8_000 });
+    expect(again.created).toBe(false);
+    expect((await computeEconomyCheck(pool, P(3), OPT)).detail.e4).toEqual([]);
+  });
+});
+
+describe('ECO-20: concorrência com a folha do C5 e com a morte de outro membro', () => {
+  it('sem deadlock; repasse com o disponível; o morto entra ou não na semana, coerente com E2–E5', async () => {
+    for (let round = 0; round < 3; round++) {
+      const h = await mkHousehold(pool, { people: [{ salary: 30_000 }, { salary: 30_000 }] });
+      const personal = (await ensureCitizenAccount(pool, h.ids[0]!)).id;
+      const key = `eco20-${h.ids[0]}`.slice(0, 60);
+      await requestChargePlayer(pool, { idempotency_key: key, citizenid: 'QB-ECO20', account: { account_id: personal }, amount_cents: 5_000, reason: 'Folha', caused_by: 'task:eco20', virtual_time: at(1, 3) });
+      const [closeRes, , dead] = await Promise.all([
+        pass(pool, at(2), [h.unit]),
+        applyBridgeMoneyResult(pool, { idempotency_key: key, status: 'ok', virtual_time: at(1, 3) }),
+        markCitizenDead(pool, { citizenId: h.ids[1]!, causedBy: 'tick:demographic:eco20', virtualTime: at(1, 4) }),
+      ]);
+      expect(closeRes.failed).toBe(0);
+      expect(dead).toBeTruthy();
+      const [m] = await markers(pool, h.hh);
+      expect([1, 2]).toContain(m!.summary.members);
+      const wageB = await txByKey(pool, `econ:wage:${h.occs[1]}:0`);
+      expect(wageB !== null).toBe(m!.summary.members === 2);
+      const transfer = await txByKey(pool, `econ:transfer:${h.ids[0]}:${P(2)}`);
+      expect([0, 5_000]).toContain(transfer?.amount ?? 0);
+      expect((await getBalance(pool, { account_id: personal })).balance_cents).toBe(5_000 - (transfer?.amount ?? 0));
+    }
+    const check = await computeEconomyCheck(pool, P(2), OPT);
+    expect(check.detail.e1).toEqual([]);
+    expect(check.detail.e2).toEqual([]);
+    expect(check.detail.e3).toEqual([]);
+    expect(check.detail.e4).toEqual([]);
+    expect(check.detail.e5.other).toBe(0);
+    expect(await getGlobalSum(pool)).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ECO-15: tempo real × recuperação embaralhada, em dois bancos iguais.
+// ---------------------------------------------------------------------------
+
+interface Fixed {
+  h1: { hh: string; people: string[]; occ: string[]; place: string };
+  h2: { hh: string; people: string[]; place: string };
+  h3: { hh: string; people: string[]; occ: string[]; place: string };
+}
+
+function fixedIds(): Fixed {
+  return {
+    h1: { hh: randomUUID(), people: [randomUUID(), randomUUID()], occ: [randomUUID(), randomUUID()], place: randomUUID() },
+    h2: { hh: randomUUID(), people: [randomUUID()], place: randomUUID() },
+    h3: { hh: randomUUID(), people: [randomUUID()], occ: [randomUUID()], place: randomUUID() },
+  };
+}
+
+async function buildScenario(p: Pool, f: Fixed): Promise<EconomyUnit[]> {
+  const h1 = await mkHousehold(p, { people: [{ salary: 60_000 }, { birth: '2018-03-03' }], ids: f.h1 });
+  const h2 = await mkHousehold(p, { people: [{}], ids: f.h2 });
+  const h3 = await mkHousehold(p, { people: [{ salary: 320_000 }], ids: f.h3 });
+  const acc2 = await hhAccount(p, f.h2.hh);
+  await issueFromWorld(p, { idempotency_key: `test:eco15:${f.h2.hh}`, description: 'bico', caused_by: 'seed:eco15', virtual_time: at(7, 1), account: { account_id: acc2 }, amount_cents: 30_000 });
+  return [h1.unit, h2.unit, h3.unit];
+}
+
+async function dump(p: Pool): Promise<unknown> {
+  const owner = `CASE WHEN a.code IS NOT NULL THEN a.code ELSE a.owner_kind || ':' || a.owner_id END`;
+  const tx = await p.query(
+    `SELECT x.idempotency_key, x.caused_by, x.description, x.virtual_time,
+            (SELECT json_agg(json_build_array(${owner}, e.amount_cents) ORDER BY ${owner}, e.amount_cents)
+               FROM ledger_entries e JOIN accounts a ON a.id = e.account_id WHERE e.transaction_id = x.id) AS entries
+       FROM ledger_transactions x WHERE x.idempotency_key LIKE 'econ:%' ORDER BY x.idempotency_key`,
+  );
+  const debtRows = await p.query(
+    `SELECT household_id, category, period, amount_cents, status, resolved_by, resolved_reason FROM household_debts ORDER BY household_id, period, category`,
+  );
+  const payments = await p.query(
+    `SELECT d.household_id, d.category, d.period, x.idempotency_key, p.amount_cents
+       FROM household_debt_payments p JOIN household_debts d ON d.id = p.debt_id JOIN ledger_transactions x ON x.id = p.ledger_transaction_id
+      ORDER BY x.idempotency_key`,
+  );
+  const mem = await p.query(
+    `SELECT citizen_id, content, source, importance, caused_by, virtual_time FROM memories WHERE source LIKE 'economy:%' ORDER BY caused_by, citizen_id`,
+  );
+  const marks = await p.query(`SELECT household_id, period, seq, status, caused_by, summary FROM economy_household_weeks ORDER BY household_id, seq`);
+  const arrears = await p.query(`SELECT occupation_id, period_no, household_id, period, amount_cents, status FROM abstract_wage_arrears ORDER BY 1, 2`);
+  const endow = await p.query(`SELECT citizen_id, household_id, amount_cents, period FROM economy_endowments ORDER BY citizen_id`);
+  return { tx: tx.rows, debts: debtRows.rows, payments: payments.rows, memories: mem.rows, markers: marks.rows, arrears: arrears.rows, endow: endow.rows };
+}
+
+describe('ECO-15: recuperação de 8 semanas igual ao tempo real', () => {
+  let a: TestDatabase;
+  let b: TestDatabase;
+  beforeAll(async () => {
+    [a, b] = await Promise.all([createTestDatabase('econ_rt'), createTestDatabase('econ_rec')]);
+    await prepare(a);
+    await prepare(b);
+  });
+  afterAll(async () => {
+    await a?.drop();
+    await b?.drop();
+  });
+
+  it('transações, dívidas, pagamentos, memórias e marcadores idênticos; nenhum marcador fora de sequência', async () => {
+    const f = fixedIds();
+    const unitsA = await buildScenario(a.pool, f);
+    const unitsB = await buildScenario(b.pool, f);
+
+    // A: semana a semana, em tempo real.
+    for (let k = 2; k <= 9; k++) await pass(a.pool, at(k), unitsA);
+
+    // B: tudo de uma vez, com vários workers, unidades embaralhadas, passadas curtas e uma falha injetada.
+    let fail = true;
+    const flaky = eo({
+      maxWeeksPerRun: 3,
+      hooks: {
+        afterDebtPayment: async () => {
+          if (fail) {
+            fail = false;
+            throw new Error('falha injetada');
+          }
+        },
+      },
+    });
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648);
+    const shuffled = () => [...unitsB].sort(() => rnd() - 0.5);
+    for (let round = 0; round < 10; round++) {
+      const reports = await Promise.all([0, 1, 2, 3].map(() => pass(b.pool, at(9), shuffled(), flaky)));
+      if (reports.every((r) => r.closed + r.frozen === 0 && r.failed === 0)) break;
+    }
+
+    const da = await dump(a.pool);
+    const dbb = await dump(b.pool);
+    expect(dbb).toEqual(da);
+    const marks = (da as { markers: Array<{ household_id: string; seq: number; period: string }> }).markers;
+    expect(marks).toHaveLength(3 * 8);
+    for (const u of unitsA) {
+      const mine = marks.filter((x) => x.household_id === u.key);
+      expect(mine.map((x) => x.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(mine.map((x) => x.period)).toEqual([2, 3, 4, 5, 6, 7, 8, 9].map(P));
+    }
+    // O cenário exercita dívida, pagamento, atraso de salário e despejo.
+    const d = da as { debts: unknown[]; payments: unknown[]; arrears: unknown[]; markers: Array<{ summary: WeekSummary }> };
+    expect(d.debts.length).toBeGreaterThan(0);
+    expect(d.payments.length).toBeGreaterThan(0);
+    expect(d.arrears.length).toBeGreaterThan(0);
+    expect(d.markers.some((x) => x.summary.eviction === 'done')).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ECO-12: um ano virtual com o MVP (100 individualizados).
+// ---------------------------------------------------------------------------
+
+describe('ECO-12: um ano virtual acelerado com o MVP', () => {
+  let y: TestDatabase;
+  beforeAll(async () => {
+    y = await createTestDatabase('econ_year');
+    await runMigrations(y.pool);
+    await y.pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [W0]);
+    await seedCarlos(y.pool);
+    await seedPopulationMvp(y.pool);
+    for (const region of ['los_santos', 'sandy_shores']) await generateIndividuals(y.pool, { seed: 'eco12', region, virtualTime: W0 });
+  });
+  afterAll(async () => {
+    await y?.drop();
+  });
+
+  it('E1–E5 ok em todas as semanas, soma global zero, nenhum alerta', async () => {
+    // Faixa da E5 calibrada para o MVP: com a tabela ilustrativa, os salários do gerador deixam
+    // cerca de +US$ 240 por pessoa e semana; a faixa padrão (±US$ 200) alertaria toda semana.
+    // Calibração é pendência do ADR (§10); aqui o teste fixa a faixa e confere o resto exato.
+    const o = economyOptions({ maxWeeksPerRun: 60, netIssueBand: [-20_000, 30_000] });
+    const report = await runEconomyPass(y.pool, o, { now: at(53) });
+    expect(report.failed).toBe(0);
+    expect(report.closed).toBeGreaterThan(40 * 50);
+    const checks = await y.pool.query<{ period: string; ok: boolean; detail: unknown }>('SELECT period, ok, detail FROM economy_checks ORDER BY period');
+    expect(checks.rows.length).toBeGreaterThanOrEqual(52);
+    expect(checks.rows.filter((r) => !r.ok)).toEqual([]);
+    const alerts = await y.pool.query(`SELECT kind, detail FROM system_alerts WHERE kind LIKE 'economy.%'`);
+    expect(alerts.rows).toEqual([]);
+    expect(await getGlobalSum(y.pool)).toBe(0);
+    const individuals = (await y.pool.query(`SELECT count(*)::int AS n FROM citizens WHERE kind = 'npc' AND population_tier = 'individual'`)).rows[0].n;
+    expect(individuals).toBeGreaterThanOrEqual(90);
+  }, 900_000);
+});
