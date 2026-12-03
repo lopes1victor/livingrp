@@ -69,16 +69,29 @@ export interface NpcSnapshot {
 }
 
 /**
- * Oferta que o NPC pôs na mesa e espera o "sim" do jogador. Valor, unidade e expiração são
- * gravados pelo motor; a confirmação usa SEMPRE estes dados, nunca a mensagem seguinte.
+ * Oferta que o NPC pôs na mesa e espera o "sim" do jogador (toda decisão `negotiate` gera uma).
+ * Valor, unidade e expiração são gravados pelo motor; a confirmação usa SEMPRE estes dados,
+ * nunca a mensagem seguinte. Só vale a oferta MAIS RECENTE do NPC com aquele jogador: o motor
+ * marca as anteriores como `superseded` ao gravar a nova (PendingOfferStore.save).
  */
 export interface PendingOffer {
   id: string;
-  kind: 'job_wage';
+  /**
+   * job_wage: emprego (ACCEPT_JOB); overtime_fee: hora extra; delay: atraso além do turno;
+   * raise: aumento pedido por quem já emprega; pickup_place: outro ponto de embarque.
+   */
+  kind: 'job_wage' | 'overtime_fee' | 'delay' | 'raise' | 'pickup_place';
   npc_citizen_id: string;
   requester_citizen_id: string;
-  amount_cents: number;
-  unit: 'day';
+  amount_cents?: number;
+  /** Unidade do valor (salário é sempre por dia; hora extra é por pedido). */
+  unit?: 'day' | 'request';
+  delay_minutes?: number;
+  /**
+   * Pedido que a oferta destrava (hora extra/atraso): ao "sim", é revalidado com a condição
+   * aprovada. Fica gravado com a oferta; nada da mensagem de confirmação entra aqui.
+   */
+  replay?: ResolvedIntent[];
   created_at: string;
   expires_at: string;
 }
@@ -235,8 +248,10 @@ export interface Decision {
   job_action?: JobAction;
   /** O aviso a terceiro foi recusado pelo GistGuard, mas o resto seguiu. */
   notify_refused?: boolean;
-  /** Oferta que o motor deve REGISTRAR (outcome negotiate de salário). */
+  /** Oferta que o motor deve REGISTRAR (toda decisão `negotiate`); substitui as anteriores. */
   pending_offer?: PendingOffer;
   /** Oferta pendente respondida neste turno (o motor a encerra). */
   offer_resolution?: { offer_id: string; answer: 'yes' | 'no' };
+  /** "Sim" a uma oferta: o que foi aceito, pelo TIPO da oferta (C3/C5 aplicam). */
+  offer_acceptance?: { offer_id: string; kind: PendingOffer['kind']; amount_cents?: number; delay_minutes?: number };
 }

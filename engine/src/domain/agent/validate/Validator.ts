@@ -42,6 +42,26 @@ interface Verdict {
   job?: JobAction;
   offer?: PendingOffer;
   resolution?: NonNullable<Decision['offer_resolution']>;
+  acceptance?: NonNullable<Decision['offer_acceptance']>;
+}
+
+/** Intenções que uma oferta de hora extra/atraso guarda para revalidar no "sim". */
+const REPLAYABLE: ReadonlySet<IntentKind> = new Set(['PICKUP_PLAYER', 'DRIVE_TO', 'NOTIFY_CONTACT']);
+
+/** Oferta MAIS RECENTE do NPC com o solicitante (só ela vale; as anteriores foram substituídas). */
+function latestOffer(snap: NpcSnapshot, req: RequesterSnapshot): PendingOffer | undefined {
+  return (snap.pending_offers ?? [])
+    .filter((o) => o.requester_citizen_id === req.citizen_id && o.npc_citizen_id === snap.citizen_id)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))[0];
+}
+
+function acceptanceOf(o: PendingOffer): NonNullable<Decision['offer_acceptance']> {
+  return {
+    offer_id: o.id,
+    kind: o.kind,
+    ...(o.amount_cents !== undefined ? { amount_cents: o.amount_cents } : {}),
+    ...(o.delay_minutes !== undefined ? { delay_minutes: o.delay_minutes } : {}),
+  };
 }
 
 interface ValidateArgs {
@@ -51,6 +71,8 @@ interface ValidateArgs {
   clock: VirtualClock;
   cfg: ValidatorConfig;
   turn: TurnInput;
+  /** Condições aprovadas por uma oferta confirmada (revalidação do pedido gravado). */
+  approved?: { overtime?: boolean; delay?: boolean };
 }
 
 /** Dados do turno que as regras usam no lugar da proposta do parser. */
@@ -79,6 +101,26 @@ export function validate(
   // 1) R11 taxa: vale para o turno inteiro.
   if (req.turns_last_minute > cfg.maxTurnsPerMinute) {
     return { outcome: 'reply_only', reasons: ['R11_RATE_LIMITED'], plan: [], reply_facts: {}, primary_intent: first };
+  }
+  // "Sim" à oferta mais recente de hora extra/atraso que guardou um pedido: o pedido GRAVADO é
+  // revalidado agora (estado atual do NPC), com só aquela condição aprovada.
+  const confirm = intents.find((r) => r.intent.kind === 'CONFIRM_OFFER');
+  if (confirm?.intent.kind === 'CONFIRM_OFFER' && confirm.intent.answer === 'yes') {
+    const latest = latestOffer(snap, req);
+    if (
+      latest?.replay &&
+      (latest.kind === 'overtime_fee' || latest.kind === 'delay') &&
+      Date.parse(latest.expires_at) > Date.parse(clock.now)
+    ) {
+      const approved = latest.kind === 'overtime_fee' ? { overtime: true } : { delay: true };
+      const d = new TurnValidator({ intents: latest.replay, snap, req, clock, cfg, turn, approved }).run();
+      if (d.outcome === 'accept') {
+        d.offer_resolution = { offer_id: latest.id, answer: 'yes' };
+        d.offer_acceptance = acceptanceOf(latest);
+      }
+      delete d.pending_offer; // a revalidação nunca abre oferta nova
+      return d;
+    }
   }
   return new TurnValidator({ intents, snap, req, clock, cfg, turn }).run();
 }
@@ -136,6 +178,8 @@ class TurnValidator {
       if (cancel) decision.cancel = cancel;
       const job = this.verdicts.find((v) => v.job)?.job;
       if (job) decision.job_action = job;
+      const acceptance = this.verdicts.find((v) => v.acceptance)?.acceptance;
+      if (acceptance) decision.offer_acceptance = acceptance;
     }
     if (notifyRefused) decision.notify_refused = true;
     return decision;
@@ -176,8 +220,16 @@ class TurnValidator {
         return { outcome: 'reply_only', status: this.statusFacts(it.about) };
       case 'ASK_CLARIFICATION':
         return { outcome: 'clarify', clarify: [...it.missing] };
-      case 'NEGOTIATE':
-        return { outcome: 'negotiate', counter: this.counterFor(it.topic) };
+      case 'NEGOTIATE': {
+        const counter = this.counterFor(it.topic);
+        const kind = it.topic === 'salary' ? 'raise' : it.topic;
+        const fields: Partial<PendingOffer> = {};
+        if (counter.amount_cents !== undefined) {
+          fields.amount_cents = counter.amount_cents;
+          fields.unit = kind === 'raise' ? 'day' : 'request';
+        }
+        return { outcome: 'negotiate', counter, offer: this.newOffer(kind, fields) };
+      }
       case 'CANCEL_TASK':
         return this.evaluateCancel(it.scope);
       case 'QUIT_JOB':
@@ -218,52 +270,62 @@ class TurnValidator {
       outcome: 'negotiate',
       ...(usePlayerValue ? {} : { reason: 'R14_JOB_RULES' as const }),
       counter: { topic: usePlayerValue ? 'salary_confirm' : 'salary', amount_cents: amount, unit: 'day' },
-      offer: this.newOffer(amount),
+      offer: this.newOffer('job_wage', { amount_cents: amount, unit: 'day' }),
     };
   }
 
-  private newOffer(amount: number): PendingOffer {
+  /** Intenções do turno que uma oferta de hora extra/atraso destrava ao "sim". */
+  private replayable(): ResolvedIntent[] {
+    return this.a.intents.filter((r) => REPLAYABLE.has(r.intent.kind));
+  }
+
+  private newOffer(kind: PendingOffer['kind'], fields: Partial<PendingOffer>, replay?: ResolvedIntent[]): PendingOffer {
     const { snap, req, clock, cfg, turn } = this.a;
     return {
+      ...fields,
       id: turn.inbound_event_id ? `offer:${turn.inbound_event_id}` : `offer:${req.citizen_id}:${clock.now}`,
-      kind: 'job_wage',
+      kind,
       npc_citizen_id: snap.citizen_id,
       requester_citizen_id: req.citizen_id,
-      amount_cents: amount,
-      unit: 'day',
+      ...(replay && replay.length > 0 ? { replay } : {}),
       created_at: clock.now,
       expires_at: addMinutes(clock.now, cfg.offerTtlMinutes),
     };
   }
 
-  /** Resposta a oferta pendente: o valor vem SEMPRE da oferta gravada, nunca desta mensagem. */
+  /**
+   * Resposta a oferta pendente. Só vale a oferta MAIS RECENTE do NPC com este jogador (as
+   * anteriores foram substituídas); o "sim" resolve exatamente essa, pelo tipo dela. O valor
+   * vem SEMPRE da oferta gravada, nunca desta mensagem. (Hora extra/atraso com pedido gravado
+   * são revalidados em `validate`, antes de chegar aqui.)
+   */
   private evaluateConfirm(answer: 'yes' | 'no'): Verdict {
     const { snap, req, clock, cfg } = this.a;
-    const mine = (snap.pending_offers ?? [])
-      .filter((o) => o.kind === 'job_wage' && o.requester_citizen_id === req.citizen_id && o.npc_citizen_id === snap.citizen_id)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    const live = mine.find((o) => Date.parse(o.expires_at) > Date.parse(clock.now));
-    if (!live) {
+    const latest = latestOffer(snap, req);
+    if (!latest || Date.parse(latest.expires_at) <= Date.parse(clock.now)) {
       return {
         outcome: 'reply_only',
-        status: { status_text: mine.length > 0 ? 'Essa proposta já expirou. Se quiser, me faz de novo.' : 'Não tenho proposta pendente com você.' },
+        status: { status_text: latest ? 'Essa proposta já expirou. Se quiser, me faz de novo.' : 'Não tenho proposta pendente com você.' },
       };
     }
+    const resolution = { offer_id: latest.id, answer } as const;
     if (answer === 'no') {
-      return { outcome: 'reply_only', status: { status_text: 'Tudo bem, fica pra próxima.' }, resolution: { offer_id: live.id, answer: 'no' } };
+      return { outcome: 'reply_only', status: { status_text: 'Tudo bem, fica pra próxima.' }, resolution };
     }
-    if (
-      snap.employer_citizen_id !== null ||
-      live.amount_cents < snap.reservation_wage_cents_per_day ||
-      live.amount_cents > Math.max(cfg.maxWageCentsPerDay, snap.reservation_wage_cents_per_day)
-    ) {
-      return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+    const acceptance = acceptanceOf(latest);
+    if (latest.kind === 'job_wage') {
+      const amount = latest.amount_cents ?? -1;
+      if (
+        snap.employer_citizen_id !== null ||
+        amount < snap.reservation_wage_cents_per_day ||
+        amount > Math.max(cfg.maxWageCentsPerDay, snap.reservation_wage_cents_per_day)
+      ) {
+        return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+      }
+      return { outcome: 'accept', job: { kind: 'accept_job', wage_cents_per_day: amount, offer_id: latest.id }, resolution, acceptance };
     }
-    return {
-      outcome: 'accept',
-      job: { kind: 'accept_job', wage_cents_per_day: live.amount_cents, offer_id: live.id },
-      resolution: { offer_id: live.id, answer: 'yes' },
-    };
+    // raise, pickup_place e hora extra/atraso sem pedido gravado: o motor (C3/C5) aplica pelo tipo.
+    return { outcome: 'accept', resolution, acceptance };
   }
 
   private counterFor(topic: CounterOffer['topic']): CounterOffer {
@@ -368,9 +430,14 @@ class TurnValidator {
       return { outcome: 'decline', reason: 'R04_NPC_UNAVAILABLE' };
     }
     // 5) R03 expediente
-    if (!snap.on_shift) {
+    if (!snap.on_shift && !this.a.approved?.overtime) {
       if ((it.urgency === 'high' || it.urgency === 'emergency') && cfg.allowOvertimeNegotiation) {
-        return { outcome: 'negotiate', reason: 'R03_OFF_SHIFT', counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents } };
+        return {
+          outcome: 'negotiate',
+          reason: 'R03_OFF_SHIFT',
+          counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents },
+          offer: this.newOffer('overtime_fee', { amount_cents: cfg.overtimeFeeCents, unit: 'request' }, this.replayable()),
+        };
       }
       return { outcome: 'decline', reason: 'R03_OFF_SHIFT' };
     }
@@ -441,13 +508,15 @@ class TurnValidator {
     if (plannedMovement) {
       offset = Math.max(offset, minutesBetween(clock.now, plannedMovement.deadline_virtual) - cfg.deadlineSlackMinutes);
     }
-    if (snap.shift_ends_at) {
+    if (snap.shift_ends_at && snap.on_shift && !this.a.approved?.delay && !this.a.approved?.overtime) {
       const overflow = minutesBetween(addMinutes(snap.shift_ends_at, cfg.shiftToleranceMinutes), addMinutes(clock.now, offset + leg1 + leg2));
       if (overflow > 0) {
+        const delay = Math.min(240, Math.ceil(overflow));
         return {
           outcome: 'negotiate',
           reason: 'R08_TOO_FAR_OR_LATE',
-          counter: { topic: 'delay', delay_minutes: Math.min(240, Math.ceil(overflow)) },
+          counter: { topic: 'delay', delay_minutes: delay },
+          offer: this.newOffer('delay', { delay_minutes: delay }, this.replayable()),
         };
       }
     }

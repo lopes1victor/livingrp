@@ -134,8 +134,114 @@ describe('extractWageOffer', () => {
     expect(extractWageOffer('são 250 corridas por dia')).toEqual({ status: 'none' });
     expect(extractWageOffer('o carro custou R$ 900')).toEqual({ status: 'none' });
     expect(extractWageOffer('pago R$ 300 ou R$ 400 por dia')).toEqual({ status: 'ambiguous', reason: 'multiple' });
-    expect(extractWageOffer('pago R$ 20 por viagem')).toEqual({ status: 'ambiguous', reason: 'per_trip' });
+    expect(extractWageOffer('pago R$ 20 por viagem')).toEqual({ status: 'ambiguous', reason: 'other_period' });
     expect(extractWageOffer('te pago R$ 250')).toMatchObject({ status: 'ok', cents_per_day: 25_000, unit: 'none' });
+  });
+
+  // Revisão 3: singular/plural e qualquer outro período = ambíguo.
+  it.each([
+    ['B7 pago R$ 6.600 mensal', { status: 'ok', cents_per_day: 30_000, unit: 'month' }],
+    ['pago R$ 7.000 por mês', { status: 'ok', cents_per_day: 31_818, unit: 'month' }],
+    ['pago R$ 1.500 ao mês', { status: 'ok', cents_per_day: 6_818, unit: 'month' }],
+    ['pago R$ 300 semanal', { status: 'ok', cents_per_day: 6_000, unit: 'week' }],
+    ['pago R$ 250 diária', { status: 'ok', cents_per_day: 25_000, unit: 'day' }],
+    ['pago R$ 250 diário', { status: 'ok', cents_per_day: 25_000, unit: 'day' }],
+    ['pago R$ 40 a hora', { status: 'ok', cents_per_day: 32_000, unit: 'hour' }],
+    ['B8 pago R$ 300 por quinzena', { status: 'ambiguous', reason: 'other_period' }],
+    ['pago R$ 600 quinzenal', { status: 'ambiguous', reason: 'other_period' }],
+    ['pago R$ 36.000 anual', { status: 'ambiguous', reason: 'other_period' }],
+    ['pago R$ 36.000 por ano', { status: 'ambiguous', reason: 'other_period' }],
+    ['pago R$ 300 a cada 15 dias', { status: 'ambiguous', reason: 'other_period' }],
+    ['pago R$ 30 por corrida', { status: 'ambiguous', reason: 'other_period' }],
+    ['pago R$ 900 por trimestre', { status: 'ambiguous', reason: 'other_period' }],
+  ])('%s', (text, expected) => {
+    expect(extractWageOffer(text)).toMatchObject(expected);
+  });
+
+  it('pelo validador: mensal vira diária para confirmar; quinzena/anual vão para a reserva', async () => {
+    expect((await decide(rules, 'quer trabalhar comigo? pago R$ 6.600 mensal')).d.counter_offer).toEqual({ topic: 'salary_confirm', amount_cents: 30_000, unit: 'day' });
+    expect((await decide(rules, 'quer trabalhar comigo? pago R$ 1.800 mensal')).d).toMatchObject({ outcome: 'decline', reasons: ['R14_JOB_RULES'] });
+    for (const t of ['quer trabalhar comigo? pago R$ 300 por quinzena', 'quer trabalhar comigo? pago R$ 36.000 anual']) {
+      expect((await decide(rules, t)).d.counter_offer).toEqual({ topic: 'salary', amount_cents: 20_000, unit: 'day' });
+    }
+  });
+});
+
+describe('última oferta vale: emprego → hora extra → "fechado" aplica a hora extra', () => {
+  const OFF = { on_shift: false, employer_citizen_id: null as string | null };
+  const cfgOvertime = { ...CFG, allowOvertimeNegotiation: true, overtimeFeeCents: 12_000 };
+  const pickup = {
+    intent: { kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'prefeitura' }, urgency: 'high', when: { type: 'now' } } as const,
+    location: { kind: 'place', place_id: 'p1', code: 'city_hall', label: 'Prefeitura', coords: { x: 1000, y: 0, z: 0 }, heading: 0 } as const,
+  };
+
+  it('a sequência termina com a hora extra aplicada e SEM contrato', async () => {
+    const store = new InMemoryPendingOfferStore();
+    // 1) emprego
+    const t1 = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia', { now: '2026-12-03T22:00:00.000Z' });
+    await store.save(t1.d.pending_offer!);
+    // 2) pedido fora do expediente, urgente → contraproposta de hora extra (nova oferta substitui a anterior)
+    const t2 = validate([pickup], makeSnap(OFF), makeReq(), { now: '2026-12-03T22:01:00.000Z' }, cfgOvertime, { inbound_event_id: 'evt-2' });
+    expect(t2).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'overtime_fee', amount_cents: 12_000 } });
+    expect(t2.pending_offer).toMatchObject({ kind: 'overtime_fee', amount_cents: 12_000, replay: [pickup] });
+    await store.save(t2.pending_offer!);
+    expect(store.answerOf(t1.d.pending_offer!.id)).toBe('superseded');
+    const open = await store.open(CARLOS, PLAYER);
+    expect(open.map((o) => o.kind)).toEqual(['overtime_fee']);
+    // 3) "fechado"
+    const turn = rules.parseText('fechado', { now: '2026-12-03T22:02:00.000Z' });
+    const t3 = validate(
+      turn.intents.map((intent) => ({ intent })),
+      makeSnap({ ...OFF, pending_offers: open }),
+      makeReq(),
+      { now: '2026-12-03T22:02:00.000Z' },
+      cfgOvertime,
+      { message_text: 'fechado', inbound_event_id: 'evt-3' },
+    );
+    expect(t3.outcome).toBe('accept');
+    expect(t3.job_action).toBeUndefined(); // não contrata
+    expect(t3.offer_acceptance).toEqual({ offer_id: t2.pending_offer!.id, kind: 'overtime_fee', amount_cents: 12_000 });
+    expect(t3.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
+    expect(t3.pending_offer).toBeUndefined();
+    expect(checkReply(reply(t3), t3)).toEqual([]);
+  });
+
+  it('mesmo se o snapshot trouxer as duas ofertas, só a mais recente é considerada', async () => {
+    const job = (await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia', { now: '2026-12-03T22:00:00.000Z' })).d.pending_offer!;
+    const over = validate([pickup], makeSnap(OFF), makeReq(), { now: '2026-12-03T22:01:00.000Z' }, cfgOvertime, { inbound_event_id: 'evt-x' }).pending_offer!;
+    const t = validate(
+      [{ intent: { kind: 'CONFIRM_OFFER', answer: 'yes', urgency: 'normal', when: { type: 'now' } } }],
+      makeSnap({ ...OFF, pending_offers: [job, over] }),
+      makeReq(),
+      { now: '2026-12-03T22:02:00.000Z' },
+      cfgOvertime,
+    );
+    expect(t.job_action).toBeUndefined();
+    expect(t.offer_acceptance?.kind).toBe('overtime_fee');
+  });
+
+  it('hora extra confirmada mas o carro foi destruído nesse meio tempo → recusa, sem aceite', () => {
+    const over = validate([pickup], makeSnap(OFF), makeReq(), { now: '2026-12-03T22:01:00.000Z' }, cfgOvertime, { inbound_event_id: 'evt-y' }).pending_offer!;
+    const t = validate(
+      [{ intent: { kind: 'CONFIRM_OFFER', answer: 'yes', urgency: 'normal', when: { type: 'now' } } }],
+      makeSnap({ ...OFF, vehicle: null, pending_offers: [over] }),
+      makeReq(),
+      { now: '2026-12-03T22:02:00.000Z' },
+      cfgOvertime,
+    );
+    expect(t).toMatchObject({ outcome: 'decline', reasons: ['R06_NO_VEHICLE'], plan: [] });
+    expect(t.offer_acceptance).toBeUndefined();
+  });
+
+  it('toda negociação grava oferta (NEGOTIATE do jogador também)', () => {
+    const d = validate(
+      [{ intent: { kind: 'NEGOTIATE', topic: 'overtime_fee', urgency: 'normal', when: { type: 'now' } } }],
+      makeSnap(),
+      makeReq(),
+      { now: NOW },
+      CFG,
+    );
+    expect(d.pending_offer).toMatchObject({ kind: 'overtime_fee', amount_cents: CFG.overtimeFeeCents, unit: 'request' });
   });
 });
 

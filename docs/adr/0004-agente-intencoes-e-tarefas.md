@@ -2,6 +2,7 @@
 
 - **Status:** proposto (spike de arquitetura; aguarda revisão e check de produto)
 - **Data:** 2026-12-03
+- **Emenda 1 (PR #17, revisões 2 e 3):** ofertas pendentes e `CONFIRM_OFFER` (§4.6). `ACCEPT_JOB` nunca aceita direto; toda decisão `negotiate` grava uma oferta, só vale a mais recente e o "sim" a resolve pelo tipo dela.
 - **Prepara:** F2-03 (memória), F2-04 (agente/intent), F2-05 (motor de tarefas), F2-11 (tarefas encadeadas), F2-12 (orçamento de IA) — itens C1, C2, C3 e C5 do `docs/BACKLOG.md`
 - **Referências:** `PLAN.md` §3 (princípios) e §5 (aceite); `docs/CONTRACT.md` v0; `docs/LIVING_WORLD_CONTEXT.md` §3.2, §4, §7, §8, §13.4, §15, §16
 
@@ -232,6 +233,10 @@ export const Intent = z.discriminatedUnion("kind", [
     missing: z.array(z.enum(["pickup_place", "destination", "contact", "contact_number", "time", "intent"])).min(1).max(3),
     ...base,
   }).strict(),
+
+  // Emenda 1 (§4.6): resposta do jogador à oferta pendente MAIS RECENTE do NPC ("fechado", "não").
+  // O valor vem sempre da oferta gravada pelo motor, nunca desta mensagem.
+  z.object({ kind: z.literal("CONFIRM_OFFER"), answer: z.enum(["yes", "no"]), ...base }).strict(),
 ]);
 export type Intent = z.infer<typeof Intent>;
 export type IntentKind = Intent["kind"];
@@ -392,7 +397,7 @@ Ordem das checagens por intenção, parando na primeira falha:
 | 8 | R05 um deslocamento ativo | deslocamentos | `decline`, exceto `DRIVE_TO` do mesmo solicitante quando a tarefa ativa é `PICKUP_PLAYER` dele (vira tarefa encadeada `pending`). **Decisão consciente do slice:** um novo `DRIVE_TO` com outro `DRIVE_TO` já ativo (mudança de destino no meio da corrida) também é recusado. A resposta orienta "cancela e me pede de novo". Mudar o destino em curso fica para depois do slice |
 | 9 | R06 veículo | deslocamentos | `decline` |
 | 10 | R08 distância/tempo | deslocamentos | `decline` (ou `negotiate(delay)` se só o horário extrapola) |
-| 11 | R13/R14 emprego | `ACCEPT_JOB`, `QUIT_JOB` | `decline` |
+| 11 | R13/R14 emprego | `ACCEPT_JOB`, `QUIT_JOB`, `CONFIRM_OFFER` | `decline`. `ACCEPT_JOB` **nunca aceita direto** (§4.6): com salário válido vira `negotiate(salary_confirm)`; sem valor, ambíguo ou acima do teto, `negotiate(salary)` pela reserva; abaixo da reserva, `decline` |
 | 12 | R15 conteúdo do aviso (`GistGuard`, §7.4) | `NOTIFY_CONTACT` | recusa só o aviso; o resto da cadeia segue |
 
 Estimativa de distância e tempo (pura, testável, tudo em tempo **virtual**):
@@ -401,6 +406,28 @@ Estimativa de distância e tempo (pura, testável, tudo em tempo **virtual**):
 A origem é a **posição lógica** atual do NPC (C4). Para `PICKUP_PLAYER` com `then_to`, soma-se a segunda perna para checar o fim do turno.
 
 Combinação de várias intenções no mesmo turno: a decisão é **tudo ou nada para a cadeia física**. Se o `DRIVE_TO` falha, o `NOTIFY_CONTACT` que depende dele também cai. Intenções sem efeito (`SMALL_TALK`, `STATUS_QUERY`) sempre passam. `outcome` final = o mais restritivo, na ordem `decline > clarify > negotiate > accept > reply_only`.
+
+### 4.6 Ofertas pendentes e confirmação (emenda 1)
+
+Nenhum valor proposto vira efeito no mesmo turno. **Toda** decisão `negotiate` (emprego, hora extra, atraso, aumento, ponto de embarque) grava uma oferta pendente em `Decision.pending_offer`:
+
+```ts
+interface PendingOffer {
+  id: string;                       // 'offer:<inbound_event_id>'
+  kind: "job_wage" | "overtime_fee" | "delay" | "raise" | "pickup_place";
+  npc_citizen_id: string; requester_citizen_id: string;
+  amount_cents?: number; unit?: "day" | "request"; delay_minutes?: number;
+  replay?: ResolvedIntent[];        // hora extra/atraso: o pedido que a oferta destrava
+  created_at: string; expires_at: string;   // TTL virtual (padrão 30 min)
+}
+```
+
+Regras:
+
+1. **Só vale a última oferta.** Ao gravar uma oferta nova do NPC para o mesmo jogador, o motor marca as anteriores como `superseded` (`PendingOfferStore.save`). O `Validator` também considera só a mais recente do snapshot. Expirada (`expires_at <= agora`) ⇒ "essa proposta expirou", sem efeito.
+2. **`CONFIRM_OFFER(yes)` resolve exatamente essa oferta, pelo tipo dela.** O valor vem da oferta gravada, nunca da mensagem de confirmação. `job_wage` gera `job_action.accept_job` (se o NPC continua livre e o valor está entre a reserva e o teto). `overtime_fee`/`delay` revalidam o `replay` gravado com só aquela condição aprovada (o estado atual do NPC vale: carro destruído ⇒ `decline`). `raise`/`pickup_place` geram `offer_acceptance` para C3/C5 aplicarem. `CONFIRM_OFFER(no)` encerra a oferta (`offer_resolution`).
+3. **Salário por regra, por dia (`salary_confirm`).** O valor de `ACCEPT_JOB` vindo do parser (regras ou LLM) é ignorado. A regra extrai do texto cru do jogador: só conta dinheiro com `R$`/"reais", só o valor de salário (unidade depois dele ou verbo de pagamento antes), exatamente um. Hora, semana e mês (singular, plural e adjetivos: "mensal", "por mês", "ao mês", "diária"…) viram diária por regra fixa (hora × 8, semana ÷ 5, mês ÷ 22). Qualquer outro período ("quinzena", "anual", "a cada N dias", "por corrida") ou mais de um valor é **ambíguo** ⇒ contraproposta pela reserva. Contagens ("250 corridas") nunca viram dinheiro. A resposta mostra a unidade: "Fechado em R$ X por dia?".
+4. **Persistência (C3/C5).** `PendingOfferStore` (interface; versão em memória nos testes). Na implementação persistente: lock por NPC (§4.1), `resolve` na mesma transação do commit da decisão e `UNIQUE(offer_id)` no contrato, para dois "sim" seguidos não aceitarem duas vezes.
 
 ### 4.5 Commit (uma transação)
 
@@ -429,13 +456,14 @@ A resposta (`phone.send_message`) é enfileirada em `bridge_commands` **depois**
 |---|---|---|
 | `CANCEL_TASK` | `\b(cancela\|cancele\|deixa pra la\|nao precisa mais\|esquece)\b` | `scope=chain` |
 | `QUIT_JOB(employer)` | `\b(voce esta\|ta\|esta) demitido\b`, `\bnao preciso mais (de voce\|dos seus servicos)\b` | — |
-| `ACCEPT_JOB` | `\b(quer\|aceita) trabalhar (para\|comigo)\b`, `\bte contrato\b`, `\bvaga de motorista\b` | `R\$\s?(\d+[\.,]?\d*)` → centavos |
+| `ACCEPT_JOB` | `\b(quer\|aceita) trabalhar (para\|comigo)\b`, `\bte contrato\b`, `\bvaga de motorista\b` | salário por regra, por dia (`extractWageOffer`, §4.6); ambíguo ⇒ sem valor. É só proposta: o Validator sempre pede confirmação |
 | `NOTIFY_CONTACT` | `\b(avisa\|avise\|fala\|diz\|manda (uma )?mensagem)\b (para\|a\|o)?\s*(minha\|meu)?\s*(?<rel>esposa\|mulher\|marido\|namorad[ao]\|mae\|pai\|chefe\|filh[ao])\b(?: que)?(?<gist>.*)` ou `(?<name>[A-Z]\w+)` antes da normalização | relação → enum; gist = resto em 3ª pessoa (`estou` → `ele está`) |
 | `PICKUP_PLAYER` | `\b(vem\|venha\|vir\|passa\|pode vir)\b.*\b(buscar\|pegar)\b`, `\bme (busca\|pega)\b`, `\bpreciso de (uma )?carona\b` | lugar: `\b(na\|no\|em\|ao\|a\|pela\|pelo)\s+(?<place>[a-z0-9 ]{2,40}?)(?=$\| e \|,)`; `aqui\|onde estou` → `requester_position`; sem lugar → `requester_position` |
 | `DRIVE_TO` | `\b(vamos\|me leva\|leva\|segue\|toca\|bora)\b.*\b(para\|ate)\s+(?<place>…)` | `casa` → `requester_home`; `sua casa` → `npc_place(home)` |
 | `STATUS_QUERY` | `\bonde (voce )?(esta\|ta)\b`, `\b(vai demorar\|quanto tempo\|ja chegou\|chegando)\?` | `about` |
 | `NEGOTIATE` | `\b(quanto (voce )?cobra\|hora extra\|aumento\|desconto)\b` | valor e tópico |
 | `SMALL_TALK` | `\b(oi\|ola\|bom dia\|boa (tarde\|noite)\|valeu\|obrigad[oa])\b` | `topic` |
+| `CONFIRM_OFFER` (emenda 1) | cláusula inteira: `^(sim\|fechado\|combinado\|pode ser\|aceito\|topo\|ok\|beleza\|claro\|fechou)( chefe\|…)*$` → `yes`; `^(nao\|nao quero\|negativo\|nem pensar\|deixa quieto)$` → `no` | `answer` |
 | (fallback) | nada casou | `ASK_CLARIFICATION(intent)`, `confidence=0.3` |
 
 - **Gatilhos:** `estou chegando`, `quando estiver chegando` → `eta_below(ref=DRIVE_TO anterior, minutes=LW_NOTIFY_ETA_MIN=5)`; `quando sair`, `quando partir` → `on_intent_state(en_route)`; `quando chegar` → `on_intent_state(arrived)`; `as (\d{1,2})(h\|:(\d{2}))` → `at_virtual_time` (próxima ocorrência no relógio virtual); `daqui a (\d+) min` → `after_minutes`.
@@ -468,7 +496,9 @@ const WirePlace = z.object({
 
 const WireIntent = z.object({
   kind: z.enum(["PICKUP_PLAYER", "DRIVE_TO", "DECLINE", "NEGOTIATE", "SMALL_TALK", "NOTIFY_CONTACT",
-                "ACCEPT_JOB", "QUIT_JOB", "CANCEL_TASK", "STATUS_QUERY", "ASK_CLARIFICATION"]),
+                "ACCEPT_JOB", "QUIT_JOB", "CANCEL_TASK", "STATUS_QUERY", "ASK_CLARIFICATION",
+                "CONFIRM_OFFER"]),                // emenda 1
+  confirm_answer: z.enum(["yes", "no", "none"]), // emenda 1: só para CONFIRM_OFFER
   place: WirePlace,                          // pickup / destination / proposed_place
   then_place: WirePlace,                     // PICKUP_PLAYER.then_to
   contact_relation: z.enum(["spouse", "partner", "mother", "father", "child", "boss", "friend", "none"]),
@@ -1011,6 +1041,10 @@ São 41 casos: CAU 9, CON 7, PER 4, PCP 5, FIS 7, CHN 2, BUD 4, mais RUL-01, ARC
 - **RUL-01** Tabela de ≥ 40 frases pt-BR → `ParsedTurn` esperado (inclui "vem me buscar na prefeitura", "me pega aqui", "bora pra casa", "avisa minha mulher q to chegando", "cancela", "vc ta onde?", "tá demitido").
 - **ARC-01** Nenhum arquivo que alcança `@anthropic-ai/sdk` no grafo de imports (parser LLM, `LlmReplyComposer`, `Summarizer` e qualquer outro futuro) alcança `pg`, `db/`, `ledger/` ou o cliente de comandos.
 - **BUD-04** (primeiro uso do período) Given nenhuma linha em `ai_budget_counters` para o dia e o mês. When a primeira chamada reserva. Then as linhas dos dois escopos são criadas com `cap_*` do env e a reserva passa (não é lida como "esgotado").
+- **OFR-01** (emenda 1) Given um jogador livre de contrato. When "quer trabalhar comigo? pago R$ 300 por dia" (regras ou LLM com qualquer valor). Then `negotiate(salary_confirm, 30000, day)`, oferta pendente gravada, **nenhum** `job_action`. When depois "fechado". Then `accept_job` com o valor **da oferta**; um segundo "fechado" não faz nada.
+- **OFR-02** (emenda 1) Given a sequência emprego → pedido urgente fora do expediente (`negotiate(overtime_fee)`) → "fechado". Then a oferta de emprego fica `superseded`, a hora extra é aplicada (pedido revalidado, tarefa criada) e **nenhum** contrato nasce.
+- **OFR-03** (emenda 1) Unidades: "R$ 6.600 mensal" ⇒ R$ 300/dia para confirmar; "R$ 300 por quinzena", "R$ 36.000 anual", "por corrida", dois valores ou valor por extenso ⇒ contraproposta pela reserva; "o carro custou R$ 900 … te pago 300 por dia" não toma o 900 como salário.
+- **OFR-04** (emenda 1) Oferta expirada, de outro jogador ou de outro NPC ⇒ `reply_only`, sem efeito. NPC contratado por outro entre a oferta e o "sim" ⇒ `decline(R14)`.
 - **SHD-01** (opcional, manual ou CI com chave) Modo sombra: o mesmo corpus de RUL-01 passa pelo `LlmIntentParser` real; reporta concordância com as regras, custo, latência e taxa de `stop_reason=max_tokens` (meta < 2%, §5.2). Não bloqueia merge. Serve para a guardiã decidir modelo e `effort`.
 
 ## 12. Consequências

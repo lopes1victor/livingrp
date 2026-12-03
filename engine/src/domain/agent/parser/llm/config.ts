@@ -56,7 +56,7 @@ export type LlmEnvResult =
  * Lê o env. Com LW_LLM_ENABLED=true e configuração inválida (ex.: LW_LLM_MODEL vazio), devolve
  * `enabled: false` com `error`: o motor loga e sobe só com o parser por regras (ADR §5.2).
  */
-export function loadLlmEnv(env: NodeJS.ProcessEnv = process.env): LlmEnvResult {
+export function loadLlmEnv(env: NodeJS.ProcessEnv): LlmEnvResult {
   const parsed = llmEnvSchema.safeParse(env);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');

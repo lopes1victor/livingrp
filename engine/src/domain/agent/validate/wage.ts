@@ -19,17 +19,25 @@ export const DEFAULT_WAGE_RULES: WageRules = { hoursPerDay: 8, workDaysPerWeek: 
 
 export type WageExtraction =
   | { status: 'none' }
-  | { status: 'ambiguous'; reason: 'multiple' | 'per_trip' }
+  | { status: 'ambiguous'; reason: 'multiple' | 'other_period' }
   | { status: 'ok'; cents_per_day: number; stated_cents: number; unit: WageUnit };
 
 const MONEY_RE = /r\$\s?(\d[\d.,]*)|(\d[\d.,]*)\s?(?:reais|real|conto|contos|pila|pilas)\b/g;
-const UNIT_AFTER: ReadonlyArray<readonly [RegExp, WageUnit | 'per_trip']> = [
-  [/^(?:\s*(?:reais|real|conto|contos|pila|pilas))?\s*(?:por dia|ao dia|\/dia|a diaria|por diaria|diarios?|de diaria)\b/, 'day'],
-  [/^(?:\s*(?:reais|real|conto|contos|pila|pilas))?\s*(?:por hora|a hora|\/h\b|\/hora|por h\b)/, 'hour'],
-  [/^(?:\s*(?:reais|real|conto|contos|pila|pilas))?\s*(?:por semana|na semana|semanais?|\/semana|semanalmente)\b/, 'week'],
-  [/^(?:\s*(?:reais|real|conto|contos|pila|pilas))?\s*(?:por mes|no mes|ao mes|mensais?|\/mes|mensalmente)\b/, 'month'],
-  [/^(?:\s*(?:reais|real|conto|contos|pila|pilas))?\s*(?:por corrida|por viagem|cada corrida|cada viagem|por entrega)\b/, 'per_trip'],
+const CURRENCY = String.raw`(?:\s*(?:reais|real|conto|contos|pila|pilas))?\s*`;
+const unitRe = (alts: string) => new RegExp(String.raw`^${CURRENCY}(?:${alts})(?![a-z])`);
+// Singular e plural; "por/ao/no/a/o/de" + unidade e os adjetivos (diário, semanal, mensal…).
+const UNIT_AFTER: ReadonlyArray<readonly [RegExp, WageUnit]> = [
+  [unitRe(String.raw`(?:por|ao|o|de|a|cada) dia|\/dia|(?:a |por |de |na )?diarias?|diarios?|diariamente`), 'day'],
+  [unitRe(String.raw`(?:por|a|na|de|cada) hora|\/h|\/hora|por h|horarios?`), 'hour'],
+  [unitRe(String.raw`(?:por|na|a|da|de|cada) semana|\/semana|semanal|semanais|semanalmente`), 'week'],
+  [unitRe(String.raw`(?:por|no|ao|o|do|de|cada) mes|\/mes|mensal|mensais|mensalmente`), 'month'],
 ];
+/**
+ * Qualquer outro período/base de cálculo logo depois do valor é AMBÍGUO (vai para a
+ * contraproposta pela reserva): quinzena, ano, bimestre…, "a cada N dias", por corrida/viagem.
+ */
+const OTHER_PERIOD_RE =
+  /^(?:\s*(?:reais|real|conto|contos|pila|pilas))?(?:\s+\S+){0,3}?\s*\b(?:quinzena\w*|quinzena|quinzenal|quinzenais|ano|anos|anual|anuais|anualmente|bimestr\w*|trimestr\w*|semestr\w*|cada|corridas?|viagens?|viagem|entregas?|servicos?|turnos?|plantao|plantoes|jornadas?|periodos?|temporadas?)\b/;
 const PAY_BEFORE_RE = /\b(?:por|contrato|pago|pagar|pagaria|pagamos|pagando|salario|ganha|ganhar|ganharia|oferec\w*|diaria|recebe|receber)\b/;
 
 function toCents(numeral: string): number | undefined {
@@ -43,20 +51,21 @@ function toCents(numeral: string): number | undefined {
 
 export function extractWageOffer(text: string, rules: WageRules = DEFAULT_WAGE_RULES): WageExtraction {
   const c = normalizeText(text);
-  const found: Array<{ cents: number; unit: WageUnit | 'per_trip' }> = [];
+  const found: Array<{ cents: number; unit: WageUnit | 'other_period' }> = [];
   for (const m of c.matchAll(MONEY_RE)) {
     const cents = toCents((m[1] ?? m[2])!);
     if (cents === undefined) continue;
-    const after = c.slice(m.index + m[0].length);
+    const after = c.slice(m.index + m[0].length).split(/[,;.!?]/)[0] ?? '';
     const unitHit = UNIT_AFTER.find(([re]) => re.test(after));
+    const other = !unitHit && OTHER_PERIOD_RE.test(after);
     const before = c.slice(0, m.index).split(/[,;]/).at(-1)!.split(' ').slice(-4).join(' ');
-    if (!unitHit && !PAY_BEFORE_RE.test(before)) continue; // dinheiro, mas não salário
-    found.push({ cents, unit: unitHit ? unitHit[1] : 'none' });
+    if (!unitHit && !other && !PAY_BEFORE_RE.test(before)) continue; // dinheiro, mas não salário
+    found.push({ cents, unit: unitHit ? unitHit[1] : other ? 'other_period' : 'none' });
   }
   if (found.length === 0) return { status: 'none' };
   if (found.length > 1) return { status: 'ambiguous', reason: 'multiple' };
   const { cents, unit } = found[0]!;
-  if (unit === 'per_trip') return { status: 'ambiguous', reason: 'per_trip' };
+  if (unit === 'other_period') return { status: 'ambiguous', reason: 'other_period' };
   const perDay =
     unit === 'hour'
       ? cents * rules.hoursPerDay

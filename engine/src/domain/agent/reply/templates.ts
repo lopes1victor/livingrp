@@ -141,6 +141,8 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
         t = 'Combinado, {req}. Assim que você entrar no carro a gente segue pra {place}.';
       } else if (d.primary_intent === 'PICKUP_PLAYER' && isChained) {
         t = 'Combinado, {req}. No horário eu passo pra te pegar em {place}.';
+      } else if (d.primary_intent === 'CONFIRM_OFFER' && d.job_action?.kind !== 'accept_job') {
+        t = 'Fechado, {req}. Combinado.';
       } else {
         t = pick(ACCEPT[d.primary_intent], seed) ?? 'Beleza, {req}.';
       }

@@ -10,16 +10,17 @@ import { LlmIntentParser, type LlmMessagesClient } from './llm/LlmIntentParser.j
 import { RuleBasedIntentParser } from './rules/RuleBasedIntentParser.js';
 
 export interface CreateIntentParserOptions {
-  env?: NodeJS.ProcessEnv;
+  /** Env do processo, passado pela raiz de composição (o módulo do agente não lê `process`). */
+  env: NodeJS.ProcessEnv;
   log?: AgentLogger;
   budget?: AiBudget;
   /** Para testes: cliente falso. Sem ele, `new Anthropic()` lê ANTHROPIC_API_KEY do ambiente. */
   client?: LlmMessagesClient;
 }
 
-export function createIntentParser(opts: CreateIntentParserOptions = {}): IntentParser {
+export function createIntentParser(opts: CreateIntentParserOptions): IntentParser {
   const log = opts.log ?? silentLogger;
-  const env = loadLlmEnv(opts.env ?? process.env);
+  const env = loadLlmEnv(opts.env);
   const rules = new RuleBasedIntentParser({ notifyEtaMinutes: env.notifyEtaMinutes });
   if (!env.enabled) {
     if (env.error) log.error({}, env.error);
