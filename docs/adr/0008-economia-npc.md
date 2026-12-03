@@ -308,9 +308,11 @@ Memórias passam pelo módulo do C1 (fonte, importância, sem IA). Os eventos v�
   - Mesmo predicado dos óbitos do F3-03. A condição é conferida **depois** de travar os cidadãos (§5.3).
   - O despejo adiado continua devido: é reavaliado no fechamento seguinte e não reinicia a contagem de semanas.
 
-### 6.4 Morte e trava de rebaixamento
+### 6.4 Morte, emigração e trava de rebaixamento
 
-A trava `nonzero_balance` do ADR 0006 §8 passa a olhar só a conta pessoal de membros **vivos**. A conta de um membro morto fica **congelada à parte**, à espera da herança (BACKLOG), e não impede o rebaixamento do domicílio. A implementação ajusta `demotionLocks` (`demotion.ts`) nesse ponto.
+A trava `nonzero_balance` do ADR 0006 §8 passa a olhar só a conta pessoal de membros que ainda estão no mundo (`status` `alive` ou `missing`). A conta de um membro morto fica **congelada à parte**, à espera da herança (BACKLOG), e não impede o rebaixamento do domicílio. A implementação ajusta `demotionLocks` (`demotion.ts`) nesse ponto.
+
+Membro **emigrado** também não trava o rebaixamento: ele saiu do mundo (F3-04), e a conta pessoal dele fica congelada do mesmo jeito que a do morto, entrando no "congelado" da E5. O destino desse saldo (levar junto, deixar para o domicílio) fica com a mesma pendência da herança.
 
 ### 6.5 Rebaixamento e re-promoção
 
@@ -368,7 +370,7 @@ O ledger garante no banco a soma zero por transação, que `sys:world` só se mo
 - **E4:** para cada dívida, Σ `household_debt_payments` = Σ das transações `econ:debt:<id>:*`, e o status é coerente.
 - **E5, balanço da semana**, sobre as contas de NPC (`citizen` de npc e `household`):
   - ΔM_ativo = emitido (`econ:wage:` + `econ:endow:` + `seed:` + `admin:`) + entrada líquida do jogador (`ext:qbox`) − absorvido (`sinkToWorld` da economia) − Δcongelado;
-  - congelado = saldos das contas de domicílio rebaixado ou extinto e das contas pessoais de mortos;
+  - congelado = saldos das contas de domicílio rebaixado ou extinto e das contas pessoais de mortos e emigrados;
   - a igualdade tem de ser **exata**: confirma que não há outro caminho de dinheiro;
   - além disso, a **emissão líquida per capita** da semana ((emitido − absorvido) ÷ individualizados vivos) tem de ficar dentro de `LW_ECON_NET_ISSUE_BAND` (padrão −$200 a +$200 por pessoa e semana). Fora da faixa, alerta `economy.balance_out_of_band`, para pegar inflação ou colapso antes de virar regra.
 

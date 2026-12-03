@@ -424,7 +424,8 @@ describe('contas restritas', () => {
     await expect(
       issueFromWorld(pool, { ...base, caused_by: 'task:1', idempotency_key: randomUUID(), account: { account_id: npc.id }, amount_cents: 100 }),
     ).rejects.toBeInstanceOf(LedgerValidationError);
-    await issueFromWorld(pool, { ...base, caused_by: 'tick:salario', idempotency_key: randomUUID(), account: { account_id: npc.id }, amount_cents: 500 });
+    // ADR 0008 §2.1: com tick:, só as famílias econ:wage:/econ:endow:.
+    await issueFromWorld(pool, { ...base, caused_by: 'tick:salario', idempotency_key: `econ:wage:${randomUUID()}:0`, account: { account_id: npc.id }, amount_cents: 500 });
     await sinkToWorld(pool, { ...base, caused_by: 'task:compra', idempotency_key: randomUUID(), account: { account_id: npc.id }, amount_cents: 200 });
     expect((await getBalance(pool, { account_id: npc.id })).balance_cents).toBe(300);
     await expect(

@@ -31,6 +31,12 @@ export const SETTLEMENT_KEY_PREFIX = 'money_request:';
 /** Prefixos de caused_by que podem emitir dinheiro em 'sys:world' (espelha lw_world_issue_allowed). */
 export const WORLD_ISSUE_CAUSE_PREFIXES = ['seed:', 'tick:', 'admin:'] as const;
 
+/**
+ * Famílias de idempotency_key que podem emitir em 'sys:world' com causa 'tick:' (lista fechada,
+ * ADR 0008 §2.1; espelha lw_world_tick_issue_key_allowed da 0023). Nova família só por ADR.
+ */
+export const WORLD_TICK_ISSUE_KEY_RE = /^econ:(wage|endow):\S/;
+
 /** caused_by no formato '<tipo>:<id>' (ver convenções da 0001). */
 export const causedBySchema = z
   .string()
