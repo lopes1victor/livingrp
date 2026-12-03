@@ -32,7 +32,7 @@ import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createIntentParser, createLlmClient, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
@@ -195,7 +195,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
   // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que
   // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
-  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger });
+  // Um cliente do SDK para o parser e para a resposta (mesmo modelo e orçamento).
+  const llmClient = createLlmClient(process.env);
+  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
+  // Resposta em linguagem natural (ADR 0004 §6): com LW_LLM_REPLY_ENABLED=true e o LLM ligado, o
+  // LlmReplyComposer, sempre sob o ReplyGuard e o ImmersionGuard; senão, só templates.
+  const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' } });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -218,10 +223,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     parser,
     rulesParser,
     metrics,
+    replyComposer,
+    replyMetrics: metrics,
     relations,
     config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });
-  logger.info({ parser: agent.parserName }, 'agente: parser do turno');
+  logger.info({ parser: agent.parserName, reply: replyComposer ? 'llm' : 'template' }, 'agente: parser do turno');
   const agentWorker = new AgentTurnWorker(
     { pool, agent, logger },
     { pollMs: config.LW_AGENT_WORKER_POLL_MS, concurrency: config.LW_AGENT_WORKER_CONCURRENCY },
