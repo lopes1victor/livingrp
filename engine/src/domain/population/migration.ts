@@ -189,8 +189,10 @@ export async function migrateIndividuals(
     } else {
       const leaving = h.members.filter((m) => movingIds.includes(m));
       await client.query(
-        `UPDATE household_members SET left_at = greatest(now(), joined_at) WHERE household_id = $1 AND citizen_id = ANY($2::uuid[]) AND left_at IS NULL`,
-        [h.household_id, leaving],
+        // left_at em hora real (como joined_at); left_virtual_at na hora virtual da migração (0030).
+        `UPDATE household_members SET left_at = greatest(now(), joined_at), left_virtual_at = $3
+          WHERE household_id = $1 AND citizen_id = ANY($2::uuid[]) AND left_at IS NULL`,
+        [h.household_id, leaving, input.virtualTime],
       );
       result.membersLeft.push(...leaving);
     }

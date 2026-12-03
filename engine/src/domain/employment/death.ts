@@ -3,7 +3,7 @@ import type { PoolClient } from '../../db.js';
 /**
  * Efeitos da morte de um NPC sobre o emprego (F3-03, revisão do #45). Roda na MESMA transação do
  * óbito (markCitizenDeadTx), com a linha do cidadão já travada (ordem: cidadão → ocupação →
- * cobrança/comando).
+ * cobrança/comando; exceção: as ocupações de quem o morto empregava, abaixo).
  *
  *  1. Toda ocupação aberta do NPC (contrato com jogador, emprego comum e ocupação autônoma) é
  *     encerrada com `ended_reason = 'death'`, sem cobrança de rescisão nem do período parcial. A
@@ -99,6 +99,10 @@ export async function endEmploymentOnDeath(
   out.successionsOpened.push(...self.rows.map((r) => r.id));
 
   // Sucessão de empregador: quem trabalhava para o morto continua com a ocupação aberta até a herança.
+  // EXCEÇÃO à ordem "cidadão primeiro" (revisão do #52): trava as ocupações de OUTROS cidadãos
+  // (os empregados) sem travar esses cidadãos antes. Sem ciclo hoje: nenhum caminho trava a
+  // ocupação de um empregado e depois o cidadão empregador (a folha trava o NPC contratado e depois
+  // o contrato dele). Quem criar esse caminho precisa travar o empregador antes. Ver ../citizens/death.ts.
   const staff = await client.query<{ id: string }>(
     `SELECT id FROM occupations WHERE employer_citizen_id = $1 AND valid_to IS NULL ORDER BY id FOR UPDATE`,
     [input.citizenId],
