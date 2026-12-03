@@ -1,0 +1,127 @@
+import type { FastifyInstance } from 'fastify';
+import type { Logger } from 'pino';
+import { EVENT_TYPES, type CommandType } from './bridge/contract.js';
+import { VirtualClock, type MonotonicNow } from './clock/clock.js';
+import { PgLeaderLock } from './clock/leader.js';
+import { TickRegistry, TickScheduler } from './clock/scheduler.js';
+import { PgCommandNotifier } from './commands/notifier.js';
+import { CommandOutbox } from './commands/outbox.js';
+import type { Config } from './config.js';
+import { createPool, type Pool } from './db.js';
+import { registerLoggingHandlers } from './events/ingest.js';
+import { EventHandlerRegistry } from './events/registry.js';
+import { buildApp } from './http/app.js';
+import { createRedis, type Redis } from './redis.js';
+
+export interface Engine {
+  config: Config;
+  pool: Pool;
+  redis: Redis;
+  clock: VirtualClock;
+  eventRegistry: EventHandlerRegistry;
+  tickRegistry: TickRegistry;
+  outbox: CommandOutbox;
+  scheduler: TickScheduler;
+  app: FastifyInstance;
+  /** Para tudo na ordem certa (checkpoint final do relógio incluso). */
+  stop(): Promise<void>;
+}
+
+export interface StartOptions {
+  /** Relógio real monotônico (testes). */
+  realNow?: MonotonicNow;
+  /** Intervalo da varredura de prazos de comandos, ms (padrão 1000). */
+  expiryIntervalMs?: number;
+  /** Não chama listen (testes usam app.inject). */
+  listen?: boolean;
+}
+
+/**
+ * Monta e sobe o motor. Postgres é obrigatório; Redis NÃO: a conexão é aberta em segundo
+ * plano e reconecta sozinha, e nada no caminho crítico (relógio, ticks, eventos,
+ * comandos) depende dela — está disponível para filas/cache reconstruíveis.
+ */
+export async function startEngine(config: Config, logger: Logger, opts: StartOptions = {}): Promise<Engine> {
+  const pool = createPool(config.LW_DATABASE_URL);
+  pool.on('error', (err) => logger.error({ err }, 'erro em conexão ociosa do pool'));
+
+  const redis = createRedis(config.LW_REDIS_URL);
+  let redisWarned = false;
+  redis.on('error', (err) => {
+    if (!redisWarned) logger.warn({ err }, 'redis indisponível (motor segue sem ele; reconectando)');
+    redisWarned = true;
+  });
+  redis.on('ready', () => {
+    redisWarned = false;
+    logger.info('redis conectado');
+  });
+  redis.connect().catch(() => undefined);
+
+  // Relógio virtual retoma do último ponto persistido (sem contar o tempo desligado).
+  const clock = await VirtualClock.resume(pool, {
+    scale: config.LW_TIME_SCALE,
+    ...(opts.realNow ? { realNow: opts.realNow } : {}),
+  });
+  logger.info({ virtual_time: clock.now().toISOString(), scale: clock.scale }, 'relógio virtual retomado');
+
+  // Registros onde os lotes de domínio plugam seus handlers.
+  const eventRegistry = new EventHandlerRegistry();
+  registerLoggingHandlers(eventRegistry, EVENT_TYPES);
+  const tickRegistry = new TickRegistry();
+
+  const notifier = new PgCommandNotifier(pool, logger);
+  await notifier.start();
+  const outbox = new CommandOutbox({
+    pool,
+    notifier,
+    logger,
+    graceMs: config.LW_COMMAND_GRACE_S * 1000,
+    execTimeoutsS: config.LW_COMMAND_EXEC_TIMEOUTS as Partial<Record<CommandType, number>>,
+    moneyRetentionDays: config.LW_MONEY_RETENTION_DAYS,
+  });
+  outbox.startExpiry(opts.expiryIntervalMs);
+
+  const scheduler = new TickScheduler({
+    pool,
+    clock,
+    registry: tickRegistry,
+    logger,
+    intervals: {
+      fast: config.LW_TICK_FAST_S,
+      medium: config.LW_TICK_MEDIUM_S,
+      slow: config.LW_TICK_SLOW_S,
+      demographic: config.LW_TICK_DEMOGRAPHIC_S,
+    },
+    checkpointMs: config.LW_CLOCK_CHECKPOINT_MS,
+    // Eleição por advisory lock do Postgres: por mundo (banco) e independente do Redis.
+    lease: new PgLeaderLock(pool, logger),
+  });
+  scheduler.start();
+
+  const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox });
+  app.addHook('preClose', () => notifier.close());
+  if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });
+  else await app.ready();
+
+  let stopped = false;
+  return {
+    config,
+    pool,
+    redis,
+    clock,
+    eventRegistry,
+    tickRegistry,
+    outbox,
+    scheduler,
+    app,
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      await scheduler.stop(); // grava o checkpoint final do relógio
+      outbox.stopExpiry();
+      await app.close();
+      redis.disconnect();
+      await pool.end();
+    },
+  };
+}

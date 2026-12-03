@@ -63,13 +63,15 @@ Long-poll: responde assim que houver comandos com `seq > after`, ou `{ "commands
 
 A ponte guarda o maior `seq` processado. Ao reiniciar começa com `after=0`; o motor só devolve comandos **pendentes** (sem resultado final), e a ponte ignora `id` já executado (idempotência dos dois lados).
 
+O `seq` segue a ordem de COMMIT no motor: um comando nunca aparece com `seq` menor que um já entregue. O motor registra cada entrega (primeira entrega e número de entregas); comando já entregue e ainda sem resultado continua sendo devolvido a `after=0`.
+
 `POST /v1/bridge/commands/{id}/result`
 
 ```json
 { "status": "ok" | "failed" | "rejected", "detail": "texto curto", "data": { }, "reported_at": "..." }
 ```
 
-`rejected` = a ponte não aceitou (payload inválido, recurso ausente). `failed` = tentou e falhou (carro destruído, rota travada). Reenviar o mesmo resultado é idempotente (`200`); um resultado diferente para comando já finalizado → `409`. "Mesmo resultado" compara só `status` e `data`; `detail` e `reported_at` ficam **fora** da comparação (a ponte mantém `reported_at` fixo nos reenvios, mas o motor não deve depender disso).
+`rejected` = a ponte não aceitou (payload inválido, recurso ausente). `failed` = tentou e falhou (carro destruído, rota travada). Reenviar o mesmo resultado é idempotente (`200`); um resultado diferente para comando já finalizado → `409`, **exceto** quando o final gravado é incerto (`failed` com `data.uncertain = true`, ex.: `execution_timeout` do motor): aí o primeiro resultado real da ponte é aceito como **reconciliação** (`200` com `reconciled: true`), registrado à parte (o final original não é reescrito) e repassado ao domínio; reenviar a mesma reconciliação → `200`, outra diferente → `409`. "Mesmo resultado" compara só `status` e `data`; `detail` e `reported_at` ficam **fora** da comparação (a ponte mantém `reported_at` fixo nos reenvios, mas o motor não deve depender disso).
 
 | type | payload | data no resultado |
 |---|---|---|
@@ -86,8 +88,11 @@ Regras:
 - A ponte **não decide** nada de negócio: executa, mede e reporta. Ela pode recusar por segurança (modelo inválido, coordenadas fora do mapa, jogador offline — exceto `phone.send_message`, ver regras de telefonia).
 - A ponte **nunca executa código** recebido (`load`, `loadstring`, `ExecuteCommand` com texto do motor etc.).
 - Comandos de dinheiro: a ponte guarda as `idempotency_key` já aplicadas (KVP do servidor) para não cobrar duas vezes após reinício.
+- **`deadline` é o prazo para a ponte COMEÇAR a executar**, não para terminar. A ponte verifica antes de começar e, se vencido, reporta `failed` com `detail: "deadline"`. Depois de começar, executa até o fim mesmo que o deadline passe.
+- O motor só finaliza sozinho como `failed`/`deadline` o comando **nunca entregue** cujo `deadline + folga` venceu. Comando entregue e sem resultado tem um **teto de execução**, contado da primeira entrega: `timeout_s` do payload quando existir, senão um padrão por tipo configurado no motor, mais a folga. Ao estourar, o motor finaliza como `failed` com `detail: "execution_timeout"` e `data.uncertain = true`; um resultado da ponte que chegue depois vira reconciliação (ver acima).
 - Comando com `deadline` vencido → resultado `failed` com `detail: "deadline"`. **Exceção:** se o handler tem estado persistido para o comando (ex.: a `idempotency_key` de dinheiro já aplicada ou incerta), o resultado gravado **sempre vence o deadline**, porque o efeito já aconteceu. Um comando reentregue após reinício devolve o resultado original, nunca `deadline`.
-- Tolerância de relógio: a ponte considera o comando vencido quando `deadline + lw_deadline_grace_s <= agora` (relógio do servidor FiveM; padrão 2 s, máx. 60). O motor deve dar ao `deadline` folga maior que a defasagem esperada entre os relógios.
+- Tolerância de relógio: a ponte considera o comando vencido quando `deadline + lw_deadline_grace_s <= agora` (relógio do servidor FiveM; padrão 2 s, máx. 60). O motor usa uma folga própria (`LW_COMMAND_GRACE_S`, padrão 60 s) **maior ou igual** ao máximo de `lw_deadline_grace_s`: até `deadline + folga` ele continua entregando o comando não entregue (quem decide se ainda dá para começar é a ponte) e só depois o finaliza.
+- Dinheiro: o motor nunca expira comando de dinheiro por `deadline` (continua entregável até a retenção, abaixo); entregue e sem resultado segue o teto de execução (termina incerto).
 
 Regras físicas (`npc.*`, **v0.2**; ADR `docs/adr/0002-orquestrador-fisico-npc.md`):
 - Comandos `npc.*` são de **longa duração**: o resultado só é enviado quando a ação física termina. O progresso vai por `npc.entity.state`. Reentregar um comando em execução não o reexecuta (e não gera resultado novo).

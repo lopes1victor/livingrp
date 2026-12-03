@@ -1,0 +1,460 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { Logger } from 'pino';
+import {
+  commandPayloadSchemas,
+  describeZodError,
+  MONEY_COMMAND_TYPES,
+  type CommandPayload,
+  type CommandResultBody,
+  type CommandResultStatus,
+  type CommandType,
+} from '../bridge/contract.js';
+import { withTransaction, type Pool, type PoolClient } from '../db.js';
+import type { PgCommandNotifier } from './notifier.js';
+
+export class InvalidCommandError extends Error {
+  override readonly name = 'InvalidCommandError';
+}
+
+export interface EnqueueInput<T extends CommandType = CommandType> {
+  type: T;
+  payload: CommandPayload<T>;
+  /** Causa do comando, formato '<tipo>:<id>' (ex.: 'task:<uuid>'). Obrigatório. */
+  causedBy: string;
+  /**
+   * Prazo para a ponte COMEÇAR a executar, em hora REAL (contrato §2). Sem prazo:
+   * null/undefined. Não é prazo de término (ver teto de execução no CommandOutbox).
+   */
+  deadline?: Date | null;
+}
+
+export interface EnqueuedCommand {
+  seq: bigint;
+  id: string;
+}
+
+function validateInput<T extends CommandType>(input: EnqueueInput<T>): unknown {
+  const schema = commandPayloadSchemas[input.type];
+  if (!schema) throw new InvalidCommandError(`tipo de comando desconhecido: ${String(input.type)}`);
+  const parsed = schema.safeParse(input.payload);
+  if (!parsed.success) throw new InvalidCommandError(`payload inválido para ${input.type}: ${describeZodError(parsed.error)}`);
+  if (!/^[a-z_]+:.+/.test(input.causedBy)) throw new InvalidCommandError(`caused_by inválido: ${input.causedBy}`);
+  return parsed.data;
+}
+
+/**
+ * Enfileira um comando para a ponte (outbox em bridge_commands).
+ *
+ * Passe o `client` da transação que decidiu o comando (ex.: o motor de tarefas): o
+ * comando só fica visível para a ponte se aquela transação fizer COMMIT — o NOTIFY do
+ * trigger também só sai no COMMIT. Payload é validado contra o contrato antes.
+ *
+ * IMPORTANTE: o INSERT pega o advisory lock que ordena `seq` e o segura até o fim da
+ * transação. Enfileire SEMPRE no fim da transação (depois do trabalho pesado), senão
+ * todas as outras transações que enfileiram esperam por esta. Em handlers de evento e
+ * de tick use `ctx.enqueueCommand`, que adia o INSERT para o fim automaticamente.
+ */
+export async function enqueueCommand<T extends CommandType>(
+  db: Pool | PoolClient,
+  input: EnqueueInput<T>,
+): Promise<EnqueuedCommand> {
+  const payload = validateInput(input);
+  const { rows } = await db.query<{ seq: string; id: string }>(
+    `INSERT INTO bridge_commands (type, payload, caused_by, deadline)
+     VALUES ($1, $2, $3, $4) RETURNING seq, id`,
+    [input.type, JSON.stringify(payload), input.causedBy, input.deadline ?? null],
+  );
+  const row = rows[0]!;
+  return { seq: BigInt(row.seq), id: row.id };
+}
+
+/**
+ * Comandos decididos durante uma transação e gravados só no fim dela (`flush`), para o
+ * lock de `seq` ficar retido pelo menor tempo possível. Valida já no `add`.
+ */
+export class DeferredCommands {
+  private readonly items: EnqueueInput[] = [];
+
+  add<T extends CommandType>(input: EnqueueInput<T>): void {
+    validateInput(input);
+    this.items.push(input as unknown as EnqueueInput);
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+
+  async flush(client: PoolClient): Promise<EnqueuedCommand[]> {
+    const out: EnqueuedCommand[] = [];
+    for (const item of this.items.splice(0)) out.push(await enqueueCommand(client, item));
+    return out;
+  }
+}
+
+export interface WireCommand {
+  seq: number;
+  id: string;
+  type: string;
+  issued_at: string;
+  deadline: string | null;
+  payload: unknown;
+}
+
+interface CommandRow {
+  seq: string;
+  id: string;
+  type: string;
+  issued_at: Date;
+  deadline: Date | null;
+  payload: unknown;
+  caused_by: string;
+}
+
+const toWire = (r: CommandRow): WireCommand => ({
+  seq: Number(r.seq),
+  id: r.id,
+  type: r.type,
+  issued_at: r.issued_at.toISOString(),
+  deadline: r.deadline ? r.deadline.toISOString() : null,
+  payload: r.payload,
+});
+
+/** Resultado normalizado como gravado em bridge_commands.result (ou .reconciliation). */
+export interface StoredResult {
+  status: CommandResultStatus;
+  detail: string | null;
+  data: Record<string, unknown>;
+  reported_at: string;
+  /** 'bridge' (reportado pela ponte) ou 'engine' (deadline, teto de execução, retenção). */
+  source: 'bridge' | 'engine';
+}
+
+/**
+ * Leitura de negócio de um resultado final (contrato §2):
+ *  - `ok`: executado.
+ *  - `failed`: tentou e não conseguiu (efeito NÃO aconteceu).
+ *  - `uncertain`: `failed` com `data.uncertain = true` — o efeito pode ter acontecido
+ *    (dinheiro, teto de execução). Exige conciliação; nunca tratar como "não feito".
+ *  - `retryable`: `rejected` com detail `player_offline` — pode ser falso logo após
+ *    reinício da ponte; o domínio pode reenfileirar (dinheiro: mesma idempotency_key).
+ *  - `rejected`: recusa definitiva da ponte.
+ */
+export type ResultClass = 'ok' | 'failed' | 'uncertain' | 'retryable' | 'rejected';
+
+export function classifyResult(result: Pick<StoredResult, 'status' | 'detail' | 'data'>): ResultClass {
+  if (result.status === 'ok') return 'ok';
+  if (result.status === 'failed') return result.data?.uncertain === true ? 'uncertain' : 'failed';
+  return result.detail === 'player_offline' ? 'retryable' : 'rejected';
+}
+
+export interface CommandResultContext {
+  client: PoolClient;
+  command: { id: string; seq: bigint; type: CommandType; payload: unknown; caused_by: string; issued_at: Date };
+  result: StoredResult;
+  resultClass: ResultClass;
+  /**
+   * true quando é o resultado real da ponte chegando depois de um final incerto do motor
+   * (ex.: execution_timeout). O handler deve conciliar o que fez com o resultado incerto.
+   */
+  reconciliation: boolean;
+  log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+}
+
+export type CommandResultHandler = (ctx: CommandResultContext) => Promise<void>;
+
+export type ReportOutcome =
+  | { outcome: 'recorded'; status: CommandResultStatus }
+  | { outcome: 'reconciled'; status: CommandResultStatus }
+  | { outcome: 'duplicate'; status: CommandResultStatus }
+  | { outcome: 'conflict'; status: CommandResultStatus }
+  | { outcome: 'not_found' };
+
+/** Contrato §2: "mesmo resultado" compara só status e data (detail e reported_at fora). */
+function sameResult(a: StoredResult, b: StoredResult): boolean {
+  return a.status === b.status && isDeepStrictEqual(a.data ?? {}, b.data ?? {});
+}
+
+const MONEY_TYPES: readonly string[] = MONEY_COMMAND_TYPES;
+
+/** Teto de execução padrão (s) por tipo, contado a partir da 1ª entrega. */
+export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
+  'npc.materialize': 120,
+  'npc.drive_to': 1800,
+  'npc.wait_for_player': 600, // normalmente vem timeout_s no payload
+  'npc.dematerialize': 120,
+  'phone.send_message': 60,
+  'money.charge_player': 300,
+  'money.pay_player': 300,
+};
+
+export interface CommandOutboxDeps {
+  pool: Pool;
+  notifier: PgCommandNotifier;
+  logger: Logger;
+  /** Máximo de comandos por resposta do long-poll (padrão 100). */
+  pageSize?: number;
+  /**
+   * Folga (ms) somada ao deadline e ao teto de execução. Deve ser ≥ lw_deadline_grace_s
+   * da ponte (até 60 s), para o motor nunca desistir antes da ponte. Padrão 60 000.
+   */
+  graceMs?: number;
+  /** Teto de execução (s) por tipo; sobrescreve DEFAULT_EXEC_TIMEOUTS_S. timeout_s do payload tem precedência. */
+  execTimeoutsS?: Partial<Record<CommandType, number>>;
+  /**
+   * Idade máxima (dias) para entregar comando de dinheiro. A ponte apaga as chaves
+   * aplicadas após lw_money_kvp_ttl_days (30); o motor para antes. Padrão 29.
+   */
+  moneyRetentionDays?: number;
+}
+
+const engineResult = (detail: string, data: Record<string, unknown>): StoredResult => ({
+  status: 'failed',
+  detail,
+  data,
+  reported_at: new Date().toISOString(),
+  source: 'engine',
+});
+
+/**
+ * Lado do motor do canal de comandos: long-poll (com registro de entrega), resultados,
+ * reconciliação e finalização pelo motor (deadline, teto de execução, retenção).
+ * Handlers de resultado (ex.: conciliação de dinheiro do B3) rodam na mesma transação
+ * que grava o resultado.
+ */
+export class CommandOutbox {
+  private readonly resultHandlers = new Map<string, { name: string; fn: CommandResultHandler }[]>();
+  private readonly pageSize: number;
+  private readonly graceS: number;
+  private readonly moneyRetentionDays: number;
+  private readonly execTimeouts: string;
+  private expiryTimer: NodeJS.Timeout | undefined;
+
+  constructor(private readonly deps: CommandOutboxDeps) {
+    this.pageSize = deps.pageSize ?? 100;
+    this.graceS = (deps.graceMs ?? 60_000) / 1000;
+    this.moneyRetentionDays = deps.moneyRetentionDays ?? 29;
+    this.execTimeouts = JSON.stringify({ ...DEFAULT_EXEC_TIMEOUTS_S, ...deps.execTimeoutsS });
+  }
+
+  enqueue<T extends CommandType>(input: EnqueueInput<T>, db: Pool | PoolClient = this.deps.pool): Promise<EnqueuedCommand> {
+    return enqueueCommand(db, input);
+  }
+
+  /** Registra handler chamado quando um comando do tipo recebe resultado final (ou reconciliação). */
+  onResult(type: CommandType, name: string, fn: CommandResultHandler): void {
+    const list = this.resultHandlers.get(type) ?? [];
+    if (list.some((h) => h.name === name)) throw new Error(`handler de resultado duplicado: ${type}/${name}`);
+    list.push({ name, fn });
+    this.resultHandlers.set(type, list);
+  }
+
+  /**
+   * Entrega os comandos com seq > after e registra a entrega (delivered_at na 1ª vez,
+   * delivery_count sempre). Entregáveis = pendentes e:
+   *  - já entregues antes (em execução: reentrega após reinício da ponte, que ignora id já executado);
+   *  - comuns não entregues: até deadline + folga (a ponte decide com a folga dela);
+   *  - dinheiro: até a retenção, mesmo com deadline vencido (o resultado persistido na
+   *    ponte vence o deadline — contrato §2).
+   * A entrega é gravada antes da resposta sair: se a resposta se perder, o comando conta
+   * como entregue e termina, no pior caso, incerto (nunca "não executado" por engano).
+   */
+  async pending(after: bigint): Promise<WireCommand[]> {
+    const { rows } = await this.deps.pool.query<CommandRow>(
+      `UPDATE bridge_commands c
+          SET delivered_at = coalesce(c.delivered_at, now()), delivery_count = c.delivery_count + 1
+        WHERE c.id IN (
+          SELECT id FROM bridge_commands
+           WHERE status = 'pending' AND seq > $1
+             AND CASE WHEN type = ANY($3::text[])
+                      THEN issued_at > now() - make_interval(days => $4)
+                      ELSE delivered_at IS NOT NULL OR deadline IS NULL
+                           OR deadline + make_interval(secs => $5) > now() END
+           ORDER BY seq
+           LIMIT $2)
+          AND c.status = 'pending'
+        RETURNING c.seq, c.id, c.type, c.issued_at, c.deadline, c.payload, c.caused_by`,
+      [after.toString(), this.pageSize, MONEY_TYPES, this.moneyRetentionDays, this.graceS],
+    );
+    return rows.sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1)).map(toWire);
+  }
+
+  /**
+   * Long-poll: devolve já se houver pendentes; senão espera NOTIFY até waitMs.
+   * Após cada NOTIFY relê o banco (o NOTIFY é só um "acorde", nunca a fonte).
+   */
+  async poll(after: bigint, waitMs: number, signal?: AbortSignal): Promise<WireCommand[]> {
+    const until = Date.now() + waitMs;
+    for (;;) {
+      const waiter = this.deps.notifier.waiter(after);
+      if (signal?.aborted) {
+        waiter.cancel();
+        return [];
+      }
+      const commands = await this.pending(after);
+      const remaining = until - Date.now();
+      if (commands.length > 0 || remaining <= 0) {
+        waiter.cancel();
+        return commands;
+      }
+      await waiter.wait(remaining, signal);
+      if (signal?.aborted) return [];
+    }
+  }
+
+  /**
+   * Grava o resultado reportado pela ponte (contrato §2). Idempotente:
+   *  - pendente → grava (recorded);
+   *  - final com mesmo status+data → duplicate;
+   *  - final INCERTO (data.uncertain) e ainda sem reconciliação → grava em
+   *    `reconciliation` e chama os handlers com reconciliation=true (reconciled);
+   *    reconciliação já gravada com mesmo status+data → duplicate;
+   *  - qualquer outro caso → conflict (409).
+   */
+  async report(id: string, body: CommandResultBody): Promise<ReportOutcome> {
+    const result: StoredResult = {
+      status: body.status,
+      detail: body.detail ?? null,
+      data: body.data ?? {},
+      reported_at: body.reported_at ?? new Date().toISOString(),
+      source: 'bridge',
+    };
+    return withTransaction(this.deps.pool, async (client) => {
+      const { rows } = await client.query<
+        CommandRow & { status: string; result: StoredResult | null; reconciliation: StoredResult | null }
+      >(
+        `SELECT seq, id, type, issued_at, deadline, payload, caused_by, status, result, reconciliation
+           FROM bridge_commands WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      const row = rows[0];
+      if (!row) return { outcome: 'not_found' } as const;
+      if (row.status === 'pending') {
+        await this.finalize(client, row, result);
+        return { outcome: 'recorded', status: result.status } as const;
+      }
+      const previous = row.result as StoredResult;
+      if (sameResult(previous, result)) return { outcome: 'duplicate', status: previous.status } as const;
+      if (classifyResult(previous) === 'uncertain') {
+        if (row.reconciliation) {
+          if (sameResult(row.reconciliation, result)) return { outcome: 'duplicate', status: result.status } as const;
+        } else {
+          await client.query('UPDATE bridge_commands SET reconciliation = $2 WHERE id = $1', [row.id, JSON.stringify(result)]);
+          this.deps.logger.info(
+            { command_id: row.id, command_type: row.type, previous, reported: result },
+            'resultado da ponte reconcilia final incerto',
+          );
+          await this.runHandlers(client, row, result, true);
+          return { outcome: 'reconciled', status: result.status } as const;
+        }
+      }
+      // Não sobrescreve (triggers de imutabilidade), mas deixa rastro.
+      this.deps.logger.warn(
+        { command_id: row.id, command_type: row.type, stored: previous, reported: result },
+        'resultado diferente para comando já finalizado (409)',
+      );
+      return { outcome: 'conflict', status: previous.status } as const;
+    });
+  }
+
+  private async finalize(client: PoolClient, row: CommandRow, result: StoredResult): Promise<void> {
+    await client.query(
+      `UPDATE bridge_commands SET status = $2, result = $3, completed_at = now() WHERE id = $1`,
+      [row.id, result.status, JSON.stringify(result)],
+    );
+    await this.runHandlers(client, row, result, false);
+  }
+
+  private async runHandlers(client: PoolClient, row: CommandRow, result: StoredResult, reconciliation: boolean): Promise<void> {
+    const ctx: CommandResultContext = {
+      client,
+      command: {
+        id: row.id,
+        seq: BigInt(row.seq),
+        type: row.type as CommandType,
+        payload: row.payload,
+        caused_by: row.caused_by,
+        issued_at: row.issued_at,
+      },
+      result,
+      resultClass: classifyResult(result),
+      reconciliation,
+      log: this.deps.logger.child({ command_id: row.id, command_type: row.type }),
+    };
+    for (const h of this.resultHandlers.get(row.type) ?? []) {
+      await h.fn(ctx);
+    }
+  }
+
+  /**
+   * Finaliza pelo lado do motor os pendentes que não terão mais resultado da ponte:
+   *  - NUNCA entregue, comum, com deadline + folga vencido → `failed`/`deadline`
+   *    (não começou; um report posterior igual da ponte vira duplicate);
+   *  - ENTREGUE e sem resultado além do teto de execução (timeout_s do payload, senão o
+   *    padrão do tipo, + folga, contado da 1ª entrega) → `failed`/`execution_timeout`
+   *    com `data.uncertain = true` (pode ter executado);
+   *  - dinheiro NUNCA entregue e mais velho que a retenção → `failed`/`money_retention`
+   *    com `data.uncertain = true`. Dinheiro nunca expira por deadline no motor.
+   * Um resultado real da ponte que chegue depois de um final incerto é aceito como
+   * reconciliação (ver report). Um a um, cada um na sua transação com SKIP LOCKED.
+   */
+  async expireOverdue(limit = 100): Promise<string[]> {
+    const expired: string[] = [];
+    for (let i = 0; i < limit; i++) {
+      const id = await withTransaction(this.deps.pool, async (client) => {
+        const { rows } = await client.query<CommandRow & { reason: string }>(
+          `SELECT seq, id, type, issued_at, deadline, payload, caused_by, reason FROM (
+             SELECT *,
+               CASE
+                 WHEN delivered_at IS NOT NULL THEN
+                   CASE WHEN delivered_at + make_interval(secs => coalesce(
+                          CASE WHEN jsonb_typeof(payload -> 'timeout_s') = 'number'
+                               THEN (payload ->> 'timeout_s')::double precision END,
+                          ($4::jsonb ->> type)::double precision, 600) + $3) <= now()
+                        THEN 'execution_timeout' END
+                 WHEN type = ANY($1::text[]) THEN
+                   CASE WHEN issued_at <= now() - make_interval(days => $2) THEN 'money_retention' END
+                 WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $3) <= now() THEN 'deadline'
+               END AS reason
+             FROM bridge_commands
+             WHERE status = 'pending'
+           ) c
+           WHERE reason IS NOT NULL
+           ORDER BY seq
+           LIMIT 1
+           FOR UPDATE SKIP LOCKED`,
+          [MONEY_TYPES, this.moneyRetentionDays, this.graceS, this.execTimeouts],
+        );
+        const row = rows[0];
+        if (!row) return undefined;
+        const result =
+          row.reason === 'deadline' ? engineResult('deadline', {}) : engineResult(row.reason, { uncertain: true });
+        await this.finalize(client, row, result);
+        return row.id;
+      });
+      if (!id) break;
+      expired.push(id);
+    }
+    if (expired.length > 0) this.deps.logger.info({ count: expired.length }, 'comandos finalizados pelo motor');
+    return expired;
+  }
+
+  /** Varre prazos vencidos periodicamente (timer real; não depende do relógio virtual). */
+  startExpiry(intervalMs = 1000): void {
+    if (this.expiryTimer) return;
+    const tick = async () => {
+      try {
+        await this.expireOverdue();
+      } catch (err) {
+        this.deps.logger.error({ err }, 'falha ao expirar comandos');
+      } finally {
+        if (this.expiryTimer) this.expiryTimer = setTimeout(() => void tick(), intervalMs);
+      }
+    };
+    this.expiryTimer = setTimeout(() => void tick(), intervalMs);
+  }
+
+  stopExpiry(): void {
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+  }
+}

@@ -35,6 +35,30 @@ export const configSchema = z.object({
   LW_PORT: z.coerce.number().int().min(1).max(65535).default(4100),
   // Quantos segundos virtuais passam por segundo real.
   LW_TIME_SCALE: z.coerce.number().positive().max(10_000).default(1),
+  // Intervalos dos ticks, em segundos VIRTUAIS; checkpoint do relógio em ms reais.
+  LW_TICK_FAST_S: z.coerce.number().positive().default(60),
+  LW_TICK_MEDIUM_S: z.coerce.number().positive().default(900),
+  LW_TICK_SLOW_S: z.coerce.number().positive().default(3600),
+  LW_TICK_DEMOGRAPHIC_S: z.coerce.number().positive().default(86_400),
+  // Folga somada ao deadline (prazo para COMEÇAR) e ao teto de execução antes de o motor
+  // finalizar um comando. Deve ser >= lw_deadline_grace_s da ponte (máx. 60).
+  LW_COMMAND_GRACE_S: z.coerce.number().min(0).max(3600).default(60),
+  // Teto de execução (s) por tipo de comando, em JSON, ex.: {"npc.drive_to":1800}.
+  // Sobrescreve os padrões de src/commands/outbox.ts; timeout_s do payload tem precedência.
+  LW_COMMAND_EXEC_TIMEOUTS: z
+    .string()
+    .default('{}')
+    .transform((value, ctx) => {
+      try {
+        return z.record(z.string(), z.number().positive()).parse(JSON.parse(value));
+      } catch {
+        ctx.addIssue({ code: 'custom', message: 'JSON {"tipo": segundos} inválido' });
+        return z.NEVER;
+      }
+    }),
+  // Idade máxima para (re)entregar comando de dinheiro; < lw_money_kvp_ttl_days da ponte (30).
+  LW_MONEY_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(29),
+  LW_CLOCK_CHECKPOINT_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
   LW_LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
 });
 

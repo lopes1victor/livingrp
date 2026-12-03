@@ -1,0 +1,99 @@
+import type { Logger } from 'pino';
+import {
+  describeZodError,
+  eventEnvelopeSchema,
+  eventPayloadSchemas,
+  isEventType,
+  type EventType,
+} from '../bridge/contract.js';
+import { DeferredCommands } from '../commands/outbox.js';
+import { withTransaction, type Pool } from '../db.js';
+import type { EventHandlerRegistry, StoredEvent } from './registry.js';
+
+export interface IngestResult {
+  accepted: string[];
+  duplicates: string[];
+  rejected: { id: string | null; reason: string }[];
+}
+
+export interface IngestDeps {
+  pool: Pool;
+  registry: EventHandlerRegistry;
+  logger: Logger;
+  /** Hora virtual para carimbar world_events.virtual_time (sem relógio: NULL). */
+  virtualNow?: () => Date;
+}
+
+type Validated = { ok: true; event: Omit<StoredEvent, 'ingest_seq' | 'virtual_time'> } | { ok: false; id: string | null; reason: string };
+
+/** Valida envelope + payload do tipo. Erro de validação é definitivo (rejected). */
+export function validateEvent(raw: unknown): Validated {
+  const rawId =
+    typeof raw === 'object' && raw !== null && typeof (raw as { id?: unknown }).id === 'string'
+      ? (raw as { id: string }).id
+      : null;
+  const envelope = eventEnvelopeSchema.safeParse(raw);
+  if (!envelope.success) return { ok: false, id: rawId, reason: `invalid_envelope: ${describeZodError(envelope.error)}` };
+  const { id, type, occurred_at, payload } = envelope.data;
+  if (!isEventType(type)) return { ok: false, id, reason: `unknown_type: ${type}` };
+  const parsed = eventPayloadSchemas[type].safeParse(payload);
+  if (!parsed.success) return { ok: false, id, reason: `invalid_payload: ${describeZodError(parsed.error)}` };
+  return { ok: true, event: { id, type, occurred_at, payload: parsed.data as StoredEvent['payload'] } };
+}
+
+/**
+ * Ingestão idempotente de eventos da ponte (contrato §1).
+ *
+ * Cada evento roda na sua própria transação: INSERT ... ON CONFLICT (id) DO NOTHING e,
+ * só se a linha for nova, os handlers de domínio na MESMA transação. Logo:
+ *   - evento gravado ⇔ efeitos de domínio aplicados (sem estado "gravado mas não processado");
+ *   - reenvio do mesmo id não grava nem reprocessa nada → `duplicates`;
+ *   - payload inválido → `rejected` (definitivo, nada gravado).
+ * Erro inesperado (banco fora, bug num handler) reverte só aquele evento e é propagado:
+ * a rota responde 503 e a ponte reenvia o lote — o que já foi aceito volta como duplicate.
+ */
+export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown[]): Promise<IngestResult> {
+  const result: IngestResult = { accepted: [], duplicates: [], rejected: [] };
+  for (const raw of rawEvents) {
+    const v = validateEvent(raw);
+    if (!v.ok) {
+      result.rejected.push({ id: v.id, reason: v.reason });
+      continue;
+    }
+    const event = v.event;
+    const virtualTime = deps.virtualNow?.() ?? null;
+    const inserted = await withTransaction(deps.pool, async (client) => {
+      const { rows } = await client.query<{ ingest_seq: string }>(
+        `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING ingest_seq`,
+        [event.id, event.type, JSON.stringify(event.payload), event.occurred_at, virtualTime],
+      );
+      const seq = rows[0]?.ingest_seq;
+      if (seq === undefined) return false;
+      const stored: StoredEvent = { ...event, ingest_seq: BigInt(seq), virtual_time: virtualTime };
+      const deferred = new DeferredCommands();
+      await deps.registry.dispatch(stored, {
+        client,
+        causedBy: `event:${event.id}`,
+        replay: false,
+        enqueueCommand: (input) => deferred.add(input),
+        log: deps.logger.child({ event_id: event.id, event_type: event.type }),
+      });
+      await deferred.flush(client);
+      return true;
+    });
+    (inserted ? result.accepted : result.duplicates).push(event.id);
+  }
+  return result;
+}
+
+/** Handlers padrão (por ora só registram em log); os lotes de domínio plugam os seus. */
+export function registerLoggingHandlers(registry: EventHandlerRegistry, types: readonly EventType[]): void {
+  for (const type of types) {
+    registry.on(type, 'log', async (event, ctx) => {
+      ctx.log.debug({ ingest_seq: event.ingest_seq.toString() }, 'evento recebido');
+    });
+  }
+}
