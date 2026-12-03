@@ -26,9 +26,9 @@ O npwd vem compilado: o código servidor é um único bundle `resources/[npwd]/n
 
 | Export | Onde (dist/game/server/server.js) | Fonte oficial | Comportamento verificado |
 |---|---|---|---|
-| `onMessage(phoneNumber, cb)` | l. ~54175, `server/messages/middleware/onMessage.ts` | [onMessage.ts](https://github.com/project-error/npwd/blob/master/apps/game/server/messages/middleware/onMessage.ts) | Grava `cb` num `Map` chaveado pelo número (**um callback por número; um novo registro sobrescreve**). Chamado em `npwd:sendMessage` (l. ~54214) **depois** de a mensagem ser gravada e respondida ao cliente, só para conversa 1:1 (grupo é ignorado: `numbers.length > 1`). Contexto: `{ data: { ...dados enviados pelo cliente (conversationId, conversationList, message, sourcePhoneNumber, is_embed, embed), tgtPhoneNumber }, source }`. **Não traz o id da mensagem gravada.** O mapa não é limpo quando o recurso registrante para. |
+| `onMessage(phoneNumber, cb)` | l. ~54175, `server/messages/middleware/onMessage.ts` | [onMessage.ts](https://github.com/project-error/npwd/blob/master/apps/game/server/messages/middleware/onMessage.ts) | Grava `cb` num `Map` chaveado pelo número (**um callback por número; um novo registro sobrescreve**). Chamado em `npwd:sendMessage` (l. ~54214) **depois da tentativa de gravação** (o `handleSendMessage` captura os próprios erros e responde `status: "error"` sem rejeitar, então o callback dispara mesmo se o `INSERT` falhar), só para conversa 1:1 (grupo é ignorado: `numbers.length > 1`). Contexto: `{ data: { ...dados enviados pelo cliente (conversationId, conversationList, message, sourcePhoneNumber, is_embed, embed), tgtPhoneNumber }, source }`. **Não traz o id da mensagem gravada.** O mapa não é limpo quando o recurso registrante para. |
 | `emitMessage({ senderNumber, targetNumber, message, embed? })` | l. ~55663, `server/messages/middleware/emitMessage.ts` | [emitMessage.ts](https://github.com/project-error/npwd/blob/master/apps/game/server/messages/middleware/emitMessage.ts) | Chama `MessagesService.handleEmitMessage` (l. ~52231): cria a conversa `senderNumber+targetNumber` se não existir, grava a mensagem (autor = `senderNumber`; `user_identifier` cai para o próprio número quando o remetente não é jogador), marca como não lida e, **se o destinatário estiver online**, emite `npwd:createMessageConversationSuccess`, `npwd:sendMessageSuccess` e `npwd:createMessagesBroadcast` (notificação). Se o destinatário estiver offline, fica gravada e aparece quando ele abrir o app. **Erros são engolidos** (`console.log`) — o export resolve sem indicar falha. |
-| `onCall(phoneNumber, cb)` | l. ~52314, `server/calls/middleware/index.ts` + `OnCallService` (l. ~51780) | [index.ts](https://github.com/project-error/npwd/blob/master/apps/game/server/calls/middleware/index.ts), [oncall.service.ts](https://github.com/project-error/npwd/blob/master/apps/game/server/calls/middleware/oncall.service.ts) | Middleware de chamada para um número (vários handlers por número; limpo no `onResourceStop` do recurso registrante). Contexto: `{ receiverNumber, incomingCaller: { source, name, number }, next(), exit(), reply(msg), forward(numero, anonimo?) }`. `reply` usa o mesmo `handleEmitMessage` (SMS do número chamado para quem ligou). `exit()` faz o cliente receber `isUnavailable` e `npwd:callRejected` após 2 s. |
+| `onCall(phoneNumber, cb)` | l. ~52314, `server/calls/middleware/index.ts` + `OnCallService` (l. ~51780) | [index.ts](https://github.com/project-error/npwd/blob/master/apps/game/server/calls/middleware/index.ts), [oncall.service.ts](https://github.com/project-error/npwd/blob/master/apps/game/server/calls/middleware/oncall.service.ts) | Middleware de chamada para um número. `addHandler` faz `push` (l. ~51783): **handlers se acumulam** por número e não há export para removê-los; só são limpos no `onResourceStop` do recurso registrante (l. ~52362) ou quando o npwd reinicia. Contexto: `{ receiverNumber, incomingCaller: { source, name, number }, next(), exit(), reply(msg), forward(numero, anonimo?) }`. `reply` usa o mesmo `handleEmitMessage` (SMS do número chamado para quem ligou). O controller `npwd:beginCall` (l. ~52367-52373) faz `await` no middleware e depois **sempre** chama `handleInitializeCall`. Ver decisão 5 para o efeito de `next()`/`exit()`. `console.log(handlerList.length)` (l. ~51808) roda em toda chamada para número com handler. |
 | `generatePhoneNumber()` | l. ~55602 | docs | Gera número no formato `config.general.phoneNumberFormat` checando unicidade só na tabela `players`. **Não usar** para NPC (ver decisão 3). |
 | `newPlayer`, `unloadPlayer` | l. ~55608 | docs | Usados pelo `qbx_npwd`; a ponte não chama. |
 | `getPlayerData({ source? \| identifier? \| phoneNumber? })` | l. ~55630 | docs | Retorna `{ phoneNumber, firstName, lastName, name, identifier, source }` de jogador **online**; `null` caso contrário. |
@@ -70,8 +70,10 @@ Para cada número recebido em `GET /v1/bridge/npc-numbers`, a ponte registra `ex
 
 Re-registro obrigatório:
 - no start da `lw_bridge` (depois do primeiro `npc-numbers`);
-- quando a lista de números mudar (refresh de 60 s): registrar novos; para removidos, sobrescrever com um handler que só loga (não há "unregister");
+- quando a lista de números mudar (refresh de 60 s): registrar novos; para removidos, sobrescrever com um handler que só loga (não há "unregister"; isso funciona porque `onMessage` **sobrescreve** — não vale para `onCall`, ver decisão 5);
 - em `onServerResourceStart` do `npwd` (o mapa do npwd é recriado vazio).
+
+Na prática o handler é o mesmo para todos os números e consulta o mapa atual número→NPC da ponte; se o número não for mais de NPC, só loga e não gera evento.
 
 A ponte não interpreta o texto; quem decide é o motor (IA propõe, regras validam).
 
@@ -85,9 +87,13 @@ Alternativa descartada: escutar o evento de rede `npwd:sendMessage` ou fazer pol
 exports.npwd:emitMessage({ senderNumber = from_number, targetNumber = to_number, message = text })
 ```
 
-- A conversa aparece no app Mensagens como conversa 1:1 normal, com notificação se o jogador estiver online; se estiver offline, fica gravada e não lida (comportamento de SMS real). Por isso a ponte **não** recusa por "jogador offline" este comando.
+- A conversa aparece no app Mensagens como conversa 1:1 normal, com notificação se o jogador estiver online; se estiver offline, fica gravada e não lida (comportamento de SMS real). Por isso, **como exceção explícita** à regra geral do CONTRACT §2 ("a ponte pode recusar por ... jogador offline"), a ponte **não** recusa `phone.send_message` por jogador offline (ver ajuste 3).
 - O npwd não confirma entrega (erros só vão para o console). A ponte reporta `ok` quando o export retornou sem erro, com `data.online` dizendo se havia jogador online com aquele número. `delivered` passa a significar "entregue ao npwd".
-- Idempotência: `emitMessage` não é idempotente. A ponte grava o `id` do comando em KVP **antes** de chamar o export (mesmo mecanismo dos comandos de dinheiro); comando repetido após reinício responde o resultado salvo sem reenviar. Risco aceito: se a ponte cair entre gravar o KVP e o export, a mensagem se perde (preferimos perder uma mensagem a duplicar).
+- **`emitMessage` é `async` em JS.** Como `handleEmitMessage` engole os erros, a Promise quase sempre resolve; "retornou sem erro" equivale, na prática, a "foi chamado". A implementação (F2-06) deve conferir se a chamada a partir do Lua espera a Promise (no runtime do FiveM, exports JS assíncronos chamados de Lua podem retornar antes de concluir) e, de todo modo, não tratar o retorno como prova de entrega. O único sinal real de falha é o log do npwd.
+- Idempotência (at-most-once): `emitMessage` não é idempotente. A ponte grava no KVP o estado `started` com o `id` do comando **antes** de chamar o export e, depois, o resultado final (mesmo mecanismo dos comandos de dinheiro).
+  - Comando repetido com resultado final no KVP → reenvia o resultado salvo, sem chamar o export.
+  - Comando encontrado após reinício com `started` e **sem** resultado final (a ponte caiu entre gravar e terminar) → reporta `failed` com `detail: "unknown_after_restart"` e **nunca** reenvia. Assim o motor não fica com comando pendente para sempre (PLAN §5 item 6) e não há duplicação; o motor decide se manda uma nova mensagem (com novo `id`).
+  - Risco aceito: nesse caso a mensagem pode ter sido entregue ou não; preferimos perder ou repetir por decisão do motor a duplicar automaticamente.
 - Texto: a ponte recusa (`rejected`, `detail: "text_too_long"`) acima de 500 caracteres; quebrar mensagens longas é papel do motor.
 - `embed` de localização (`{ type = "location", coords, phoneNumber }`) fica para depois (ex.: "estou aqui"), mas o export já suporta.
 - O npwd busca o número do jogador pelo número, então o motor precisa mandar `to_number` (ver ajustes).
@@ -109,7 +115,14 @@ Ordem preferida, sem tocar em tabelas do npwd:
 1. **Primeira mensagem do NPC** via `emitMessage` ao fechar o contrato ("Oi, aqui é o Carlos, seu motorista. Salva meu número."). Isso já cria a conversa no app Mensagens; é o que garante o canal.
 2. **Sugestão de contato** com o export de cliente `fillNewContact({ name = display_name, number = numero, avatar = '' })`, disparado pela parte cliente da `lw_bridge` (`TriggerClientEvent` para o jogador). O npwd abre Contatos com o formulário preenchido e o jogador confirma. Respeita o celular como item (`PhoneAsItem` via `qbx_npwd:HasPhone`): se o jogador não tiver celular, só a mensagem fica.
 
-Isso pede um comando novo `phone.suggest_contact` (ver ajustes). O motor manda quando o contrato é criado; a ponte só executa.
+Isso pede um comando novo `phone.suggest_contact` (ver ajustes). O motor manda quando o contrato é criado; a ponte só executa. Como `HasPhone` é export **de cliente** do `qbx_npwd` (`[npwd]/qbx_npwd/client.lua:33`) e `fillNewContact` também roda no cliente, o resultado exige **ida e volta servidor → cliente → servidor**:
+
+1. O servidor da ponte verifica se o jogador está online (senão `rejected`, `detail: "player_offline"`) e manda `TriggerClientEvent('lw_bridge:client:suggestContact', src, { request_id, number, display_name })`.
+2. O cliente chama `exports.qbx_npwd:HasPhone()`; se `true`, chama `exports.npwd:fillNewContact(...)`; responde `TriggerServerEvent('lw_bridge:server:suggestContactResult', request_id, shown)`.
+3. O servidor só aceita a resposta se `request_id` estiver pendente **e** a origem (`source`) for o jogador para quem foi enviado; ignora o resto.
+4. **Timeout** (config, padrão 10 s) sem resposta → `failed` com `detail: "client_timeout"`.
+
+Repetir o comando só reabre o formulário (inofensivo); não precisa de dedupe por KVP além do `id` já executado.
 
 Alternativas descartadas:
 - `INSERT` direto em `npwd_phone_contacts` (identifier = citizenid) via oxmysql: funciona sem interação, mas escreve em tabela de outro recurso, depende do schema da versão e o cliente só vê depois de recarregar a lista. Fica como plano B documentado se o teste mostrar que `fillNewContact` é ruim para a experiência; exigiria ADR próprio.
@@ -119,13 +132,38 @@ Alternativas descartadas:
 
 O npwd não tem nada pronto para uma parte não jogadora: sem `onCall`, uma ligação para número que não é jogador já cai em "indisponível" (`handleInitializeCall`, l. ~50746, grava em `npwd_calls` com `isUnavailable`). Não há como o servidor iniciar ligação para o jogador nem injetar áudio.
 
-Decisão para o MVP: registrar `exports.npwd:onCall(numero, handler)` para cada número de NPC. O handler:
+#### Como o npwd trata o middleware (confirmado no código)
 
-1. `ctx.reply("<texto curto vindo da config da ponte>")` — ex.: "Não consigo atender agora. Me manda mensagem."
-2. `ctx.exit()` — o telefone do jogador mostra chamada recusada/indisponível.
-3. Enfileira o evento novo `phone.call.inbound` `{ from_citizenid, from_number, to_number, outcome: "auto_declined" }` para o motor registrar a chamada perdida (memória do NPC, possibilidade de responder por texto).
+O controller `npwd:beginCall` (l. ~52367-52373) é `await oncall_service_default.handle(reqObj, resp)` seguido **sempre** de `calls_service_default.handleInitializeCall(reqObj, resp)`.
 
-O handler **sempre** precisa chamar `next()` ou `exit()`: o controller faz `await` no middleware antes de iniciar a chamada; se nenhum dos dois for chamado, a ligação do jogador fica pendurada. Envolver em `pcall` e chamar `exit()` no erro.
+| O handler chama | O que acontece |
+|---|---|
+| nada (nem `next()` nem `exit()`) | A Promise de `CallMiddleware.invoke` (l. ~52326-52358) nunca resolve; o `await` fica pendurado, `handleInitializeCall` **não** roda e o cliente não recebe resposta: **a ligação trava**. Não há resposta dupla. |
+| `exit()` | `reject()` cai no `catch` de `OnCallService.handle` (l. ~51816-51834): responde `isUnavailable` e agenda `npwd:callRejected` em 2 s. Depois o controller **ainda** chama `handleInitializeCall`, que responde **de novo** (o `promiseResp` do `onNetPromise` não tem guarda, então é `emitNet` duplo) e grava a chamada em `npwd_calls`. |
+| `next()` | Resolve `NEXT`; o laço passa ao próximo handler e, ao fim, `handleInitializeCall` roda uma vez. Como o número do NPC não é de jogador, `getIdentifierFromPhoneNumber(..., true)` devolve `null` e cai no ramo `!receiverIdentifier` (l. ~50760-50771): grava em `npwd_calls` e responde **uma única vez** `isUnavailable: true`. Sem o `callRejected` de 2 s. |
+
+#### Decisão: `reply()` + `next()`
+
+`next()` dá o mesmo resultado visível ("indisponível") com **uma única resposta** ao cliente e sem o evento extra de 2 s, usando o caminho normal do npwd para número inexistente. `exit()` fica descartado por responder duas vezes. O passo 8 do plano de teste confirma a experiência (se a tela de "indisponível" via `next()` for ruim, reavaliar `exit()`).
+
+O handler, **um único para todos os números**:
+
+1. Consulta o mapa **atual** número→NPC da ponte. Se `receiverNumber` não for mais de NPC → `ctx.next()` sem `reply` e sem evento (fim).
+2. `ctx.reply("<texto curto vindo da config da ponte>")` — ex.: "Não consigo atender agora. Me manda mensagem."
+3. Enfileira o evento novo `phone.call.inbound` `{ from_citizenid, from_number, to_number, outcome: "auto_declined" }` para o motor registrar a chamada perdida (memória do NPC, possibilidade de responder por texto). `from_citizenid`/`from_number` vêm do Qbox pelo `incomingCaller.source`.
+4. `ctx.next()`.
+
+Tudo dentro de `pcall`; em qualquer erro, chamar `ctx.next()` (o handler **nunca** pode terminar sem `next()`/`exit()`, senão a ligação trava).
+
+#### Registro: uma vez por número, sem acumular
+
+Ao contrário de `onMessage`, `onCall` **acumula** handlers (`addHandler` faz `push`, l. ~51783) e não tem export de remoção. Registrar de novo o mesmo número geraria vários `reply` (SMS duplicados) por ligação; "sobrescrever" um número removido não é possível. Por isso:
+
+- A ponte mantém um conjunto local `oncall_registered` de números já registrados e chama `exports.npwd:onCall` **uma única vez por número** durante a vida do npwd.
+- No refresh de 60 s, só registra números novos que ainda não estão no conjunto. Números removidos continuam registrados no npwd, mas o handler cai no passo 1 (`next()` sem efeito), então a ligação se comporta como para qualquer número inexistente.
+- `onServerResourceStart` do `npwd` → zerar `oncall_registered` (o npwd recomeça sem handlers) e registrar tudo de novo.
+- Restart da `lw_bridge` → o npwd já remove os handlers dela (`resetResource` no `onResourceStop`, l. ~52362) e o conjunto local nasce vazio; registrar tudo no start.
+- O `console.log(handlerList.length)` do npwd vai aparecer no console em toda ligação para número de NPC; é ruído aceito.
 
 O texto do `reply` é fixo na config (não depende do motor) para não haver ida e volta durante a chamada; o motor pode depois mandar uma mensagem personalizada com `phone.send_message`.
 
@@ -136,10 +174,10 @@ Depois do MVP (D5): chamada de voz real exigiria um "jogador fantasma"/canal `pm
 1. **§1 `phone.message.inbound`**: trocar `npwd_message_id?` por `npwd_conversation_id?` (o npwd não entrega o id da mensagem no `onMessage`) e acrescentar `has_embed: bool`. A idempotência continua no `id` do evento, gerado uma vez pela ponte.
    `{ from_citizenid, from_number, to_number, text, npwd_conversation_id?, has_embed }`
 2. **§1 novo evento `phone.call.inbound`**: `{ from_citizenid, from_number, to_number, outcome: "auto_declined" }` (outros `outcome` reservados para quando houver voz: `answered`, `missed`).
-3. **§2 `phone.send_message`**: payload `{ from_number, to_citizenid, to_number, text }`; `to_number` passa a ser obrigatório (o motor recebe em `player.loaded`) porque o npwd endereça pelo número e o jogador pode estar offline. `text` com 1 a 500 caracteres. Resultado `data: { delivered: bool, online: bool }`, onde `delivered` = aceito pelo npwd. Regra explícita: jogador offline **não** é motivo de recusa para este comando.
-4. **§2 regras**: estender a deduplicação por KVP (hoje só para dinheiro) a `phone.send_message`, porque o npwd não deduplica.
-5. **§2 novo comando `phone.suggest_contact`**: `{ to_citizenid, number, display_name, avatar_url? }` → `data: { shown: bool }`. `rejected` se o jogador estiver offline; `shown: false` se ele não tiver celular.
-6. **§4 números de NPC**: fixar o formato `^5550\d{6}$` (10 dígitos, só números, 4º dígito 0 — faixa que o `qbx_core` não gera), o motor como autoridade com unicidade, e a ponte ignorando números fora do padrão ou já usados por jogador online. Dizer que a ponte registra `onMessage` **e** `onCall` para cada número e re-registra quando o `npwd` reinicia.
+3. **§2 `phone.send_message`**: payload `{ from_number, to_citizenid, to_number, text }`; `to_number` passa a ser obrigatório (o motor recebe em `player.loaded`) porque o npwd endereça pelo número e o jogador pode estar offline. `text` com 1 a 500 caracteres. Resultado `data: { delivered: bool, online: bool }`, onde `delivered` = aceito pelo npwd. **Exceção explícita** à regra de §2 "a ponte pode recusar por ... jogador offline": essa regra não se aplica a `phone.send_message`; jogador offline gera `ok` com `online: false` (a mensagem fica gravada no celular). A redação de §2 deve passar a dizer "jogador offline, exceto `phone.send_message`".
+4. **§2 regras**: estender a deduplicação por KVP (hoje só para dinheiro) a `phone.send_message`, porque o npwd não deduplica. Semântica at-most-once: a ponte grava `started` antes do export e o resultado final depois; `id` com resultado final → reenvia o resultado salvo; `id` com `started` sem resultado após reinício → `failed` com `detail: "unknown_after_restart"`, **sem reenviar**. Novas tentativas são decisão do motor, com novo `id`.
+5. **§2 novo comando `phone.suggest_contact`**: `{ to_citizenid, number, display_name, avatar_url? }` → `data: { shown: bool }`. `rejected` (`player_offline`) se o jogador estiver offline; `ok` com `shown: false` se ele não tiver celular; `failed` (`client_timeout`) se o cliente não responder dentro do timeout da ponte (padrão 10 s). Exige ida e volta servidor → cliente → servidor porque `HasPhone` e `fillNewContact` são exports de cliente.
+6. **§4 números de NPC**: fixar o formato `^5550\d{6}$` (10 dígitos, só números, 4º dígito 0 — faixa que o `qbx_core` não gera), o motor como autoridade com unicidade, e a ponte ignorando números fora do padrão ou já usados por jogador online. Dizer que a ponte registra `onMessage` (re-registrável, sobrescreve) e `onCall` (**uma vez por número** durante a vida do npwd, porque acumula) e que, quando o `npwd` reinicia, registra tudo de novo. Número removido do mapa deixa de gerar eventos, mesmo que o handler continue registrado no npwd.
 
 ## Riscos
 
@@ -149,7 +187,13 @@ Depois do MVP (D5): chamada de voz real exigiria um "jogador fantasma"/canal `pm
 | `onMessage` sobrescreve por número e não é limpo quando a ponte para | Outro recurso registrando o mesmo número rouba as mensagens; após restart da ponte o callback antigo falha até re-registrar | Faixa `5550…` exclusiva da Living World; re-registrar no start da ponte e no start do npwd; teste de restart no plano. |
 | `emitMessage` engole erros | Ponte reporta `ok` sem entrega real (ex.: banco fora) | `delivered` = aceito pelo npwd; teste manual confere a conversa; logs do npwd (`sv_npwd.log`) no runbook. |
 | Comparação de número por string exata | Jogador que digitar `555-010-0001` (com hífen) cria outra conversa que não chega ao NPC | Incentivar o contato salvo (`fillNewContact`) e a primeira mensagem do NPC; testar no plano se a UI normaliza. Se não normalizar, avaliar registrar `onMessage` também na variante com hífens (ADR futuro). |
-| Middleware `onCall` sem `next`/`exit` pendura a ligação; o controller ainda chama `handleInitializeCall` depois e responde duas vezes ao cliente | Ligação travada / log ruidoso (`console.log(handlerList.length)`) | Handler sempre em `pcall` com `exit()` garantido; aceitar o ruído. |
+| Handler `onCall` que termina sem `next()`/`exit()` | O `await` do controller nunca resolve, `handleInitializeCall` não roda e a ligação trava (sem resposta ao cliente) | Handler sempre em `pcall`, com `next()` garantido no fim e no erro. |
+| `exit()` faria o controller responder duas vezes (`catch` do `OnCallService` + `handleInitializeCall`) e emitir `callRejected` em 2 s | Resposta duplicada ao cliente | Usar `next()` (resposta única "indisponível"); passo 8 do teste confirma. |
+| `onCall` acumula handlers e não tem remoção | Re-registro gera SMS duplicados; número removido continuaria respondendo | Registrar uma vez por número (conjunto local zerado no restart do npwd); handler consulta o mapa atual e faz `next()` sem efeito para número que não é mais de NPC; passo 9 do teste. |
+| `console.log(handlerList.length)` do npwd em toda ligação para número com handler | Ruído no console | Aceito. |
+| `onMessage` dispara após a *tentativa* de gravação | O motor pode receber inbound de mensagem que falhou ao gravar no npwd | Impacto baixo; aceito. |
+| `emitMessage` assíncrono chamado do Lua | O retorno pode não refletir a conclusão | Tratar retorno só como "chamado"; conferir na implementação. |
+| Cliente não responde ao `phone.suggest_contact` | Comando pendurado | Timeout na ponte → `failed` (`client_timeout`). |
 | Mudança em `qbx_core` `identifierTypes.PhoneNumber` | Colisão de número | Guarda no start da ponte; checklist de atualização do Qbox. |
 | Eventos de rede internos (`npwd:sendMessage`, `npwd:beginCall`, `npwd-contact-add`) | Instáveis entre versões | **Não usados**; só exports documentados. |
 | `fillNewContact` depende de UI/celular visível e do item `phone` | Contato pode não ser salvo | A primeira mensagem já garante a conversa; plano B (INSERT) documentado. |
@@ -165,12 +209,13 @@ Pré-requisitos: servidor com `npwd`, `qbx_npwd`, `lw_bridge`; motor rodando com
 3. **Formato:** repetir digitando `555-010-0001`. Anotar se a UI normaliza. Se não normalizar, o evento não chega (risco conhecido); registrar o resultado no PR do F2-06.
 4. **Outbound online:** motor emite `phone.send_message` de `5550100001`. Esperado: notificação no celular, mensagem na mesma conversa, autor = número do Carlos (ou nome, se o contato estiver salvo); resultado `ok` com `online: true`.
 5. **Outbound offline:** jogador desconectado; enviar comando; reconectar. Esperado: mensagem não lida na conversa; resultado `ok` com `online: false`.
-6. **Idempotência:** reenviar o mesmo comando (mesmo `id`) e reiniciar a ponte com o comando pendente. Esperado: uma única mensagem no celular.
-7. **Contato:** `phone.suggest_contact`. Esperado: Contatos abre preenchido com "Carlos" e `5550100001`; após confirmar, a conversa passa a mostrar "Carlos". Sem o item `phone`: `shown: false`.
-8. **Chamada:** ligar para `5550100001`. Esperado: chamada recusada/indisponível em ~2 s, SMS automático do Carlos com o texto da config, evento `phone.call.inbound` no motor, telefone utilizável em seguida.
-9. **Restart do npwd:** `restart npwd` (em ambiente de teste) e repetir 2 e 8. Esperado: a ponte re-registrou sozinha.
-10. **Restart da ponte:** `restart lw_bridge` e repetir 2. Esperado: funciona sem reiniciar o npwd.
-11. **Grupo:** criar conversa em grupo com o número do Carlos e outro jogador. Esperado: nenhum evento (o npwd ignora grupo no `onMessage`) — comportamento documentado, não bug.
+6. **Idempotência:** (a) reenviar o mesmo comando (mesmo `id`) já concluído → uma única mensagem no celular e o mesmo resultado reportado; (b) simular queda entre `started` e o resultado (ex.: KVP com `started` gravado à mão em ambiente de teste, ou matar a ponte durante o envio) e reiniciar → resultado `failed` com `detail: "unknown_after_restart"`, nenhum reenvio, comando sai de pendente no motor.
+7. **Contato:** `phone.suggest_contact`. Esperado: Contatos abre preenchido com "Carlos" e `5550100001`; após confirmar, a conversa passa a mostrar "Carlos"; resultado `ok` com `shown: true`. Sem o item `phone`: `ok` com `shown: false`. Jogador offline: `rejected` (`player_offline`). Cliente sem responder (ex.: `lw_bridge` cliente parado/travado em teste): `failed` (`client_timeout`) após o timeout.
+8. **Chamada:** ligar para `5550100001`. Esperado: tela de indisponível (via `next()`), **um único** SMS automático do Carlos com o texto da config, um único evento `phone.call.inbound` no motor, telefone utilizável em seguida, chamada no histórico do npwd. Anotar se a experiência é aceitável; se não for, reavaliar `exit()` (resposta dupla + `callRejected` em 2 s).
+9. **Número removido:** retirar um número de teste da lista do motor (ex.: segundo NPC `5550100002`), esperar o refresh de 60 s e (a) ligar para ele → indisponível **sem** SMS e **sem** `phone.call.inbound`; (b) mandar mensagem → nenhum `phone.message.inbound`. Readicionar o número e repetir → volta a ter **um** SMS por ligação (não dois: o `onCall` não foi registrado de novo).
+10. **Restart do npwd:** `restart npwd` (em ambiente de teste) e repetir 2 e 8. Esperado: a ponte re-registrou sozinha e a ligação gera **um** SMS só.
+11. **Restart da ponte:** `restart lw_bridge` e repetir 2 e 8. Esperado: funciona sem reiniciar o npwd; ligação gera **um** SMS só (handlers antigos foram removidos pelo npwd).
+12. **Grupo:** criar conversa em grupo com o número do Carlos e outro jogador. Esperado: nenhum evento (o npwd ignora grupo no `onMessage`) — comportamento documentado, não bug.
 
 ## Consequências
 
