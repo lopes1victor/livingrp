@@ -58,7 +58,7 @@ function sameJson(a: unknown, b: unknown): boolean {
 }
 
 /** Carro próprio utilizável no mesmo lugar do cidadão (ou undefined: vai a pé). */
-async function usableCarHere(client: PoolClient, citizen: Citizen): Promise<string | undefined> {
+export async function usableCarHere(client: PoolClient, citizen: Citizen): Promise<string | undefined> {
   const cars = await getVehiclesOf(client, citizen.id);
   const car = cars.find(
     (v) => (v.state === 'ok' || v.state === 'damaged') && sameJson(v.logical_position, citizen.logical_position),

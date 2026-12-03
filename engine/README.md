@@ -300,3 +300,33 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   períodos completos vencidos e o parcial pró-rata por dia completo (arredondado para baixo em
   dólares); o NPC perde a renda desse contrato e volta a `available_for_hire`.
 - Ordem de travas: NPC → oferta/contrato.
+
+## PICKUP fora de cena (viagem abstrata)
+
+- Ao aceitar um `PICKUP_PLAYER` com o NPC fora de cena, ele parte de onde está (interrompendo
+  um trajeto da rotina no ponto interpolado, se houver) em `in_transit` até o ponto de
+  embarque, de carro próprio se o carro estiver junto. ETA = distância × fator de rota ÷
+  velocidade (`travelSeconds`, o mesmo da rotina), gravado em `tasks.eta_virtual`.
+- Tick rápido (`tasks:travel` → `TaskEngine.advanceTravel`): avança a posição lógica ao longo
+  do trajeto (`advanceTransitTx`, histórico com causa `task:<id>`; o carro acompanha) ou registra
+  a chegada ao embarque. Quando o ponto atual entra em `LW_MATERIALIZE_RADIUS_M` (padrão 300 m)
+  do último `player.position` do solicitante — válido por `LW_PLAYER_POSITION_TTL_S` (30 s
+  reais); sem posição fresca o NPC não materializa e espera —, sai `npc.materialize` ancorado nesse ponto, com
+  `relevant_citizenid`; o `npc.drive_to` vem no materialize ok (encadeamento por resultados do
+  #35, um comando físico em voo por cidadão). Fora do raio, segue abstrato; chegou ao embarque
+  sem o jogador → "Cheguei em ..., cadê você?" uma vez por tarefa.
+- `left_relevance` (materializado, a caminho): conta tentativa, `npc.dematerialize`; o fim do
+  episódio (evento `dematerialized` ou resultado ok, o primeiro com `dematerialize_sent`) volta
+  à viagem abstrata. Rematerializa só após 120 s (reais E virtuais) e com o jogador a ≤ 0,7 × raio; no
+  limite de `LW_TASK_MAX_ATTEMPTS`, `failed(materialize_failed)`.
+- Ponte reiniciada (`bridge_restart` no resultado, ou a entidade some por evento): o PICKUP a
+  caminho volta à viagem abstrata contando UMA tentativa por queda (o evento e o resultado da
+  mesma queda são um episódio só), com a mesma histerese; no limite, `failed(bridge_restart)`.
+- **Dono da posição:** com o PICKUP a caminho (viagem abstrata ou episódio físico em andamento),
+  só `syncFromPhysicalTx`/`startTravel` gravam posição; a posição final do #37
+  (`recordEndPosition`) só age na conclusão/encerramento e também passa pela checagem de salto.
+- O tick só regrava a posição interpolada quando o NPC andou ≥ 25 m ou a cada 5 min virtuais.
+- Ao desmaterializar, a posição lógica passa a ser a reportada pela ponte (`syncFromPhysicalTx`)
+  se for plausível (≤ velocidade do carro × tempo desde o materialize × 1,5 + 250 m); senão,
+  alerta `position_jump` (evento `task.position_jump`) e fica a âncora do materialize.
+- A rotina (C4) não move quem tem a tarefa ativa (gancho `RoutineGuards`).

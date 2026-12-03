@@ -47,6 +47,10 @@ export const configSchema = z
     LW_TICK_MEDIUM_S: z.coerce.number().positive().default(900),
     LW_TICK_SLOW_S: z.coerce.number().positive().default(3600),
     LW_TICK_DEMOGRAPHIC_S: z.coerce.number().positive().default(86_400),
+    // Raio (m) entre a posição lógica do NPC e o jogador em que o PICKUP fora de cena materializa.
+    LW_MATERIALIZE_RADIUS_M: z.coerce.number().positive().max(2000).default(300),
+    // Validade (s reais) do último player.position do jogador para o raio de materialização.
+    LW_PLAYER_POSITION_TTL_S: z.coerce.number().positive().max(3600).default(30),
     // Folga somada ao deadline (prazo para COMEÇAR) e ao teto de execução antes de o motor
     // finalizar um comando. Deve ser >= lw_deadline_grace_s da ponte (máx. 60).
     LW_COMMAND_GRACE_S: z.coerce.number().min(0).max(3600).default(60),

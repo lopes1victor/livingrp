@@ -89,6 +89,12 @@ async function newNpc(): Promise<string> {
 }
 
 async function insert(npc: string, p: PlannedTask[]): Promise<string[]> {
+  // Posição fresca do jogador na Prefeitura (sem ela o PICKUP não materializa, #30).
+  const cid = (await db.pool.query('SELECT qbox_citizenid FROM citizens WHERE id = $1', [playerId])).rows[0].qbox_citizenid;
+  await db.pool.query(
+    `INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'player.position', $2::jsonb, now())`,
+    [randomUUID(), JSON.stringify({ citizenid: cid, coords: CITY_HALL.coords, heading: 0 })],
+  );
   return withTransaction(db.pool, (c) =>
     engine.insertPlan(c, {
       npc_citizen_id: npc,

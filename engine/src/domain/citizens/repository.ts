@@ -756,3 +756,88 @@ export async function positionXyzAt(db: Db, pos: LogicalPosition, at: Date): Pro
   const f = transitProgress(pos, at);
   return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f };
 }
+
+export interface AdvanceTransitInput {
+  citizenId: string;
+  at: Date;
+  causedBy: string;
+  expectedFrom: LogicalPosition;
+}
+
+/**
+ * Avança um deslocamento em curso até o ponto interpolado em `at`: o trajeto continua o
+ * mesmo (destino, ETA e veículo), só a origem passa a ser o ponto atual e a partida passa a
+ * ser `at`. Fica no histórico (citizen_position_log) com a causa dada; o veículo que viaja
+ * junto acompanha pelo trigger citizens_vehicle_follow. Não chega ao destino: com o ETA
+ * vencido, use moveCitizenTx para a chegada. Sem efeito se `at` não passa da partida.
+ */
+export async function advanceTransitTx(client: PoolClient, input: AdvanceTransitInput): Promise<MoveCitizenResult> {
+  const causedBy = causedBySchema.safeParse(input.causedBy);
+  if (!causedBy.success) throw new CitizenInvariantError('invalid_input', causedBy.error.issues[0]?.message ?? 'caused_by inválido');
+  const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
+    input.citizenId,
+  ]);
+  const row = rows[0];
+  if (!row) throw new CitizenInvariantError('not_found', `cidadão ${input.citizenId} não existe`);
+  const citizen = toCitizen(row);
+  if (citizen.status !== 'alive') throw new CitizenInvariantError('not_alive', `cidadão ${citizen.id} não está vivo`);
+  if (!deepEqual(input.expectedFrom, citizen.logical_position)) {
+    throw new CitizenInvariantError('position_conflict', 'posição atual difere da esperada (expectedFrom)');
+  }
+  const pos = citizen.logical_position;
+  if (pos?.kind !== 'in_transit') throw new CitizenInvariantError('invalid_input', 'cidadão não está em deslocamento');
+  if (input.at.getTime() <= Date.parse(pos.departed_at_virtual)) return { changed: false, citizen, vehicleMoved: null };
+  if (transitProgress(pos, input.at) >= 1) {
+    throw new CitizenInvariantError('invalid_input', 'ETA vencido: registre a chegada em vez de avançar');
+  }
+  const point = await positionXyzAt(client, pos, input.at);
+  const next = logicalPositionSchema.parse({ ...pos, from: point, departed_at_virtual: input.at.toISOString() });
+  await writePosition(client, 'citizens', citizen.id, next, causedBy.data);
+  const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
+  return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved: pos.vehicle_id ?? null };
+}
+
+export interface SyncFromPhysicalInput {
+  citizenId: string;
+  coords: Xyz;
+  causedBy: string;
+}
+
+/**
+ * Posição reportada pela camada física (ponte) ao desmaterializar: enquanto o NPC esteve
+ * materializado, quem o moveu foi o GTA, e a posição lógica fica para trás. Grava `coords`
+ * como posição lógica (sem as regras de deslocamento de moveCitizen, que valem para o
+ * movimento abstrato) e leva junto o veículo próprio que estava no mesmo lugar lógico (ele
+ * foi materializado com o NPC). Uso restrito ao TaskEngine, com causa do evento/resultado
+ * da ponte. Sem efeito se já estiver nessas coords.
+ */
+export async function syncFromPhysicalTx(client: PoolClient, input: SyncFromPhysicalInput): Promise<MoveCitizenResult> {
+  const causedBy = causedBySchema.safeParse(input.causedBy);
+  if (!causedBy.success) throw new CitizenInvariantError('invalid_input', causedBy.error.issues[0]?.message ?? 'caused_by inválido');
+  const target = logicalPositionSchema.parse({ kind: 'coords', x: input.coords.x, y: input.coords.y, z: input.coords.z });
+  const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
+    input.citizenId,
+  ]);
+  const row = rows[0];
+  if (!row) throw new CitizenInvariantError('not_found', `cidadão ${input.citizenId} não existe`);
+  const citizen = toCitizen(row);
+  if (citizen.status !== 'alive') throw new CitizenInvariantError('not_alive', `cidadão ${citizen.id} não está vivo`);
+  const old = citizen.logical_position;
+  if (deepEqual(old, target)) return { changed: false, citizen, vehicleMoved: null };
+  // Veículo que viajava com o NPC (mesma posição lógica, ex.: estacionado junto): trava antes
+  // de mover o cidadão (ordem cidadão → veículo) e move depois.
+  const cars = await client.query<{ id: string }>(
+    `SELECT id FROM vehicles WHERE owner_citizen_id = $1 AND logical_position = $2::jsonb ORDER BY id FOR UPDATE`,
+    [citizen.id, JSON.stringify(old ?? {})],
+  );
+  await writePosition(client, 'citizens', citizen.id, target, causedBy.data);
+  let vehicleMoved: string | null = null;
+  for (const car of cars.rows) {
+    // Se ele estava em in_transit com o carro, o trigger citizens_vehicle_follow já levou o carro.
+    const cur = await client.query<{ logical_position: unknown }>('SELECT logical_position FROM vehicles WHERE id = $1', [car.id]);
+    if (!deepEqual(cur.rows[0]?.logical_position, target)) await writePosition(client, 'vehicles', car.id, target, causedBy.data);
+    vehicleMoved ??= car.id;
+  }
+  const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
+  return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved };
+}
