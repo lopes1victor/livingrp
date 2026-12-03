@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { checkCommand, type BridgeRulesOptions } from './bridge-rules.js';
 
 /**
  * FakeBridge: simulador da lw_bridge (Lua/FiveM) para testes ponta a ponta do motor SEM FXServer.
@@ -86,6 +87,10 @@ export interface FakeBridgeOptions {
   pollWaitS?: number;
   /** Atraso entre tentativas em erro de rede/5xx (ms). Padrão 100. */
   retryMs?: number;
+  /** Regras de validação da ponte real (bridge-rules.ts); `false` desliga (só para testar o motor sem elas). */
+  rules?: BridgeRulesOptions | false;
+  /** lw_deadline_grace_s da ponte (padrão 2). */
+  deadlineGraceS?: number;
 }
 
 /** Carteira Qbox falsa: saldo por citizenid e chaves de idempotência aplicadas (KVP money:*). */
@@ -116,7 +121,9 @@ export class FakeWallet {
       return prev.result;
     }
     const field = kind === 'charge' ? 'charged' : 'paid';
-    // offline: não consome a chave (o motor pode reenfileirar com a mesma chave)
+    // offline: não consome a chave (o motor pode reenfileirar com a mesma chave). Usa o código do
+    // contrato/motor (`player_offline`, classifyResult → retryable). ATENÇÃO: a money_service.lua do
+    // main responde "jogador offline", que o motor NÃO reconhece como retryable (divergência a corrigir).
     if (!this.online.has(cid)) return { status: 'rejected', detail: 'player_offline' };
     const balance = this.balances.get(cid) ?? 0;
     if (kind === 'charge' && balance < cents) {
@@ -142,6 +149,8 @@ export class FakeBridge {
   readonly eventResponses: EventsResponse[] = [];
   /** Journal persistente (sobrevive a restart, como o KVP): id -> resultado ou 'pending'. */
   readonly journal = new Map<string, ResultBody | 'pending'>();
+  /** Comandos recusados pelas regras da ponte (bridge-rules.ts). */
+  readonly rejectedByRules: { id: string; type: string; detail: string }[] = [];
 
   private maxSeq = 0;
   private running = false;
@@ -311,18 +320,56 @@ export class FakeBridge {
     void p.finally(() => this.tasks.delete(p));
   }
 
+  /**
+   * Resultado de um comando que estava em execução quando a ponte caiu (como os journals reais):
+   *  - dinheiro (money_service, registro 'applying'): failed + uncertain, sem mover dinheiro de novo;
+   *  - phone.send_message (registro 'sending'): failed unknown_after_restart + uncertain;
+   *  - físico e demais (journal do dispatcher): failed bridge_restart.
+   */
+  static crashResult(cmd: WireCommand): ResultBody {
+    if (cmd.type === 'money.charge_player' || cmd.type === 'money.pay_player') {
+      const flag = cmd.type === 'money.charge_player' ? 'charged' : 'paid';
+      return {
+        status: 'failed',
+        detail: 'estado incerto após reinício; conciliar manualmente',
+        data: { [flag]: false, uncertain: true },
+      };
+    }
+    if (cmd.type === 'phone.send_message') {
+      return { status: 'failed', detail: 'unknown_after_restart', data: { delivered: false, uncertain: true } };
+    }
+    return { status: 'failed', detail: 'bridge_restart' };
+  }
+
   private async handle(cmd: WireCommand): Promise<void> {
+    // 1) dedupe persistido: resultado gravado sempre vence (inclusive o deadline)
     const known = this.journal.get(cmd.id);
     if (known === 'pending') {
-      // execução perdida num crash: responde bridge_restart (nunca reexecuta)
+      // execução perdida num crash: responde como o journal da ponte (nunca reexecuta)
       if (this.crashed.has(this.startedIn.get(cmd.id) ?? -1)) {
-        const r: ResultBody = { status: 'failed', detail: 'bridge_restart' };
+        const r = FakeBridge.crashResult(cmd);
         this.journal.set(cmd.id, r);
         await this.report(cmd.id, r);
       }
       return; // em execução: reentrega não reexecuta
     }
     if (known) return void (await this.report(cmd.id, known)); // já executado: reenvia o MESMO resultado
+    // 2) validação com as regras da ponte real (rejected com o mesmo detail)
+    if (this.opts.rules !== false) {
+      const check = checkCommand(cmd, this.opts.rules ?? {});
+      if (!check.ok) {
+        const r: ResultBody = { status: 'rejected', detail: check.detail };
+        this.journal.set(cmd.id, r);
+        this.rejectedByRules.push({ id: cmd.id, type: cmd.type, detail: check.detail });
+        return void (await this.report(cmd.id, r));
+      }
+    }
+    // 3) deadline vencido (com a tolerância lw_deadline_grace_s) -> failed deadline, sem executar
+    if (cmd.deadline && Date.parse(cmd.deadline) + (this.opts.deadlineGraceS ?? 2) * 1000 <= Date.now()) {
+      const r: ResultBody = { status: 'failed', detail: 'deadline' };
+      this.journal.set(cmd.id, r);
+      return void (await this.report(cmd.id, r));
+    }
     const gen = this.generation;
     this.startedIn.set(cmd.id, gen);
     this.journal.set(cmd.id, 'pending');

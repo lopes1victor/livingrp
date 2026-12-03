@@ -40,10 +40,16 @@ async function npcAccount(w: TestWorld): Promise<string> {
 }
 
 beforeAll(async () => {
-  [world, lateWorld] = await Promise.all([
+  // allSettled: se um mundo falhar ao subir, o outro já criado é fechado (sem banco órfão).
+  const [a, b] = await Promise.allSettled([
     createWorld('bridge_sim'),
     createWorld('bridge_sim_late', { env: { LW_COMMAND_EXEC_TIMEOUTS: '{"money.charge_player":1}' } }),
   ]);
+  if (a.status === 'fulfilled') world = a.value;
+  if (b.status === 'fulfilled') lateWorld = b.value;
+  if (a.status === 'rejected' || b.status === 'rejected') {
+    throw a.status === 'rejected' ? a.reason : (b as PromiseRejectedResult).reason;
+  }
   npcAccountId = await npcAccount(world);
   lateNpcAccountId = await npcAccount(lateWorld);
 });
@@ -53,8 +59,11 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
-  await world?.close();
-  await lateWorld?.close();
+  // fecha tudo mesmo se algo falhar no meio: nenhum banco lw_test_e2e_* fica para trás
+  await Promise.allSettled(bridges.splice(0).map((b) => b.stop()));
+  const closed = await Promise.allSettled([world?.close(), lateWorld?.close()]);
+  const failed = closed.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+  if (failed) throw failed.reason;
 });
 
 /** Como o domínio faz (ledger B3): pedido + comando + ligação numa transação. */
@@ -223,15 +232,39 @@ describe('E2E: reinícios', () => {
 
   it('ponte reinicia no meio: after=0, o motor reentrega o pendente e a ponte NÃO reexecuta', async () => {
     const bridge = newBridge();
-    bridge.script('money.charge_player', (cmd) => ({ result: bridge.wallet.execute('charge', cmd.payload), delayMs: 400 }));
+    // resultado demora 3 s: o reinício acontece com o comando entregue e ainda pendente no motor
+    bridge.script('money.charge_player', (cmd) => ({ result: bridge.wallet.execute('charge', cmd.payload), delayMs: 3000 }));
     bridge.start();
     const c = await charge(2);
     await bridge.waitFor(() => bridge.executed.some((x) => x.id === c.commandId));
-    await bridge.restart(); // perde a memória; journal e carteira (KVP) ficam
+    await bridge.restart(); // perde a memória (after=0); journal e carteira (KVP) ficam
 
+    // prova da reentrega: depois do reinício o motor devolve o pendente (2ª entrega do mesmo id)...
+    await bridge.waitFor(() => bridge.received.filter((x) => x.id === c.commandId).length >= 2);
+    expect(await requestStatus(c.requestId)).toBe('requested'); // ainda sem resultado
+    expect((await commandRow(c.commandId)).delivery_count).toBeGreaterThanOrEqual(2);
+    // ...e a ponte não reexecuta: o resultado da 1ª execução chega e confirma
     await expect.poll(() => requestStatus(c.requestId), { timeout: 15_000 }).toBe('confirmed');
     expect(bridge.executed.filter((x) => x.id === c.commandId)).toHaveLength(1);
     expect(bridge.wallet.moves.filter((m) => m.key === c.key)).toHaveLength(1);
+  });
+
+  it('ponte CAI com cobrança em execução: a reentrega recebe failed + uncertain e o pedido vai para conciliação', async () => {
+    const bridge = newBridge();
+    // o dinheiro move na hora (registro "applying" na ponte real) e o resultado se perde no crash
+    bridge.script('money.charge_player', (cmd) => ({ result: bridge.wallet.execute('charge', cmd.payload), delayMs: 3000 }));
+    bridge.start();
+    const c = await charge(6);
+    await bridge.waitFor(() => bridge.executed.some((x) => x.id === c.commandId));
+    await bridge.restart({ crash: true });
+
+    await expect.poll(() => requestStatus(c.requestId), { timeout: 15_000 }).toBe('uncertain');
+    expect(bridge.reportsFor(c.commandId)[0]!.body).toMatchObject({
+      status: 'failed',
+      data: { charged: false, uncertain: true },
+    });
+    expect(bridge.executed.filter((x) => x.id === c.commandId)).toHaveLength(1);
+    expect(bridge.wallet.moves.filter((m) => m.key === c.key)).toHaveLength(1); // cobrou uma vez; o motor concilia
   });
 });
 
@@ -377,5 +410,45 @@ describe('E2E: contrato v0.2 (antes bloqueado pelo esquema v0 do motor)', () => 
     await expect.poll(async () => (await commandRow(cmd.id))?.status, { timeout: 10_000 }).toBe('ok');
     expect(bridge.received.find((c) => c.id === cmd.id)?.payload).toMatchObject({ number: '5550100001' });
     expect((await commandRow(cmd.id)).result).toMatchObject({ status: 'ok', data: { shown: true } });
+  });
+});
+
+describe('E2E: conformidade com as regras de validação da ponte real', () => {
+  it('todo comando que o motor aceita passa nas regras da ponte (nenhum rejected por formato)', async () => {
+    const bridge = newBridge();
+    for (const t of ['npc.materialize', 'npc.drive_to', 'npc.wait_for_player', 'npc.dematerialize', 'phone.send_message', 'phone.suggest_contact']) {
+      bridge.script(t, () => ({ result: { status: 'ok', data: {} } }));
+    }
+    bridge.start();
+    const ids = { citizen_id: randomUUID(), task_id: randomUUID() };
+    const payloads = [
+      { type: 'npc.materialize', payload: { ...ids, ped_model: 'a_m_m_business_01', relevant_citizenid: PLAYER, coords: { x: 100, y: 200, z: 30 }, heading: 0, max_snap_m: 250, vehicle: { model: 'asea', plate: 'LW 001', color: { primary: 0, secondary: 1 }, condition: { fuel_pct: 60 } } } },
+      { type: 'npc.drive_to', payload: { ...ids, destination: { x: 1, y: 2, z: 3 }, arrive_radius_m: 200, driving_style: 'careful', target_citizenid: PLAYER, passenger_citizenid: PLAYER, park: true, timeout_s: 600 } },
+      { type: 'npc.wait_for_player', payload: { ...ids, citizenid: PLAYER, timeout_s: 600, seats: [1, 2, 0] } },
+      { type: 'npc.dematerialize', payload: { ...ids, mode: 'when_hidden', timeout_s: 120, away_hint: { x: 1, y: 2, z: 3 } } },
+      { type: 'phone.send_message', payload: { from_number: '5550100001', to_citizenid: PLAYER, to_number: '5551234567', text: 'Chego em 5 min\nAbraço' } },
+      { type: 'phone.suggest_contact', payload: { to_citizenid: PLAYER, number: '5550100001', display_name: 'Carlos (motorista)', avatar_url: 'https://cdn.exemplo.invalid/c.png' } },
+    ] as const;
+    const cmds = await withTransaction(world.db.pool, async (client) => {
+      const out = [];
+      for (const p of payloads) out.push(await enqueueCommand(client, { ...(p as unknown as Parameters<typeof enqueueCommand>[1]), causedBy: 'test:conformidade' }));
+      return out;
+    });
+    for (const c of cmds) await expect.poll(async () => (await commandRow(c.id))?.status, { timeout: 10_000 }).toBe('ok');
+    expect(bridge.rejectedByRules).toEqual([]);
+  });
+
+  it('payload que não passou pelo validador do motor é recusado pela ponte com o mesmo detail da ponte real', async () => {
+    const bridge = newBridge();
+    bridge.start();
+    // INSERT direto (sem enqueueCommand): to_number é número de NPC
+    const { rows } = await world.db.pool.query<{ id: string }>(
+      `INSERT INTO bridge_commands (type, payload, caused_by) VALUES ('phone.send_message', $1, 'test:direto') RETURNING id`,
+      [JSON.stringify({ from_number: '5550100001', to_citizenid: PLAYER, to_number: '5550100002', text: 'oi' })],
+    );
+    const id = rows[0]!.id;
+    await expect.poll(async () => (await commandRow(id))?.status, { timeout: 10_000 }).toBe('rejected');
+    expect((await commandRow(id)).result).toMatchObject({ status: 'rejected', detail: 'invalid_to_number' });
+    expect(bridge.rejectedByRules).toEqual([{ id, type: 'phone.send_message', detail: 'invalid_to_number' }]);
   });
 });

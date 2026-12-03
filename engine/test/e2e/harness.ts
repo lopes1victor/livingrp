@@ -63,7 +63,12 @@ export async function createWorld(name: string, opts: WorldOptions = {}): Promis
     return engine;
   }
 
-  await boot();
+  try {
+    await boot();
+  } catch (err) {
+    await db.drop().catch(() => undefined); // sem banco órfão se o motor não subir
+    throw err;
+  }
   const world: TestWorld = {
     db,
     get engine() {
@@ -77,17 +82,8 @@ export async function createWorld(name: string, opts: WorldOptions = {}): Promis
     async stopEngine() {
       const e = running;
       running = null;
-      if (!e) return;
-      // Queda do motor: além do stop normal (checkpoint, LISTEN, pool), derruba TODAS as
-      // conexões HTTP — inclusive keep-alive de long-polls abortados pelo cliente, que senão
-      // seguram o app.close() (como numa queda real, nenhum socket sobrevive).
-      const stopping = e.stop();
-      const kill = setInterval(() => e.app.server.closeAllConnections(), 200);
-      try {
-        await stopping;
-      } finally {
-        clearInterval(kill);
-      }
+      // O close() do motor derruba conexões presas depois de closeGraceMs (#25).
+      await e?.stop();
     },
     async startAgain() {
       await boot();

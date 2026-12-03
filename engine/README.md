@@ -123,6 +123,7 @@ de verdade contra o motor completo (`startEngine`) num banco descartável (`test
 - reproduz as garantias da ponte real: dedupe por id (journal que sobrevive a `restart()`), carteira
   Qbox falsa idempotente por `idempotency_key`, `after=0` depois de reiniciar, `restart({ crash: true })`
   → `failed bridge_restart` na reentrega;
+- valida cada comando com as **regras da ponte real** (`test/e2e/bridge-rules.ts`: mesmos `detail`), aplica o `deadline` (com `lw_deadline_grace_s`) e, no crash, responde como os journals da ponte (dinheiro: `failed` + `uncertain`);
 - `world.stopEngine()`/`startAgain()` derrubam e religam o motor na mesma porta e no mesmo banco;
 - `installNpcAutopilot(bridge)`: roteiros físicos plausíveis para `npc.*` (gancho para os cenários do Carlos, C3).
 
