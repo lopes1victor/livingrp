@@ -111,3 +111,20 @@ binário vem do pacote opcional da plataforma e o script não é necessário.
   para jogadores. CHECK `citizens_npc_phone_format`.
 - Seed: `src/seed/carlos.ts` (UUIDs fixos, `ON CONFLICT DO NOTHING`; lugares com a origem das
   coordenadas em `places.source`).
+
+## Agente (ADR 0004, F2-04 parte 1)
+
+`src/domain/agent/` é um módulo **puro**: não acessa banco, HTTP do motor nem a ponte.
+
+- `intent.ts` — schema `Intent`/`ParsedTurn` (zod), igual ao ADR.
+- `parser/rules/` — `RuleBasedIntentParser` (padrão; normalização pt-BR e tabela de padrões).
+- `parser/llm/` — `LlmIntentParser` opcional (structured outputs do `@anthropic-ai/sdk`), wire
+  schema achatado, prompt, circuit breaker e leitura do env. Recai nas regras em qualquer falha.
+- `validate/` — `validate()` (regras R01–R15 sobre um snapshot tipado), `GistGuard`, ETA.
+- `reply/` — templates pt-BR, `ReplyGuard` e avisos a terceiros por `NotifyTopic`.
+- `budget/` — interface `AiBudget` e `InMemoryAiBudget` (a versão persistente vem com as tarefas).
+
+O LLM fica desligado por padrão (`LW_LLM_ENABLED=false`). Para ligar, defina `LW_LLM_MODEL`
+(sem padrão no código) e `ANTHROPIC_API_KEY` no ambiente. Os testes do agente não usam rede
+nem chave: o cliente é falso e o teste `test/arch/no-llm-side-effects.test.ts` (ARC-01) garante
+que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP.

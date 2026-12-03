@@ -1,0 +1,438 @@
+// Validator determinístico (ADR 0004 §4.4): FUNÇÃO PURA sobre o snapshot tipado.
+// IA propõe, regras validam: nenhuma Intent vira tarefa sem passar por aqui, e um pedido
+// recusado/inválido gera plano vazio (zero tarefas, zero comandos físicos).
+import type { ClarifyField, Intent, IntentKind } from '../intent.js';
+import { addMinutes, driveMinutes, etaMinutes, minutesBetween } from './eta.js';
+import { guardGist } from './GistGuard.js';
+import {
+  ACTIVE_STATUSES,
+  OPEN_STATUSES,
+  type CounterOffer,
+  type Decision,
+  type JobAction,
+  type NpcSnapshot,
+  type Outcome,
+  type PlannedTask,
+  type ReasonCode,
+  type ReplyFacts,
+  type RequesterSnapshot,
+  type ResolvedIntent,
+  type ResolvedLocation,
+  type StartCondition,
+  type ValidatorConfig,
+  type VirtualClock,
+} from './types.js';
+
+/** Ordem de restrição para combinar intenções: o mais restritivo vence. */
+const SEVERITY: Record<Outcome, number> = { decline: 4, clarify: 3, negotiate: 2, accept: 1, reply_only: 0 };
+
+const LINK_REQUIRED: ReadonlySet<IntentKind> = new Set(['PICKUP_PLAYER', 'DRIVE_TO', 'NOTIFY_CONTACT', 'CANCEL_TASK']);
+
+interface Verdict {
+  outcome: Outcome;
+  reason?: ReasonCode;
+  clarify?: ClarifyField[];
+  counter?: CounterOffer;
+  /** Recusado só pelo GistGuard: não conta no outcome do turno, a cadeia segue. */
+  notifyRefused?: boolean;
+  status?: Pick<ReplyFacts, 'status_text' | 'eta_minutes'>;
+  cancel?: Decision['cancel'];
+  job?: JobAction;
+}
+
+interface ValidateArgs {
+  intents: ResolvedIntent[];
+  snap: NpcSnapshot;
+  req: RequesterSnapshot;
+  clock: VirtualClock;
+  cfg: ValidatorConfig;
+}
+
+export function validate(
+  intents: ResolvedIntent[],
+  snap: NpcSnapshot,
+  req: RequesterSnapshot,
+  clock: VirtualClock,
+  cfg: ValidatorConfig,
+): Decision {
+  const first = intents[0]?.intent.kind ?? 'ASK_CLARIFICATION';
+  if (intents.length === 0) {
+    return { outcome: 'clarify', reasons: [], plan: [], clarify: ['intent'], reply_facts: {}, primary_intent: first };
+  }
+  // 1) R11 taxa: vale para o turno inteiro.
+  if (req.turns_last_minute > cfg.maxTurnsPerMinute) {
+    return { outcome: 'reply_only', reasons: ['R11_RATE_LIMITED'], plan: [], reply_facts: {}, primary_intent: first };
+  }
+  return new TurnValidator({ intents, snap, req, clock, cfg }).run();
+}
+
+class TurnValidator {
+  private readonly verdicts: Verdict[] = [];
+  private readonly plan: PlannedTask[] = [];
+  /** intenção → seq da ÚLTIMA tarefa que ela gerou (alvo de gatilhos). */
+  private readonly lastSeqOf = new Map<number, number>();
+  private readonly facts: ReplyFacts = {};
+
+  constructor(private readonly a: ValidateArgs) {}
+
+  run(): Decision {
+    this.a.intents.forEach((ri, i) => this.verdicts.push(this.evaluate(ri, i)));
+
+    const counted = this.verdicts.map((v, i) => ({ v, i })).filter(({ v }) => !v.notifyRefused);
+    const reasons = unique(this.verdicts.flatMap((v) => (v.reason ? [v.reason] : [])));
+    const notifyRefused = this.verdicts.some((v) => v.notifyRefused);
+
+    let outcome: Outcome = 'decline';
+    let primary: IntentKind = this.a.intents[0]!.intent.kind;
+    if (counted.length > 0) {
+      const worst = counted.reduce((acc, cur) => (SEVERITY[cur.v.outcome] > SEVERITY[acc.v.outcome] ? cur : acc));
+      outcome = worst.v.outcome;
+      // Template: a intenção que definiu o outcome; em empate de aceite, a primeira com efeito.
+      const firstEffect = counted.find(({ v }) => v.outcome === outcome);
+      primary = this.a.intents[(firstEffect ?? worst).i]!.intent.kind;
+    } else {
+      primary = 'NOTIFY_CONTACT';
+    }
+
+    const decision: Decision = {
+      outcome,
+      reasons,
+      plan: outcome === 'accept' ? this.plan : [],
+      reply_facts: this.replyFacts(outcome),
+      primary_intent: primary,
+    };
+    if (outcome === 'clarify') {
+      decision.clarify = unique(counted.flatMap(({ v }) => v.clarify ?? [])).slice(0, 3);
+      if (decision.clarify.length === 0) decision.clarify = ['intent'];
+    }
+    if (outcome === 'negotiate') {
+      const offer = counted.find(({ v }) => v.outcome === 'negotiate')?.v.counter;
+      if (offer) decision.counter_offer = offer;
+    }
+    if (outcome === 'accept') {
+      const cancel = this.verdicts.find((v) => v.cancel)?.cancel;
+      if (cancel) decision.cancel = cancel;
+      const job = this.verdicts.find((v) => v.job)?.job;
+      if (job) decision.job_action = job;
+    }
+    if (notifyRefused) decision.notify_refused = true;
+    return decision;
+  }
+
+  private replyFacts(outcome: Outcome): ReplyFacts {
+    const f: ReplyFacts = { ...this.facts };
+    const status = this.verdicts.find((v) => v.status)?.status;
+    if (status?.status_text) f.status_text = status.status_text;
+    if (status?.eta_minutes !== undefined && f.eta_minutes === undefined) f.eta_minutes = status.eta_minutes;
+    if (outcome !== 'accept' && outcome !== 'reply_only') {
+      // Recusa/pergunta/negociação não cita ETA nem lugar de um plano que não existe.
+      delete f.eta_minutes;
+      delete f.place_label;
+    }
+    if (this.verdicts.some((v) => v.reason === 'R03_OFF_SHIFT') && this.a.snap.shift_ends_at) {
+      f.shift_ends_at = this.a.snap.shift_ends_at;
+    }
+    return f;
+  }
+
+  private evaluate(ri: ResolvedIntent, i: number): Verdict {
+    const { snap, req, cfg } = this.a;
+    const it = ri.intent;
+
+    // 2) R12 persona
+    if (it.kind === 'DECLINE') return { outcome: 'decline', reason: 'R12_PERSONA_DECLINE' };
+    // 3) R01/R02 vínculo
+    if (LINK_REQUIRED.has(it.kind)) {
+      if (!req.known_contact) return { outcome: 'decline', reason: 'R01_UNKNOWN_REQUESTER' };
+      if (!req.has_active_contract) return { outcome: 'decline', reason: 'R02_NO_ACTIVE_CONTRACT' };
+    }
+
+    switch (it.kind) {
+      case 'SMALL_TALK':
+        return { outcome: 'reply_only' };
+      case 'STATUS_QUERY':
+        return { outcome: 'reply_only', status: this.statusFacts(it.about) };
+      case 'ASK_CLARIFICATION':
+        return { outcome: 'clarify', clarify: [...it.missing] };
+      case 'NEGOTIATE':
+        return { outcome: 'negotiate', counter: this.counterFor(it.topic) };
+      case 'CANCEL_TASK':
+        return this.evaluateCancel(it.scope);
+      case 'QUIT_JOB':
+        if (it.initiated_by === 'employer') {
+          if (snap.employer_citizen_id !== req.citizen_id) return { outcome: 'decline', reason: 'R13_NOT_EMPLOYER' };
+          return { outcome: 'accept', job: { kind: 'end_contract', initiated_by: 'employer' } };
+        }
+        if (snap.employer_citizen_id === null) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+        return { outcome: 'accept', job: { kind: 'end_contract', initiated_by: 'self' } };
+      case 'ACCEPT_JOB': {
+        if (snap.employer_citizen_id !== null) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+        const wage = it.offered_wage_cents_per_day;
+        if (wage === undefined) {
+          return {
+            outcome: 'negotiate',
+            reason: 'R14_JOB_RULES',
+            counter: { topic: 'salary', amount_cents: snap.reservation_wage_cents_per_day },
+          };
+        }
+        if (wage < snap.reservation_wage_cents_per_day) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+        return { outcome: 'accept', job: { kind: 'accept_job', wage_cents_per_day: wage } };
+      }
+      case 'NOTIFY_CONTACT':
+        return this.evaluateNotify(ri, it, i);
+      case 'PICKUP_PLAYER':
+      case 'DRIVE_TO':
+        return this.evaluateMovement(ri, it, i);
+    }
+  }
+
+  private counterFor(topic: CounterOffer['topic']): CounterOffer {
+    // Valores SÓ de regras/config (C5); nunca o proposed_amount_cents do parser.
+    if (topic === 'overtime_fee') return { topic, amount_cents: this.a.cfg.overtimeFeeCents };
+    if (topic === 'salary') return { topic, amount_cents: this.a.snap.reservation_wage_cents_per_day };
+    return { topic };
+  }
+
+  private statusFacts(about: 'eta' | 'location' | 'general'): NonNullable<Verdict['status']> {
+    const { snap } = this.a;
+    const active = snap.tasks.find((t) => t.is_movement && ACTIVE_STATUSES.includes(t.status));
+    if (active && active.eta_minutes !== undefined && about !== 'location') {
+      const eta = Math.max(1, Math.ceil(active.eta_minutes));
+      return { status_text: `Tô a caminho, chego em uns ${eta} minutos.`, eta_minutes: eta };
+    }
+    if (active) {
+      return { status_text: active.place_label ? `Tô a caminho de ${active.place_label}.` : 'Tô no meio de uma corrida.' };
+    }
+    if (snap.logical_place_label) return { status_text: `Tô em ${snap.logical_place_label}, sem corrida agora.` };
+    return { status_text: 'Tô sem corrida agora.' };
+  }
+
+  private evaluateCancel(scope: 'current' | 'chain'): Verdict {
+    const mine = this.a.snap.tasks.filter(
+      (t) => t.requester_citizen_id === this.a.req.citizen_id && OPEN_STATUSES.includes(t.status),
+    );
+    if (mine.length === 0) return { outcome: 'reply_only', status: { status_text: 'Não tem nada pra cancelar.' } };
+    let targets = mine;
+    if (scope === 'current') {
+      const active = mine.filter((t) => ACTIVE_STATUSES.includes(t.status));
+      if (active.length > 0) targets = active;
+    }
+    return { outcome: 'accept', cancel: { scope, task_ids: targets.map((t) => t.task_id) } };
+  }
+
+  private evaluateNotify(ri: ResolvedIntent, it: Extract<Intent, { kind: 'NOTIFY_CONTACT' }>, i: number): Verdict {
+    const { req, clock, cfg } = this.a;
+    // 7) R10 contato resolvido
+    if (!ri.contact) {
+      return {
+        outcome: 'clarify',
+        reason: 'R10_CONTACT_UNKNOWN',
+        clarify: [it.contact.kind === 'named' ? 'contact' : 'contact_number'],
+      };
+    }
+    // 12) R15 GistGuard: recusa só o aviso; o texto livre nunca vai para tasks.params.
+    const ref = 'ref' in it.when ? it.when.ref : undefined;
+    const refSeq = ref !== undefined ? this.lastSeqOf.get(ref) : undefined;
+    const refTask = refSeq !== undefined ? this.plan.find((p) => p.seq === refSeq) : undefined;
+    const allowed = this.plan.flatMap((p) => (p.eta_minutes !== undefined ? [Math.ceil(p.eta_minutes)] : []));
+    const verdict = guardGist({
+      gist: it.gist,
+      allowedNumbers: allowed,
+      destinationIsRequesterHome: this.a.intents.some(
+        (r, j) =>
+          j < i &&
+          ((r.intent.kind === 'DRIVE_TO' && r.intent.destination.kind === 'requester_home') ||
+            (r.intent.kind === 'PICKUP_PLAYER' && r.intent.then_to?.kind === 'requester_home')),
+      ),
+    });
+    if (!verdict.ok) return { outcome: 'decline', reason: 'R15_NOTIFY_CONTENT', notifyRefused: true };
+
+    let start: StartCondition | null = null;
+    let deadline = addMinutes(clock.now, cfg.deadlineSlackMinutes);
+    const w = it.when;
+    if ((w.type === 'eta_below' || w.type === 'on_intent_state') && refSeq !== undefined) {
+      start = w.type === 'eta_below' ? { type: 'eta_below', seq: refSeq, minutes: w.minutes } : { type: 'after_task', seq: refSeq, state: w.state };
+      if (refTask) deadline = refTask.deadline_virtual;
+    } else if (w.type === 'at_virtual_time') {
+      start = { type: 'at_virtual_time', at: w.at };
+      deadline = addMinutes(w.at, cfg.deadlineSlackMinutes);
+    } else if (w.type === 'after_minutes') {
+      const at = addMinutes(clock.now, w.minutes);
+      start = { type: 'at_virtual_time', at };
+      deadline = addMinutes(at, cfg.deadlineSlackMinutes);
+    }
+    const seq = this.plan.length;
+    this.plan.push({
+      seq,
+      intent_index: i,
+      type: 'NOTIFY_CONTACT',
+      is_movement: false,
+      initial_status: start ? 'pending' : 'accepted',
+      start_condition: start,
+      params: { contact: ri.contact, topic: verdict.topic, requester_citizen_id: req.citizen_id },
+      deadline_virtual: deadline,
+    });
+    this.lastSeqOf.set(i, seq);
+    this.facts.contact_label ??= ri.contact.label;
+    return { outcome: 'accept' };
+  }
+
+  private evaluateMovement(
+    ri: ResolvedIntent,
+    it: Extract<Intent, { kind: 'PICKUP_PLAYER' | 'DRIVE_TO' }>,
+    i: number,
+  ): Verdict {
+    const { snap, req, clock, cfg } = this.a;
+    // 4) R04 disponibilidade
+    if (snap.status !== 'alive' || snap.incapacitated || !snap.activity.interruptible) {
+      return { outcome: 'decline', reason: 'R04_NPC_UNAVAILABLE' };
+    }
+    // 5) R03 expediente
+    if (!snap.on_shift) {
+      if ((it.urgency === 'high' || it.urgency === 'emergency') && cfg.allowOvertimeNegotiation) {
+        return { outcome: 'negotiate', reason: 'R03_OFF_SHIFT', counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents } };
+      }
+      return { outcome: 'decline', reason: 'R03_OFF_SHIFT' };
+    }
+    // 6) R09 solicitante online
+    if (it.kind === 'PICKUP_PLAYER' && !req.online) return { outcome: 'decline', reason: 'R09_REQUESTER_OFFLINE' };
+    // 7) R07 lugar resolvido
+    if (!ri.location) {
+      return {
+        outcome: 'clarify',
+        reason: 'R07_LOCATION_UNRESOLVED',
+        clarify: [it.kind === 'PICKUP_PLAYER' ? 'pickup_place' : 'destination'],
+      };
+    }
+    if (it.kind === 'PICKUP_PLAYER' && it.then_to && !ri.then_location) {
+      return { outcome: 'clarify', reason: 'R07_LOCATION_UNRESOLVED', clarify: ['destination'] };
+    }
+
+    // 8) R05 um deslocamento ativo por cidadão
+    const active = snap.tasks.filter((t) => t.is_movement && ACTIVE_STATUSES.includes(t.status));
+    const pendingMine = snap.tasks.filter(
+      (t) => t.is_movement && t.status === 'pending' && t.requester_citizen_id === req.citizen_id,
+    );
+    const plannedMovement = [...this.plan].reverse().find((p) => p.is_movement);
+    let dependsOnExisting: string | null = null;
+    if (it.kind === 'PICKUP_PLAYER') {
+      if (active.length > 0 || pendingMine.length > 0 || plannedMovement) {
+        return { outcome: 'decline', reason: 'R05_MOVEMENT_TASK_ACTIVE' };
+      }
+    } else if (!plannedMovement && (active.length > 0 || pendingMine.length > 0)) {
+      // Exceção: DRIVE_TO do mesmo solicitante com o PICKUP dele ativo → tarefa encadeada.
+      const pickup = active.find((t) => t.type === 'PICKUP_PLAYER' && t.requester_citizen_id === req.citizen_id);
+      if (!pickup || active.length > 1 || pendingMine.length > 0) {
+        return { outcome: 'decline', reason: 'R05_MOVEMENT_TASK_ACTIVE' };
+      }
+      dependsOnExisting = pickup.task_id;
+    }
+
+    // 9) R06 veículo
+    const v = snap.vehicle;
+    if (!v || !(v.state === 'ok' || (v.state === 'damaged' && cfg.allowDamagedVehicle))) {
+      return { outcome: 'decline', reason: 'R06_NO_VEHICLE' };
+    }
+
+    // 10) R08 distância/tempo (tudo em minutos virtuais)
+    const origin = plannedMovement ? lastCoords(plannedMovement) : snap.logical_position;
+    const leg1 = plannedMovement || dependsOnExisting
+      ? driveMinutes(origin, ri.location.coords, cfg)
+      : etaMinutes(origin, ri.location.coords, cfg);
+    const leg2 = it.kind === 'PICKUP_PLAYER' && ri.then_location ? driveMinutes(ri.location.coords, ri.then_location.coords, cfg) : 0;
+    if (leg1 > cfg.maxEtaMinutes || leg2 > cfg.maxEtaMinutes) return { outcome: 'decline', reason: 'R08_TOO_FAR_OR_LATE' };
+
+    let start: StartCondition | null = null;
+    let offset = 0;
+    const w = it.when;
+    if (w.type === 'at_virtual_time') {
+      start = { type: 'at_virtual_time', at: w.at };
+      offset = Math.max(0, minutesBetween(clock.now, w.at));
+    } else if (w.type === 'after_minutes') {
+      offset = w.minutes;
+      start = { type: 'at_virtual_time', at: addMinutes(clock.now, offset) };
+    } else if (w.type === 'on_intent_state' && this.lastSeqOf.has(w.ref)) {
+      start = { type: 'after_task', seq: this.lastSeqOf.get(w.ref)!, state: w.state };
+    } else if (plannedMovement) {
+      start = { type: 'after_task', seq: plannedMovement.seq, state: 'completed' };
+    } else if (dependsOnExisting) {
+      start = { type: 'after_existing_task', task_id: dependsOnExisting, state: 'completed' };
+    }
+    if (plannedMovement) {
+      offset = Math.max(offset, minutesBetween(clock.now, plannedMovement.deadline_virtual) - cfg.deadlineSlackMinutes);
+    }
+    if (snap.shift_ends_at) {
+      const overflow = minutesBetween(addMinutes(snap.shift_ends_at, cfg.shiftToleranceMinutes), addMinutes(clock.now, offset + leg1 + leg2));
+      if (overflow > 0) {
+        return {
+          outcome: 'negotiate',
+          reason: 'R08_TOO_FAR_OR_LATE',
+          counter: { topic: 'delay', delay_minutes: Math.min(240, Math.ceil(overflow)) },
+        };
+      }
+    }
+
+    const deadline1 = addMinutes(clock.now, offset + leg1 + cfg.deadlineSlackMinutes);
+    const seq = this.plan.length;
+    if (it.kind === 'PICKUP_PLAYER') {
+      this.plan.push({
+        seq,
+        intent_index: i,
+        type: 'PICKUP_PLAYER',
+        is_movement: true,
+        initial_status: start ? 'pending' : 'accepted',
+        start_condition: start,
+        params: { pickup: ri.location, requester_citizen_id: req.citizen_id },
+        eta_minutes: leg1,
+        deadline_virtual: deadline1,
+      });
+      this.lastSeqOf.set(i, seq);
+      if (ri.then_location) {
+        this.plan.push({
+          seq: seq + 1,
+          intent_index: i,
+          type: 'DRIVE_TO',
+          is_movement: true,
+          initial_status: 'pending',
+          start_condition: { type: 'after_task', seq, state: 'completed' },
+          params: { destination: ri.then_location, requester_citizen_id: req.citizen_id },
+          eta_minutes: leg2,
+          deadline_virtual: addMinutes(deadline1, leg2),
+        });
+        this.lastSeqOf.set(i, seq + 1);
+      }
+    } else {
+      this.plan.push({
+        seq,
+        intent_index: i,
+        type: 'DRIVE_TO',
+        is_movement: true,
+        initial_status: start ? 'pending' : 'accepted',
+        start_condition: start,
+        params: { destination: ri.location, requester_citizen_id: req.citizen_id },
+        eta_minutes: leg1,
+        deadline_virtual: deadline1,
+      });
+      this.lastSeqOf.set(i, seq);
+    }
+    if (this.facts.eta_minutes === undefined) {
+      this.facts.eta_minutes = Math.max(1, Math.ceil(leg1));
+      this.facts.place_label = labelOf(ri.location);
+    }
+    return { outcome: 'accept' };
+  }
+}
+
+function lastCoords(p: PlannedTask): { x: number; y: number; z: number } {
+  if (p.type === 'PICKUP_PLAYER') return p.params.pickup.coords;
+  if (p.type === 'DRIVE_TO') return p.params.destination.coords;
+  throw new Error('tarefa sem coordenadas');
+}
+
+function labelOf(loc: ResolvedLocation): string {
+  return loc.kind === 'place' ? loc.label : 'onde você está';
+}
+
+function unique<T>(xs: T[]): T[] {
+  return [...new Set(xs)];
+}

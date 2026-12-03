@@ -1,0 +1,14 @@
+// API pública do módulo puro do agente (ADR 0004). Sem banco, sem HTTP, sem ponte.
+// O LlmIntentParser/factory são exportados à parte (importam o SDK da Anthropic).
+export * from './intent.js';
+export type * from './context.js';
+export * from './parser/IntentParser.js';
+export { RuleBasedIntentParser } from './parser/rules/RuleBasedIntentParser.js';
+export { normalizeText } from './parser/rules/normalize.js';
+export * from './validate/types.js';
+export { validate } from './validate/Validator.js';
+export { guardGist } from './validate/GistGuard.js';
+export { etaMinutes } from './validate/eta.js';
+export { checkReply } from './reply/ReplyGuard.js';
+export * from './reply/templates.js';
+export * from './budget/AiBudget.js';
