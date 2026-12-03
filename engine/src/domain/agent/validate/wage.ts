@@ -1,6 +1,8 @@
 // Extração do salário oferecido, por REGRA, a partir do texto cru do jogador.
-// - Só conta como dinheiro um valor com "R$" ou "reais/real/conto/pila" (contagens como
-//   "250 por dia de corridas" nunca viram dinheiro).
+// - Só conta como dinheiro um valor com "R$"/"$" ou "reais/real/conto/pila" (contagens como
+//   "250 por dia de corridas" nunca viram dinheiro). Exceção: sem nenhum valor com moeda na
+//   mensagem, o número logo depois de um verbo de pagamento ("te pago 200", "vou te pagar 200")
+//   é dinheiro. Com outro valor com moeda junto ("o carro custou R$ 900, te pago 300"), não.
 // - Só conta como salário o valor com unidade de tempo logo depois OU precedido de um verbo de
 //   pagamento ("pago", "salário", "diária"…). "o carro me custou R$ 900" não é salário.
 // - Exatamente um valor de salário; mais de um, unidade por corrida/viagem ou desconhecida = ambíguo.
@@ -22,7 +24,7 @@ export type WageExtraction =
   | { status: 'ambiguous'; reason: 'multiple' | 'other_period' }
   | { status: 'ok'; cents_per_day: number; stated_cents: number; unit: WageUnit };
 
-const MONEY_RE = /r\$\s?(\d[\d.,]*)|(\d[\d.,]*)\s?(?:reais|real|conto|contos|pila|pilas)\b/g;
+const MONEY_RE = /(?:r|us)?\$\s?(\d[\d.,]*)|(\d[\d.,]*)\s?(?:reais|real|conto|contos|pila|pilas)\b/g;
 const CURRENCY = String.raw`(?:\s*(?:reais|real|conto|contos|pila|pilas))?\s*`;
 const unitRe = (alts: string) => new RegExp(String.raw`^${CURRENCY}(?:${alts})(?![a-z])`);
 // Singular e plural; "por/ao/no/a/o/de" + unidade e os adjetivos (diário, semanal, mensal…).
@@ -38,7 +40,13 @@ const UNIT_AFTER: ReadonlyArray<readonly [RegExp, WageUnit]> = [
  */
 const OTHER_PERIOD_RE =
   /^(?:\s*(?:reais|real|conto|contos|pila|pilas))?(?:\s+\S+){0,3}?\s*\b(?:quinzena\w*|quinzena|quinzenal|quinzenais|ano|anos|anual|anuais|anualmente|bimestr\w*|trimestr\w*|semestr\w*|cada|corridas?|viagens?|viagem|entregas?|servicos?|turnos?|plantao|plantoes|jornadas?|periodos?|temporadas?)\b/;
-const PAY_BEFORE_RE = /\b(?:por|contrato|pago|pagar|pagaria|pagamos|pagando|salario|ganha|ganhar|ganharia|oferec\w*|diaria|recebe|receber)\b/;
+/**
+ * "pago 200", "vou te pagar 200", "te ofereço 200" e a contraproposta curta "faz 180", "fecha em
+ * 180", "que tal 180": número sem moeda logo depois do verbo.
+ */
+const BARE_PAY_RE =
+  /\b(?:pago|pagar|pagaria|pagamos|pagarei|pagaremos|pagando|ofereco|oferecer|ofereceria|faz|faco|fecha(?: em| por)?|fechamos(?: em| por)?|que tal)(?: (?:a |para )?voce)? (\d[\d.,]*\d|\d)(?!\s?(?:%|km\b|min\b|minutos?\b|h\b|horas?\b|x\b|vezes\b|dias?\b|semanas?\b|anos?\b))/g;
+const PAY_BEFORE_RE = /\b(?:faz|faco|fecha|fechamos|tal|por|contrato|pago|pagar|pagaria|pagamos|pagando|salario|ganha|ganhar|ganharia|oferec\w*|diaria|recebe|receber)\b/;
 
 function toCents(numeral: string): number | undefined {
   let raw = numeral.replace(/[.,]$/, '');
@@ -50,7 +58,11 @@ function toCents(numeral: string): number | undefined {
 }
 
 export function extractWageOffer(text: string, rules: WageRules = DEFAULT_WAGE_RULES): WageExtraction {
-  const c = normalizeText(text);
+  let c = normalizeText(text);
+  // Sem nenhum valor com moeda na mensagem, o número logo depois do verbo de pagamento é dinheiro.
+  if (!new RegExp(MONEY_RE.source).test(c)) {
+    c = c.replace(BARE_PAY_RE, (m: string, n: string) => `${m.slice(0, m.length - n.length)}r$ ${n}`);
+  }
   const found: Array<{ cents: number; unit: WageUnit | 'other_period' }> = [];
   for (const m of c.matchAll(MONEY_RE)) {
     const cents = toCents((m[1] ?? m[2])!);

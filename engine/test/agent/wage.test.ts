@@ -318,22 +318,87 @@ describe('oferta pendente: o aceite só vem na confirmação, com o valor gravad
 });
 
 describe('OFR-05: confirmação junto com outro pedido no mesmo turno', () => {
-  it('"fechado, e me busca na prefeitura" pede uma coisa de cada vez e não resolve nada', async () => {
+  const cityHall = { kind: 'place', place_id: 'p1', code: 'city_hall', label: 'Prefeitura', coords: { x: 1000, y: 0, z: 0 }, heading: 0 } as const;
+  const here = { kind: 'live_position', citizenid: 'QB1', coords: { x: 500, y: 0, z: 0 }, observed_at: NOW } as const;
+  async function jobOffer(): Promise<PendingOffer> {
+    return (await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia')).d.pending_offer!;
+  }
+  function withLocations(text: string, loc: typeof cityHall | typeof here, snapOver: Partial<Parameters<typeof makeSnap>[0]> = {}, offers: PendingOffer[] = []) {
+    const turn = rules.parseText(text, { now: NOW });
+    return {
+      turn,
+      d: validate(
+        turn.intents.map((intent) => (intent.kind === 'PICKUP_PLAYER' ? { intent, location: loc } : { intent })),
+        makeSnap({ employer_citizen_id: null, pending_offers: offers, ...snapOver }),
+        makeReq({ has_active_contract: false, label: 'amigo' }),
+        { now: NOW },
+        CFG,
+        { message_text: text, inbound_event_id: 'evt-combo' },
+      ),
+    };
+  }
+
+  it('emprego: "fechado. e me busca na prefeitura" contrata e aceita a busca, avaliada depois do contrato', async () => {
+    const offer = await jobOffer();
+    const { d, turn } = withLocations('fechado. e me busca na prefeitura', cityHall, {}, [offer]);
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER', 'PICKUP_PLAYER']);
+    expect(d).toMatchObject({
+      outcome: 'accept',
+      primary_intent: 'CONFIRM_OFFER',
+      job_action: { kind: 'accept_job', wage_cents_per_day: 30_000, offer_id: offer.id },
+      offer_resolution: { offer_id: offer.id, answer: 'yes' },
+    });
+    expect(d.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
+    expect(d.reasons).not.toContain('R02_NO_ACTIVE_CONTRACT');
+    expect(reply(d)).toMatch(/R\$ 300,00 por dia\. Já tô indo pra Prefeitura/);
+    expect(checkReply(reply(d), d)).toEqual([]);
+  });
+
+  it('emprego: "sim, vem me buscar" (uma frase só) contrata e busca onde o jogador está', async () => {
+    const offer = await jobOffer();
+    const { d, turn } = withLocations('sim, vem me buscar', here, {}, [offer]);
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER', 'PICKUP_PLAYER']);
+    expect(d.job_action).toMatchObject({ kind: 'accept_job' });
+    expect(d.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
+  });
+
+  it('emprego: o contrato fecha mesmo se a busca for recusada (fora do expediente), e a resposta diz por quê', async () => {
+    const offer = await jobOffer();
+    const { d } = withLocations('sim, vem me buscar', here, { on_shift: false }, [offer]);
+    expect(d).toMatchObject({ outcome: 'accept', plan: [], job_action: { kind: 'accept_job' }, followup: { outcome: 'decline', reasons: ['R03_OFF_SHIFT'] } });
+    expect(reply(d)).toMatch(/por dia\. Hoje não dá/);
+  });
+
+  it('hora extra viva: confirmação + outro pedido pede uma coisa de cada vez e não resolve nada', async () => {
     const store = new InMemoryPendingOfferStore();
-    const first = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia');
-    await store.save(first.d.pending_offer!);
+    const over = validate(
+      [{ intent: { kind: 'NEGOTIATE', topic: 'overtime_fee', urgency: 'normal', when: { type: 'now' } } }],
+      makeSnap(),
+      makeReq(),
+      { now: NOW },
+      CFG,
+      { inbound_event_id: 'evt-over' },
+    ).pending_offer!;
+    await store.save(over);
     const text = 'fechado. e me busca na prefeitura';
-    const { d, turn } = await decide(rules, text, { offers: await store.open(CARLOS, PLAYER) });
+    const { d, turn } = await decide(rules, text, { offers: await store.open(CARLOS, PLAYER), employer: PLAYER });
     expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER', 'PICKUP_PLAYER']);
     expect(d).toMatchObject({ outcome: 'reply_only', plan: [] });
-    expect(d.job_action).toBeUndefined();
     expect(d.offer_resolution).toBeUndefined();
     expect(d.pending_offer).toBeUndefined();
     expect(reply(d)).toMatch(/uma coisa de cada vez/i);
     expect(checkReply(reply(d), d)).toEqual([]);
-    // a oferta continua pendente e um "fechado" sozinho depois resolve
-    const later = await decide(rules, 'fechado', { offers: await store.open(CARLOS, PLAYER) });
-    expect(later.d.job_action).toMatchObject({ kind: 'accept_job', wage_cents_per_day: 30_000 });
+  });
+
+  it('contraproposta "te pago 200" durante a negociação vira oferta nova de R$ 200 por dia', async () => {
+    const offer = await jobOffer();
+    for (const text of ['eu vou te pagar 200', 'te pago 200', 'pago 200 por dia']) {
+      const { d, turn } = await decide(rules, text, { offers: [offer] });
+      expect(turn.intents.map((i) => i.kind)).toEqual(['ACCEPT_JOB']);
+      expect(d).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'salary_confirm', amount_cents: 20_000 } });
+      expect(d.pending_offer).toMatchObject({ kind: 'job_wage', amount_cents: 20_000 });
+      expect(reply(d)).toMatch(/R\$ 200,00 por dia/);
+    }
   });
 
   it('conversa fiada junto não atrapalha a confirmação', async () => {
