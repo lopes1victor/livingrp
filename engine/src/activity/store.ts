@@ -17,13 +17,14 @@ export interface ActivityRow {
   pinned_layer: Layer | null;
 }
 
-/** Guardas da rotina com o timeout de presença da configuração (uma instância por valor). */
-const guardsByTimeout = new Map<number, RoutineGuards>();
-export function guardsFor(cfg: Pick<ActivityConfig, 'presenceTimeoutMs'>): RoutineGuards {
-  let g = guardsByTimeout.get(cfg.presenceTimeoutMs);
+/** Guardas da rotina com a presença da configuração (uma instância por valor). */
+const guardsByPresence = new Map<string, RoutineGuards>();
+export function guardsFor(cfg: Pick<ActivityConfig, 'presence'>): RoutineGuards {
+  const key = `${cfg.presence.timeoutMs}:${cfg.presence.nearRadiusM}`;
+  let g = guardsByPresence.get(key);
   if (!g) {
-    g = createPgRoutineGuards({ presenceTimeoutMs: cfg.presenceTimeoutMs });
-    guardsByTimeout.set(cfg.presenceTimeoutMs, g);
+    g = createPgRoutineGuards(cfg.presence);
+    guardsByPresence.set(key, g);
   }
   return g;
 }
@@ -108,11 +109,22 @@ export async function promoteToC(
   citizenId: string,
   causedBy: string,
   now: Date,
-  cfg: Pick<ActivityConfig, 'cMax' | 'presenceTimeoutMs'>,
+  cfg: Pick<ActivityConfig, 'cMax' | 'presence'>,
   relevance?: number,
 ): Promise<PromoteResult> {
   const none: PromoteResult = { promoted: false, overCap: false, displaced: null };
   await lockCitizen(client, citizenId); // cidadão → trava de C → linha (ordem das camadas)
+  // Saída cedo, sem a trava de C (revisão do #61): já em C, fixado fora de C ou sem linha. Com o
+  // cidadão travado, a camada dele só muda por quem também trava o cidadão (relevância, plano) ou
+  // pela promoção de OUTRO NPC que o escolha como vítima; nesse caso a releitura abaixo, sob a
+  // trava de C, decide de novo.
+  const pre = await getActivity(client, citizenId);
+  if (!pre) return none;
+  if (pre.pinned_layer && pre.pinned_layer !== 'C') return none;
+  if (pre.layer === 'C') {
+    await touchSignal(client, citizenId, now);
+    return none;
+  }
   await client.query(C_LOCK);
   const row = await getActivity(client, citizenId, true);
   if (!row) return none;
@@ -129,18 +141,23 @@ export async function promoteToC(
   let displaced: string | null = null;
   if (inC.rows.length >= cfg.cMax) {
     const physical = await guardsFor(cfg).materialized(client, inC.rows.map((r) => r.citizen_id));
-    const victim = inC.rows.find((r) => !physical.has(r.citizen_id) && r.citizen_id !== citizenId);
-    if (victim) {
-      const v = await getActivity(client, victim.citizen_id, true);
-      if (v && !v.pinned_layer) {
-        await setLayer(client, v, 'B', v.relevance, causedBy, now);
-        displaced = victim.citizen_id;
-      } else {
-        overCap = true;
-      }
-    } else {
-      overCap = true;
+    // Vítima: a de menor escore sem entidade, cuja linha esteja livre. A linha da vítima é travada
+    // sem passar pelo cidadão dela (exceção à ordem cidadão primeiro); com SKIP LOCKED, quem já
+    // segura essa linha (ex.: o gatilho de posição na transação que move a vítima) é pulado em vez
+    // de fechar um ciclo (revisão do #61).
+    for (const cand of inC.rows) {
+      if (physical.has(cand.citizen_id) || cand.citizen_id === citizenId) continue;
+      const { rows: vr } = await client.query<ActivityRow>(
+        `SELECT ${COLS} FROM citizen_activity WHERE citizen_id = $1 FOR UPDATE SKIP LOCKED`,
+        [cand.citizen_id],
+      );
+      const v = vr[0];
+      if (!v || v.layer !== 'C' || v.pinned_layer) continue;
+      await setLayer(client, v, 'B', v.relevance, causedBy, now);
+      displaced = cand.citizen_id;
+      break;
     }
+    if (!displaced) overCap = true;
   }
   await setLayer(client, row, 'C', relevance ?? Math.max(row.relevance, 60), causedBy, now);
   return { promoted: true, overCap, displaced };

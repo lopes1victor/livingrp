@@ -2,7 +2,7 @@ import type { TickContext, TickHandler, TickRegistry } from '../../clock/schedul
 import type { PoolClient } from '../../db.js';
 import { getCitizen, getVehiclesOf, moveCitizenTx, type Citizen } from '../citizens/repository.js';
 import type { LogicalPosition } from '../citizens/schemas.js';
-import { pgRoutineGuards, type RoutineGuards } from './guards.js';
+import { DEFAULT_PRESENCE, pgRoutineGuards, recordUnknownPresence, type PresenceRow, type RoutineGuards } from './guards.js';
 import { DEFAULT_TRAVEL, routineTargetAt, travelSeconds, type TravelMode, type TravelParams, type Xyz } from './plan.js';
 
 /**
@@ -207,6 +207,7 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
   let ids: string[];
   let busy: Set<string>;
   let physical: Set<string>;
+  let presence: Map<string, PresenceRow> | null = null;
   await client.query('SAVEPOINT lw_routine_scan');
   try {
     const { rows } = await client.query<{ id: string }>(
@@ -217,7 +218,12 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
     );
     ids = rows.map((r) => r.id);
     busy = await guards.withActiveMovementTask(client, ids);
-    physical = await guards.materialized(client, ids);
+    if (guards.presence) {
+      presence = await guards.presence(client, ids);
+      physical = new Set([...presence.values()].filter((p) => p.presence === 'materialized').map((p) => p.citizen_id));
+    } else {
+      physical = await guards.materialized(client, ids);
+    }
     await client.query('RELEASE SAVEPOINT lw_routine_scan');
   } catch (err) {
     // Sem saber quem está ocupado, não move ninguém neste tick (e não derruba o tick).
@@ -240,6 +246,16 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
     }
     await client.query('SAVEPOINT lw_routine_citizen');
     try {
+      // Sem as camadas, o aviso de presença perdida sai daqui (com as camadas, do job layer_a).
+      const p = presence?.get(id);
+      if (p?.presence === 'unknown') {
+        await recordUnknownPresence(client, p, {
+          timeoutMs: (guards.presenceConfig ?? DEFAULT_PRESENCE).timeoutMs,
+          virtualTime: ctx.virtualTime,
+          causedBy: ctx.causedBy,
+          log: ctx.log,
+        });
+      }
       await processCitizen(client, ctx, id, travel, guards, stats);
       await client.query('RELEASE SAVEPOINT lw_routine_citizen');
     } catch (err) {

@@ -1,4 +1,5 @@
 // Configuração das camadas de atividade (ADR 0007), por env. Padrões do ADR.
+import type { PresenceConfig } from '../domain/routine/guards.js';
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -64,6 +65,9 @@ const schema = z.object({
   LW_ACTIVITY_POLL_MS: int(500, 10, 60_000),
   // Sem npc.entity.state há mais que isto (min reais) e sem tarefa ativa: presença "desconhecida".
   LW_NPC_PRESENCE_TIMEOUT_MIN: int(30, 5, 1440),
+  // Mesmo nome e limites de config.ts: o raio que materializa o NPC perto do jogador também diz
+  // "jogador perto da entidade" na presença (guards.ts, revisão do #61).
+  LW_MATERIALIZE_RADIUS_M: z.preprocess((v) => (v === undefined || v === '' ? undefined : v), z.coerce.number().positive().max(2000).default(300)),
   LW_ACTIVITY_WEIGHTS: z
     .string()
     .default('{}')
@@ -104,8 +108,8 @@ export interface ActivityConfig {
   deadRetentionD: number;
   logRetentionD: number;
   pollMs: number;
-  /** LW_NPC_PRESENCE_TIMEOUT_MIN em ms (guards.ts, Presence). */
-  presenceTimeoutMs: number;
+  /** Presença física (guards.ts): LW_NPC_PRESENCE_TIMEOUT_MIN em ms e LW_MATERIALIZE_RADIUS_M. */
+  presence: PresenceConfig;
   weights: ActivityWeights;
   instanceId: string;
 }
@@ -137,7 +141,7 @@ export function loadActivityConfig(env: NodeJS.ProcessEnv = process.env): Activi
     deadRetentionD: e.LW_ACTIVITY_DEAD_RETENTION_D,
     logRetentionD: e.LW_ACTIVITY_LOG_RETENTION_D,
     pollMs: e.LW_ACTIVITY_POLL_MS,
-    presenceTimeoutMs: e.LW_NPC_PRESENCE_TIMEOUT_MIN * MIN,
+    presence: { timeoutMs: e.LW_NPC_PRESENCE_TIMEOUT_MIN * MIN, nearRadiusM: e.LW_MATERIALIZE_RADIUS_M },
     weights: e.LW_ACTIVITY_WEIGHTS,
     instanceId: e.LW_INSTANCE_ID ?? `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`,
   };

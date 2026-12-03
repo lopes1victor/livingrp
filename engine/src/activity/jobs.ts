@@ -2,7 +2,7 @@ import type { Logger } from 'pino';
 import type { PoolClient } from '../db.js';
 import { getCitizen } from '../domain/citizens/repository.js';
 import { minutesOf, type WeeklySchedule } from '../domain/citizens/schemas.js';
-import { readPresence, type PresenceRow } from '../domain/routine/guards.js';
+import { readPresence, recordUnknownPresence, type PresenceRow } from '../domain/routine/guards.js';
 import { routineStep } from '../domain/routine/handler.js';
 import { routineTargetAt } from '../domain/routine/plan.js';
 import type { ActivityConfig } from './config.js';
@@ -66,37 +66,19 @@ export function nextScheduleChange(schedule: WeeklySchedule, at: Date): Date | n
 
 /**
  * Presença física perdida (follow-up do #46): o último sinal da ponte diz "materializado", mas não
- * chega `npc.entity.state` há mais que LW_NPC_PRESENCE_TIMEOUT_MIN e o NPC não tem tarefa ativa.
- * Grava o evento `npc.presence_unknown` (id determinístico pelo último sinal: um por episódio,
- * mesmo com o job reentregue ou duas instâncias) e, só na primeira vez, o alerta. Devolve true se
- * a presença é desconhecida. A rotina (guardas com o mesmo timeout) volta a agir sobre o NPC.
+ * chega `npc.entity.state` há mais que LW_NPC_PRESENCE_TIMEOUT_MIN, o NPC não tem tarefa ativa e
+ * nada indica entidade no mundo (guards.ts). Grava evento e alerta uma vez por episódio
+ * (recordUnknownPresence). Devolve true se a presença é desconhecida. A rotina (guardas com a mesma
+ * configuração) volta a agir sobre o NPC.
  */
 export async function reportUnknownPresence(
   ctx: Pick<JobContext, 'client' | 'now' | 'cfg' | 'log'>,
   citizenId: string,
   causedBy: string,
 ): Promise<boolean> {
-  const p: PresenceRow | undefined = (await readPresence(ctx.client, [citizenId], ctx.cfg.presenceTimeoutMs)).get(citizenId);
-  if (!p || p.presence !== 'unknown' || !p.last_event_id) return false;
-  const timeoutMin = Math.round(ctx.cfg.presenceTimeoutMs / 60_000);
-  const ins = await ctx.client.query<{ id: string }>(
-    `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, caused_by)
-     VALUES (md5('npc.presence_unknown:' || $1)::uuid, 'npc.presence_unknown', $2, now(), $3, $4)
-     ON CONFLICT (id) DO NOTHING
-     RETURNING id::text AS id`,
-    [p.last_event_id, JSON.stringify({ citizen_id: citizenId, last_event_id: p.last_event_id, timeout_min: timeoutMin }), ctx.now, causedBy],
-  );
-  const eventId = ins.rows[0]?.id;
-  if (eventId) {
-    await ctx.client.query(
-      `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('physical.presence_unknown', 'warning', $1, $2)`,
-      [`event:${eventId}`, JSON.stringify({ citizen_id: citizenId, last_event_id: p.last_event_id, timeout_min: timeoutMin })],
-    );
-    ctx.log.warn(
-      { citizen_id: citizenId, last_event_id: p.last_event_id, timeout_min: timeoutMin, alert: 'physical.presence_unknown' },
-      'ALERTA camadas: NPC sem sinal da ponte e sem tarefa; presença desconhecida, a rotina volta a agir',
-    );
-  }
+  const p: PresenceRow | undefined = (await readPresence(ctx.client, [citizenId], ctx.cfg.presence)).get(citizenId);
+  if (!p || p.presence !== 'unknown') return false;
+  await recordUnknownPresence(ctx.client, p, { timeoutMs: ctx.cfg.presence.timeoutMs, virtualTime: ctx.now, causedBy, log: ctx.log });
   return true;
 }
 

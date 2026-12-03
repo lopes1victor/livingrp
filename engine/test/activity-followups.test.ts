@@ -1,6 +1,7 @@
 // Follow-ups de desempenho e robustez das camadas (revisão do #46, ADR 0007 §7c):
 // - posições dos jogadores: última de cada um, da janela, lida uma vez por passada;
-// - presença física "desconhecida" (sem sinal da ponte e sem tarefa) com evento e alerta;
+// - presença física "desconhecida" (sem sinal da ponte, sem tarefa e sem indício de entidade perto de
+//   jogador) com evento e alerta;
 // - ordem de travas cidadão → camada entre a T2 do plano da camada B e o gatilho de posição.
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
@@ -18,7 +19,7 @@ import {
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { withTransaction } from '../src/db.js';
 import { moveCitizen } from '../src/domain/citizens/repository.js';
-import { routineStep } from '../src/domain/routine/handler.js';
+import { routineStep, runRoutineTick } from '../src/domain/routine/handler.js';
 import { createPgRoutineGuards, readPresence } from '../src/domain/routine/guards.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { runMigrations } from '../src/migrate.js';
@@ -67,15 +68,24 @@ async function position(w: World, citizenid: string, x: number, y: number, vt: D
   );
 }
 
-/** npc.entity.state direto no banco, recebido há `agoMin` minutos reais. */
-async function entityState(w: World, citizenId: string, state: string, agoMin: number): Promise<string> {
+/** npc.entity.state direto no banco, recebido há `agoMin` minutos reais, nas coords dadas. */
+async function entityState(w: World, citizenId: string, state: string, agoMin: number, coords = { x: 0, y: 0, z: 0 }): Promise<string> {
   const id = randomUUID();
   await w.db.pool.query(
     `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, received_at)
      VALUES ($1, 'npc.entity.state', $2, now() - make_interval(mins => $3), $4, now() - make_interval(mins => $3))`,
-    [id, JSON.stringify({ citizen_id: citizenId, task_id: randomUUID(), state, coords: { x: 0, y: 0, z: 0 }, heading: 0 }), agoMin, w.clock.t],
+    [id, JSON.stringify({ citizen_id: citizenId, task_id: randomUUID(), state, coords, heading: 0 }), agoMin, w.clock.t],
   );
   return id;
+}
+
+/** player.position recebido há `agoMin` minutos reais (a presença olha a hora de recebimento). */
+async function positionAgo(w: World, citizenid: string, coords: { x: number; y: number; z: number }, agoMin: number): Promise<void> {
+  await w.db.pool.query(
+    `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, received_at)
+     VALUES ($1, 'player.position', $2, now() - make_interval(mins => $3), $4, now() - make_interval(mins => $3))`,
+    [randomUUID(), JSON.stringify({ citizenid, coords, heading: 0 }), agoMin, w.clock.t],
+  );
 }
 
 async function count(w: World, sql: string, params: unknown[] = []): Promise<number> {
@@ -138,16 +148,27 @@ describe('posições dos jogadores: última de cada um, da janela, uma leitura p
     }
   });
 
-  it('PassCache: N NPCs numa passada leem as posições uma vez; janela nova relê', async () => {
+  it('PassCache: uma leitura por passada mesmo com o relógio andando; cada job filtra pela própria janela', async () => {
     const w = await makeWorld();
     await position(w, 'QBXA', 0, 0, VT0);
-    const pass = new PassCache();
+    const pass = new PassCache(w.db.pool);
     const client = await w.db.pool.connect();
     try {
-      for (const id of [CARLOS, MARTA, SEED_IDS.citizens.lucas]) await readSignals(client, id, VT0, w.cfg, pass);
+      // Relógio de produção: cada job lê um `now` diferente (revisão do #61).
+      let i = 0;
+      for (const id of [CARLOS, MARTA, SEED_IDS.citizens.lucas]) {
+        const s = await readSignals(client, id, new Date(VT0.getTime() + ++i * 137), w.cfg, pass);
+        expect(s.nearestPlayerM).not.toBeNull();
+      }
       expect(pass.reads).toBe(1);
-      await readSignals(client, CARLOS, new Date(VT0.getTime() + MIN), w.cfg, pass);
-      expect(pass.reads).toBe(2);
+      // Mais tarde que a janela do chat: a mesma leitura serve, e a posição de VT0 já não conta.
+      const late = await readSignals(client, CARLOS, new Date(VT0.getTime() + w.cfg.chatWindowMs + MIN), w.cfg, pass);
+      expect(late.nearestPlayerM).toBeNull();
+      expect(pass.reads).toBe(1);
+      // Passada nova: lê de novo.
+      const next = new PassCache(w.db.pool);
+      await readSignals(client, CARLOS, VT0, w.cfg, next);
+      expect(next.reads).toBe(1);
     } finally {
       client.release();
     }
@@ -160,12 +181,13 @@ describe('posições dos jogadores: última de cada um, da janela, uma leitura p
 
 describe('presença sem sinal: "desconhecida" depois do timeout, nunca com tarefa ativa', () => {
   const TIMEOUT = 30 * MIN;
+  const PRES = { timeoutMs: TIMEOUT, nearRadiusM: 300 };
 
   it('materializado há 31 min sem tarefa ⇒ unknown; com sinal recente ou tarefa ativa ⇒ materialized', async () => {
     const w = await makeWorld();
     await entityState(w, CARLOS, 'materialized', 31);
     await entityState(w, MARTA, 'materialized', 5);
-    const p = await readPresence(w.db.pool, [CARLOS, MARTA, SEED_IDS.citizens.lucas], TIMEOUT);
+    const p = await readPresence(w.db.pool, [CARLOS, MARTA, SEED_IDS.citizens.lucas], PRES);
     expect(p.get(CARLOS)!.presence).toBe('unknown');
     expect(p.get(MARTA)!.presence).toBe('materialized');
     expect(p.get(SEED_IDS.citizens.lucas)!.presence).toBe('none');
@@ -176,16 +198,16 @@ describe('presença sem sinal: "desconhecida" depois do timeout, nunca com taref
        VALUES ('DRIVE_TO', true, $1, 'test:act', 'pending', '2026-03-03T00:00:00Z')`,
       [CARLOS],
     );
-    expect((await readPresence(w.db.pool, [CARLOS], TIMEOUT)).get(CARLOS)!.presence).toBe('materialized');
+    expect((await readPresence(w.db.pool, [CARLOS], PRES)).get(CARLOS)!.presence).toBe('materialized');
 
     // Último sinal "dematerialized", por mais velho que seja: dematerialized.
     await entityState(w, MARTA, 'dematerialized', 600);
-    expect((await readPresence(w.db.pool, [MARTA], TIMEOUT)).get(MARTA)!.presence).toBe('dematerialized');
+    expect((await readPresence(w.db.pool, [MARTA], PRES)).get(MARTA)!.presence).toBe('dematerialized');
   });
 
   it('a rotina volta a agir sobre o desconhecido e continua parada para o materializado com sinal', async () => {
     const w = await makeWorld();
-    const guards = createPgRoutineGuards({ presenceTimeoutMs: TIMEOUT });
+    const guards = createPgRoutineGuards(PRES);
     const step = (id: string) =>
       withTransaction(w.db.pool, (c) => routineStep(c, id, { virtualTime: VT0, causedBy: `test:${randomUUID()}`, log: logger }, { guards }));
     await entityState(w, CARLOS, 'materialized', 31);
@@ -233,6 +255,109 @@ describe('presença sem sinal: "desconhecida" depois do timeout, nunca com taref
     await w.svc.worker.drain();
     expect(await count(w, `SELECT count(*) AS n FROM world_events WHERE type = 'npc.presence_unknown'`)).toBe(0);
     expect(await count(w, `SELECT count(*) AS n FROM system_alerts WHERE kind = 'physical.presence_unknown'`)).toBe(0);
+  });
+
+  it('B1 (revisão do #61): jogador perto das últimas coords da entidade segura a presença; longe ou velho, não', async () => {
+    const w = await makeWorld();
+    const at = { x: 1000, y: 2000, z: 30 };
+    await entityState(w, CARLOS, 'arrived', 45, at);
+    const pres = async () => (await readPresence(w.db.pool, [CARLOS], PRES)).get(CARLOS)!;
+    expect(await pres()).toMatchObject({ presence: 'unknown', reason: null });
+
+    // Jogador longe (500 m): continua desconhecido.
+    await positionAgo(w, 'QBXLONGE', { x: at.x + 500, y: at.y, z: 30 }, 1);
+    expect((await pres()).presence).toBe('unknown');
+    // Jogador perto, mas a última posição dele é velha (40 min): não conta.
+    await positionAgo(w, 'QBXPERTO', { x: at.x + 20, y: at.y, z: 30 }, 40);
+    expect((await pres()).presence).toBe('unknown');
+    // A última posição recente do mesmo jogador, a 120 m: materializado, motivo player_near.
+    await positionAgo(w, 'QBXPERTO', { x: at.x + 120, y: at.y, z: 30 }, 2);
+    expect(await pres()).toMatchObject({ presence: 'materialized', reason: 'player_near' });
+
+    // A rotina não mexe e o layer_a não avisa.
+    const guards = createPgRoutineGuards(PRES);
+    const step = await withTransaction(w.db.pool, (c) => routineStep(c, CARLOS, { virtualTime: VT0, causedBy: 'test:b1', log: logger }, { guards }));
+    expect(step.skippedMaterialized).toBe(1);
+    await w.db.pool.query(
+      `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by) VALUES ($1, $2, 'layer_a', $3, 'test:act')`,
+      [`a:${CARLOS}:b1`, CARLOS, w.clock.t],
+    );
+    await w.svc.worker.drain();
+    expect(await count(w, `SELECT count(*) AS n FROM world_events WHERE type = 'npc.presence_unknown'`)).toBe(0);
+    // O jogador foi embora (posição nova longe): volta a ser desconhecido.
+    await positionAgo(w, 'QBXPERTO', { x: at.x + 2000, y: at.y, z: 30 }, 0);
+    expect((await pres()).presence).toBe('unknown');
+  });
+
+  it('B1: estado terminal ou jogador no carro segura a presença, por mais velho que seja', async () => {
+    const w = await makeWorld();
+    for (const state of ['ped_dead', 'vehicle_destroyed', 'stuck', 'player_entered_vehicle']) {
+      await entityState(w, CARLOS, state, 240);
+      expect((await readPresence(w.db.pool, [CARLOS], PRES)).get(CARLOS), state).toMatchObject({ presence: 'materialized', reason: 'holding_state' });
+    }
+    // Saiu do carro e a entidade ficou sem sinal: desconhecido.
+    await entityState(w, CARLOS, 'player_left_vehicle', 240);
+    expect((await readPresence(w.db.pool, [CARLOS], PRES)).get(CARLOS)!.presence).toBe('unknown');
+  });
+
+  it('B1: dematerialize sem ok na última tarefa física, com o jogador no carro: presente, sem evento, rotina parada', async () => {
+    const w = await makeWorld();
+    await entityState(w, CARLOS, 'arrived', 50, { x: 10, y: 10, z: 30 });
+    // Última tarefa física encerrada com o apagar recusado (passenger_aboard): é o que o
+    // TaskEngine grava (ver physical-chain.test.ts). Sem player.position recente: o jogador está
+    // sentado no carro e a posição dele pode não chegar.
+    const old = { materialized_at_virtual: VT0.toISOString(), physical: 'none' };
+    await w.db.pool.query(
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, caused_by, status, deadline_virtual, params, created_at, finished_at)
+       VALUES ('PICKUP_PLAYER', true, $1, 'test:act', 'completed', '2026-03-03T00:00:00Z', $2, now() - interval '3 hours', now() - interval '3 hours'),
+              ('PICKUP_PLAYER', true, $1, 'test:act', 'completed', '2026-03-03T00:00:00Z', $3, now() - interval '1 hour', now() - interval '55 minutes')`,
+      [CARLOS, JSON.stringify(old), JSON.stringify({ ...old, dematerialize_failed: { detail: 'passenger_aboard', at: new Date().toISOString() } })],
+    );
+    expect((await readPresence(w.db.pool, [CARLOS], PRES)).get(CARLOS)).toMatchObject({ presence: 'materialized', reason: 'dematerialize_failed' });
+
+    const guards = createPgRoutineGuards(PRES);
+    const step = await withTransaction(w.db.pool, (c) => routineStep(c, CARLOS, { virtualTime: VT0, causedBy: 'test:b1d', log: logger }, { guards }));
+    expect(step.skippedMaterialized).toBe(1);
+    await w.db.pool.query(
+      `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by) VALUES ($1, $2, 'layer_a', $3, 'test:act')`,
+      [`a:${CARLOS}:b1d`, CARLOS, w.clock.t],
+    );
+    await w.svc.worker.drain();
+    expect(await count(w, `SELECT count(*) AS n FROM world_events WHERE type = 'npc.presence_unknown'`)).toBe(0);
+    expect(await count(w, `SELECT count(*) AS n FROM system_alerts WHERE kind = 'physical.presence_unknown'`)).toBe(0);
+    const client = await w.db.pool.connect();
+    try {
+      expect((await readSignals(client, CARLOS, VT0, w.cfg)).materialized).toBe(true);
+    } finally {
+      client.release();
+    }
+
+    // Tarefa física mais nova, que apagou bem: a marca antiga não segura mais.
+    await w.db.pool.query(
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, caused_by, status, deadline_virtual, params, created_at, finished_at)
+       VALUES ('PICKUP_PLAYER', true, $1, 'test:act', 'completed', '2026-03-03T00:00:00Z', $2, now() - interval '50 minutes', now() - interval '45 minutes')`,
+      [CARLOS, JSON.stringify(old)],
+    );
+    expect((await readPresence(w.db.pool, [CARLOS], PRES)).get(CARLOS)!.presence).toBe('unknown');
+    // E o dematerialized que chega depois encerra o episódio de vez.
+    await entityState(w, CARLOS, 'dematerialized', 0);
+    expect((await readPresence(w.db.pool, [CARLOS], PRES)).get(CARLOS)!.presence).toBe('dematerialized');
+  });
+
+  it('camadas desligadas: o tick da rotina usa o timeout configurado e avisa uma vez', async () => {
+    const w = await makeWorld();
+    await entityState(w, CARLOS, 'materialized', 20);
+    // Timeout de 15 min: 20 min sem sinal já é desconhecido (o padrão de 30 ainda seguraria).
+    const guards = createPgRoutineGuards({ timeoutMs: 15 * MIN, nearRadiusM: 300 });
+    const tick = (n: number) =>
+      withTransaction(w.db.pool, (client) =>
+        runRoutineTick({ client, kind: 'medium', tickNo: BigInt(n), virtualTime: VT0, causedBy: `tick:medium:${n}`, enqueueCommand: () => {}, log: logger }, { guards }),
+      );
+    await tick(1);
+    await tick(2);
+    const ev = await w.db.pool.query(`SELECT caused_by FROM world_events WHERE type = 'npc.presence_unknown'`);
+    expect(ev.rows).toEqual([{ caused_by: 'tick:medium:1' }]);
+    expect(await count(w, `SELECT count(*) AS n FROM system_alerts WHERE kind = 'physical.presence_unknown'`)).toBe(1);
   });
 
   it('relevância: presença desconhecida não conta como materializado', async () => {

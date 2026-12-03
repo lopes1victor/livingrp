@@ -1,6 +1,11 @@
 // Desempenho das camadas (follow-up do #46, ADR 0007): relevância de 1000 NPCs com um jogador
 // mandando posição a cada 1 s. Mede o recálculo por NPC e confere a meta (< 5 ms por NPC).
 // Fica no grupo "mundo" (HEAVY): monta um banco com ~90 mil eventos.
+//
+// Os tempos são de relógio de parede e dependem da carga da máquina (revisão do #61): por padrão o
+// teste só registra os números em [perf] e confere o que é determinístico (1 leitura de posições
+// por passada, todos os jobs feitos). Com LW_PERF_ASSERT=1 ele também reprova acima da meta:
+//   LW_PERF_ASSERT=1 npx vitest run test/activity-perf.test.ts
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ActivityWorker, PassCache, loadActivityConfig, readSignals, type ActivityConfig } from '../src/activity/index.js';
@@ -19,6 +24,11 @@ const NPCS = 1000;
 const POSITIONS = 86_400;
 /** Meta da revisão do #46. */
 const TARGET_MS_PER_NPC = 5;
+/** Asserções de tempo só com LW_PERF_ASSERT=1 (opt-in). */
+const ASSERT_TIME = process.env.LW_PERF_ASSERT === '1';
+function expectUnderTarget(ms: number): void {
+  if (ASSERT_TIME) expect(ms).toBeLessThan(TARGET_MS_PER_NPC);
+}
 
 let db: TestDatabase;
 let ids: string[] = [];
@@ -103,7 +113,7 @@ describe('desempenho da relevância (follow-up do #46)', () => {
   it(`readSignals sem cache: < ${TARGET_MS_PER_NPC} ms por NPC (1000 NPCs, 1 jogador a 1 Hz por 24 h)`, async () => {
     const { mean, data } = await timeSignals();
     report('readSignals sem cache', data);
-    expect(mean).toBeLessThan(TARGET_MS_PER_NPC);
+    expectUnderTarget(mean);
   });
 
   it(`readSignals com o cache da passada: posições lidas uma vez para os 1000`, async () => {
@@ -111,7 +121,7 @@ describe('desempenho da relevância (follow-up do #46)', () => {
     const { mean, data } = await timeSignals(pass);
     report('readSignals com cache', { ...data, player_position_reads: pass.reads });
     expect(pass.reads).toBe(1);
-    expect(mean).toBeLessThan(TARGET_MS_PER_NPC);
+    expectUnderTarget(mean);
   });
 
   it(`passada do worker: 1000 jobs relevance, < ${TARGET_MS_PER_NPC} ms por NPC`, async () => {
@@ -125,8 +135,8 @@ describe('desempenho da relevância (follow-up do #46)', () => {
     const stats = await worker.drain(1000);
     const total = performance.now() - t0;
     const perNpc = total / ids.length;
-    report('worker', { jobs: stats.done, total_ms: Math.round(total), ms_per_npc: +perNpc.toFixed(3), workers_c: cfg.workers.C });
+    report('worker', { jobs: stats.done, total_ms: Math.round(total), ms_per_npc: +perNpc.toFixed(3), workers_c: cfg.workers.C, assert: ASSERT_TIME });
     expect(stats.done).toBe(ids.length);
-    expect(perNpc).toBeLessThan(TARGET_MS_PER_NPC);
+    expectUnderTarget(perNpc);
   });
 });

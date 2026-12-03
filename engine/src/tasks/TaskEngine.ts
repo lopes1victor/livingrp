@@ -153,6 +153,12 @@ export interface TaskParams {
   physical_region?: string;
   /** Pedido de materializar adiado pelo teto da região (F3-08, código region_density_cap). */
   materialize_deferred?: DeferredMarker;
+  /**
+   * npc.dematerialize sem ok numa tarefa já encerrada (passenger_aboard, when_hidden com jogador
+   * perto): a entidade pode continuar no mundo. A presença da rotina (guards.ts) segue
+   * `materialized` até chegar um `dematerialized` (revisão do #61, B1).
+   */
+  dematerialize_failed?: { detail: string | null; at: string };
 }
 
 interface TaskRow {
@@ -1177,6 +1183,7 @@ export class TaskEngine {
           `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('physical.dematerialize_failed', 'warning', $1, $2)`,
           [causedBy, JSON.stringify({ task_id: task.id, citizen_id: task.assignee_citizen_id, region, detail: e.detail })],
         );
+        await this.patchParams(u, task, { dematerialize_failed: { detail: e.detail, at: new Date().toISOString() } });
         return physical;
       }
       case 'end_position': {

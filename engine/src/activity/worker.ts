@@ -325,7 +325,7 @@ export class ActivityWorker {
     const stats: WorkerStats = { done: 0, skipped: 0, failed: 0, dead: 0 };
     await this.reap();
     // Leituras comuns a todos os jobs da passada (posições dos jogadores) saem uma vez só.
-    const pass = new PassCache();
+    const pass = new PassCache(this.deps.pool);
     const w = this.deps.cfg.workers;
     const groups: { kinds: JobKind[]; n: number; perSlot: number }[] = [
       { kinds: ['layer_c_step', 'relevance'], n: w.C, perSlot: SHORT_JOBS_PER_SLOT },
