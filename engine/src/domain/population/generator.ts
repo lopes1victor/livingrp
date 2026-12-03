@@ -1,7 +1,7 @@
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { AGE_BANDS, moveCell, moveCitizen, openEvent, type AgeBand, type IncomeBand, type Sex, type WorkStatus } from './ledger.js';
 import { populationConfig } from './config.js';
-import { prng, weightedPick } from './random.js';
+import { prng, stableUuid, weightedPick } from './random.js';
 
 /**
  * Gerador de individualizados (ADR 0006 §6, F3-02): promove pessoas das coortes a cidadãos,
@@ -208,11 +208,11 @@ async function generateHousehold(pool: Pool, opts: GeneratorOptions, ratio: numb
     const place = await freeResidence(client, opts.region);
     if (!place) throw new GenerationStop('no_free_residence', `sem residência livre em ${opts.region}`);
     const hh = await client.query<{ id: string }>(
-      `INSERT INTO households (address, region, place_id) VALUES ($1, $2, $3) RETURNING id`,
-      [place.name, opts.region, place.id],
+      `INSERT INTO households (id, address, region, place_id) VALUES ($1, $2, $3, $4) RETURNING id`,
+      [stableUuid(`gen|${opts.seed}|${opts.region}|${n}|household`), place.name, opts.region, place.id],
     );
     let headSex: Sex | null = null;
-    for (const role of roles) {
+    for (const [i, role] of roles.entries()) {
       const elderly = type === 'elderly' || type === 'elderly_single';
       const bands = role === 'child' ? CHILD_BANDS : elderly ? (['65_plus'] as AgeBand[]) : ADULT_BANDS;
       const wantSex: Sex | null = role === 'spouse' && headSex ? (headSex === 'f' ? 'm' : 'f') : null;
@@ -223,11 +223,11 @@ async function generateHousehold(pool: Pool, opts: GeneratorOptions, ratio: numb
       const names = cell.sex === 'f' ? FIRST_F : FIRST_M;
       const first = names[Math.floor(rnd() * names.length)]!;
       const c = await client.query<{ id: string }>(
-        `INSERT INTO citizens (kind, first_name, last_name, birth_date, sex, region, population_tier, traits,
+        `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, sex, region, population_tier, traits,
                                logical_position, position_caused_by, position_updated_at)
-         VALUES ('npc', $1, $2, $3, $4, $5, 'individual', '{}'::jsonb, $6::jsonb, $7, clock_timestamp())
+         VALUES ($8, 'npc', $1, $2, $3, $4, $5, 'individual', '{}'::jsonb, $6::jsonb, $7, clock_timestamp())
          RETURNING id`,
-        [first, surname, birthDate(cell.age_band, opts.virtualTime, rnd), cell.sex, opts.region, JSON.stringify({ kind: 'at_place', place_id: place.id }), cause],
+        [first, surname, birthDate(cell.age_band, opts.virtualTime, rnd), cell.sex, opts.region, JSON.stringify({ kind: 'at_place', place_id: place.id }), cause, stableUuid(`gen|${opts.seed}|${opts.region}|${n}|${i}`)],
       );
       const citizenId = c.rows[0]!.id;
       await client.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, $3)`, [
