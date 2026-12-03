@@ -18,8 +18,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0012 | Orçamento de IA (`ai_usage`, `ai_budget_counters`; voz ADR 0005, `plan:global` ADR 0007) | #27 | 0001 | aprovado (aguarda merge) |
 | 0013 | Contrato v0.2: `phone.suggest_contact` no CHECK `bridge_commands_known_type` | #25 | 0002 | main |
 | 0014 | Índice parcial de comando físico pendente por cidadão (`bridge_commands`) | #35 | 0002 | aprovado (aguarda merge) |
+| 0015 | Painel admin: `citizen.reveal` no CHECK de `admin_actions` | follow-up do #20 | 0007 | em revisão |
 
-Próximo livre: 0015.
+Próximo livre: 0016.
 
 ## Regras
 

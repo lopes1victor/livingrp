@@ -28,6 +28,7 @@ import {
   listPlaces,
   MONEY_REQUEST_STATUSES,
 } from '../admin/queries.js';
+import { maskPlayer, maskValue } from '../admin/privacy.js';
 import { requireAdminToken, type AdminRateLimitOptions } from '../plugins/admin-auth.js';
 
 /**
@@ -40,7 +41,8 @@ import { requireAdminToken, type AdminRateLimitOptions } from '../plugins/admin-
  *                não há sessão para um site de terceiros explorar (CSRF).
  *
  * Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos do ledger,
- * money_requests (ênfase nos 'uncertain').
+ * money_requests (ênfase nos 'uncertain'). Nome, telefone e nascimento de JOGADOR saem mascarados
+ * (../admin/privacy.ts); POST /v1/admin/citizens/:id/reveal mostra e grava 'citizen.reveal'.
  * Escrita (só duas, pelos serviços de domínio, com causa 'admin:<operador>'):
  *   POST /v1/admin/money-requests/:id/resolve  → resolveUncertainMoneyRequest
  *   POST /v1/admin/citizens/:id/position       → moveCitizen com directJump autorizado pelo operador
@@ -64,7 +66,7 @@ export interface AdminRoutesOptions {
   rateLimit?: AdminRateLimitOptions;
 }
 
-type AdminAction = 'citizen.position' | 'money_request.resolve';
+type AdminAction = 'citizen.position' | 'money_request.resolve' | 'citizen.reveal';
 
 /** Grava a ação em admin_actions (só inserção). `db` pode ser o client da transação da própria ação. */
 async function recordAction(
@@ -124,6 +126,11 @@ const moneyRequestsQuery = z.object({ status: z.enum(MONEY_REQUEST_STATUSES).opt
 const resolveBody = z.object({
   operator: operatorSchema,
   resolution: z.enum(['confirmed', 'failed']),
+  note: z.string().trim().min(1).max(500),
+});
+
+const revealBody = z.strictObject({
+  operator: operatorSchema,
   note: z.string().trim().min(1).max(500),
 });
 
@@ -215,7 +222,20 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
 
   // --- Cidadãos -----------------------------------------------------------
 
-  app.get('/citizens', async (request) => listCitizens(pool, parse(citizensQuery, request.query, 'query')));
+  // Nome e telefone de JOGADOR saem mascarados (privacy.ts); POST /citizens/:id/reveal mostra.
+  app.get('/citizens', async (request) => {
+    const result = await listCitizens(pool, parse(citizensQuery, request.query, 'query'));
+    return {
+      ...result,
+      items: result.items.map((c) => ({
+        ...maskPlayer(c),
+        occupation:
+          c.occupation && c.occupation.employer_kind === 'player'
+            ? { ...c.occupation, employer_name: maskValue(c.occupation.employer_name) as string | null }
+            : c.occupation,
+      })),
+    };
+  });
 
   app.get('/citizens/:id', async (request, reply) => {
     const { id } = parse(idParams, request.params, 'id');
@@ -230,7 +250,7 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
     ]);
     const balances = await Promise.all(accounts.map((a) => getBalance(pool, { account_id: a.id })));
     return {
-      citizen,
+      citizen: maskPlayer(citizen),
       // salary_cents é bigint no domínio; JSON não serializa bigint.
       occupations: occupations.map((o) => ({ ...o, salary_cents: Number(o.salary_cents) })),
       vehicles,
@@ -238,6 +258,25 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
       position_history: history.slice(-50).reverse(),
       accounts: accounts.map((a, i) => ({ ...a, ...balances[i] })),
     };
+  });
+
+  app.post('/citizens/:id/reveal', async (request) => {
+    const { id } = parse(idParams, request.params, 'id');
+    // Nota no corpo (não na URL): não cai em log de acesso.
+    const body = parse(revealBody, request.body, 'corpo');
+    const citizen = await getCitizen(pool, id);
+    if (!citizen) throw new CitizenInvariantError('not_found', `cidadão ${id} não existe`);
+    const entry = {
+      action: 'citizen.reveal' as const,
+      operator: body.operator,
+      targetId: id,
+      note: body.note,
+      changed: false,
+      detail: { kind: citizen.kind, fields: ['first_name', 'last_name', 'display_name', 'phone_number', 'birth_date'] },
+    };
+    await recordAction(pool, entry);
+    audit(request, { ...entry, caused_by: `admin:${body.operator}` });
+    return { citizen };
   });
 
   app.post('/citizens/:id/position', async (request) => {
@@ -297,7 +336,11 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
 
   // --- Ledger -------------------------------------------------------------
 
-  app.get('/accounts', async (request) => ({ items: await listAccounts(pool, parse(accountsQuery, request.query, 'query')) }));
+  app.get('/accounts', async (request) => ({
+    items: (await listAccounts(pool, parse(accountsQuery, request.query, 'query'))).map((a) =>
+      a.owner_citizen_kind === 'player' ? { ...a, owner_name: maskValue(a.owner_name) as string | null } : a,
+    ),
+  }));
 
   app.get('/accounts/:id/statement', async (request) => {
     const { id } = parse(idParams, request.params, 'id');

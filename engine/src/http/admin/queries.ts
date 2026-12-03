@@ -27,7 +27,12 @@ export interface CitizenListItem {
   position_label: string | null;
   position_caused_by: string | null;
   position_updated_at: Date | null;
-  occupation: { title: string; employer_citizen_id: string | null; employer_name: string | null } | null;
+  occupation: {
+    title: string;
+    employer_citizen_id: string | null;
+    employer_name: string | null;
+    employer_kind: 'npc' | 'player' | null;
+  } | null;
   vehicles: Array<{ id: string; model: string; plate: string; state: string }>;
 }
 
@@ -68,7 +73,8 @@ export async function listCitizens(pool: Pool, f: CitizenListFilter): Promise<{ 
             (SELECT json_build_object(
                       'title', o.title,
                       'employer_citizen_id', o.employer_citizen_id,
-                      'employer_name', nullif(btrim(e.first_name || ' ' || e.last_name), ''))
+                      'employer_name', nullif(btrim(e.first_name || ' ' || e.last_name), ''),
+                      'employer_kind', e.kind)
                FROM occupations o LEFT JOIN citizens e ON e.id = o.employer_citizen_id
               WHERE o.citizen_id = c.id AND o.valid_from <= now() AND (o.valid_to IS NULL OR o.valid_to > now())
               ORDER BY o.valid_from DESC, o.id LIMIT 1) AS occupation,
@@ -98,6 +104,8 @@ export interface AccountListItem {
   owner_kind: string;
   owner_id: string | null;
   owner_name: string | null;
+  /** kind do cidadão dono (só owner_kind = 'citizen'): o painel mascara o nome de jogador. */
+  owner_citizen_kind: 'npc' | 'player' | null;
   type: string;
   code: string | null;
   currency: string;
@@ -125,6 +133,7 @@ export async function listAccounts(
   >(
     `SELECT a.id, a.owner_kind, a.owner_id, a.type, a.code, a.currency,
             CASE WHEN a.owner_kind = 'citizen' THEN nullif(btrim(c.first_name || ' ' || c.last_name), '') END AS owner_name,
+            c.kind AS owner_citizen_kind,
             coalesce((SELECT sum(e.amount_cents) FROM ledger_entries e WHERE e.account_id = a.id), 0) AS balance_cents,
             lw_account_available_cents(a.id) AS available_cents
        FROM accounts a
