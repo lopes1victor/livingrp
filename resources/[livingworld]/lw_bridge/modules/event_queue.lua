@@ -35,7 +35,7 @@ end
 
 ---Enfileira um evento. Com coalesce_key, substitui um evento pendente (não em voo) com a mesma chave
 ---(usado em player.position: só a posição mais recente interessa).
----Se a fila estiver cheia, descarta o mais antigo.
+---Se a fila estiver cheia, descarta o coalescível mais antigo (ou, sem nenhum, o mais antigo).
 ---@param event table { id, type, occurred_at, payload }
 ---@param coalesce_key? string
 ---@return table? dropped evento descartado, se houver
@@ -51,7 +51,14 @@ function Queue:push(event, coalesce_key)
     end
     local dropped
     if #self.items >= self.max then
-        dropped = table.remove(self.items, 1).event
+        -- Descarta primeiro o item coalescível mais antigo (ex.: player.position, logo substituída
+        -- por outra amostra); só sem nenhum deles descarta o mais antigo de qualquer tipo
+        -- (player.loaded/dropped valem mais).
+        local victim = 1
+        for i = 1, #self.items do
+            if self.items[i].key ~= nil then victim = i; break end
+        end
+        dropped = table.remove(self.items, victim).event
         self.dropped = self.dropped + 1
     end
     self.items[#self.items + 1] = { event = event, key = coalesce_key }

@@ -11,21 +11,29 @@ Dispatcher.__index = Dispatcher
 
 local STATUS = { ok = true, failed = true, rejected = true }
 
----@param opts { ledger: table, now?: fun(): number, log?: fun(level: string, msg: string) }
+---@param opts { ledger: table, now?: fun(): number, log?: fun(level: string, msg: string), deadline_grace_s?: number }
 function Dispatcher.new(opts)
     return setmetatable({
         ledger = opts.ledger,
         now = opts.now or os.time,
         log = opts.log or function() end,
+        -- Tolerância de relógio entre motor e servidor (docs/CONTRACT.md §2).
+        deadline_grace_s = opts.deadline_grace_s or 0,
         handlers = {},
+        replays = {},
     }, Dispatcher)
 end
 
 ---Registra o handler de um tipo. handler(cmd) -> status, detail?, data?
+---Opcional: opts.replay(cmd) -> status?, detail?, data? devolve o resultado JÁ GRAVADO em estado
+---persistente (ex.: idempotency_key no KVP) ou nil. O replay é consultado antes do deadline:
+---um resultado já gravado sempre vence o deadline (o efeito já aconteceu).
 ---@param cmd_type string
 ---@param handler fun(cmd: table): string, string?, table?
-function Dispatcher:register(cmd_type, handler)
+---@param opts? { replay?: fun(cmd: table): string?, string?, table? }
+function Dispatcher:register(cmd_type, handler, opts)
     self.handlers[cmd_type] = handler
+    self.replays[cmd_type] = opts and opts.replay or nil
 end
 
 ---Ordena um lote de comandos por seq (sem confiar na ordem recebida).
@@ -79,33 +87,61 @@ function Dispatcher:process(cmd)
         return 'resend', existing.result
     end
 
-    local r
-    if cmd.deadline and time.parse_iso8601(cmd.deadline) <= self.now() then
-        r = result('failed', 'deadline')
-    else
-        local handler = self.handlers[cmd.type]
-        if not handler then
-            if validate.COMMAND_TYPES[cmd.type] then
-                r = result('rejected', 'não implementado')
-            else
-                r = result('rejected', 'tipo de comando desconhecido')
-            end
+    local r = self:_replay(cmd)
+    if r == nil then
+        if self:expired(cmd) then
+            r = result('failed', 'deadline')
         else
-            local okh, status, detail, data = pcall(handler, cmd)
-            if not okh then
-                self.log('error', ('handler de %s falhou: %s'):format(cmd.type, tostring(status)))
-                r = result('failed', 'erro interno da ponte')
-            elseif not STATUS[status] then
-                self.log('error', ('handler de %s devolveu status inválido'):format(cmd.type))
-                r = result('failed', 'erro interno da ponte')
-            else
-                r = result(status, detail, data)
-            end
+            r = self:_run(cmd)
         end
     end
 
     self.ledger:put(cmd.id, r)
     return 'report', r
+end
+
+---O deadline do comando já passou (com a tolerância de relógio)?
+---@param cmd table
+---@return boolean
+function Dispatcher:expired(cmd)
+    if not cmd.deadline then return false end
+    return time.parse_iso8601(cmd.deadline) + self.deadline_grace_s <= self.now()
+end
+
+-- Resultado já gravado em estado persistente do handler (vence o deadline).
+function Dispatcher:_replay(cmd)
+    local replay = self.replays[cmd.type]
+    if not replay then return nil end
+    local ok, status, detail, data = pcall(replay, cmd)
+    if not ok then
+        self.log('error', ('replay de %s falhou: %s'):format(cmd.type, tostring(status)))
+        return nil
+    end
+    if status == nil then return nil end
+    if not STATUS[status] then
+        self.log('error', ('replay de %s devolveu status inválido'):format(cmd.type))
+        return nil
+    end
+    return result(status, detail, data)
+end
+
+function Dispatcher:_run(cmd)
+    local handler = self.handlers[cmd.type]
+    if not handler then
+        if validate.COMMAND_TYPES[cmd.type] then
+            return result('rejected', 'não implementado')
+        end
+        return result('rejected', 'tipo de comando desconhecido')
+    end
+    local okh, status, detail, data = pcall(handler, cmd)
+    if not okh then
+        self.log('error', ('handler de %s falhou: %s'):format(cmd.type, tostring(status)))
+        return result('failed', 'erro interno da ponte')
+    elseif not STATUS[status] then
+        self.log('error', ('handler de %s devolveu status inválido'):format(cmd.type))
+        return result('failed', 'erro interno da ponte')
+    end
+    return result(status, detail, data)
 end
 
 return Dispatcher

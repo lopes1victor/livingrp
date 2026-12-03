@@ -5,19 +5,29 @@
 --   1. registro 'done' com a mesma impressão digital  -> devolve o resultado gravado (não move dinheiro);
 --   2. registro com impressão digital diferente       -> rejected (chave reutilizada);
 --   3. registro 'applying' (queda no meio da operação) -> failed 'estado incerto' (não move dinheiro de novo);
---   4. sem registro: grava 'applying', move o dinheiro, grava 'done'.
+--   4. sem registro: grava 'applying', move o dinheiro, persiste o jogador (Save), grava 'done'.
+-- Os casos 1 e 3 ficam em replay(), que o dispatcher consulta ANTES do deadline: um resultado já
+-- gravado sempre vence o deadline (o dinheiro já se moveu ou pode ter se movido).
+--
+-- Impressão digital = tipo|citizenid|conta|amount_cents. O `reason` fica de FORA de propósito:
+-- é texto descritivo; a mesma chave com outro reason devolve o resultado gravado (docs/CONTRACT.md).
+--
 -- Só operações que moveram dinheiro (ou podem ter movido) ficam gravadas; recusas sem efeito
 -- (jogador offline, saldo insuficiente) não consomem a chave.
 local validate = require 'modules.validate'
+local time = require 'modules.time'
 
 local MoneyService = {}
 MoneyService.__index = MoneyService
 
+MoneyService.KEY_PREFIX = 'money:'
+
 ---@class MoneyPlayers
----@field get_source fun(citizenid: string): integer? fonte do jogador se ONLINE
+---@field get_source fun(citizenid: string): integer? fonte do jogador se ONLINE e logado
 ---@field get_balance fun(src: integer, account: string): number?
 ---@field remove fun(src: integer, account: string, units: integer, reason: string): boolean
 ---@field add fun(src: integer, account: string, units: integer, reason: string): boolean
+---@field persist? fun(src: integer) grava o jogador no banco agora (qbx_core Save)
 ---@field statement? fun(kind: 'charge'|'pay', src: integer, citizenid: string, units: integer, reason: string)
 
 ---@class MoneyStore
@@ -41,33 +51,53 @@ local function fingerprint(kind, p)
 end
 
 local function store_key(idem)
-    return 'money:' .. idem
+    return MoneyService.KEY_PREFIX .. idem
+end
+
+local function flag_of(kind)
+    return (kind == 'charge') and 'charged' or 'paid'
+end
+
+---Resultado já gravado para a idempotency_key deste comando, se houver.
+---Não move dinheiro. Devolve nil quando não há registro aplicável (o comando segue o fluxo normal).
+---@param kind 'charge'|'pay'
+---@param cmd table
+---@return string? status, string? detail, table? data
+function MoneyService:replay(kind, cmd)
+    local p = validate.money_payload(cmd.payload, self.max_cents)
+    if not p then return nil end
+    local key = store_key(p.idempotency_key)
+    local rec = self.store.get(key)
+    if not rec then return nil end
+    local fp = fingerprint(kind, p)
+    if rec.fp ~= fp then return nil end -- tratado em execute(): rejected
+    if rec.state == 'done' then
+        return rec.status, rec.detail, rec.data
+    end
+    -- 'applying': a ponte caiu entre gravar a intenção e confirmar. Não arrisca cobrar 2x.
+    local detail = 'estado incerto após reinício; conciliar manualmente'
+    local data = { [flag_of(kind)] = false, uncertain = true }
+    self.store.set(key, { state = 'done', fp = fp, command_id = cmd.id, status = 'failed',
+        detail = detail, data = data, at = self.now_iso() })
+    self.log('error', ('idempotency_key %s ficou em estado incerto; requer conciliação manual'):format(p.idempotency_key))
+    return 'failed', detail, data
 end
 
 ---@param kind 'charge'|'pay'
 ---@param cmd table comando do contrato
 ---@return string status, string? detail, table? data
 function MoneyService:execute(kind, cmd)
-    local flag = (kind == 'charge') and 'charged' or 'paid'
+    local flag = flag_of(kind)
     local p, err = validate.money_payload(cmd.payload, self.max_cents)
     if not p then return 'rejected', err end
 
+    local rs, rd, rdata = self:replay(kind, cmd)
+    if rs then return rs, rd, rdata end
+
     local key = store_key(p.idempotency_key)
     local fp = fingerprint(kind, p)
-    local rec = self.store.get(key)
-    if rec then
-        if rec.fp ~= fp then
-            return 'rejected', 'idempotency_key já usada com outro payload'
-        end
-        if rec.state == 'done' then
-            return rec.status, rec.detail, rec.data
-        end
-        -- 'applying': a ponte caiu entre gravar a intenção e confirmar. Não arrisca cobrar 2x.
-        local data = { [flag] = false, uncertain = true }
-        self.store.set(key, { state = 'done', fp = fp, command_id = cmd.id, status = 'failed',
-            detail = 'estado incerto após reinício; conciliar manualmente', data = data, at = self.now_iso() })
-        self.log('error', ('idempotency_key %s ficou em estado incerto; requer conciliação manual'):format(p.idempotency_key))
-        return 'failed', 'estado incerto após reinício; conciliar manualmente', data
+    if self.store.get(key) then
+        return 'rejected', 'idempotency_key já usada com outro payload'
     end
 
     local src = self.players.get_source(p.citizenid)
@@ -98,6 +128,15 @@ function MoneyService:execute(kind, cmd)
         return 'failed', 'operação recusada pelo qbx_core', { [flag] = false }
     end
 
+    -- AddMoney/RemoveMoney só mudam PlayerData em memória; o qbx_core grava no banco a cada
+    -- updateInterval. Salvamos agora para encurtar a janela em que o KVP diz 'done' mas o banco não.
+    if self.players.persist then
+        local okp, perr = pcall(self.players.persist, src)
+        if not okp then
+            self.log('warn', ('Save do jogador após %s falhou: %s'):format(p.idempotency_key, tostring(perr)))
+        end
+    end
+
     local data = { [flag] = true }
     self.store.set(key, { state = 'done', fp = fp, command_id = cmd.id, status = 'ok', detail = nil,
         data = data, at = self.now_iso() })
@@ -107,6 +146,19 @@ function MoneyService:execute(kind, cmd)
         pcall(self.players.statement, kind, src, p.citizenid, p.units, p.reason)
     end
     return 'ok', nil, data
+end
+
+---Registro pode ser apagado na limpeza periódica do KVP?
+---Só registros 'done' mais antigos que ttl_s. 'applying' nunca (exige conciliação manual).
+---@param rec any
+---@param now_epoch number
+---@param ttl_s number
+---@return boolean
+function MoneyService.should_purge(rec, now_epoch, ttl_s)
+    if type(rec) ~= 'table' or rec.state ~= 'done' then return false end
+    local at = time.parse_iso8601(rec.at)
+    if not at then return false end
+    return now_epoch - at > ttl_s
 end
 
 return MoneyService

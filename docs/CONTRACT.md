@@ -25,11 +25,17 @@ Idempotente por `id`: reenviar não tem efeito. A ponte reenvia com backoff até
 
 | type | payload |
 |---|---|
-| `player.loaded` | `{ citizenid, name, phone_number, coords:{x,y,z}, heading }` |
+| `player.loaded` | `{ citizenid, name, phone_number, coords?:{x,y,z}, heading? }` (ver notas abaixo) |
 | `player.dropped` | `{ citizenid, reason }` |
 | `player.position` | `{ citizenid, coords:{x,y,z}, heading, in_vehicle_net_id? }` (no máx. 1 a cada `lw_position_interval_ms`, padrão 5000) |
 | `phone.message.inbound` | `{ from_citizenid, from_number, to_number, text, npwd_message_id? }` — jogador escreveu para um número de NPC |
 | `npc.entity.state` | `{ citizen_id, task_id, command_id?, state, coords:{x,y,z}, heading, detail? }` onde `state` ∈ `materialized`, `dematerialized`, `en_route`, `arrived`, `player_entered_vehicle`, `player_left_vehicle`, `stuck`, `vehicle_destroyed`, `ped_dead`, `player_unreachable` |
+
+Notas sobre `player.loaded`:
+- `phone_number` está sempre presente (string). Personagem sem número vem como `""`.
+- `coords` e `heading` só vêm quando o ped já existe. A ponte espera até 15 s e não envia posição inventada. Sem eles, use o primeiro `player.position`.
+- Quando a ponte reinicia com jogadores em jogo, ela **reemite** `player.loaded` (com novo `id`) para cada um. O motor deve tratar isso como **ressincronização** (idempotente por `citizenid`), não como novo login. Um `player.loaded` para quem já está online no motor não é erro.
+- Se o jogador sai antes de o `player.loaded` ser emitido, a ponte não emite nenhum dos dois.
 
 ## 2. Comandos (motor → ponte)
 
@@ -49,7 +55,7 @@ A ponte guarda o maior `seq` processado. Ao reiniciar começa com `after=0`; o m
 { "status": "ok" | "failed" | "rejected", "detail": "texto curto", "data": { }, "reported_at": "..." }
 ```
 
-`rejected` = a ponte não aceitou (payload inválido, recurso ausente). `failed` = tentou e falhou (carro destruído, rota travada). Reenviar o mesmo resultado é idempotente (`200`); um resultado diferente para comando já finalizado → `409`.
+`rejected` = a ponte não aceitou (payload inválido, recurso ausente). `failed` = tentou e falhou (carro destruído, rota travada). Reenviar o mesmo resultado é idempotente (`200`); um resultado diferente para comando já finalizado → `409`. "Mesmo resultado" compara só `status` e `data`; `detail` e `reported_at` ficam **fora** da comparação (a ponte mantém `reported_at` fixo nos reenvios, mas o motor não deve depender disso).
 
 | type | payload | data no resultado |
 |---|---|---|
@@ -65,7 +71,17 @@ Regras:
 - A ponte **não decide** nada de negócio: executa, mede e reporta. Ela pode recusar por segurança (modelo inválido, coordenadas fora do mapa, jogador offline).
 - A ponte **nunca executa código** recebido (`load`, `loadstring`, `ExecuteCommand` com texto do motor etc.).
 - Comandos de dinheiro: a ponte guarda as `idempotency_key` já aplicadas (KVP do servidor) para não cobrar duas vezes após reinício.
-- Comando com `deadline` vencido → resultado `failed` com `detail: "deadline"`.
+- Comando com `deadline` vencido → resultado `failed` com `detail: "deadline"`. **Exceção:** se o handler tem estado persistido para o comando (ex.: a `idempotency_key` de dinheiro já aplicada ou incerta), o resultado gravado **sempre vence o deadline**, porque o efeito já aconteceu. Um comando reentregue após reinício devolve o resultado original, nunca `deadline`.
+- Tolerância de relógio: a ponte considera o comando vencido quando `deadline + lw_deadline_grace_s <= agora` (relógio do servidor FiveM; padrão 2 s, máx. 60). O motor deve dar ao `deadline` folga maior que a defasagem esperada entre os relógios.
+
+Regras de dinheiro (`money.charge_player` / `money.pay_player`):
+- `amount_cents`: inteiro positivo e **múltiplo de 100**. O Qbox guarda dinheiro em unidades inteiras; a ponte não arredonda, e um valor quebrado volta `rejected`. A ponte também recusa acima de `lw_money_max_cents`.
+- `account`: só `"bank"` por enquanto.
+- `reason`: texto de 1 a 200 caracteres.
+- `idempotency_key`: 1 a 128 caracteres em `[A-Za-z0-9-_:.]`, única por operação. A impressão digital da chave é `tipo|citizenid|account|amount_cents`. Ela **não inclui `reason`**: a mesma chave com outro `reason` devolve o resultado gravado. Com outro tipo, jogador ou valor, volta `rejected`.
+- A chave só é consumida quando o dinheiro se moveu (ou pode ter se movido). Jogador offline (`rejected`) e saldo insuficiente (`failed`, `{charged:false}`) não a consomem; o motor pode tentar de novo com a mesma chave.
+- **Resultado incerto:** se a ponte caiu entre registrar a intenção e confirmar, ou o adaptador lançou erro no meio, o resultado é `failed` com `data.uncertain = true` (e `charged`/`paid: false`), sem nova tentativa. O motor deve tratar isso como "requer conciliação manual", não como "não cobrado".
+- Retenção: a ponte apaga chaves aplicadas mais antigas que `lw_money_kvp_ttl_days` (padrão 30). O motor não deve reentregar comandos de dinheiro mais velhos que isso.
 
 ## 3. Saúde
 

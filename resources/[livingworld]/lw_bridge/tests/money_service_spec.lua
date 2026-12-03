@@ -197,3 +197,37 @@ describe('validação do payload de dinheiro', function()
         assert.are.equal('payload ausente', err)
     end)
 end)
+
+describe('impressão digital e limpeza do KVP', function()
+    it('reason fica fora da impressão digital: mesma chave com outro reason devolve o gravado', function()
+        local store, players = new_store(), new_players({ ABC12345 = 100 })
+        local s = svc(store, players)
+        s:execute('charge', cmd())
+        local status, _, data = s:execute('charge', cmd({ reason = 'outro texto' }))
+        assert.are.equal('ok', status)
+        assert.are.same({ charged = true }, data)
+        assert.are.equal(1, players.calls.remove)
+    end)
+
+    it('replay não move dinheiro e devolve nil sem registro', function()
+        local store, players = new_store(), new_players({ ABC12345 = 100 })
+        local s = svc(store, players)
+        assert.is_nil(s:replay('charge', cmd()))
+        assert.is_nil(s:replay('charge', { payload = 'lixo' }))
+        s:execute('charge', cmd())
+        assert.are.equal('ok', (s:replay('charge', cmd())))
+        assert.is_nil(s:replay('charge', cmd({ amount_cents = 9900 }))) -- outro payload: execute rejeita
+        assert.are.equal(1, players.calls.remove)
+    end)
+
+    it('should_purge: só done mais velho que o TTL; applying nunca', function()
+        local now = 1796271600
+        local day = 86400
+        local old = '2026-11-01T00:00:00Z'
+        assert.is_true(MoneyService.should_purge({ state = 'done', at = old }, now, 30 * day))
+        assert.is_false(MoneyService.should_purge({ state = 'done', at = '2026-12-02T00:00:00Z' }, now, 30 * day))
+        assert.is_false(MoneyService.should_purge({ state = 'applying', at = old }, now, 1))
+        assert.is_false(MoneyService.should_purge({ state = 'done', at = 'quebrado' }, now, 1))
+        assert.is_false(MoneyService.should_purge(nil, now, 1))
+    end)
+end)

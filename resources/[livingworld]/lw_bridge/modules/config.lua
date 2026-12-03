@@ -12,6 +12,8 @@ M.DEFAULTS = {
     lw_poll_wait_s = 25,
     lw_money_max_cents = 1000000000, -- 10 milhões de unidades por operação
     lw_bank_statement = 1,
+    lw_money_kvp_ttl_days = 30, -- retenção das idempotency_key aplicadas (KVP money:*)
+    lw_deadline_grace_s = 2,    -- tolerância de relógio no deadline
     lw_debug = 0,
 }
 
@@ -42,6 +44,8 @@ function M.load(get_string, get_int)
         poll_wait_s = clamp(get_int('lw_poll_wait_s', d.lw_poll_wait_s), 1, 55),
         money_max_cents = clamp(get_int('lw_money_max_cents', d.lw_money_max_cents), 100, 2 ^ 53),
         bank_statement = get_int('lw_bank_statement', d.lw_bank_statement) ~= 0,
+        money_kvp_ttl_days = clamp(get_int('lw_money_kvp_ttl_days', d.lw_money_kvp_ttl_days), 1, 3650),
+        deadline_grace_s = clamp(get_int('lw_deadline_grace_s', d.lw_deadline_grace_s), 0, 60),
         debug = get_int('lw_debug', d.lw_debug) ~= 0,
     }
 end

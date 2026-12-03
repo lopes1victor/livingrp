@@ -81,9 +81,10 @@ Conferir:
 | Caso | Como | Esperado |
 |---|---|---|
 | Pagar | comando acima | resultado `ok` `{paid:true}`; banco +50 no jogo; extrato "Living World" no Renewed-Banking |
-| Cobrar | comando acima | `ok` `{charged:true}`; banco -25 |
+| Cobrar | comando acima | `ok` `{charged:true}`; banco -25; o jogador é salvo no banco na hora (`Save`) |
 | Idempotência | repetir o **mesmo** curl (mesma `idempotency_key`, novo comando) | `ok` igual, **saldo não muda de novo** |
 | Idempotência após reinício | `restart lw_bridge` e repetir | igual ao anterior (chave persistida em KVP) |
+| Reinício + deadline vencido | repetir a mesma `idempotency_key` com `"deadline_s": -1` depois do `restart lw_bridge` | resultado **original** (`ok`), nunca `deadline`; saldo não muda |
 | Chave reutilizada | mesma `idempotency_key` com outro `amount_cents` | `rejected` "idempotency_key já usada com outro payload" |
 | Saldo insuficiente | cobrar mais que o saldo do banco | `failed` "saldo insuficiente" `{charged:false}`; saldo intacto |
 | Centavos quebrados | `amount_cents: 2550` | `rejected` "múltiplo de 100" |
@@ -96,3 +97,5 @@ Conferir:
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do
 servidor. Em ambiente de teste podem ficar; não apague em produção (é o que impede cobrança dupla).
+Registros `done` mais antigos que `lw_money_kvp_ttl_days` (padrão 30) são apagados por uma limpeza automática
+(1 min após o start e depois a cada 6 h). Registros `applying` (estado incerto) nunca são apagados.

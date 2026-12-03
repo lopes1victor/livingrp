@@ -6,6 +6,7 @@
 --   exports.qbx_core:GetMoney(src, 'bank')                   server/player.lua:1603
 --   exports.qbx_core:AddMoney(src, 'bank', amount, reason)   server/player.lua:1475
 --   exports.qbx_core:RemoveMoney(src, 'bank', amount, reason) server/player.lua:1534
+--   exports.qbx_core:Save(src)                               server/player.lua:1220
 --     (atenção: 'bank' NÃO está em config.money.dontAllowMinus, então RemoveMoney deixa o saldo
 --      negativo; a ponte confere o saldo antes de cobrar)
 --   PlayerData.charinfo.phone = número do celular (o qbx_npwd usa o mesmo campo, server.lua:23)
@@ -35,7 +36,10 @@ function M.identity(player)
     }
 end
 
----Fonte (server id) do jogador ONLINE com esse citizenid.
+---Fonte (server id) do jogador ONLINE com esse citizenid, segundo o qbx_core.
+---Atenção: no Logout o qbx_core mantém o jogador em QBX.Players por mais 200 ms depois do
+---OnPlayerUnload (player.lua:765-768); por isso server/main.lua exige também que o source esteja
+---no mapa de jogadores ativos da própria ponte, do qual ele sai no OnPlayerUnload.
 ---@param citizenid string
 ---@return integer?
 function M.get_source(citizenid)
@@ -69,6 +73,13 @@ end
 
 function M.add(src, account, units, reason)
     return exports.qbx_core:AddMoney(src, account, units, reason) == true
+end
+
+---Grava o jogador no banco agora. exports.qbx_core:Save(source), server/player.lua:1186/1220.
+---(AddMoney/RemoveMoney só mudam PlayerData em memória; o loop do qbx_core salva a cada
+--- config.updateInterval minutos.)
+function M.persist(src)
+    exports.qbx_core:Save(src)
 end
 
 ---Registra a movimentação no extrato do Renewed-Banking (opcional e cosmético).
