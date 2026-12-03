@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { enqueueCommand } from '../../src/commands/outbox.js';
 import { withTransaction } from '../../src/db.js';
 import {
@@ -11,6 +11,10 @@ import {
 import { FakeBridge, installNpcAutopilot, type Plan } from './fake-bridge.js';
 import { createWorld, E2E_TOKEN, type TestWorld } from './harness.js';
 import { insertNpc } from '../helpers/npc.js';
+
+// Arquivo pesado (vários bancos/mundos e DROP DATABASE com a suíte em paralelo): folga só aqui;
+// o padrão global (30 s / 60 s) segue valendo para o resto da suíte (revisão do #45).
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 300_000 });
 
 /**
  * Ponta a ponta do slice SEM FXServer: motor real (startEngine + Postgres descartável) em

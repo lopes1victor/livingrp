@@ -89,6 +89,20 @@ export async function ensureCell(client: PoolClient, c: CellKey): Promise<string
   return rows[0]!.id;
 }
 
+/**
+ * Trava células na ordem única do domínio (região, faixa, sexo, renda, trabalho). Quem mexe em
+ * mais de uma célula na mesma transação chama isto antes dos moveCell, para não inverter a ordem
+ * com os fluxos do tick (que travam todas as células da região nessa ordem).
+ */
+export async function lockCellsInOrder(client: PoolClient, cellIds: readonly string[]): Promise<void> {
+  if (cellIds.length === 0) return;
+  await client.query(
+    `SELECT id FROM population_cohorts WHERE id = ANY($1::uuid[])
+      ORDER BY region_code, age_band, sex, income_band, work_status FOR UPDATE`,
+    [[...new Set(cellIds)]],
+  );
+}
+
 /** Movimento numa célula: size += delta e a linha do livro (evento ativo desta transação). */
 export async function moveCell(client: PoolClient, eventId: string, cohortId: string, delta: number): Promise<void> {
   if (delta === 0) return;

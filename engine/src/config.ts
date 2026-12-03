@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { populationRatesOverrideSchema } from './domain/population/rates.js';
 
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 
@@ -83,6 +84,28 @@ export const configFields = z
     // Idade (s reais) para uma reserva de IA aberta ser tratada como órfã e fechada pelo estimado
     // no tick lento (PgAiBudget.expireStale). Bem acima do teto de tempo de uma chamada.
     LW_AI_STALE_RESERVATION_S: z.coerce.number().int().min(60).max(86_400).default(900),
+    // Semente dos fluxos demográficos (nascimentos, óbitos, envelhecimento; F3-03) e do gerador.
+    LW_POP_SEED: z.string().min(1).max(64).default('mvp'),
+    // Taxas anuais dos fluxos (JSON parcial sobre os padrões de src/domain/population/rates.ts),
+    // ex.: {"mortality":{"65_plus":0.06},"fertility":{"25_34":0.1},"maleBirthRatio":0.51}.
+    LW_POP_RATES: z
+      .string()
+      .default('{}')
+      .transform((value, ctx) => {
+        try {
+          return populationRatesOverrideSchema.parse(JSON.parse(value));
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'JSON de taxas demográficas inválido (mortality/fertility por faixa, maleBirthRatio)' });
+          return z.NEVER;
+        }
+      }),
+    // Protege os protagonistas do slice (seed do Carlos: cidadãos e domicílios) de morrer ou ter
+    // filho pelo fluxo automático enquanto o slice estiver em teste. Além disso, quem tem
+    // demotion_locked_reason = 'slice_protagonist' (#44) é sempre protegido.
+    LW_POP_PROTECT_SLICE: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((v) => v === 'true' || v === '1'),
     LW_LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
   });
 

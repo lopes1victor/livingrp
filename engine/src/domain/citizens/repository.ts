@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import type { Pool, PoolClient } from '../../db.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { withTransaction } from '../../db.js';
+import { endEmploymentOnDeath } from '../employment/death.js';
 import {
   causedBySchema,
   logicalPositionSchema,
@@ -728,6 +729,11 @@ export interface MarkCitizenDeadInput {
    */
   finalPosition?: LogicalPosition;
   expectedFrom?: LogicalPosition | null;
+  /**
+   * Hora virtual do evento 'death' no livro demográfico. Padrão: a hora persistida do mundo.
+   * O tick `demographic` passa `ctx.virtualTime` (correto também na recuperação de ticks atrasados).
+   */
+  virtualTime?: Date;
 }
 
 /**
@@ -741,6 +747,14 @@ export interface MarkCitizenDeadInput {
  * (fora de trânsito, sem finalPosition). Sem isso, uma das duas é perdida.
  */
 export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): Promise<MoveCitizenResult> {
+  return withTransaction(pool, (client) => markCitizenDeadTx(client, input));
+}
+
+/**
+ * Igual a markCitizenDead, na transação do chamador (ex.: tick `demographic`, F3-03). Trava a
+ * linha do cidadão (ordem de locks: tick → cidadão → veículo → relógio).
+ */
+export async function markCitizenDeadTx(client: PoolClient, input: MarkCitizenDeadInput): Promise<MoveCitizenResult> {
   const causedBy = causedBySchema.safeParse(input.causedBy);
   if (!causedBy.success) throw new CitizenInvariantError('invalid_input', causedBy.error.issues[0]?.message ?? 'caused_by inválido');
   let final: LogicalPosition | undefined;
@@ -753,7 +767,7 @@ export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): 
     final = parsed.data;
   }
 
-  return withTransaction(pool, async (client) => {
+  {
     const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
       input.citizenId,
     ]);
@@ -783,7 +797,14 @@ export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): 
     await client.query(`SELECT lw_set_cause('status_cause', $1)`, [causedBy.data]);
     // Livro demográfico (ADR 0006): a morte de um individualizado é um evento 'death' com −1
     // na região dele, na mesma transação (R3 conferida no COMMIT).
-    await recordIndividualDeath(client, citizen.id, causedBy.data);
+    await recordIndividualDeath(client, citizen.id, causedBy.data, input.virtualTime);
+    // Emprego (revisão do #45): contratos encerrados por 'death' e cobranças ainda não entregues
+    // à ponte canceladas, na mesma transação do óbito.
+    await endEmploymentOnDeath(client, {
+      citizenId: citizen.id,
+      causedBy: causedBy.data,
+      virtualTime: input.virtualTime ?? (await worldVirtualTime(client)),
+    });
     if (final !== undefined && !deepEqual(final, current)) {
       await client.query(`SELECT lw_set_cause('position_cause', $1)`, [causedBy.data]);
       await client.query(`UPDATE citizens SET status = 'dead', logical_position = $2::jsonb WHERE id = $1`, [
@@ -795,11 +816,11 @@ export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): 
     }
     const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
     return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved };
-  });
+  }
 }
 
 /** Evento 'death' (−1 na região) para npc individual contado; nada para os demais. */
-async function recordIndividualDeath(client: PoolClient, citizenId: string, causedBy: string): Promise<void> {
+async function recordIndividualDeath(client: PoolClient, citizenId: string, causedBy: string, virtualTime?: Date): Promise<void> {
   const { rows } = await client.query<{ region: string | null; counted: boolean }>(
     `SELECT region, (kind = 'npc' AND population_tier = 'individual' AND status IN ('alive', 'missing')) AS counted
        FROM citizens WHERE id = $1`,
@@ -818,7 +839,7 @@ async function recordIndividualDeath(client: PoolClient, citizenId: string, caus
     idempotency_key: `death:${citizenId}:${prev.rows[0]!.n + 1}`,
     type: 'death',
     caused_by: causedBy,
-    virtual_time: await worldVirtualTime(client),
+    virtual_time: virtualTime ?? (await worldVirtualTime(client)),
   });
   if (!ev) throw new Error(`morte: evento death de ${citizenId} já existe`);
   await moveIndividual(client, ev, citizenId, r.region, -1);

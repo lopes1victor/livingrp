@@ -30,7 +30,7 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   'invalid_command', 'invalid_command_id', 'invalid_seq', 'invalid_type', 'invalid_payload', 'invalid_deadline',
   'not_implemented', 'unknown_command_type', 'bridge_internal_error', 'deadline',
   // finalizados pelo motor
-  'execution_timeout', 'money_retention', 'handler_error',
+  'execution_timeout', 'money_retention', 'handler_error', 'citizen_dead',
   // físicos (npc.*) e npc.entity.state
   'superseded', 'not_materialized', 'invalid_state', 'bridge_restart', 'entity_lost', 'ped_left_vehicle', 'dropped',
   'safety_ttl', 'forced', 'now', 'double_parked', 'recover', 'stuck', 'route_blocked', 'vehicle_disabled',
