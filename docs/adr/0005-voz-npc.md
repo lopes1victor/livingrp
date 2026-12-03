@@ -59,6 +59,17 @@ Consequências:
 
 O npwd não deixa um número não jogador "atender" (ADR 0003: `onCall` só tem `reply`/`next`/`exit`/`forward`, e `forward` vai só para número de jogador). **Decisão da guardiã:** tela própria da `lw_bridge`, aberta quando o motor decide atender (o npwd mostra "indisponível" e fecha; a nossa tela abre em seguida). App externo do npwd exigiria editar `config.json` (`"apps": [...]`) e está fora. O spike S1 testa o foco (`SetNuiFocus`) com o celular do npwd aberto.
 
+## Emenda 1 (03/12/2026): padrão de voz decidido pelo usuário
+
+**Decisão do usuário:** o padrão é o **jogador falar** (captação por push-to-talk, transcrição por STT) e o **NPC responder em texto ou legenda**. Vale **no celular** (tela de ligação da `lw_bridge`) **e cara a cara** (NPC materializado perto do jogador, com legenda sobre ele ou na tela). A **voz sintetizada (TTS) sai do padrão** e vira opcional futuro, desligada por padrão.
+
+Efeito sobre os degraus do §2:
+- **Novo degrau padrão, "V2-texto":** o jogador fala em PTT pelo caminho A, o motor recebe a transcrição em `/v1/voice/events` pelo mesmo pipeline do ADR 0004, e o NPC responde em texto. Precisa do spike S1, consentimento e maioridade, como o V2. **Não exige TTS nem orçamento de TTS.**
+- **Cara a cara:** a fala só chega ao NPC que está perto do jogador e materializado. A legenda é desenhada pela `lw_bridge`. Uma fala dirigida a um NPC sem alvo claro é ignorada, e o NPC escolhido é o mais próximo à frente do jogador.
+- **V0 continua:** escrever no npwd e receber SMS segue funcionando como alternativa.
+- **V1 e o TTS do V2:** continuam descritos, mas ficam **opcionais e desligados** (`LW_VOICE_TTS_ENABLED=false` por padrão). O `voice-gateway` pode subir só com STT.
+- **Privacidade e custo:** o áudio fica só em memória e nada é gravado. O orçamento de STT tem teto global obrigatório, como o do LLM.
+
 ## 2. Decisão
 
 Voz entra em **degraus**, cada um com portão de custo e de experiência. A voz **não cria um caminho paralelo de decisão**: toda fala vira um evento em `world_events` e passa pelo mesmo pipeline do ADR 0004.
