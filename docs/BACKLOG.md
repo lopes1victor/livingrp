@@ -72,6 +72,15 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
   - **Carma:** o acúmulo moral das ações de cada jogador e de cada NPC. Afeta como estranhos tratam a pessoa, preços e favores, votos (Fase 5) e o tratamento pela justiça.
   - **Fala do jogador mexe no relacionamento:** quando o jogador xinga, elogia, ameaça, pede desculpa ou agradece a um NPC na conversa, a IA (ou o parser por regras, quando a IA está desligada) só **classifica** a mensagem num ato social tipado com intensidade (`insult`, `praise`, `threat`, `apology`, `thanks`...). Esse ato vira um evento com fonte (`caused_by` = a mensagem). O motor de regras aplica a variação na temperatura conforme o temperamento do NPC e o histórico do par. A IA nunca escreve o valor.
   - **Regras:** tudo é calculado por regras determinísticas a partir de eventos com fonte, com `caused_by`, idempotência e livro só de acréscimo, e é reconstruível por replay. A IA **só lê** esses valores para dar o tom da conversa e **nunca** os define. O NPC só usa o que ele sabe (privacidade do ADR 0004).
+- **Referência de design da simulação política e econômica (decisão do usuário, 03/12/2026):** o motor das Fases 4–5 se inspira no *estilo* de simuladores geopolíticos de governo. Só as mecânicas genéricas servem de referência; nenhum nome, texto, dado ou arte de jogo existente entra no repo. Requisito dos ADRs da Fase 5 e do F4 no que tocar a economia.
+  - **Indicadores macro** do estado e de cada município: PIB, desemprego, inflação, dívida pública, criminalidade, saúde e educação. São derivados por regras da população (coortes e individualizados) e do ledger.
+  - **Aprovação do governante** segmentada por grupo social e por coorte (faixa, renda, região, ocupação). Alimenta as eleições (F5-03).
+  - **Orçamento por pasta** (secretarias), com impostos e alíquotas ajustáveis. Toda receita e despesa passa pelo ledger de dupla entrada.
+  - **Leis e decretos com efeito defasado** nos indicadores, com a curva de efeito definida por regras e versionada.
+  - **Atores coletivos:** partidos, sindicatos e grupos de pressão, cada um com interesses e reação a medidas.
+  - **Secretarias** com titulares NPC nomeados (com a trava `office:` contra rebaixamento).
+  - **Crises e eventos aleatórios** determinísticos por semente (PRNG com carry, como no F3-03).
+  - **Painel/app de governo** no jogo, pelo qual o governador (o usuário) opera orçamento, impostos, leis e nomeações. Toda ação vira um comando validado pelo motor, e a IA só propõe ou explica.
 
 ## Pendências registradas
 
