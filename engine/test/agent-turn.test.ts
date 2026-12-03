@@ -3,7 +3,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AgentService, TURN_FAILED_REPLY } from '../src/agent/DecisionCommitter.js';
+import { AgentService, errorFingerprint, TURN_FAILED_REPLY } from '../src/agent/DecisionCommitter.js';
 import type { IntentParser } from '../src/domain/agent/index.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
@@ -262,7 +262,9 @@ describe('turno que falha não trava a ponte (PLAN §5.6)', () => {
     expect(cmds).toHaveLength(1);
     expect(cmds[0]).toMatchObject({ type: 'phone.send_message', payload: { text: TURN_FAILED_REPLY, to_citizenid: boss.citizenid } });
     const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
-    expect(failed.rows[0].payload).toMatchObject({ citizen_id: npc.id, error: 'bug determinístico' });
+    // sem a mensagem crua: código/classe + hash (o texto fica só no log)
+    expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new Error('bug determinístico')) });
+    expect(JSON.stringify(failed.rows[0].payload)).not.toContain('bug determinístico');
   });
 
   it('parse que estoura o teto de tempo vira turno falho (resposta neutra), não trava o lote', async () => {
@@ -283,7 +285,7 @@ describe('turno que falha não trava a ponte (PLAN §5.6)', () => {
     expect(Date.now() - started).toBeLessThan(3000);
     expect(r.accepted).toEqual([ev.id]);
     const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
-    expect(failed.rows[0].payload.error).toMatch(/excedeu 200 ms/);
+    expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new Error('parse excedeu 200 ms')) });
   });
 
   it('erro transitório (40P01) sobe: a ingestão falha (503) e nada do evento fica', async () => {
@@ -313,5 +315,39 @@ describe('turno que falha não trava a ponte (PLAN §5.6)', () => {
     await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
     expect(replies).toEqual([0]); // ainda não inserida enquanto os handlers rodam
     expect((await commandsOf(npc)).filter((c) => c.type === 'phone.send_message')).toHaveLength(1);
+  });
+});
+
+describe('(e) memória shared_location', () => {
+  it('busca na posição compartilhada ("me pega aqui") grava o fato shared_location com fonte told_by:<jogador>; reentrega não duplica', async () => {
+    const boss = await newPlayer(); // player.loaded recente com coords
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'me pega aqui');
+    await send(ev);
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept' });
+    const fact = await db.pool.query(
+      `SELECT kind, subject_ref, predicate, source, caused_by, content FROM memories
+        WHERE citizen_id = $1 AND predicate = 'shared_location'`,
+      [npc.id],
+    );
+    expect(fact.rows).toHaveLength(1);
+    expect(fact.rows[0]).toMatchObject({
+      kind: 'fact',
+      subject_ref: `citizen:${boss.id}`,
+      source: `told_by:${boss.id}`,
+      caused_by: `decision:${d.id}`,
+    });
+    await withTransaction(db.pool, (c) => agent.handleInbound(c, ev.id, ev.payload));
+    const again = await db.pool.query(`SELECT count(*)::int AS n FROM memories WHERE citizen_id = $1 AND predicate = 'shared_location'`, [npc.id]);
+    expect(again.rows[0].n).toBe(1);
+  });
+
+  it('busca num lugar nomeado não grava shared_location', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    await send(inbound(npc, boss, 'vem me buscar na prefeitura'));
+    const fact = await db.pool.query(`SELECT 1 FROM memories WHERE citizen_id = $1 AND predicate = 'shared_location'`, [npc.id]);
+    expect(fact.rowCount).toBe(0);
   });
 });

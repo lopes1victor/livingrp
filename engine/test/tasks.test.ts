@@ -573,3 +573,77 @@ describe('contrato v0.2', () => {
     expect(ev.rows[0].payload).toMatchObject({ reason: 'contact_without_number' });
   });
 });
+
+describe('pendências do C3', () => {
+  async function position(npc: string) {
+    const { rows } = await db.pool.query('SELECT logical_position, position_caused_by FROM citizens WHERE id = $1', [npc]);
+    return rows[0];
+  }
+
+  it('(a) DRIVE_TO concluído grava a posição final no destino (sem salto, causa task:<id>); dematerialize ok com coords vence', async () => {
+    const npc = await newNpc(); // at_place: prefeitura
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
+    await entity(npc, d!, 'arrived');
+    await entity(npc, d!, 'player_left_vehicle');
+    expect(await status(d!)).toMatchObject({ status: 'completed' });
+    expect(await position(npc)).toEqual({
+      logical_position: { kind: 'at_place', place_id: HOSPITAL.place_id },
+      position_caused_by: `task:${d}`,
+    });
+    // trajeto registrado (prefeitura → hospital), nunca salto direto
+    const log = await db.pool.query(
+      `SELECT to_position->>'kind' AS kind FROM citizen_position_log WHERE citizen_id = $1 AND caused_by = $2 ORDER BY id`,
+      [npc, `task:${d}`],
+    );
+    expect(log.rows.map((r) => r.kind)).toEqual(['in_transit', 'at_place']);
+    // a ponte apagou a entidade um pouco adiante: essa é a posição final
+    await outbox.report((await lastCommand(d!, 'npc.dematerialize')).id, {
+      status: 'ok',
+      data: { coords: { x: 320, y: -610, z: 43 }, heading: 0, hidden: true },
+    });
+    expect((await position(npc)).logical_position).toEqual({ kind: 'coords', x: 320, y: -610, z: 43 });
+  });
+
+  it('(a) NPC em trajeto da rotina: ao concluir, fica no destino da tarefa (a rotina não "chega" ao destino antigo)', async () => {
+    const npc = await newNpc();
+    const vt = clock.now();
+    await withTransaction(db.pool, async (c) => {
+      await c.query(`SELECT lw_set_cause('position_cause', 'tick:routine:teste')`);
+      await c.query(`UPDATE citizens SET logical_position = $2 WHERE id = $1`, [
+        npc,
+        JSON.stringify({
+          kind: 'in_transit',
+          from: SEED_IDS.places.cityHall,
+          to: SEED_IDS.places.taxiStand,
+          departed_at_virtual: new Date(vt.getTime() - 60_000).toISOString(),
+          eta_virtual: new Date(vt.getTime() + 600_000).toISOString(),
+        }),
+      ]);
+    });
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
+    await entity(npc, d!, 'arrived');
+    await entity(npc, d!, 'player_left_vehicle');
+    expect((await position(npc)).logical_position).toEqual({ kind: 'at_place', place_id: HOSPITAL.place_id });
+  });
+
+  it('(b) o sinal roda sob a trava do cidadão (espera quem a segura)', async () => {
+    const npc = await newNpc();
+    const [p] = await insertPlan(npc, [pickup()]);
+    const holder = await db.pool.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [npc]);
+      let done = false;
+      const pending = entity(npc, p!, 'materialized').then(() => (done = true));
+      await new Promise((r) => setTimeout(r, 300));
+      expect(done).toBe(false);
+      await holder.query('COMMIT');
+      await pending;
+      expect(done).toBe(true);
+    } finally {
+      holder.release();
+    }
+  });
+});

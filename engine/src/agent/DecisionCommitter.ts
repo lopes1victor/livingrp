@@ -5,6 +5,7 @@
 // IA propõe, regras validam: o parser só devolve intenções; o Validator (puro) decide; este
 // módulo só grava o que a Decision mandou. Recusa/pergunta = zero tarefas e zero comandos
 // físicos (só a resposta phone.send_message).
+import { createHash } from 'node:crypto';
 import type { Logger } from 'pino';
 import type { EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
@@ -19,6 +20,7 @@ import {
   type IntentParser,
   type ValidatorConfig,
 } from '../domain/agent/index.js';
+import { writeMemory } from '../domain/memory/index.js';
 import type { EventHandlerRegistry } from '../events/registry.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
@@ -48,6 +50,14 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 export const TURN_FAILED_REPLY = 'Agora não consigo, te respondo já.';
 
 /** Erros transitórios de infraestrutura: só esses viram 503 (a ponte reenvia o lote). */
+/** Código/classe do erro e hash da mensagem (para casar com o log sem gravar o texto). */
+export function errorFingerprint(err: unknown): { error_code: string; error_hash: string } {
+  const e = err as { code?: unknown; name?: unknown; message?: unknown } | null;
+  const code = typeof e?.code === 'string' ? e.code : typeof e?.name === 'string' ? e.name : 'Error';
+  const message = typeof e?.message === 'string' ? e.message : String(err);
+  return { error_code: code.slice(0, 64), error_hash: createHash('sha256').update(message).digest('hex').slice(0, 16) };
+}
+
 export function isTransientError(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   if (typeof code !== 'string') return false;
@@ -143,10 +153,9 @@ export class AgentService {
       await client.query('ROLLBACK TO SAVEPOINT lw_agent_turn');
       await client.query('RELEASE SAVEPOINT lw_agent_turn');
       this.deps.logger.error({ err, event_id: eventId, npc: npcId }, 'ALERTA agente: turno falhou; resposta neutra');
-      await this.event(client, 'agent.turn_failed', `event:${eventId}`, {
-        citizen_id: npcId,
-        error: String((err as Error)?.message ?? err).slice(0, 500),
-      }, null);
+      // Sem a mensagem crua (erros do pg podem trazer dados da linha, inclusive texto do
+      // jogador): só o código/classe e um hash para casar com o log, que tem o texto.
+      await this.event(client, 'agent.turn_failed', `event:${eventId}`, { citizen_id: npcId, ...errorFingerprint(err) }, null);
       queued.length = 0;
       queued.push({
         type: 'phone.send_message',
@@ -327,13 +336,36 @@ export class AgentService {
       [decided, `decision:${decisionId}`, d.outcome === 'accept' ? 4 : 5, `conversation:${eventId}`],
     ];
     for (const [content, causedBy, importance, source] of rows) {
-      // Formato da 0011; idempotência pelo índice memories_idem (caused_by distinto por linha).
-      await client.query(
-        `INSERT INTO memories (citizen_id, content, source, importance, caused_by, virtual_time, kind, subject_ref)
-         VALUES ($1, $2, $3, $4, $5, $6, 'episodic', $7)
-         ON CONFLICT DO NOTHING`,
-        [npcId, content, source, importance, causedBy, vt, `citizen:${requesterId}`],
-      );
+      // Repositório do C1: idempotência pelo memories_idem com alvo explícito.
+      await writeMemory(client, {
+        citizen_id: npcId,
+        kind: 'episodic',
+        content,
+        source,
+        importance,
+        subject_ref: `citizen:${requesterId}`,
+        caused_by: causedBy,
+        virtual_time: vt.toISOString(),
+      });
+    }
+    // ADR §3.3/§9.2: a busca usou a posição que o jogador compartilhou ("aqui", "vem me
+    // buscar"): o NPC passa a SABER dela por ter sido contada — fato com fonte told_by.
+    const shared = d.outcome === 'accept'
+      ? d.plan.find((t) => t.type === 'PICKUP_PLAYER' && t.params.pickup.kind === 'live_position')
+      : undefined;
+    if (shared && shared.type === 'PICKUP_PLAYER' && shared.params.pickup.kind === 'live_position') {
+      const c = shared.params.pickup.coords;
+      await writeMemory(client, {
+        citizen_id: npcId,
+        kind: 'fact',
+        subject_ref: `citizen:${requesterId}`,
+        predicate: 'shared_location',
+        content: `${label} compartilhou a localização: (${c.x.toFixed(1)}, ${c.y.toFixed(1)}, ${c.z.toFixed(1)}) em ${shared.params.pickup.observed_at}.`,
+        source: `told_by:${requesterId}`,
+        importance: 2,
+        caused_by: `decision:${decisionId}`,
+        virtual_time: vt.toISOString(),
+      });
     }
   }
 

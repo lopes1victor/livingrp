@@ -16,7 +16,16 @@ import type { TickRegistry } from '../clock/scheduler.js';
 import { enqueueCommand, type CommandOutbox, type CommandResultContext, type EnqueueInput } from '../commands/outbox.js';
 import type { PoolClient } from '../db.js';
 import { notifyText } from '../domain/agent/index.js';
-import { getCitizen, positionXyzAt, type Xyz } from '../domain/citizens/index.js';
+import {
+  CitizenInvariantError,
+  coordsSchema,
+  getCitizen,
+  moveCitizenTx,
+  positionXyzAt,
+  type LogicalPosition,
+  type Xyz,
+} from '../domain/citizens/index.js';
+import { writeMemory } from '../domain/memory/index.js';
 import type { NotifyTopic, PlannedTask, ResolvedContact, ResolvedLocation } from '../domain/agent/index.js';
 import type { EventHandlerRegistry } from '../events/registry.js';
 import { noticeText } from './notices.js';
@@ -211,6 +220,12 @@ export class TaskEngine {
     // Condição do carro no dematerialize ok: o próximo materialize (retry) a repassa à ponte,
     // que aplica min(atual, pedido): o carro não volta com saúde cheia.
     if (ctx.command.type === 'npc.dematerialize' && ctx.result.status === 'ok') {
+      // Onde a ponte apagou a entidade = posição lógica final (vence o destino planejado).
+      const at = coordsSchema.safeParse(ctx.result.data.coords);
+      if (at.success) {
+        const citizenId = (ctx.command.payload as { citizen_id: string }).citizen_id;
+        await this.recordEndPosition(ctx.client, citizenId, taskId, { xyz: at.data }, await this.deps.clock.peek(ctx.client));
+      }
       const vc = vehicleConditionSchema.safeParse(ctx.result.data.vehicle_condition);
       if (vc.success && Object.keys(vc.data).length > 0) {
         await ctx.client.query(`UPDATE tasks SET params = params || jsonb_build_object('vehicle_condition', $2::jsonb) WHERE id = $1`, [
@@ -398,6 +413,13 @@ export class TaskEngine {
   // -------------------------------------------------------------------------
 
   private async process(u: Unit, taskId: string, signal: Signal, causedBy: string): Promise<SignalOutcome> {
+    // Ordem de travas do motor: cidadão → tarefa (como o turno do agente e a rotina). Todo
+    // sinal — inclusive o de materialização — roda sob a trava do cidadão: a rotina, que
+    // confere tarefa ativa e materialização sob essa mesma trava, não corre contra ele.
+    const owner = await u.client.query<{ assignee_citizen_id: string }>('SELECT assignee_citizen_id FROM tasks WHERE id = $1', [taskId]);
+    if (owner.rows[0]) {
+      await u.client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [owner.rows[0].assignee_citizen_id]);
+    }
     const { rows } = await u.client.query<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE`, [taskId]);
     const task = rows[0];
     if (!task) return { task_id: taskId, applied: false, steps: [], ignored: 'unknown_task' };
@@ -692,6 +714,19 @@ export class TaskEngine {
         return physical;
       case 'physical':
         return e.state;
+      case 'end_position': {
+        const target = this.target(params);
+        if (target) {
+          await this.recordEndPosition(
+            u.client,
+            task.assignee_citizen_id,
+            task.id,
+            target.kind === 'place' ? { place_id: target.place_id, xyz: target.coords } : { xyz: target.coords },
+            u.vt,
+          );
+        }
+        return physical;
+      }
       case 'vehicle_destroyed':
         await u.client.query(
           `UPDATE vehicles SET state = 'destroyed', updated_at = now()
@@ -844,16 +879,92 @@ export class TaskEngine {
    * (citizen_id, caused_by, kind, predicate, subject_ref): a mesma chave não duplica; uma
    * segunda memória do mesmo efeito precisa de caused_by, kind ou sujeito distintos.
    */
+  /**
+   * Posição lógica final do NPC depois da parte física da tarefa, com causa task:<id>. Sem
+   * salto: sai do lugar/ponto atual por um deslocamento (in_transit) que termina no destino;
+   * se já estava em trajeto (rotina), o trajeto é interrompido no ponto e, sendo lugar,
+   * fecha nele. Assim a rotina não "chega" depois ao destino antigo.
+   */
+  private async recordEndPosition(
+    client: PoolClient,
+    citizenId: string,
+    taskId: string,
+    target: { place_id?: string; xyz: Xyz },
+    vt: Date,
+  ): Promise<void> {
+    const causedBy = `task:${taskId}`;
+    const final: LogicalPosition = target.place_id
+      ? { kind: 'at_place', place_id: target.place_id }
+      : { kind: 'coords', x: target.xyz.x, y: target.xyz.y, z: target.xyz.z };
+    const xyz: LogicalPosition = { kind: 'coords', x: target.xyz.x, y: target.xyz.y, z: target.xyz.z };
+    await client.query('SAVEPOINT lw_end_position');
+    try {
+      await (async () => {
+        const citizen = await getCitizen(client, citizenId);
+        const cur = citizen?.logical_position ?? null;
+        const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+        if (cur && same(cur, final)) return;
+        if (!cur) {
+          await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: null });
+          return;
+        }
+        if (cur.kind === 'in_transit') {
+          if (final.kind === 'at_place' && cur.to === final.place_id) {
+            await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: cur });
+            return;
+          }
+          const r = await moveCitizenTx(client, { citizenId, to: xyz, causedBy, expectedFrom: cur });
+          if (final.kind === 'at_place') await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: r.citizen.logical_position });
+          return;
+        }
+        const from = cur.kind === 'at_place' ? cur.place_id : { x: cur.x, y: cur.y, z: cur.z };
+        const to = final.kind === 'at_place' ? final.place_id : target.xyz;
+        if (same(from, to)) {
+          if (!same(cur, final)) await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: cur });
+          return;
+        }
+        const vehicle = await client.query<{ id: string }>(
+          `SELECT id FROM vehicles WHERE owner_citizen_id = $1 AND state IN ('ok', 'damaged') AND logical_position = $2::jsonb
+            ORDER BY created_at LIMIT 1`,
+          [citizenId, JSON.stringify(cur)],
+        );
+        const departed = new Date(vt.getTime() - 60_000).toISOString();
+        const transit: LogicalPosition = {
+          kind: 'in_transit',
+          from,
+          to,
+          departed_at_virtual: departed,
+          eta_virtual: vt.toISOString(),
+          ...(vehicle.rows[0] ? { vehicle_id: vehicle.rows[0].id } : {}),
+        };
+        const r = await moveCitizenTx(client, { citizenId, to: transit, causedBy, expectedFrom: cur });
+        await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: r.citizen.logical_position });
+      })();
+      await client.query('RELEASE SAVEPOINT lw_end_position');
+    } catch (err) {
+      if (!(err instanceof CitizenInvariantError)) throw err;
+      await client.query('ROLLBACK TO SAVEPOINT lw_end_position');
+      await client.query('RELEASE SAVEPOINT lw_end_position');
+      // Ex.: cidadão morto (ped_dead). A tarefa segue; registrado para conciliação.
+      this.deps.logger.warn({ err, citizen_id: citizenId, task_id: taskId }, 'tarefas: posição final não gravada');
+    }
+  }
+
+  /** Memória pelo repositório do C1 (writeMemory: ON CONFLICT com alvo explícito memories_idem). */
   private async insertMemory(
     client: PoolClient,
     m: { citizen_id: string; content: string; source: string; importance: number; caused_by: string; virtual_time: Date; subject_ref: string },
   ): Promise<void> {
-    await client.query(
-      `INSERT INTO memories (citizen_id, content, source, importance, caused_by, virtual_time, kind, subject_ref)
-       VALUES ($1, $2, $3, $4, $5, $6, 'episodic', $7)
-       ON CONFLICT DO NOTHING`,
-      [m.citizen_id, m.content, m.source, m.importance, m.caused_by, m.virtual_time, m.subject_ref],
-    );
+    await writeMemory(client, {
+      citizen_id: m.citizen_id,
+      kind: 'episodic',
+      content: m.content,
+      source: m.source,
+      importance: m.importance,
+      subject_ref: m.subject_ref,
+      caused_by: m.caused_by,
+      virtual_time: m.virtual_time.toISOString(),
+    });
   }
 
   private async recordEvent(client: PoolClient, vt: Date, type: string, causedBy: string, payload: object): Promise<void> {
