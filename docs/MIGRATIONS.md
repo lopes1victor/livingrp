@@ -18,9 +18,11 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0012 | Orçamento de IA (`ai_usage`, `ai_budget_counters`; voz ADR 0005, `plan:global` ADR 0007) | #27 | 0001 | aprovado (aguarda merge) |
 | 0013 | Contrato v0.2: `phone.suggest_contact` no CHECK `bridge_commands_known_type` | #25 | 0002 | main |
 | 0014 | Índice parcial de comando físico pendente por cidadão (`bridge_commands`) | #35 | 0002 | aprovado (aguarda merge) |
-| 0015 | Painel admin: `citizen.reveal`, `citizen.search` e `money_request.reveal` nos CHECKs de `admin_actions` | #38 | 0007 | em revisão |
+| 0015 | Painel admin: `citizen.reveal`, `citizen.search` e `money_request.reveal` nos CHECKs de `admin_actions` | #38 | 0007 | main |
+| 0016 | (reservada: follow-up do #37) | — | — | reservada |
+| 0017 | População híbrida: regiões, coortes, livro demográfico, reconciliação, alertas (ADR 0006) | #41 | 0003, 0004, 0005, 0006 | em revisão |
 
-Próximo livre: 0016.
+Próximo livre: 0018.
 
 ## Regras
 
@@ -30,3 +32,4 @@ Próximo livre: 0016.
 4. Respeite a coluna "Depende de": um PR não entra no `main` antes das migrações de que depende.
 5. Migração de branch não roda no banco `livingworld` do compose (use bancos de teste descartáveis). Nunca rode `docker compose down -v`.
 6. A guardiã do plano atualiza a coluna "Estado" a cada merge.
+7. A partir da 0017, toda migração que insira NPC (ou mude camada, região ou status contado de um NPC) abre evento demográfico na mesma transação (`demographic_events` + `lw.demographic_event`, com os movimentos do livro); sem isso, o COMMIT falha por R3 ou pelas guardas da 0017.

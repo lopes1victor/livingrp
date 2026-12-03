@@ -26,6 +26,7 @@ import { TaskEngine } from '../src/tasks/TaskEngine.js';
 import { runMigrations } from '../src/migrate.js';
 import { CARLOS_SCHEDULE, SEED_IDS, SEED_PLACES, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
 const CARLOS = SEED_IDS.citizens.carlos;
@@ -262,14 +263,14 @@ describe('idempotência e isolamento de erro', () => {
     const db = await world(day('06:45'));
     // NPC com agenda apontando para um lugar que não existe.
     const ghostPlace = '30000000-0000-4000-8000-0000000000ee';
-    await db.pool.query(
-      `INSERT INTO citizens (id, kind, first_name, schedule, logical_position, position_caused_by, position_updated_at)
-       VALUES ('00000000-0000-4000-8000-000000000001', 'npc', 'Quebrado', $1::jsonb, $2::jsonb, 'test:setup', now())`,
-      [
-        JSON.stringify({ version: 1, entries: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '24:00', activity: 'work', place_id: ghostPlace }] }),
-        JSON.stringify(AT_HOME),
-      ],
-    );
+    await insertNpc(db.pool, {
+      id: '00000000-0000-4000-8000-000000000001',
+      first_name: 'Quebrado',
+      schedule: { version: 1, entries: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '24:00', activity: 'work', place_id: ghostPlace }] },
+      logical_position: AT_HOME,
+      position_caused_by: 'test:setup',
+      position_updated_at: new Date(),
+    });
     const error = vi.fn();
     const log = { info: vi.fn(), warn: vi.fn(), error, debug: vi.fn() };
     const stats = await withTransaction(db.pool, (client) => runRoutineTick(ctxFor(client, day('06:45'), log)));

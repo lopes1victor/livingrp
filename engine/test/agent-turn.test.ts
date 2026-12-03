@@ -17,6 +17,7 @@ import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
 const ACCEPT_RE = /\b(to indo|tô saindo|to saindo|chego em|vou (te )?buscar|já estou a caminho)\b/i;
@@ -39,12 +40,17 @@ interface Npc {
 async function newNpc(opts: { schedule?: object; employers?: string[]; status?: string } = {}): Promise<Npc> {
   const id = randomUUID();
   const phone = `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`;
-  await db.pool.query(
-    `INSERT INTO citizens (id, kind, first_name, last_name, status, region, schedule, logical_position, position_caused_by,
-                           position_updated_at, phone_number)
-     VALUES ($1, 'npc', 'Carlos', 'Teste', $2, 'los_santos', $3, $4, 'seed:teste', clock_timestamp(), $5)`,
-    [id, opts.status ?? 'alive', JSON.stringify(opts.schedule ?? WORK_ALL_DAY), JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.taxiStand }), phone],
-  );
+  await insertNpc(db.pool, {
+    id,
+    first_name: 'Carlos',
+    last_name: 'Teste',
+    status: opts.status ?? 'alive',
+    schedule: opts.schedule ?? WORK_ALL_DAY,
+    logical_position: { kind: 'at_place', place_id: SEED_IDS.places.taxiStand },
+    position_caused_by: 'seed:teste',
+    position_updated_at: new Date(),
+    phone_number: phone,
+  });
   await db.pool.query(`INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`, [
     id,
     randomBytes(3).toString('hex').toUpperCase(),

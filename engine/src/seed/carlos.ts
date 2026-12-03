@@ -1,4 +1,5 @@
 import { withTransaction, type Pool, type PoolClient } from '../db.js';
+import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../domain/population/ledger.js';
 import { npcPhoneSchema } from '../domain/citizens/phone.js';
 import {
   causedBySchema,
@@ -147,6 +148,8 @@ interface CitizenSeed {
   schedule: WeeklySchedule | null;
   phone_number: string | null;
   role: 'head' | 'spouse' | 'child';
+  /** ADR 0006: npc tem sexo (coluna). */
+  sex: 'f' | 'm';
 }
 
 export const SEED_CITIZENS: CitizenSeed[] = [
@@ -160,6 +163,7 @@ export const SEED_CITIZENS: CitizenSeed[] = [
     schedule: CARLOS_SCHEDULE,
     phone_number: SEED_PHONES.carlos,
     role: 'head',
+    sex: 'm',
   },
   {
     id: SEED_IDS.citizens.marta,
@@ -174,6 +178,7 @@ export const SEED_CITIZENS: CitizenSeed[] = [
     schedule: null,
     phone_number: SEED_PHONES.marta,
     role: 'spouse',
+    sex: 'f',
   },
   {
     id: SEED_IDS.citizens.lucas,
@@ -184,6 +189,7 @@ export const SEED_CITIZENS: CitizenSeed[] = [
     schedule: null,
     phone_number: null,
     role: 'child',
+    sex: 'm',
   },
 ];
 
@@ -259,11 +265,11 @@ export async function seedCarlos(pool: Pool): Promise<SeedReport> {
     }
 
     for (const c of SEED_CITIZENS) {
-      report.inserted.citizens += await insertCount(
+      const inserted = await insertCount(
         client,
         `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, status, traits, schedule, region,
-                               logical_position, position_caused_by, position_updated_at, phone_number)
-         VALUES ($1, 'npc', $2, $3, $4, 'alive', $5::jsonb, $6::jsonb, $7, $8::jsonb, $9, clock_timestamp(), $10)
+                               logical_position, position_caused_by, position_updated_at, phone_number, sex)
+         VALUES ($1, 'npc', $2, $3, $4, 'alive', $5::jsonb, $6::jsonb, $7, $8::jsonb, $9, clock_timestamp(), $10, $11)
          ON CONFLICT (id) DO NOTHING`,
         [
           c.id,
@@ -276,8 +282,20 @@ export async function seedCarlos(pool: Pool): Promise<SeedReport> {
           JSON.stringify(AT_HOME),
           SEED_CAUSE,
           c.phone_number,
+          c.sex,
         ],
       );
+      report.inserted.citizens += inserted;
+      // Livro demográfico (ADR 0006 §4.4): npc novo só junto de um evento 'seed' (+1 na região).
+      if (inserted > 0) {
+        const ev = await openEvent(client, {
+          idempotency_key: `seed:carlos:${c.id}`,
+          type: 'seed',
+          caused_by: SEED_CAUSE,
+          virtual_time: await worldVirtualTime(client),
+        });
+        if (ev) await moveIndividual(client, ev, c.id, REGION, 1);
+      }
     }
 
     report.inserted.households += await insertCount(

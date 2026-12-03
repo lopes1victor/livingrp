@@ -10,6 +10,7 @@ import {
 } from '../../src/domain/ledger/index.js';
 import { FakeBridge, installNpcAutopilot, type Plan } from './fake-bridge.js';
 import { createWorld, E2E_TOKEN, type TestWorld } from './harness.js';
+import { insertNpc } from '../helpers/npc.js';
 
 /**
  * Ponta a ponta do slice SEM FXServer: motor real (startEngine + Postgres descartável) em
@@ -33,9 +34,7 @@ function newBridge(w: TestWorld = world): FakeBridge {
 }
 
 async function npcAccount(w: TestWorld): Promise<string> {
-  const { rows } = await w.db.pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Carlos') RETURNING id`,
-  );
+  const rows = [{ id: await insertNpc(w.db.pool, { first_name: 'Carlos' }) }];
   return (await ensureCitizenAccount(w.db.pool, rows[0]!.id)).id;
 }
 
@@ -566,12 +565,15 @@ describe('E2E: PICKUP_PLAYER pelo motor de tarefas contra a FSM da ponte', () =>
       )
     ).rows[0]!.id;
     const npc = randomUUID();
-    await world.db.pool.query(
-      `INSERT INTO citizens (id, kind, first_name, last_name, status, region, logical_position, position_caused_by,
-                             position_updated_at, phone_number)
-       VALUES ($1, 'npc', 'Carlos', 'E2E', 'alive', 'los_santos', $2, 'seed:e2e', clock_timestamp(), $3)`,
-      [npc, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.ramosHome }), `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
-    );
+    await insertNpc(world.db.pool, {
+      id: npc,
+      first_name: 'Carlos',
+      last_name: 'E2E',
+      logical_position: { kind: 'at_place', place_id: SEED_IDS.places.ramosHome },
+      position_caused_by: 'seed:e2e',
+      position_updated_at: new Date(),
+      phone_number: `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`,
+    });
     await world.db.pool.query(`INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`, [
       npc,
       randomUUID().slice(0, 6).toUpperCase(),
@@ -669,12 +671,15 @@ describe('E2E: PICKUP_PLAYER pelo motor de tarefas contra a FSM da ponte', () =>
       [randomUUID(), JSON.stringify({ citizenid: cid, coords: { x: -265.0, y: -963.6, z: 31.2 }, heading: 0 })],
     );
     const npc = randomUUID();
-    await world.db.pool.query(
-      `INSERT INTO citizens (id, kind, first_name, last_name, status, region, logical_position, position_caused_by,
-                             position_updated_at, phone_number)
-       VALUES ($1, 'npc', 'Carlos', 'E2E', 'alive', 'los_santos', $2, 'seed:e2e', clock_timestamp(), $3)`,
-      [npc, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.cityHall }), `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
-    );
+    await insertNpc(world.db.pool, {
+      id: npc,
+      first_name: 'Carlos',
+      last_name: 'E2E',
+      logical_position: { kind: 'at_place', place_id: SEED_IDS.places.cityHall },
+      position_caused_by: 'seed:e2e',
+      position_updated_at: new Date(),
+      phone_number: `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`,
+    });
     await world.db.pool.query(`INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`, [
       npc,
       randomUUID().slice(0, 6).toUpperCase(),

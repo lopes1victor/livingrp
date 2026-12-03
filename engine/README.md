@@ -44,7 +44,7 @@ npm run build && npm start
   - `GET /v1/bridge/commands?after=&wait=` — long-poll (contrato §2).
   - `POST /v1/bridge/commands/{id}/result` — resultado idempotente (200 / 409; resultado tardio
     sobre final incerto → 200 `reconciled`).
-- `/admin` e `/v1/admin/*` — painel admin (F1-15), só com `LW_ADMIN_TOKEN` definido (senão 404).
+- `/admin` e `/v1/admin/*` — painel admin (F1-15), só com `LW_ADMIN_TOKEN` definido (senão 404).
   A página em `/admin` (arquivos em `engine/admin/`) não traz dado nenhum: pede o token e o
   operador, e toda leitura e ação vai à API com `Authorization: Bearer $LW_ADMIN_TOKEN`.
   Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos, `money_requests`
@@ -336,3 +336,30 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   se for plausível (≤ velocidade do carro × tempo desde o materialize × 1,5 + 250 m); senão,
   alerta `position_jump` (evento `task.position_jump`) e fica a âncora do materialize.
 - A rotina (C4) não move quem tem a tarefa ativa (gancho `RoutineGuards`).
+
+## População híbrida (ADR 0006, F3-01/F3-02/F3-05)
+
+- Migração 0017: `regions` (Los Santos, Sandy Shores), `population_cohorts` (células região ×
+  faixa etária × sexo × renda × trabalho), livro demográfico só de inserção
+  (`demographic_events` + `demographic_moves`, partidas dobradas), `population_reconciliations`
+  e `system_alerts`. Cidadão NPC ganha `sex` e `population_tier` (jogador: `NULL`, não conta).
+- Mudar `size` de célula, camada, região ou status contado de um NPC exige um evento aberto
+  nesta transação (`openEvent` → GUC `lw.demographic_event`). No COMMIT, triggers diferidos
+  conferem o balanço do evento por tipo, R2 (célula = Σ movimentos) e R3 (cidadão por região).
+- `seedPopulationMvp`: fecha sempre em 1.000 (LS 803, SS 197): as coortes recebem a meta da região
+  menos os individualizados vivos ali (Carlos e família, se vivos); roda uma vez só; e o catálogo
+  de residências ilustrativas (`res:<região>:NNN`, validar in-game).
+- `generateIndividuals`: promove até 10% por região em domicílios (casa livre, idades e sexo da
+  célula de origem), determinístico pela semente (`LW_POP_SEED`, padrão `mvp`). Domicílio
+  incompleto não grava nada. MVP: 100 individuais + 900 em coortes. Geradores concorrentes são
+  serializados por região (`pg_advisory_xact_lock`) e a casa é conferida de novo depois do `FOR UPDATE`.
+- Morte de individual: evento `death:<id>:<n>` (um por episódio; quem voltou por imigração pode
+  morrer de novo). NPC `aggregated` só entra com evento `demotion`/`adjustment` da transação.
+- Migração de região (`migrateIndividuals`, evento `internal_migration`): se o domicílio inteiro
+  migra, o domicílio vai junto (região nova e casa livre do catálogo de lá, ou sem casa); se migra
+  só parte, quem migra sai do domicílio (`left_at`). A posição lógica não muda aqui.
+- Reconciliação R1–R3: o tick `demographic` só enfileira (`tick:demographic:<n>`, idempotente);
+  o `ReconciliationWorker` roda fora do tick (REPEATABLE READ READ ONLY). Divergência →
+  `ok = false` + alerta `population.reconciliation_failed`; erro → alerta, nunca derruba o tick.
+  O job nunca corrige: correção é evento `adjustment` com `admin:` e motivo.
+- Fora deste PR: promoção/rebaixamento em jogo (F3-06) e a API admin (§10).

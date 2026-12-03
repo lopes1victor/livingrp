@@ -6,6 +6,7 @@ import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
+import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
 import { CommandOutbox } from './commands/outbox.js';
@@ -77,6 +78,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   registerRoutine(tickRegistry);
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
+  // População híbrida (ADR 0006): reconciliação enfileirada no tick demographic; o worker roda o job.
+  registerPopulation(tickRegistry);
 
   const notifier = new PgCommandNotifier(pool, logger);
   await notifier.start();
@@ -121,6 +124,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     lease: new PgLeaderLock(pool, logger),
   });
   scheduler.start();
+  const reconciliations = new ReconciliationWorker(pool, logger);
+  reconciliations.start();
 
   const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox });
   app.addHook('preClose', () => notifier.close());
@@ -142,6 +147,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       if (stopped) return;
       stopped = true;
       await scheduler.stop(); // grava o checkpoint final do relógio
+      await reconciliations.stop();
       outbox.stopExpiry();
       await app.close();
       redis.disconnect();

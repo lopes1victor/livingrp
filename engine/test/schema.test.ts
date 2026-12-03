@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { withTransaction, type Pool } from '../src/db.js';
 import { runMigrations } from '../src/migrate.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 let db: TestDatabase;
 let pool: Pool;
@@ -18,10 +19,7 @@ afterAll(async () => {
 });
 
 async function newNpc(name = 'Carlos'): Promise<string> {
-  const { rows } = await pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name, last_name) VALUES ('npc', $1, 'Teste') RETURNING id`,
-    [name],
-  );
+  const rows = [{ id: await insertNpc(pool, { first_name: name, last_name: 'Teste' }) }];
   return rows[0]!.id;
 }
 
@@ -333,7 +331,7 @@ describe('cidadãos', () => {
       pool.query(`INSERT INTO citizens (kind, first_name) VALUES ('player', 'Sem Id')`),
     ).rejects.toMatchObject({ code: '23514' });
     await expect(
-      pool.query(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('npc', 'Npc', 'ABC123')`),
+      pool.query(`INSERT INTO citizens (kind, first_name, qbox_citizenid, sex, region) VALUES ('npc', 'Npc', 'ABC123', 'm', 'los_santos')`),
     ).rejects.toMatchObject({ code: '23514' });
     await expect(
       pool.query(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Jogador', 'ABC123')`),
@@ -344,11 +342,10 @@ describe('cidadãos', () => {
   });
 
   it('phone_number é único quando presente e opcional', async () => {
-    await pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'A', '5550100100')`);
-    await pool.query(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'B'), ('npc', 'C')`);
-    await expect(
-      pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'D', '5550100100')`),
-    ).rejects.toMatchObject({ code: '23505' });
+    await insertNpc(pool, { first_name: 'A', phone_number: '5550100100' });
+    await insertNpc(pool, { first_name: 'B' });
+    await insertNpc(pool, { first_name: 'C' });
+    await expect(insertNpc(pool, { first_name: 'D', phone_number: '5550100100' })).rejects.toMatchObject({ code: '23505' });
   });
 
   it('cidadão mora em no máximo uma residência ao mesmo tempo', async () => {

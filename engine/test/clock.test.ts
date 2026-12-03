@@ -10,6 +10,7 @@ import { buildApp } from '../src/http/app.js';
 import { runMigrations } from '../src/migrate.js';
 import { PgLeaderLock } from '../src/clock/leader.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
 const T0 = new Date('2030-01-01T08:00:00.000Z');
@@ -372,7 +373,7 @@ describe('carimbo de hora virtual (clock.stamp) e queda antes do checkpoint', ()
   });
 
   async function npcAccount(): Promise<string> {
-    const { rows } = await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Carlos') RETURNING id`);
+    const rows = [{ id: await insertNpc(db.pool, { first_name: 'Carlos' }) }];
     return (await ensureCitizenAccount(db.pool, rows[0]!.id)).id;
   }
 
@@ -384,9 +385,7 @@ describe('carimbo de hora virtual (clock.stamp) e queda antes do checkpoint', ()
     real.advance(900); // 54 s virtuais sem checkpoint
     const memVt = await withTransaction(db.pool, async (client) => {
       const vt = await clock.stamp(client);
-      const { rows } = await client.query<{ id: string }>(
-        `INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Rita') RETURNING id`,
-      );
+      const rows = [{ id: await insertNpc(client, { first_name: 'Rita' }) }];
       await client.query(
         `INSERT INTO memories (citizen_id, content, source, virtual_time) VALUES ($1, 'viu o carro', 'witnessed', $2)`,
         [rows[0]!.id, vt],
@@ -421,7 +420,7 @@ describe('carimbo de hora virtual (clock.stamp) e queda antes do checkpoint', ()
     await clock.checkpoint(db.pool);
     real.advance(900);
     const memVt = clock.now(); // carimbado "por fora", sem stamp
-    const { rows } = await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Ze') RETURNING id`);
+    const rows = [{ id: await insertNpc(db.pool, { first_name: 'Ze' }) }];
     await db.pool.query(
       `INSERT INTO memories (citizen_id, content, source, virtual_time) VALUES ($1, 'fato', 'witnessed', $2)`,
       [rows[0]!.id, memVt],

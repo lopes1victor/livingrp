@@ -12,6 +12,7 @@ import { PgAiBudget, type PgAiBudgetOptions } from '../src/domain/ai/PgAiBudget.
 import { runMigrations } from '../src/migrate.js';
 import { CARLOS, makeContext } from './agent/fixtures.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const PRICES = { inputPerMTokUsd: 1, outputPerMTokUsd: 5, cacheReadPerMTokUsd: 0.1 };
 let db: TestDatabase;
@@ -41,7 +42,7 @@ function budget(over: Partial<PgAiBudgetOptions> = {}): PgAiBudget {
 }
 
 async function newNpc(id: string = randomUUID()): Promise<string> {
-  await db.pool.query(`INSERT INTO citizens (id, kind, first_name) VALUES ($1, 'npc', 'NPC de teste')`, [id]);
+  await insertNpc(db.pool, { id, first_name: 'NPC de teste' });
   return id;
 }
 
