@@ -10,7 +10,7 @@ export function hasValidSource(source: string): boolean {
 
 /**
  * Texto que veio do jogador (memórias, nome salvo, relação, diálogo) é DADO: troca `<`/`>` por
- * aspas angulares para nunca formar os delimitadores do prompt (`<contexto_do_npc>`,
+ * aspas angulares para nunca formar os delimitadores do prompt (`<contexto_da_pessoa>`,
  * `<mensagem_do_contato>`) nem marcação. Também achata quebras de linha.
  */
 export function neutralize(text: string): string {

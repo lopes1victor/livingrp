@@ -1,5 +1,6 @@
 // Mensagens de andamento das tarefas (ADR 0004 §6): geradas a partir do ESTADO REAL da
 // tarefa (chegou, não apareceu...), nunca por previsão. Só template; sem números inventados.
+import { safeLabel } from '../domain/agent/reply/ImmersionGuard.js';
 import type { NoticeKind } from './stateMachine.js';
 
 export interface NoticeVars {
@@ -19,6 +20,10 @@ const TEXTS: Record<NoticeKind, (v: NoticeVars) => string> = {
   delayed: (v) => `Peguei um trânsito aqui, ${v.requester_label}. Vou atrasar um pouco.`,
 };
 
+/** Rótulos do jogador passam pelo ImmersionGuard (ADR 0013 §3.3); o texto em si é template. */
 export function noticeText(kind: NoticeKind, vars: NoticeVars): string {
-  return TEXTS[kind](vars);
+  return TEXTS[kind]({
+    requester_label: safeLabel(vars.requester_label, 'chefe'),
+    ...(vars.place_label !== undefined ? { place_label: safeLabel(vars.place_label, 'aí') } : {}),
+  });
 }

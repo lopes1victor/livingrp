@@ -2,6 +2,7 @@
 // apaga. Memórias importance ≥ 8, fatos e compromissos nunca são resumidos.
 import { withTransaction, type Pool } from '../../db.js';
 import { neutralize } from '../agent/perception/rules.js';
+import { guardedText, safeLabel, type ImmersionMetricsSink } from '../agent/reply/ImmersionGuard.js';
 import { writeMemory } from './repository.js';
 
 const LABEL_MAX = 60;
@@ -14,6 +15,8 @@ export interface SummarizeOptions {
   minCount?: number;
   /** LW_MEMORY_SUMMARY_AGE_DAYS. Padrão 7. */
   ageDays?: number;
+  /** Conta as rejeições do ImmersionGuard (surface=summary). */
+  metrics?: ImmersionMetricsSink;
 }
 
 export interface SummaryResult {
@@ -48,7 +51,14 @@ export async function summarizeMemories(pool: Pool, opts: SummarizeOptions): Pro
     const out: SummaryResult[] = [];
     for (const g of rows) {
       const label = await knownLabel(client, opts.citizenId, g.subject_ref);
-      const content = `Entre ${ddmm(g.first)} e ${ddmm(g.last)}, ${g.n} lembranças envolvendo ${label}.`;
+      // ADR 0013 §3.3: o resumo vira memória do mundo; o rótulo veio do jogador. Reprovado, usa o
+      // resumo por template sem rótulo.
+      const content = guardedText(
+        `Entre ${ddmm(g.first)} e ${ddmm(g.last)}, ${g.n} lembranças envolvendo ${label}.`,
+        `Entre ${ddmm(g.first)} e ${ddmm(g.last)}, ${g.n} lembranças envolvendo essa pessoa.`,
+        'summary',
+        opts.metrics,
+      ).text;
       const { id } = await writeMemory(client, {
         citizen_id: opts.citizenId,
         kind: 'summary',
@@ -83,6 +93,6 @@ async function knownLabel(client: Pick<Pool, 'query'>, citizenId: string, subjec
   );
   // O rótulo vem do jogador: sem delimitadores/quebras e curto, para o resumo nunca estourar a
   // validação (500 caracteres) e travar os resumos daquele NPC.
-  if (rows[0]) return neutralize(rows[0].content).trim().slice(0, LABEL_MAX) || 'essa pessoa';
+  if (rows[0]) return safeLabel(neutralize(rows[0].content).trim().slice(0, LABEL_MAX), 'essa pessoa') || 'essa pessoa';
   return subjectRef.startsWith('place:') ? 'um lugar' : 'essa pessoa';
 }
