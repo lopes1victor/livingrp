@@ -66,7 +66,8 @@ async function newNpc(): Promise<string> {
     `INSERT INTO citizens (id, kind, first_name, last_name, status, region, logical_position, position_caused_by,
                            position_updated_at, phone_number)
      VALUES ($1, 'npc', 'Carlos', 'Teste', 'alive', 'los_santos', $2, 'seed:teste', clock_timestamp(), $3)`,
-    [id, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.ramosHome }), phone],
+    // No ponto de embarque (Prefeitura): o PICKUP materializa na hora, sem viagem abstrata (#30).
+    [id, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.cityHall }), phone],
   );
   await db.pool.query(
     `INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`,
@@ -139,6 +140,11 @@ function notify(seq: number, contact: 'npc' | 'player', over: Partial<PlannedTas
 
 async function insertPlan(npc: string, plan: PlannedTask[]): Promise<string[]> {
   const decision = randomUUID();
+  // Posição fresca do jogador na Prefeitura (sem ela o PICKUP não materializa, #30).
+  await db.pool.query(
+    `INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'player.position', $2::jsonb, now())`,
+    [randomUUID(), JSON.stringify({ citizenid: 'ABC123', coords: CITY_HALL.coords, heading: 0 })],
+  );
   return withTransaction(db.pool, (client) =>
     engine.insertPlan(client, {
       npc_citizen_id: npc,
@@ -544,16 +550,14 @@ describe('ajustes da revisão do #26', () => {
 });
 
 describe('contrato v0.2', () => {
-  it('materialize leva relevant_citizenid; avisos levam to_number; left_relevance é ignorado (entidade congelada)', async () => {
+  it('materialize leva relevant_citizenid; avisos levam to_number; left_relevance no PICKUP a caminho desmaterializa (#30)', async () => {
     const npc = await newNpc();
     const [p] = await insertPlan(npc, [pickup()]);
     expect((await lastCommand(p!, 'npc.materialize')).payload).toMatchObject({ relevant_citizenid: 'ABC123' });
     await entity(npc, p!, 'materialized');
-    const ev = await entity(npc, p!, 'left_relevance');
-    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 0 });
-    expect((await commands(p!)).map((c) => c.type)).toEqual(['npc.materialize', 'npc.drive_to']);
-    const ig = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'task.signal_ignored' AND caused_by = $1`, [`event:${ev}`]);
-    expect(ig.rowCount).toBe(1);
+    await entity(npc, p!, 'left_relevance');
+    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 1 });
+    expect((await commands(p!)).map((c) => c.type)).toEqual(['npc.materialize', 'npc.drive_to', 'npc.dematerialize']);
     // aviso ao solicitante com to_number
     const npc2 = await newNpc();
     const [p2] = await insertPlan(npc2, [pickup()]);
@@ -597,7 +601,8 @@ describe('pendências do C3', () => {
       [npc, `task:${d}`],
     );
     expect(log.rows.map((r) => r.kind)).toEqual(['in_transit', 'at_place']);
-    // a ponte apagou a entidade um pouco adiante: essa é a posição final
+    // a ponte apagou a entidade um pouco adiante: essa é a posição final (plausível: 10 min depois do materialize)
+    advanceMinutes(10);
     await outbox.report((await lastCommand(d!, 'npc.dematerialize')).id, {
       status: 'ok',
       data: { coords: { x: 320, y: -610, z: 43 }, heading: 0, hidden: true },

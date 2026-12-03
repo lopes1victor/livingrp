@@ -93,7 +93,10 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   outbox.startExpiry(opts.expiryIntervalMs);
 
   // Motor de tarefas (C3) e turno do agente (phone.message.inbound → decisão → tarefas).
-  const taskEngine = new TaskEngine({ clock, logger });
+  const taskEngine = new TaskEngine(
+    { clock, logger },
+    { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
+  );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
   // Até existir o worker de turno (docs/BACKLOG.md), o turno roda na transação do evento e só
   // com o parser por regras: um LLM ali seguraria a ponte e o pool de conexões.
