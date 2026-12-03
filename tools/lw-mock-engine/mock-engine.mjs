@@ -10,6 +10,8 @@
 // Rotas do mock (exigem o mesmo token):
 //   POST /mock/commands  { type, payload, deadline_s? }  -> enfileira um comando
 //   GET  /mock/state                                    -> eventos, comandos e resultados recebidos
+//   POST /mock/npc-numbers { numbers: [...] }           -> troca a lista de números de NPC
+//     (padrão: Carlos 5550100001; ou env LW_MOCK_NPC_NUMBERS com o JSON da lista)
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 
@@ -22,6 +24,20 @@ const commands = [];        // { seq, id, type, issued_at, deadline, payload }
 const results = new Map();  // id -> resultado
 const waiters = new Set();  // long-polls pendentes
 let seq = 0;
+// Números de NPC (CONTRACT.md §4): 10 dígitos, só números, prefixo 5550.
+const DEFAULT_NPC_NUMBERS = [{ number: '5550100001', citizen_id: '0b7a1c52-4a43-4a3f-9d0e-1f2a3b4c5d6e', display_name: 'Carlos' }];
+function loadNpcNumbers(raw) {
+  if (!raw) return DEFAULT_NPC_NUMBERS;
+  try {
+    const v = JSON.parse(raw);
+    if (Array.isArray(v)) return v;
+    console.warn('LW_MOCK_NPC_NUMBERS não é uma lista JSON; usando o Carlos padrão');
+  } catch (e) {
+    console.warn(`LW_MOCK_NPC_NUMBERS com JSON inválido (${e.message}); usando o Carlos padrão`);
+  }
+  return DEFAULT_NPC_NUMBERS;
+}
+let npcNumbers = loadNpcNumbers(process.env.LW_MOCK_NPC_NUMBERS);
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -101,7 +117,15 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, { ok: true });
   }
 
-  if (req.method === 'GET' && path === '/v1/bridge/npc-numbers') return send(res, 200, { numbers: [] });
+  if (req.method === 'GET' && path === '/v1/bridge/npc-numbers') return send(res, 200, { numbers: npcNumbers });
+
+  if (req.method === 'POST' && path === '/mock/npc-numbers') {
+    const body = await readJson(req);
+    if (!body || !Array.isArray(body.numbers)) return send(res, 400, { error: 'numbers ausente' });
+    npcNumbers = body.numbers;
+    log('npc-numbers trocados', JSON.stringify(npcNumbers));
+    return send(res, 200, { numbers: npcNumbers });
+  }
 
   if (req.method === 'POST' && path === '/mock/commands') {
     const body = await readJson(req);
@@ -126,6 +150,7 @@ const server = http.createServer(async (req, res) => {
       events: [...events.values()],
       commands,
       results: Object.fromEntries(results),
+      npc_numbers: npcNumbers,
     });
   }
 

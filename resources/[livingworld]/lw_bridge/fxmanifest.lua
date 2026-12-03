@@ -17,3 +17,8 @@ server_scripts {
     '@ox_lib/init.lua',
     'server/main.lua',
 }
+
+-- Cliente mínimo da telefonia: sugestão de contato via exports.npwd:fillNewContact.
+client_scripts {
+    'client/phone.lua',
+}
