@@ -337,6 +337,8 @@ describe('chegada no ETA pelo tick rápido', () => {
     expect(trip.kind).toBe('in_transit');
     // Antes do ETA: nada.
     expect(await withTransaction(db.pool, (c) => runRoutineArrivals(tickCtx(c, day('06:46'), 'fast')))).toBe(0);
+    // O agendador mantém o relógio persistido junto do instante do tick (checkpoint).
+    await db.pool.query('UPDATE world_clock SET virtual_time = GREATEST(virtual_time, $1) WHERE id', [day('06:50')]);
     expect(await withTransaction(db.pool, (c) => runRoutineArrivals(tickCtx(c, day('06:50'), 'fast')))).toBe(1);
     expect(await carlosPos(db)).toEqual(AT_STAND);
     expect(await withTransaction(db.pool, (c) => runRoutineArrivals(tickCtx(c, day('06:55'), 'fast')))).toBe(0);

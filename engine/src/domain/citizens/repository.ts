@@ -27,6 +27,8 @@ export type CitizenInvariantCode =
   | 'position_conflict'
   | 'invalid_transit_origin'
   | 'invalid_transit_end'
+  | 'invalid_transit_exit'
+  | 'invalid_at'
   | 'teleport_forbidden'
   | 'vehicle_not_owned'
   | 'vehicle_in_use'
@@ -284,6 +286,40 @@ export const PRIVILEGED_CAUSE_PREFIXES = ['admin:', 'seed:'] as const;
 /** Distância máxima (m) entre coords e um lugar para "entrar" nele a partir de coords. */
 export const ARRIVAL_RADIUS_M = 150;
 
+/**
+ * Tolerância para sair de um trajeto por coords: o ponto tem de estar a até essa distância do
+ * ponto interpolado do trajeto no instante do movimento (sem isso, in_transit → coords seria
+ * um salto para qualquer lugar). A posição que a camada física reporta usa syncFromPhysicalTx.
+ */
+export const TRANSIT_EXIT_TOLERANCE_M = ARRIVAL_RADIUS_M;
+
+/**
+ * Folga do `at` além do relógio PERSISTIDO (world_clock). O relógio em memória (VirtualClock)
+ * fica à frente do persistido por até um intervalo de checkpoint × escala, e mover não grava o
+ * relógio (ele é o último lock da transação, avançado no COMMIT pelos triggers da 0006). Folga =
+ * 2 × LW_CLOCK_CHECKPOINT_MS × time_scale (de world_clock) + MOVE_AT_MARGIN_MS. Um `at` além
+ * disso escolheria o ponto do trajeto no futuro (salto).
+ *
+ * Escala alta alarga a folga: com LW_TIME_SCALE = 600 e checkpoint de 1 s, ela chega a
+ * 2 × 600 s + 10 s ≈ 20 min virtuais, e um chamador desonesto poderia escolher um ponto até ~20 min
+ * à frente no trajeto. É o custo de não travar o relógio no meio da transação (ordem de locks).
+ * Em escala alta, reduza LW_CLOCK_CHECKPOINT_MS para estreitar a folga.
+ */
+export const MOVE_AT_MARGIN_MS = 10_000;
+let checkpointMsForMoves = 1_000;
+
+/** O runtime informa LW_CLOCK_CHECKPOINT_MS (padrão 1000) para a folga do `at`. */
+export function configureMoveClock(opts: { checkpointMs: number }): void {
+  if (!(opts.checkpointMs > 0)) throw new Error('checkpointMs deve ser positivo');
+  checkpointMsForMoves = opts.checkpointMs;
+}
+
+/**
+ * Janela da posição de referência de coords → coords (s virtuais): o salto é medido contra a
+ * última posição registrada antes de (agora − janela), com teto ARRIVAL_RADIUS_M.
+ */
+export const COORDS_REFERENCE_WINDOW_S = 60;
+
 export function isPrivilegedCause(causedBy: string): boolean {
   return PRIVILEGED_CAUSE_PREFIXES.some((p) => causedBy.startsWith(p));
 }
@@ -299,6 +335,12 @@ export interface MoveCitizenInput {
    * concorrentes que passam nas regras terminam com a última gravando por cima.
    */
   expectedFrom?: LogicalPosition | null;
+  /**
+   * Instante VIRTUAL do movimento. Usado para validar a saída de um trajeto por coords (o ponto
+   * tem de estar perto do interpolado nesse instante). Informe sempre ao interromper um
+   * trajeto; sem ele vale o relógio persistido (world_clock), que pode estar atrasado.
+   */
+  at?: Date;
   /**
    * Autorização explícita para salto direto (sair de um lugar sem in_transit, encerrar um
    * trajeto fora do destino, entrar num lugar longe dele). Quem pode usar: o seed, a CLI e o
@@ -344,6 +386,81 @@ function distance(a: { x: number; y: number; z: number }, b: { x: number; y: num
  * - coords → in_transit partindo dessas coords, outras coords (a camada física acompanha o
  *   ped materializado) ou at_place a até ARRIVAL_RADIUS_M do lugar.
  */
+/**
+ * Regras que dependem do instante do movimento (todos os chamadores; salto autorizado fica de
+ * fora; posição física da ponte usa syncFromPhysicalTx):
+ * - `at` limitado a [partida do trajeto atual, relógio persistido + folga do checkpoint] → senão invalid_at;
+ * - in_transit → coords só a até TRANSIT_EXIT_TOLERANCE_M do ponto interpolado em `at`;
+ * - in_transit → at_place(destino) só com o ETA cumprido em `at`;
+ * - coords → coords só até ARRIVAL_RADIUS_M da posição de referência (a última antes de
+ *   agora − COORDS_REFERENCE_WINDOW_S virtuais); acima disso, deslocamento (in_transit).
+ */
+async function checkTimedTransition(
+  client: PoolClient,
+  citizenId: string,
+  current: LogicalPosition | null,
+  target: LogicalPosition,
+  requestedAt: Date | undefined,
+): Promise<void> {
+  if (current === null) return;
+  const clockRow = (
+    await client.query<{ virtual_time: Date; time_scale: string }>('SELECT virtual_time, time_scale FROM world_clock WHERE id')
+  ).rows[0];
+  const clockNow = clockRow?.virtual_time ?? new Date();
+  const scale = Number(clockRow?.time_scale ?? 1);
+  if (current.kind === 'coords' && target.kind === 'coords') {
+    // Medido contra uma posição de REFERÊNCIA estável: a última posição registrada antes de
+    // (agora − COORDS_REFERENCE_WINDOW_S virtuais), convertida para hora real pela escala; sem
+    // registro tão antigo, a primeira posição do histórico. Teto ARRIVAL_RADIUS_M: parado há
+    // muito tempo não salta, e passos curtos encadeados somam dentro da janela.
+    const windowRealS = COORDS_REFERENCE_WINDOW_S / (scale > 0 ? scale : 1);
+    const ref = (
+      await client.query<{ to_position: unknown }>(
+        `(SELECT to_position, 0 AS pri, changed_at FROM citizen_position_log
+            WHERE citizen_id = $1 AND changed_at <= clock_timestamp() - make_interval(secs => $2)
+            ORDER BY changed_at DESC, id DESC LIMIT 1)
+         UNION ALL
+         (SELECT to_position, 1 AS pri, changed_at FROM citizen_position_log
+            WHERE citizen_id = $1 ORDER BY changed_at, id LIMIT 1)
+         ORDER BY pri LIMIT 1`,
+        [citizenId, windowRealS],
+      )
+    ).rows[0]?.to_position;
+    const refPos = ref ? logicalPositionSchema.safeParse(ref) : undefined;
+    const refXyz = refPos?.success ? await positionXyzAt(client, refPos.data, clockNow) : { x: current.x, y: current.y, z: current.z };
+    const d = distance(refXyz, target);
+    if (d > ARRIVAL_RADIUS_M) {
+      throw new CitizenInvariantError(
+        'teleport_forbidden',
+        `${Math.round(d)} m da posição de referência (últimos ${COORDS_REFERENCE_WINDOW_S} s virtuais) entre coords; use um deslocamento (in_transit)`,
+      );
+    }
+  }
+  const transitEnd = current.kind === 'in_transit' && (target.kind === 'coords' || target.kind === 'at_place');
+  if (requestedAt === undefined && !transitEnd) return;
+  const at = requestedAt ?? clockNow;
+  const toleranceMs = 2 * checkpointMsForMoves * scale + MOVE_AT_MARGIN_MS;
+  if (at.getTime() > clockNow.getTime() + toleranceMs) {
+    throw new CitizenInvariantError('invalid_at', `instante ${at.toISOString()} além do relógio do mundo (${clockNow.toISOString()})`);
+  }
+  if (current.kind !== 'in_transit') return;
+  if (at.getTime() < Date.parse(current.departed_at_virtual)) {
+    throw new CitizenInvariantError('invalid_at', `instante ${at.toISOString()} anterior à partida do trajeto`);
+  }
+  if (target.kind === 'coords') {
+    const expected = await positionXyzAt(client, current, at);
+    const off = distance(expected, target);
+    if (off > TRANSIT_EXIT_TOLERANCE_M) {
+      throw new CitizenInvariantError(
+        'invalid_transit_exit',
+        `saída do trajeto a ${Math.round(off)} m do ponto do trajeto em ${at.toISOString()} (máx. ${TRANSIT_EXIT_TOLERANCE_M} m)`,
+      );
+    }
+  } else if (target.kind === 'at_place' && transitProgress(current, at) < 1) {
+    throw new CitizenInvariantError('invalid_transit_end', `chegada antes do ETA (${current.eta_virtual}); o trajeto ainda não terminou`);
+  }
+}
+
 function checkTransition(
   current: LogicalPosition | null,
   to: LogicalPosition,
@@ -564,6 +681,7 @@ async function moveCitizenCore(
   }
 
   checkTransition(current, target, places, directJump);
+  if (!directJump) await checkTimedTransition(client, citizen.id, current, target, input.at);
 
   let vehicleMoved: string | null = null;
   if (target.kind === 'in_transit' && target.vehicle_id !== undefined) {

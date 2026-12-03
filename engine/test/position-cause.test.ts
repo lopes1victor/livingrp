@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withTransaction, type Pool } from '../src/db.js';
-import {
+import { positionXyzAt,
   CitizenInvariantError,
   getCitizen,
   getPositionHistory,
@@ -48,6 +48,8 @@ beforeAll(async () => {
   db = await createTestDatabase('poscause');
   pool = db.pool;
   await runMigrations(pool);
+  // Relógio do mundo depois dos trajetos fixos dos testes (2026-12-03): chegada só com o ETA cumprido.
+  await pool.query("UPDATE world_clock SET virtual_time = '2026-12-05T00:00:00Z' WHERE id");
   await seedCarlos(pool);
 });
 
@@ -356,10 +358,14 @@ describe('carro não fica preso em in_transit', () => {
       await c.query(`SELECT lw_set_cause('position_cause', 'admin:guincho')`);
       await c.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1`, [car, JSON.stringify(AT_STAND)]);
     });
-    const r = await moveCitizen(pool, { citizenId: citizen, to: { kind: 'coords', x: 1, y: 1, z: 1 }, causedBy: 'event:x' });
+    // Interrupção no ponto do trajeto (regra endurecida: in_transit → coords só pelo ponto interpolado).
+    if (route.kind !== 'in_transit') throw new Error('trajeto esperado');
+    const at = new Date((Date.parse(route.departed_at_virtual) + Date.parse(route.eta_virtual)) / 2);
+    const point = { kind: 'coords' as const, ...(await positionXyzAt(pool, route, at)) };
+    const r = await moveCitizen(pool, { citizenId: citizen, to: point, causedBy: 'event:x', at });
     expect(r.vehicleMoved).toBeNull();
     expect(await vehiclePosition(car)).toEqual(AT_STAND);
-    expect((await getCitizen(pool, citizen))?.logical_position).toEqual({ kind: 'coords', x: 1, y: 1, z: 1 });
+    expect((await getCitizen(pool, citizen))?.logical_position).toEqual(point);
   });
 });
 

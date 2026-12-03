@@ -1,7 +1,7 @@
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { withTransaction, type Pool } from '../src/db.js';
-import {
+import { positionXyzAt,
   CitizenInvariantError,
   getCitizen,
   getCurrentHousehold,
@@ -54,6 +54,8 @@ beforeAll(async () => {
   db = await createTestDatabase('citizens');
   pool = db.pool;
   await runMigrations(pool);
+  // Relógio do mundo depois dos trajetos fixos dos testes (2026-12-03): chegada só com o ETA cumprido.
+  await pool.query("UPDATE world_clock SET virtual_time = '2026-12-05T00:00:00Z' WHERE id");
 });
 
 afterAll(async () => {
@@ -256,12 +258,32 @@ describe('invariantes de posição do cidadão', () => {
       'invalid_transit_origin',
     );
 
-    // Interrupção no caminho (ex.: camada física reporta onde o ped está).
+    // Interrupção no caminho: só pelo ponto do trajeto naquele instante (com tolerância).
+    const mid = new Date('2026-12-03T11:13:30Z');
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: { kind: 'coords', x: 500, y: 500, z: 30 }, causedBy: 'event:salto', at: mid }),
+      'invalid_transit_exit',
+    );
+    // Mesmo ponto, mas num instante em que o trajeto ainda estava no começo: longe demais.
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: { kind: 'coords', x: -150, y: -1200, z: 30 }, causedBy: 'event:cedo', at: new Date('2026-12-03T11:00:00Z') }),
+      'invalid_transit_exit',
+    );
     const stuck: LogicalPosition = { kind: 'coords', x: -150, y: -1200, z: 30 };
-    await moveCitizen(pool, { citizenId: CARLOS, to: stuck, causedBy: 'event:stuck' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: stuck, causedBy: 'event:stuck', at: mid });
     await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'event:x' }), 'teleport_forbidden');
 
     const nearCityHall: LogicalPosition = { kind: 'coords', x: cityHallPlace.x + 20, y: cityHallPlace.y, z: cityHallPlace.z };
+    // coords → coords longe (255 m) é salto: exige deslocamento.
+    await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: nearCityHall, causedBy: 'event:salto' }), 'teleport_forbidden');
+    const hop: LogicalPosition = {
+      kind: 'in_transit',
+      from: { x: -150, y: -1200, z: 30 },
+      to: { x: cityHallPlace.x + 20, y: cityHallPlace.y, z: cityHallPlace.z },
+      departed_at_virtual: '2026-12-03T11:20:00Z',
+      eta_virtual: '2026-12-03T11:22:00Z',
+    };
+    await moveCitizen(pool, { citizenId: CARLOS, to: hop, causedBy: 'event:pos' });
     await moveCitizen(pool, { citizenId: CARLOS, to: nearCityHall, causedBy: 'event:pos' });
     await moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'event:arrived' });
     await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
@@ -356,8 +378,10 @@ describe('invariantes do veículo no deslocamento', () => {
     expect(await carPosition()).toEqual(carlosPos);
 
     // Interrupção no caminho: o carro fica onde o Carlos ficou.
-    const stop: LogicalPosition = { kind: 'coords', x: 500, y: -500, z: 40 };
-    await moveCitizen(pool, { citizenId: CARLOS, to: stop, causedBy: 'event:vehicle_stuck' });
+    if (carlosPos?.kind !== 'in_transit') throw new Error('trajeto esperado');
+    const stopAt = new Date('2026-12-03T10:10:00Z');
+    const stop: LogicalPosition = { kind: 'coords', ...(await positionXyzAt(pool, carlosPos, stopAt)) };
+    await moveCitizen(pool, { citizenId: CARLOS, to: stop, causedBy: 'event:vehicle_stuck', at: stopAt });
     expect(await carPosition()).toEqual(stop);
     await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
     await adminSetVehiclePosition(AT_HOME);
@@ -475,5 +499,86 @@ describe('garantias no banco', () => {
         [CARLOS, MARTA],
       ),
     ).rejects.toThrow(/occupations_self_employed_no_employer/);
+  });
+});
+
+describe('regra de movimento endurecida (revisão do #39)', () => {
+  // Relógio do mundo nestes testes: 2026-12-05T00:00:00Z (beforeAll).
+  async function walker(pos: LogicalPosition): Promise<string> {
+    return insertNpc(pool, {
+      first_name: 'Andarilho',
+      logical_position: pos,
+      position_caused_by: 'seed:teste',
+      position_updated_at: new Date(),
+    });
+  }
+  const trip = (): LogicalPosition => ({
+    kind: 'in_transit',
+    from: { x: 0, y: 0, z: 0 },
+    to: { x: 4000, y: 0, z: 0 },
+    departed_at_virtual: '2026-12-04T23:30:00Z',
+    eta_virtual: '2026-12-05T00:30:00Z', // depois do relógio
+  });
+
+  it('B2: parado há 1 dia não salta 7 km (referência estável, teto 150 m); admin pode', async () => {
+    const id = await walker({ kind: 'coords', x: 0, y: 0, z: 0 });
+    // "parado há 1 dia": o histórico mostra a posição registrada 1 dia atrás (hora real, escala 1)
+    await pool.query(`UPDATE citizen_position_log SET changed_at = changed_at - interval '1 day' WHERE citizen_id = $1`, [id]);
+    await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 7000, y: 0, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
+    await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 7000, y: 0, z: 0 }, causedBy: 'admin:corrige', directJump: ADMIN });
+  });
+
+  it('B2: 40 passos de 9 m são recusados quando a soma passa de 150 m na janela', async () => {
+    const id = await walker({ kind: 'coords', x: 0, y: 0, z: 0 });
+    let accepted = 0;
+    let refusedAt: number | null = null;
+    for (let i = 1; i <= 40; i++) {
+      try {
+        await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 9 * i, y: 0, z: 0 }, causedBy: 'event:passo' });
+        accepted++;
+      } catch (err) {
+        expect(err).toMatchObject({ code: 'teleport_forbidden' });
+        refusedAt = 9 * i;
+        break;
+      }
+    }
+    expect(accepted).toBe(16); // 16 × 9 = 144 m ≤ 150
+    expect(refusedAt).toBe(153);
+  });
+
+  it('B1: `at` além do relógio (+5 s) ou antes da partida é invalid_at; dentro da janela, ponto interpolado', async () => {
+    const id = await walker(trip());
+    const dest = { kind: 'coords' as const, x: 4000, y: 0, z: 0 };
+    await expectInvariant(moveCitizen(pool, { citizenId: id, to: dest, causedBy: 'event:x', at: new Date('2026-12-05T00:30:00Z') }), 'invalid_at');
+    await expectInvariant(moveCitizen(pool, { citizenId: id, to: dest, causedBy: 'event:x', at: new Date('2027-12-05T00:00:00Z') }), 'invalid_at');
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 0, y: 0, z: 0 }, causedBy: 'event:x', at: new Date('1970-01-01T00:00:00Z') }),
+      'invalid_at',
+    );
+    await expectInvariant(moveCitizen(pool, { citizenId: id, to: dest, causedBy: 'event:x' }), 'invalid_transit_exit');
+    // às 00:00 (relógio), metade do trajeto: x = 2000
+    await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 2000, y: 0, z: 0 }, causedBy: 'event:interrompe', at: new Date('2026-12-05T00:00:00Z') });
+  });
+
+  it('B3: chegar ao lugar de destino antes do ETA é recusado (admin pode)', async () => {
+    const id = await walker({ kind: 'at_place', place_id: SEED_IDS.places.ramosHome });
+    const early: LogicalPosition = {
+      kind: 'in_transit',
+      from: SEED_IDS.places.ramosHome,
+      to: SEED_IDS.places.cityHall,
+      departed_at_virtual: '2026-12-04T23:50:00Z',
+      eta_virtual: '2026-12-05T00:20:00Z',
+    };
+    await moveCitizen(pool, { citizenId: id, to: early, causedBy: 'task:longe' });
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: id, to: { kind: 'at_place', place_id: SEED_IDS.places.cityHall }, causedBy: 'task:longe' }),
+      'invalid_transit_end',
+    );
+    await moveCitizen(pool, {
+      citizenId: id,
+      to: { kind: 'at_place', place_id: SEED_IDS.places.cityHall },
+      causedBy: 'admin:chegou',
+      directJump: ADMIN,
+    });
   });
 });
