@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { Logger } from 'pino';
 import { describeZodError, eventBatchSchema } from '../../bridge/contract.js';
-import type { Pool } from '../../db.js';
+import type { Pool, PoolClient } from '../../db.js';
 import { ingestEvents } from '../../events/ingest.js';
 import type { EventHandlerRegistry } from '../../events/registry.js';
 import { requireBridgeToken } from '../plugins/bridge-auth.js';
@@ -10,7 +10,7 @@ export interface BridgeEventsOptions {
   token: string;
   pool: Pool;
   registry: EventHandlerRegistry;
-  virtualNow?: () => Date;
+  stamp?: (client: PoolClient) => Promise<Date>;
 }
 
 /** POST /v1/bridge/events — contrato §1. Registrar com prefix '/v1/bridge'. */
@@ -28,7 +28,7 @@ export async function bridgeEventsRoutes(app: FastifyInstance, opts: BridgeEvent
           pool: opts.pool,
           registry: opts.registry,
           logger: request.log as Logger,
-          ...(opts.virtualNow ? { virtualNow: opts.virtualNow } : {}),
+          ...(opts.stamp ? { stamp: opts.stamp } : {}),
         },
         body.data.events,
       );

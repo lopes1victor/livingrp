@@ -76,7 +76,11 @@ npm run build && npm start
   e payload objeto.
 - **Relógio** (`src/clock/`): `VirtualClock` (monotônico, escala `LW_TIME_SCALE`) persiste em
   `world_clock` por checkpoint; ao religar retoma do maior instante já gravado, sem contar o tempo
-  desligado. O health só lê: devolve o maior entre o relógio e o último checkpoint.
+  desligado. **Toda gravação de hora virtual usa `clock.stamp(client)`** dentro da própria
+  transação: o carimbo avança `world_clock` junto com o dado, então a retomada nunca fica antes
+  de nada gravado. A migração 0006 repete a regra por trigger (`lw_world_clock_advance`) em
+  `world_events`, `ledger_transactions`, `money_requests`, `memories` e `tasks`; **tabela nova com
+  hora virtual precisa do mesmo trigger**. O health só lê: devolve o maior entre o relógio e o último checkpoint.
   `TickScheduler` roda os ticks `fast/medium/slow/demographic` exatamente uma vez por
   número (`world_ticks`, mesma transação dos handlers de `TickRegistry`; linhas semeadas pela
   migração). Um `pg_try_advisory_lock` numa conexão dedicada (`PgLeaderLock`) elege o agendador

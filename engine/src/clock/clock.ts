@@ -21,7 +21,9 @@ export interface ClockOptions {
  * com GREATEST (nunca recua). Na retomada (`resume`) o relógio parte do maior valor
  * entre o checkpoint, o último tick registrado e o maior virtual_time carimbado num
  * evento — assim nunca volta para trás de algo já gravado, mesmo após queda sem
- * checkpoint final. O tempo em que o motor ficou desligado NÃO é contado (o mundo
+ * checkpoint final. Além disso, todo carimbo de hora virtual (stamp) e o trigger da
+ * migração 0006 avançam world_clock na transação de quem grava, então a retomada fica
+ * >= qualquer hora virtual gravada. O tempo em que o motor ficou desligado NÃO é contado (o mundo
  * pausa junto com o motor): sem salto ao religar.
  */
 export class VirtualClock {
@@ -89,6 +91,39 @@ export class VirtualClock {
   /** Quanto tempo real (ms) falta para a hora virtual chegar a `virtualMs`. */
   realMsUntil(virtualMs: number): number {
     return Math.max(0, (virtualMs - this.nowMs()) / this.scaleValue);
+  }
+
+  /**
+   * Carimbo de hora virtual para gravar NA transação `client`. TODO módulo que grava hora
+   * virtual (eventos, ledger, pedidos de dinheiro, memórias, tarefas...) deve obtê-la
+   * daqui, dentro da própria transação: o carimbo avança world_clock (monotônico, só
+   * quando está à frente) junto com o dado, então a retomada após uma queda nunca fica
+   * antes de algo já gravado. Se o relógio persistido estiver à frente deste (outra
+   * instância), este relógio salta para ele e o carimbo nunca é menor que o persistido.
+   * O banco repete a regra por trigger (migração 0006) como rede de segurança.
+   */
+  async stamp(client: PoolClient): Promise<Date> {
+    const now = new Date(this.nowMs());
+    const advanced = await client.query(
+      `UPDATE world_clock SET virtual_time = $1, updated_at = now() WHERE id AND virtual_time < $1`,
+      [now],
+    );
+    if (advanced.rowCount === 1) return now;
+    const { rows } = await client.query<{ virtual_time: Date }>('SELECT virtual_time FROM world_clock WHERE id');
+    const persisted = rows[0]?.virtual_time;
+    if (persisted && persisted.getTime() > now.getTime()) {
+      this.advanceTo(persisted.getTime());
+      return persisted;
+    }
+    return now;
+  }
+
+  /** Salta para frente (nunca para trás) até virtualMs. */
+  private advanceTo(virtualMs: number): void {
+    if (virtualMs <= this.nowMs()) return;
+    this.anchorVirtualMs = virtualMs;
+    this.anchorReal = this.realNow();
+    this.lastReturnedMs = virtualMs;
   }
 
   /**

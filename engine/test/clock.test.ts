@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry, TickScheduler, type TickIntervals, type TickKind } from '../src/clock/scheduler.js';
+import { withTransaction } from '../src/db.js';
+import { ensureCitizenAccount, issueFromWorld } from '../src/domain/ledger/index.js';
 import { buildApp } from '../src/http/app.js';
 import { runMigrations } from '../src/migrate.js';
 import { PgLeaderLock } from '../src/clock/leader.js';
@@ -358,5 +361,106 @@ describe('PgLeaderLock', () => {
     } finally {
       await other.drop();
     }
+  });
+});
+
+describe('carimbo de hora virtual (clock.stamp) e queda antes do checkpoint', () => {
+  beforeEach(async () => {
+    await db.pool.query('DELETE FROM world_ticks');
+    await db.pool.query('DELETE FROM world_events');
+    await setPersisted(T0);
+  });
+
+  async function npcAccount(): Promise<string> {
+    const { rows } = await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Carlos') RETURNING id`);
+    return (await ensureCitizenAccount(db.pool, rows[0]!.id)).id;
+  }
+
+  it('stamp avança world_clock na mesma transação; retomada após queda fica >= memória e ledger carimbados', async () => {
+    const account = await npcAccount();
+    const real = fakeReal();
+    const clock = await VirtualClock.resume(db.pool, { scale: 60, realNow: real.now });
+    await clock.checkpoint(db.pool);
+    real.advance(900); // 54 s virtuais sem checkpoint
+    const memVt = await withTransaction(db.pool, async (client) => {
+      const vt = await clock.stamp(client);
+      const { rows } = await client.query<{ id: string }>(
+        `INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Rita') RETURNING id`,
+      );
+      await client.query(
+        `INSERT INTO memories (citizen_id, content, source, virtual_time) VALUES ($1, 'viu o carro', 'witnessed', $2)`,
+        [rows[0]!.id, vt],
+      );
+      return vt;
+    });
+    real.advance(100);
+    const ledgerVt = await withTransaction(db.pool, async (client) => {
+      const vt = await clock.stamp(client);
+      await issueFromWorld(client, {
+        idempotency_key: `fund:${randomUUID()}`,
+        description: 'teste',
+        caused_by: 'seed:teste',
+        virtual_time: vt,
+        account: { account_id: account },
+        amount_cents: 1000,
+      });
+      return vt;
+    });
+    expect(ledgerVt.getTime()).toBeGreaterThan(memVt.getTime());
+    expect(ledgerVt.getTime() - T0.getTime()).toBe(60_000);
+
+    // queda: nenhum checkpoint depois disso; nova instância
+    const after = await VirtualClock.resume(db.pool, { scale: 60, realNow: fakeReal(777).now });
+    expect(after.nowMs()).toBeGreaterThanOrEqual(ledgerVt.getTime());
+  });
+
+  it('rede de segurança no banco: memória e ledger gravados SEM stamp também empurram a retomada', async () => {
+    const account = await npcAccount();
+    const real = fakeReal();
+    const clock = await VirtualClock.resume(db.pool, { scale: 60, realNow: real.now });
+    await clock.checkpoint(db.pool);
+    real.advance(900);
+    const memVt = clock.now(); // carimbado "por fora", sem stamp
+    const { rows } = await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Ze') RETURNING id`);
+    await db.pool.query(
+      `INSERT INTO memories (citizen_id, content, source, virtual_time) VALUES ($1, 'fato', 'witnessed', $2)`,
+      [rows[0]!.id, memVt],
+    );
+    real.advance(500);
+    const ledgerVt = clock.now();
+    await issueFromWorld(db.pool, {
+      idempotency_key: `fund:${randomUUID()}`,
+      description: 'teste',
+      caused_by: 'seed:teste',
+      virtual_time: ledgerVt,
+      account: { account_id: account },
+      amount_cents: 1000,
+    });
+    // um evento mais antigo que os dois não muda nada
+    const after = await VirtualClock.resume(db.pool, { scale: 60, realNow: fakeReal(5).now });
+    expect(after.nowMs()).toBeGreaterThanOrEqual(ledgerVt.getTime());
+    expect(after.nowMs()).toBeGreaterThanOrEqual(memVt.getTime());
+  });
+
+  it('stamp nunca devolve menos que o relógio persistido (outra instância à frente): o relógio salta', async () => {
+    const clock = await VirtualClock.resume(db.pool, { scale: 1, realNow: fakeReal().now });
+    const ahead = new Date(T0.getTime() + 3_600_000);
+    await setPersisted(ahead);
+    const vt = await withTransaction(db.pool, (client) => clock.stamp(client));
+    expect(vt.toISOString()).toBe(ahead.toISOString());
+    expect(clock.nowMs()).toBeGreaterThanOrEqual(ahead.getTime());
+  });
+
+  it('stamp revertido junto com a transação não avança o relógio', async () => {
+    const real = fakeReal();
+    const clock = await VirtualClock.resume(db.pool, { scale: 60, realNow: real.now });
+    real.advance(1000);
+    await expect(
+      withTransaction(db.pool, async (client) => {
+        await clock.stamp(client);
+        throw new Error('desistiu');
+      }),
+    ).rejects.toThrow('desistiu');
+    expect((await persisted()).toISOString()).toBe(T0.toISOString());
   });
 });

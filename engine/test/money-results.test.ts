@@ -137,7 +137,12 @@ describe('cenário do revisor: resultado que o ledger recusa', () => {
       payload: { citizenid: 'ABC123', account: 'bank', amount_cents: 2500 * 100, reason: 'Corrida', idempotency_key: c.key },
       causedBy: 'test:bug',
     });
-    expect(await outbox.report(stray.id, { status: 'ok', data: { charged: true } })).toMatchObject({ outcome: 'recorded' });
+    expect(await outbox.report(stray.id, { status: 'ok', data: { charged: true } })).toMatchObject({
+      outcome: 'recorded',
+      handlerError: expect.stringMatching(/^ledger: /),
+    });
+    const he = (await db.pool.query('SELECT handler_error FROM bridge_commands WHERE id = $1', [stray.id])).rows[0];
+    expect(he.handler_error).toMatch(/não pertence ao pedido/);
     expect((await getMoneyRequest(db.pool, { request_id: c.requestId }))?.status).toBe('requested');
 
     // um comando comum vencido depois dele continua sendo finalizado

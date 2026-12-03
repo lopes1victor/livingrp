@@ -79,13 +79,13 @@ async function handle(
       return;
     }
     // Resultado que o ledger recusa (comando de outro pedido, conflito com o já gravado):
-    // o resultado da ponte fica gravado na outbox; o pedido não muda; alguém concilia.
+    // relança para o runHandlers da outbox gravar o alerta em bridge_commands.handler_error
+    // (no banco, indexado); o resultado da ponte continua gravado e o pedido não muda.
     if (err instanceof LedgerValidationError || err instanceof MoneyResultConflictError) {
       logger.error(
         { err, command_id: ctx.command.id, idempotency_key: key, result: ctx.result },
         'ALERTA dinheiro: resultado recusado pelo ledger; conciliar manualmente',
       );
-      return;
     }
     throw err;
   }

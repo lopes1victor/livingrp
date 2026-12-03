@@ -7,7 +7,7 @@ import {
   type EventType,
 } from '../bridge/contract.js';
 import { DeferredCommands } from '../commands/outbox.js';
-import { withTransaction, type Pool } from '../db.js';
+import { withTransaction, type Pool, type PoolClient } from '../db.js';
 import type { EventHandlerRegistry, StoredEvent } from './registry.js';
 
 export interface IngestResult {
@@ -21,7 +21,11 @@ export interface IngestDeps {
   registry: EventHandlerRegistry;
   logger: Logger;
   /** Hora virtual para carimbar world_events.virtual_time (sem relógio: NULL). */
-  virtualNow?: () => Date;
+  /**
+   * Carimbo de hora virtual pedido DENTRO da transação do evento (VirtualClock.stamp):
+   * avança world_clock junto com o INSERT. Sem relógio: virtual_time NULL.
+   */
+  stamp?: (client: PoolClient) => Promise<Date>;
 }
 
 type Validated = { ok: true; event: Omit<StoredEvent, 'ingest_seq' | 'virtual_time'> } | { ok: false; id: string | null; reason: string };
@@ -61,8 +65,8 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
       continue;
     }
     const event = v.event;
-    const virtualTime = deps.virtualNow?.() ?? null;
     const inserted = await withTransaction(deps.pool, async (client) => {
+      const virtualTime = deps.stamp ? await deps.stamp(client) : null;
       const { rows } = await client.query<{ ingest_seq: string }>(
         `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time)
          VALUES ($1, $2, $3, $4, $5)

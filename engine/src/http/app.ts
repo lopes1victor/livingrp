@@ -4,7 +4,7 @@ import type { VirtualClock } from '../clock/clock.js';
 import { PgCommandNotifier } from '../commands/notifier.js';
 import { CommandOutbox } from '../commands/outbox.js';
 import type { Config } from '../config.js';
-import type { Pool } from '../db.js';
+import type { Pool, PoolClient } from '../db.js';
 import { EventHandlerRegistry } from '../events/registry.js';
 import { bridgeCommandsRoutes } from './routes/bridge-commands.js';
 import { bridgeEventsRoutes } from './routes/bridge-events.js';
@@ -49,7 +49,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     token,
     pool: deps.pool,
     registry: deps.eventRegistry ?? new EventHandlerRegistry(),
-    ...(clock ? { virtualNow: () => clock.now() } : {}),
+    ...(clock ? { stamp: (client: PoolClient) => clock.stamp(client) } : {}),
   });
   await app.register(bridgeCommandsRoutes, { prefix: '/v1/bridge', token, outbox });
 

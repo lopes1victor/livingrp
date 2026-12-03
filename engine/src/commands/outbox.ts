@@ -264,8 +264,8 @@ export class CommandOutbox {
    * como entregue e termina, no pior caso, incerto (nunca "não executado" por engano).
    */
   async pending(after: bigint): Promise<WireCommand[]> {
-    // Trava em ordem de seq com SKIP LOCKED (dois long-polls simultâneos não se
-    // bloqueiam nem fazem deadlock) e retry de 40P01/40001 via withTransaction.
+    // Trava em ordem de seq (FOR UPDATE ordenado, sem SKIP LOCKED: um poll concorrente
+    // espera em vez de pular um seq menor) e retry de 40P01/40001 via withTransaction.
     const rows = await withTransaction(this.deps.pool, async (client) => {
       const r = await client.query<CommandRow>(
         `WITH picked AS (
@@ -278,7 +278,7 @@ export class CommandOutbox {
                             OR deadline + make_interval(secs => $5) > now() END
             ORDER BY seq
             LIMIT $2
-            FOR UPDATE SKIP LOCKED)
+            FOR UPDATE)
          UPDATE bridge_commands c
             SET delivered_at = coalesce(c.delivered_at, now()), delivery_count = c.delivery_count + 1
            FROM picked
