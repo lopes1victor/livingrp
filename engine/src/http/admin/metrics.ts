@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Pool } from '../../db.js';
 import { sqlKnownCode } from '../../observability/codes.js';
 import type { EngineMetrics } from '../../observability/metrics.js';
+import { DENSITY_DEFERRED_CODE, PhysicalDensity, type DensityWatch } from '../../tasks/density.js';
 import type { AdminExtension } from '../routes/admin.js';
 
 /**
@@ -37,7 +38,13 @@ const FAILURE_STATES = ['stuck', 'vehicle_destroyed', 'ped_dead', 'player_unreac
 
 const num = (v: unknown) => (v === null || v === undefined ? 0 : Number(v));
 
-export async function collectMetrics(pool: Pool, opts: { windowS: number; virtualDays: number; metrics?: EngineMetrics }) {
+/** Padrão sem o motor de tarefas (testes, app montado à parte): teto padrão, sem extensão. */
+const DEFAULT_DENSITY = new PhysicalDensity();
+
+export async function collectMetrics(
+  pool: Pool,
+  opts: { windowS: number; virtualDays: number; metrics?: EngineMetrics; physical?: { density: PhysicalDensity; watch?: DensityWatch } },
+) {
   const w = opts.windowS;
   const q = async <T extends object>(sql: string, params: unknown[] = []) => (await pool.query<T & Record<string, unknown>>(sql, params)).rows;
 
@@ -192,6 +199,20 @@ export async function collectMetrics(pool: Pool, opts: { windowS: number; virtua
     ),
   ]);
 
+  // Densidade física (F3-08): physical_npcs{region} do banco, pedidos adiados por região e, do
+  // processo líder, desde quando cada região está com o teto cheio.
+  const density = opts.physical?.density ?? DEFAULT_DENSITY;
+  const [occupancy, deferred] = await Promise.all([
+    density.occupancy(pool),
+    q<{ region: string; n: string }>(
+      `SELECT params->'materialize_deferred'->>'region' AS region, count(*) AS n FROM tasks
+        WHERE status = 'en_route' AND params->'materialize_deferred'->>'code' = $1
+        GROUP BY 1 ORDER BY 1`,
+      [DENSITY_DEFERRED_CODE],
+    ),
+  ]);
+  const watch = opts.physical?.watch?.snapshot();
+
   const rate = eventRates[0]!;
   const proc = opts.metrics?.snapshot();
   const stuck = stuckRate[0]!;
@@ -239,6 +260,12 @@ export async function collectMetrics(pool: Pool, opts: { windowS: number; virtua
     },
     tasks: {
       by_type_status: tasks.map((r) => ({ type: r.type, status: r.status, count: num(r.n) })),
+    },
+    physical: {
+      max_per_region: density.cfg.maxPerRegion,
+      physical_npcs: Object.fromEntries([...occupancy].sort(([a], [b]) => (a < b ? -1 : 1))),
+      deferred_requests: Object.fromEntries(deferred.map((r) => [r.region, num(r.n)])),
+      full_since: watch?.full_since ?? {},
     },
     physical_failures: {
       commands_by_detail: cmdFailures.map((r) => ({ type: r.type, status: r.status, detail: r.detail, count: num(r.n) })),
@@ -292,7 +319,10 @@ const round3 = (n: number) => Math.round(n * 1000) / 1000;
 const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
 
 /** Extensão do painel: GET /v1/admin/metrics. */
-export function adminMetrics(metrics?: EngineMetrics, opts: { cacheMs?: number; cacheMax?: number } = {}): AdminExtension {
+export function adminMetrics(
+  metrics?: EngineMetrics,
+  opts: { cacheMs?: number; cacheMax?: number; physical?: { density: PhysicalDensity; watch?: DensityWatch } } = {},
+): AdminExtension {
   const cacheMs = opts.cacheMs ?? 5000;
   // LRU limitado: variar window_s × virtual_days não cresce a memória sem fim.
   const cacheMax = opts.cacheMax ?? 50;
@@ -320,6 +350,7 @@ export function adminMetrics(metrics?: EngineMetrics, opts: { cacheMs?: number; 
         windowS: parsed.data.window_s,
         virtualDays: parsed.data.virtual_days,
         ...(metrics ? { metrics } : {}),
+        ...(opts.physical ? { physical: opts.physical } : {}),
       });
       cache.delete(key);
       cache.set(key, { value, expiresAt: now + cacheMs });

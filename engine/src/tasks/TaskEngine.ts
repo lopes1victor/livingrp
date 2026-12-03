@@ -35,6 +35,15 @@ import { usableCarHere } from '../domain/routine/handler.js';
 import { distanceM, DEFAULT_TRAVEL, travelSeconds, type TravelParams } from '../domain/routine/plan.js';
 import type { NotifyTopic, PlannedTask, ResolvedContact, ResolvedLocation } from '../domain/agent/index.js';
 import type { EventHandlerRegistry } from '../events/registry.js';
+import {
+  DENSITY_DEFERRED_CODE,
+  DensityWatch,
+  distanceTo,
+  OCCUPYING_PHYSICAL,
+  PhysicalDensity,
+  type DeferredMarker,
+  type PhysicalPriority,
+} from './density.js';
 import { noticeText } from './notices.js';
 import {
   TERMINAL,
@@ -134,6 +143,10 @@ export interface TaskParams {
   rematerialize_not_before_real_ms?: number;
   /** "Cheguei, cadê você?" já enviado (uma vez por tarefa). */
   waiting_notice_sent?: boolean;
+  /** Região física (F3-08) do último npc.materialize, herdada pelos sucessores: conta no teto. */
+  physical_region?: string;
+  /** Pedido de materializar adiado pelo teto da região (F3-08, código region_density_cap). */
+  materialize_deferred?: DeferredMarker;
 }
 
 interface TaskRow {
@@ -181,12 +194,23 @@ export interface InsertPlanInput {
 
 export class TaskEngine {
   private readonly cfg: TaskEngineConfig;
+  /** Teto de NPCs físicos por região (F3-08). */
+  readonly density: PhysicalDensity;
+  /** Vigia do teto (tick rápido): ocupação por região e alerta de teto cheio. */
+  readonly densityWatch: DensityWatch;
 
   constructor(
-    private readonly deps: { clock: VirtualClock; logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'> },
+    private readonly deps: {
+      clock: VirtualClock;
+      logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+      /** Teto por região (F3-08). Padrão: LW_PHYS_MAX_PER_REGION = 15, sem extensão de ambientação. */
+      density?: PhysicalDensity;
+    },
     cfg: Partial<TaskEngineConfig> = {},
   ) {
     this.cfg = { ...DEFAULT_TASK_ENGINE_CONFIG, ...cfg };
+    this.density = deps.density ?? new PhysicalDensity();
+    this.densityWatch = new DensityWatch(this.density, () => this.cfg.realNowMs());
   }
 
   // -------------------------------------------------------------------------
@@ -208,6 +232,12 @@ export class TaskEngine {
     });
     opts.ticks.register('fast', 'tasks:start_conditions', async (ctx) => {
       await this.evaluateStartConditions(ctx.client, ctx.virtualTime, ctx.causedBy);
+    });
+    opts.ticks.register('fast', 'tasks:density_retry', async (ctx) => {
+      await this.retryDeferred(ctx.client, ctx.virtualTime, ctx.causedBy);
+    });
+    opts.ticks.register('fast', 'tasks:density_watch', async (ctx) => {
+      await this.densityWatch.run(ctx.client, ctx.causedBy);
     });
     opts.ticks.register('slow', 'tasks:watchdog', async (ctx) => {
       await this.runWatchdog(ctx.client, ctx.virtualTime, ctx.causedBy);
@@ -494,6 +524,43 @@ export class TaskEngine {
   }
 
   /**
+   * Tick rápido (F3-08): pedidos de materializar adiados pelo teto que esperam em 'queued'
+   * (deslocamento que não volta pela viagem abstrata, ex.: DRIVE_TO sem entidade herdada) são
+   * reavaliados com o sinal physical_free. O PICKUP adiado volta sozinho pela viagem abstrata
+   * (sinal 'approach'). Erro numa tarefa é isolado e vira alerta.
+   */
+  async retryDeferred(client: PoolClient, now: Date, causedBy: string): Promise<string[]> {
+    const { rows } = await client.query<{ id: string; assignee_citizen_id: string }>(
+      `SELECT id, assignee_citizen_id FROM tasks
+        WHERE status = 'en_route' AND params->>'physical' = 'queued'
+          AND params->'materialize_deferred'->>'code' = $1
+        ORDER BY assignee_citizen_id, created_at, id`,
+      [DENSITY_DEFERRED_CODE],
+    );
+    const sent: string[] = [];
+    for (const r of rows) {
+      await client.query('SAVEPOINT lw_task_density');
+      try {
+        const busy = await client.query(
+          `SELECT 1 FROM bridge_commands WHERE status = 'pending' AND type LIKE 'npc.%' AND payload->>'citizen_id' = $1 LIMIT 1`,
+          [r.assignee_citizen_id],
+        );
+        if (!busy.rowCount) {
+          const out = await this.signal(client, r.id, { kind: 'physical_free' }, `${causedBy}:density`);
+          const { rows: ph } = await client.query<{ physical: string | null }>(`SELECT params->>'physical' AS physical FROM tasks WHERE id = $1`, [r.id]);
+          if (out.applied && ph[0]?.physical === 'materialize_sent') sent.push(r.id);
+        }
+        await client.query('RELEASE SAVEPOINT lw_task_density');
+      } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT lw_task_density');
+        await client.query('RELEASE SAVEPOINT lw_task_density');
+        this.deps.logger.error({ err, alert: 'task_density_retry_failed', task_id: r.id, caused_by: causedBy }, 'tarefas: falha ao reavaliar pedido adiado');
+      }
+    }
+    return sent;
+  }
+
+  /**
    * Tick rápido: viagem abstrata dos PICKUP a caminho que ainda não estão materializados.
    * Para cada um (savepoint própria): avança a posição lógica ao longo do trajeto (ou
    * registra a chegada ao ponto de embarque, com o ETA vencido), com causa `task:<id>`; se
@@ -564,6 +631,11 @@ export class TaskEngine {
     }
     const here = await positionXyzAt(u.client, pos, now);
     if (!(await this.canMaterialize(u.client, task, here, now))) {
+      // Fora do raio: o pedido adiado pelo teto (F3-08) deixou de existir; sai da fila.
+      if (task.params.materialize_deferred) {
+        await u.client.query(`UPDATE tasks SET params = params - 'materialize_deferred' WHERE id = $1`, [task.id]);
+        delete task.params.materialize_deferred;
+      }
       // Chegou ao embarque e o jogador não está: avisa uma vez por tarefa.
       if (arrivedNow && task.params.waiting_notice_sent !== true) {
         await this.applyEffect(u, task, { kind: 'notice', notice: 'pickup_waiting' }, causedBy, ph);
@@ -572,7 +644,10 @@ export class TaskEngine {
       return false;
     }
     const res = await this.process(u, task.id, { kind: 'approach' }, causedBy);
-    return res.applied;
+    if (!res.applied) return false;
+    // Adiado pelo teto da região (F3-08): continua abstrato, não conta como aproximação.
+    const after = await u.client.query<{ physical: string | null }>(`SELECT params->>'physical' AS physical FROM tasks WHERE id = $1`, [task.id]);
+    return after.rows[0]?.physical === 'materialize_sent' || after.rows[0]?.physical === 'queued';
   }
 
   /** Trava a linha do cidadão (FOR UPDATE) antes de ler a posição: expectedFrom não conflita. */
@@ -641,7 +716,9 @@ export class TaskEngine {
     if (await this.canMaterialize(u.client, task, here, u.vt)) {
       // Encadeamento por resultados (#35): só o materialize agora; o drive_to sai no materialize ok.
       const ph = await this.applyEffect(u, task, { kind: 'materialize' }, causedBy, physical);
-      return this.applyEffect(u, task, { kind: 'set_eta' }, causedBy, ph);
+      if (ph === 'materialize_sent' || ph === 'queued') return this.applyEffect(u, task, { kind: 'set_eta' }, causedBy, ph);
+      // Adiado pelo teto da região (F3-08): segue abstrato; o tick rápido pede de novo no raio.
+      physical = ph;
     }
 
     // Em outro trajeto (rotina, ou o próprio trajeto antes de materializar): parte do ponto atual.
@@ -837,9 +914,16 @@ export class TaskEngine {
       // ...e a âncora do materialize (base do limite de salto no fim do episódio).
       await u.client.query(
         `UPDATE tasks SET params = params || jsonb_build_object('physical', $2::text)
-                || jsonb_strip_nulls(jsonb_build_object('materialize_anchor', $3::jsonb, 'materialized_at_virtual', $4::text))
+                || jsonb_strip_nulls(jsonb_build_object('materialize_anchor', $3::jsonb, 'materialized_at_virtual', $4::text,
+                                                        'physical_region', $5::text))
           WHERE id = $1`,
-        [s.id, physical, pred.params.materialize_anchor ? JSON.stringify(pred.params.materialize_anchor) : null, pred.params.materialized_at_virtual ?? null],
+        [
+          s.id,
+          physical,
+          pred.params.materialize_anchor ? JSON.stringify(pred.params.materialize_anchor) : null,
+          pred.params.materialized_at_virtual ?? null,
+          pred.params.physical_region ?? null,
+        ],
       );
       await this.process(u, s.id, { kind: 'activate' }, `task:${pred.id}:${reached}`);
     }
@@ -889,6 +973,20 @@ export class TaskEngine {
         // Contrato v0.2: relevant_citizenid = jogador cujo escopo a ponte usa (o solicitante).
         const relevant = await this.qboxId(u.client, task.requester_citizen_id);
         if (!relevant) throw new Error(`tarefa ${task.id}: solicitante sem citizenid (relevant_citizenid)`);
+        // Teto por região (F3-08). Um episódio físico em curso (retry depois de falha ou de
+        // stuck, sucessor com a entidade herdada) já ocupa a vaga: não passa pelo teto de novo.
+        const continuing = (OCCUPYING_PHYSICAL as readonly string[]).includes(params.physical ?? 'none');
+        let region = params.physical_region ?? this.density.regionOf(at);
+        if (!continuing) {
+          const gate = await this.densityGate(u, task, at, causedBy);
+          if (!gate.admitted) {
+            // PICKUP a caminho volta pela viagem abstrata ('approach' no raio); o resto espera
+            // em 'queued' e o tick rápido reavalia (retryDeferred).
+            if (task.type === 'PICKUP_PLAYER' && task.status === 'en_route') return physical === 'queued' ? 'none' : physical;
+            return 'queued';
+          }
+          region = gate.region;
+        }
         u.commands.push({
           type: 'npc.materialize',
           payload: {
@@ -907,7 +1005,16 @@ export class TaskEngine {
           taskId: task.id,
         });
         task.params.current_cmd = key('npc.materialize');
-        await this.patchParams(u, task, { materialize_anchor: at, materialized_at_virtual: u.vt.toISOString() });
+        await this.patchParams(u, task, { materialize_anchor: at, materialized_at_virtual: u.vt.toISOString(), physical_region: region });
+        if (task.params.materialize_deferred) {
+          const d = task.params.materialize_deferred;
+          await u.client.query(`UPDATE tasks SET params = params - 'materialize_deferred' WHERE id = $1`, [task.id]);
+          delete task.params.materialize_deferred;
+          this.deps.logger.info(
+            { task_id: task.id, citizen_id: task.assignee_citizen_id, region, waited_virtual_s: Math.round((u.vt.getTime() - Date.parse(d.since)) / 1000), caused_by: causedBy },
+            'tarefas: materialização adiada liberada (vaga na região)',
+          );
+        }
         return 'materialize_sent';
       }
       case 'drive_to': {
@@ -1082,6 +1189,85 @@ export class TaskEngine {
       case 'fail_other_npc_tasks':
         return physical;
     }
+  }
+
+  /**
+   * Teto de NPCs físicos por região (F3-08). Prioridade do pedido: tarefa com jogador (o
+   * solicitante é jogador), `slice_protagonist`, distância ao jogador solicitante. Sem vaga, o
+   * pedido fica adiado (params.materialize_deferred, código region_density_cap) em vez de falhar:
+   * o primeiro adiamento grava task.materialize_deferred e cada reavaliação renova o marcador
+   * (que segura a vez na fila por prioridade).
+   */
+  private async densityGate(u: Unit, task: TaskRow, at: Xyz, causedBy: string): Promise<{ admitted: boolean; region: string }> {
+    const { rows } = await u.client.query<{ player_task: boolean; slice: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM citizens WHERE id = $2 AND kind = 'player') AS player_task,
+              EXISTS (SELECT 1 FROM citizens WHERE id = $1 AND demotion_locked_reason = 'slice_protagonist') AS slice`,
+      [task.assignee_citizen_id, task.requester_citizen_id],
+    );
+    const priority: PhysicalPriority = {
+      playerTask: rows[0]?.player_task === true,
+      sliceProtagonist: rows[0]?.slice === true,
+      distanceM: distanceTo(at, await this.requesterXyz(u.client, task)),
+      citizenId: task.assignee_citizen_id,
+    };
+    const res = await this.density.admit(u.client, { taskId: task.id, citizenId: task.assignee_citizen_id, at, priority, vt: u.vt }, causedBy);
+    if (res.admitted) return res;
+    const prev = task.params.materialize_deferred;
+    if (res.reason === 'busy') {
+      // Região em avaliação por outra transação: só garante a reavaliação no próximo tick.
+      this.deps.logger.debug({ task_id: task.id, region: res.region, caused_by: causedBy }, 'tarefas: teto da região em avaliação; tenta no próximo tick');
+      if (!prev) {
+        await this.patchParams(u, task, {
+          materialize_deferred: {
+            code: DENSITY_DEFERRED_CODE,
+            region: res.region,
+            since: u.vt.toISOString(),
+            at: u.vt.toISOString(),
+            player_task: priority.playerTask,
+            slice_protagonist: priority.sliceProtagonist,
+            distance_m: priority.distanceM,
+          },
+        });
+      }
+      return res;
+    }
+    const marker: DeferredMarker = {
+      code: DENSITY_DEFERRED_CODE,
+      region: res.region,
+      since: prev?.since ?? u.vt.toISOString(),
+      at: u.vt.toISOString(),
+      player_task: priority.playerTask,
+      slice_protagonist: priority.sliceProtagonist,
+      distance_m: priority.distanceM,
+      logged: true,
+    };
+    await this.patchParams(u, task, { materialize_deferred: marker });
+    if (!prev || !prev.logged) {
+      this.deps.logger.info(
+        {
+          task_id: task.id,
+          citizen_id: task.assignee_citizen_id,
+          region: res.region,
+          code: res.code,
+          occupants: res.occupants,
+          ahead: res.ahead,
+          max_per_region: this.density.cfg.maxPerRegion,
+          caused_by: causedBy,
+        },
+        'tarefas: materialização adiada (teto da região)',
+      );
+      await this.recordEvent(u.client, u.vt, 'task.materialize_deferred', causedBy, {
+        task_id: task.id,
+        citizen_id: task.assignee_citizen_id,
+        code: res.code,
+        region: res.region,
+        occupants: res.occupants,
+        ahead: res.ahead,
+        max_per_region: this.density.cfg.maxPerRegion,
+        ...(res.releaseCandidate ? { release_candidate: res.releaseCandidate } : {}),
+      });
+    }
+    return res;
   }
 
   /** Há comando físico (npc.*) pendente para o cidadão, gravado ou ainda nesta unidade? */

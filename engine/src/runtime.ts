@@ -27,6 +27,7 @@ import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
+import { PhysicalDensity } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
 export interface Engine {
@@ -160,7 +161,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
 
   // Motor de tarefas (C3) e turno do agente (phone.message.inbound → decisão → tarefas).
   const taskEngine = new TaskEngine(
-    { clock, logger },
+    {
+      clock,
+      logger,
+      density: new PhysicalDensity({ maxPerRegion: config.LW_PHYS_MAX_PER_REGION, fullAlertMin: config.LW_PHYS_FULL_ALERT_MIN }),
+    },
     { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
@@ -196,7 +201,16 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
 
-  const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox, metrics });
+  const app = await buildApp({
+    config,
+    pool,
+    logger,
+    clock,
+    eventRegistry,
+    outbox,
+    metrics,
+    physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
+  });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });
   else await app.ready();

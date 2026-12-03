@@ -856,6 +856,37 @@ Ao reiniciar, o TaskEngine retoma: toda tarefa não terminal tem `deadline_virtu
 7. Se `T1` falha ou é cancelada antes do gatilho, `T2 → cancelled(predecessor_failed)`. Política do slice: **não** avisar o terceiro sobre falha (evita mensagem enganosa). Fica configurável depois.
 8. `NOTIFY_CONTACT` não é deslocamento: não entra no índice de exclusividade e pode rodar em paralelo à `DRIVE_TO`.
 
+### 7.5 Densidade física por região (F3-08)
+
+O motor de tarefas decide **quando** materializar (raio do jogador, §7.2); o teto por região
+(`engine/src/tasks/density.ts`, documento §5.5) decide se **cabe agora**. Sem migração nova.
+
+- **Teto:** `LW_PHYS_MAX_PER_REGION` (padrão 15, faixa 10–20) NPCs fisicamente materializados por
+  região. Conta, por cidadão, a tarefa mais recente com situação física em `materialize_sent`,
+  `materialized` ou `dematerialize_sent` (inclusive terminal, até 24 h depois de encerrada; um
+  PICKUP concluído sem sucessor mantém a entidade até a ponte apagar), mais o ponto de extensão
+  `PhysicalAmbient` (NPCs físicos sem tarefa, ambientação da camada A do ADR 0007; vazio até ela
+  existir). Região = a do ponto do `npc.materialize` (`params.physical_region`, herdada pelo
+  sucessor), por `regionOf` (padrão ilustrativo: ao norte de y = 1300 é `sandy_shores`).
+- **Excedente adiado, não falho:** `params.materialize_deferred = {code: 'region_density_cap',
+  region, since, at, player_task, slice_protagonist, distance_m}` e `task.materialize_deferred` no
+  primeiro adiamento. PICKUP a caminho continua a viagem abstrata e volta pelo `approach`; o resto
+  espera em `queued` e o tick rápido `tasks:density_retry` manda `physical_free`. Ao materializar,
+  o marcador sai.
+- **Prioridade:** tarefa com jogador → `slice_protagonist` → mais perto do jogador → id. Pedido
+  adiado fresco (reavaliado há ≤ 180 s virtuais) de prioridade maior segura a vez de quem vem
+  depois. Sem vaga, o de menor prioridade da extensão, fora de tarefa ativa de PICKUP/DRIVE_TO e
+  com prioridade menor que o pedido, recebe o pedido de sair, sempre fora da visão (ADR 0002 §3.2;
+  `npc.dematerialize` `when_hidden`). **O teto nunca desmaterializa NPC em tarefa:** retry e
+  entidade herdada continuam o mesmo episódio e não passam pelo teto.
+- **Concorrência:** advisory `physical:region:<r>` de transação tomada sem esperar. Ocupada = adiado
+  agora e reavaliado no próximo tick (não há ciclo com o tick rápido, que trava vários cidadãos);
+  obtida = a transação anterior já fez COMMIT, então a contagem vê o que ela gravou.
+- **Observabilidade:** `/v1/admin/metrics` → `physical.physical_npcs{região}`,
+  `deferred_requests`, `full_since`; tick rápido `tasks:density_watch` grava
+  `system_alerts` `physical.region_density_full` (um por episódio) quando o teto fica cheio por
+  mais de `LW_PHYS_FULL_ALERT_MIN` (5) minutos reais.
+
 ## 8. Eventos de domínio e auditabilidade
 
 Todo efeito tem `caused_by`: `agent.decision_made` ← `phone.message.inbound`; `task.transitioned` ← sinal; `bridge_commands.caused_by` ← transição; memória ← evento, decisão ou tarefa (§9.2). Isso permite o replay pedido em D2 e a investigação de "por que o Carlos saiu de casa?".
