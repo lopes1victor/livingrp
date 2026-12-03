@@ -21,7 +21,9 @@ M.DEFAULTS = {
     lw_npc_max_snap_m = 250,
     lw_npc_orphan_grace_ms = 10000,
     lw_npc_idle_ttl_s = 300,
-    lw_npc_max_physical = 10,
+    -- Rede de segurança global; quem manda é o teto por região do motor (LW_PHYS_MAX_PER_REGION).
+    -- Regra: lw_npc_max_physical >= LW_PHYS_MAX_PER_REGION x regiões com jogador (2 x 15 = 30).
+    lw_npc_max_physical = 30,
     lw_npc_probe_timeout_ms = 3000,
     lw_npc_dematerialize_timeout_s = 120,
 }

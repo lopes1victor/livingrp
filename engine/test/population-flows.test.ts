@@ -2,7 +2,7 @@
 // envelhecimento no tick `demographic`, com reconciliação R1–R3 sempre fechando.
 import { pino } from 'pino';
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry, TickScheduler, type TickContext } from '../src/clock/scheduler.js';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
@@ -30,11 +30,9 @@ import { markCitizenDead } from '../src/domain/citizens/repository.js';
 import { confirmJobOffer, createJobOffer, runPayrollTick } from '../src/domain/employment/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
-import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { createTestDatabase, createTestDatabaseFrom, type TestDatabase } from './helpers/db.js';
 
-// Arquivo pesado (vários bancos/mundos e DROP DATABASE com a suíte em paralelo): folga só aqui;
-// o padrão global (30 s / 60 s) segue valendo para o resto da suíte (revisão do #45).
-vi.setConfig({ testTimeout: 120_000, hookTimeout: 300_000 });
+// Arquivo pesado: roda na fase "mundo" do vitest.config.ts (prazo de 180 s, hook de 300 s).
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T12:00:00.000Z');
@@ -58,10 +56,17 @@ async function freshDb(name: string): Promise<TestDatabase> {
 
 /** Mundo do MVP: Carlos e família + coortes até 1.000 + gerador até 10%. */
 async function mvpDb(name: string, seed = 's1'): Promise<TestDatabase> {
-  const db = await freshDb(name);
-  await seedCarlos(db.pool);
-  await seedPopulationMvp(db.pool);
-  for (const region of ['los_santos', 'sandy_shores']) await generateIndividuals(db.pool, { seed, region, virtualTime: VT });
+  // Clonado de um modelo montado uma vez por execução e por `seed` (ver createTestDatabaseFrom).
+  const db = await createTestDatabaseFrom(name, {
+    key: `population_flows_${seed.replace(/[^a-z0-9]/gi, '_')}`,
+    build: async (pool) => {
+      await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [VT]);
+      await seedCarlos(pool);
+      await seedPopulationMvp(pool);
+      for (const region of ['los_santos', 'sandy_shores']) await generateIndividuals(pool, { seed, region, virtualTime: VT });
+    },
+  });
+  dbs.push(db);
   return db;
 }
 
@@ -227,6 +232,26 @@ describe('fluxos por coorte', () => {
     expect(populationFlowMetrics.clampedTotal).toBe(clampedBefore + 1);
     await runPendingReconciliations(db.pool, logger);
     expect((await db.pool.query(`SELECT ok FROM population_reconciliations ORDER BY id`)).rows).toEqual([{ ok: true }, { ok: true }]);
+  });
+
+  it('regressão (F3-04): os fluxos mesclam o carry; as chaves da migração (emigration, to:<r>, mtick) ficam', async () => {
+    const db = await freshDb('flw_carry_merge');
+    const cellId = await withTransaction(db.pool, async (c) => {
+      const id = await ensureCell(c, { region_code: 'los_santos', age_band: '45_54', sex: 'm', income_band: 'mid', work_status: 'employed' });
+      const ev = await openEvent(c, { idempotency_key: 'seed:merge', type: 'seed', caused_by: 'seed:merge', virtual_time: VT });
+      await moveCell(c, ev!, id, 50);
+      await c.query(
+        `UPDATE population_cohorts SET carry = '{"emigration": 0.4, "to:sandy_shores": 0.7, "immigration": 0.2, "mtick": "5", "death": 0.1}'::jsonb WHERE id = $1`,
+        [id],
+      );
+      return id;
+    });
+    const r = await flowsAt(db.pool, TICK0, { seed: 'm', rates: resolvePopulationRates(), dtYears: 0.25 });
+    expect(r.failures).toBe(0);
+    const { carry } = (await db.pool.query(`SELECT carry FROM population_cohorts WHERE id = $1`, [cellId])).rows[0];
+    expect(carry).toMatchObject({ emigration: 0.4, 'to:sandy_shores': 0.7, immigration: 0.2, mtick: '5', tick: TICK0.toString() });
+    expect(Object.keys(carry).sort()).toEqual(['aging', 'birth', 'death', 'emigration', 'immigration', 'mtick', 'tick', 'to:sandy_shores']);
+    expect(carry.death).not.toBe(0.1); // a chave do F3-03 foi atualizada pelo tick
   });
 
   it('erro numa célula vira alerta e não derruba o tick; as demais células seguem', async () => {

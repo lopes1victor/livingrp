@@ -411,6 +411,45 @@ registry.register('demographic', 'population.reconcile', reconcile);   // INSERT
   - **Advisory de região:** `population:gen:<r>` no gerador e nos fluxos; `lw:promote:region:<r>` só para meta e cota da promoção. Nenhum caminho pega as duas, então as chaves não se invertem.
 - **Erro nunca derruba o tick:** cada efeito roda num savepoint com R2/R3 antecipadas (`SET CONSTRAINTS … IMMEDIATE`); a falha vira `system_alerts` `population.flow_failed`.
 
+### 9.2 Migração implementada (F3-04)
+
+Handler `population.migration` no tick `demographic`, registrado logo depois de `population.flows`
+(`engine/src/domain/population/migration-flows.ts`; taxas em `migration-rates.ts` e
+`LW_POP_MIGRATION_RATES`, ilustrativas como as do F3-03).
+
+- **Coortes:** por célula, emigração (`emigration[faixa]`, × `unemployedEmigrationFactor` nas
+  células `unemployed`; evento `emigration`), migração interna (`internal[origem][destino]`, da
+  célula para a equivalente do destino; evento `internal_migration`, chave
+  `tick:demographic:<N>:internal_migration:<cohort_id>:<destino>`) e imigração
+  (`immigration[faixa]` chegadas por pessoa-ano da célula; evento `immigration`). Mesmo
+  arredondamento com `carry` e PRNG semeado do §9.1, com chaves próprias (`emigration`,
+  `immigration`, `to:<região>`) e marcador `mtick`; os fluxos do §9.1 passam a mesclar o
+  `carry` em vez de sobrescrevê-lo. Saídas limitadas ao `size` (TCK-03).
+- **Imigrantes entram só nas coortes.** Viram individualizados pela promoção por importância (§7).
+- **Individualizados:** a unidade é o domicílio atual inteiro (ou o cidadão sem domicílio). Migra
+  só se todos os membros vivos são npc individuais livres: vivos, sem `demotion_locked_reason`
+  (a família do Carlos tem `slice_protagonist` e nunca migra), fora do slice protegido, fora de
+  deslocamento, sem tarefa não terminal, não materializados, sem contrato aberto nem proposta
+  pendente (como NPC ou contratante). Domicílio com jogador não migra. A probabilidade é
+  1 − e^(−taxa média dos membros × Δt), com o fator de desemprego se ninguém trabalha, e um
+  multiplicador opcional por unidade (`emigrationMultiplier`, ponto de extensão para o
+  indicador de aperto financeiro do ADR 0008 §6; desligado até o F4-01).
+  - **Emigração:** `status = 'emigrated'` com evento `emigration` (−1 por membro), empregos sem
+    contrato encerrados, autônomo deixa de se oferecer e a casa é liberada (`place_id` nulo).
+    Domicílio, vínculos (`left_at` continua nulo), contas, veículos e memórias ficam: o migrante
+    leva os vínculos (documento §6.3).
+  - **Migração interna:** só domicílio sem emprego vigente e com casa livre no destino, via
+    `migrateIndividuals` (§5, REC-07). A posição lógica não muda; o deslocamento é da rotina.
+  - Sorteio por (semente, N, unidade); sob a trava (`FOR UPDATE SKIP LOCKED`, ordem de id) as
+    condições são reconferidas, como no óbito do §9.1.
+- **Banco (migração 0021):** a guarda de contagem do cidadão passa a conferir o tipo do evento:
+  contado → `dead` só com `death`, contado → `emigrated` só com `emigration`, troca de
+  `region` de npc só com `internal_migration` ou `immigration` (`adjustment` vale em todos).
+- **Ordem de travas:** tick → cidadãos → domicílio → advisory de região (`population:gen:<r>`,
+  em ordem de código) → células (ordem do domínio, todas de uma vez) → relógio.
+- **Fora deste passo:** volta de emigrado (`immigration` de um cidadão existente), aluguel pela
+  região nova (ADR 0008) e o indicador de aperto financeiro.
+
 ## 10. API e observabilidade
 
 - `GET /v1/admin/population/summary?region=` → totais, individualizados, coortes, última reconciliação, pedidos abertos.

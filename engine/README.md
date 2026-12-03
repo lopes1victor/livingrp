@@ -24,7 +24,9 @@ Variáveis (validadas por zod em `src/config.ts`): `LW_DATABASE_URL`, `LW_REDIS_
 diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 `LW_TIME_SCALE` (1), `LW_TICK_FAST_S`/`LW_TICK_MEDIUM_S`/`LW_TICK_SLOW_S`/`LW_TICK_DEMOGRAPHIC_S`
 (60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
-`LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_AI_STALE_RESERVATION_S` (900), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
+`LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_AI_STALE_RESERVATION_S` (900),
+`LW_AGENT_WORKER_POLL_MS` (1000), `LW_AGENT_WORKER_CONCURRENCY` (4), `LW_AGENT_INBOUND_MAX_AGE_S`
+(3600), `LW_AGENT_TURN_TIMEOUT_MS` (20000), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
 precedência sobre o `.env`.
 
 ## Rodar
@@ -195,6 +197,32 @@ Cada arquivo de teste cria um banco `lw_test_*` próprio no Postgres do compose,
 migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_TEST_DATABASE_URL`.
 O Redis dos testes pode ser trocado com `LW_TEST_REDIS_URL`.
 
+A suíte roda em duas fases (`vitest.config.ts`), para não estourar prazo quando várias suítes
+dividem o mesmo Postgres:
+
+1. `rapidos` + `migracoes`, em paralelo (`LW_TEST_MAX_WORKERS`, padrão 4). `migracoes` são os
+   arquivos que aplicam/reaplicam migrações dentro do teste (prazo de 90 s).
+2. `mundo`, depois da fase 1: testes de mundo inteiro (população de 1.000, motor completo em
+   HTTP, CLIs como processo filho, replay), no máximo 3 arquivos por vez, prazo de 180 s.
+
+`LW_TEST_HEAVY` escolhe as fases: `on` (padrão), `off` (só a fase 1, para o ciclo rápido de
+desenvolvimento) ou `only` (só a fase 2). No PowerShell: `$env:LW_TEST_HEAVY='off'; npm test`.
+
+Testes que montam o mesmo mundo várias vezes usam `createTestDatabaseFrom` (`test/helpers/db.ts`):
+migrações e seed rodam uma vez por execução num banco-modelo (`lw_test_tpl_*`) e cada teste
+ganha uma cópia (`CREATE DATABASE ... TEMPLATE`). Os modelos são apagados no fim da execução.
+
+Modelos e clones guardam a hora de criação em `COMMENT ON DATABASE` (`lw_test criado em <ISO>`).
+Se uma execução for interrompida, o `globalSetup` da próxima apaga os `lw_test_*` (modelos e
+clones) de outras execuções com mais de 30 minutos e sem conexão. Se o modelo ainda tiver conexão
+na hora da cópia, o erro lista os processos (`pg_stat_activity`) que o seguram.
+
+`LW_TEST_MAX_WORKERS` aceita um inteiro de 1 a 32; outro valor interrompe a suíte com erro.
+
+Os prazos ficam no projeto (`test/helpers/suite-groups.ts`). Um `vi.setConfig` no arquivo
+substitui o prazo do projeto; `test/suite-config.test.ts` falha se um arquivo baixar o prazo do
+seu grupo, e todo padrão das listas de grupos precisa achar arquivos.
+
 ## Ponta a ponta sem FXServer (`test/e2e/`)
 
 `FakeBridge` (`test/e2e/fake-bridge.ts`) simula a `lw_bridge` falando o `docs/CONTRACT.md` por HTTP
@@ -293,9 +321,48 @@ binário vem do pacote opcional da plataforma e o script não é necessário.
 - `budget/` — interface `AiBudget` e `InMemoryAiBudget` (a versão persistente vem com as tarefas).
 
 O LLM fica desligado por padrão (`LW_LLM_ENABLED=false`). Para ligar, defina `LW_LLM_MODEL`
-(sem padrão no código) e `ANTHROPIC_API_KEY` no ambiente. Os testes do agente não usam rede
-nem chave: o cliente é falso e o teste `test/arch/no-llm-side-effects.test.ts` (ARC-01) garante
-que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP.
+(sem padrão no código), um teto global efetivo (preços > 0 com `LW_AI_MONTHLY_BUDGET_USD` > 0, ou
+`LW_AI_MONTHLY_TOKENS` > 0) e `ANTHROPIC_API_KEY` no ambiente; sem isso o motor loga e usa só
+regras. Os testes do agente não usam rede nem chave: o cliente é falso e o teste
+`test/arch/no-llm-side-effects.test.ts` (ARC-01) garante que nenhum módulo que importa o SDK
+alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes de composição
+(`runtime.ts`, `main.ts`), que alcançam o SDK só pela `parser/factory.ts` para injetar o parser.
+
+### Worker de turno (ADR 0004 §4.1/§4.5, PER-04)
+
+- A ingestão só grava o `phone.message.inbound` e, depois do COMMIT (`ctx.afterCommit`), acorda o
+  `AgentTurnWorker` (`src/agent/TurnWorker.ts`). O turno roda fora da transação do evento.
+- Fila reconstruível: mensagem sem `agent_decisions` e sem marcador (`agent.inbound_ignored`,
+  `agent.turn_failed`), recebida há menos de `LW_AGENT_INBOUND_MAX_AGE_S`. Nada fica só em
+  memória; a varredura periódica (`LW_AGENT_WORKER_POLL_MS`) cobre reinícios e outras instâncias.
+  Mais velha que a janela: marcador `inbound_stale`, sem resposta.
+- `AgentService.processInbound`: preparo (transação curta, contexto só do NPC) → parse fora de
+  transação (LLM sob o orçamento; falhou, recai nas regras com `fallback_reason` `timeout`,
+  `schema_invalid` ou `api_error`; com o LLM ligado o prazo é elevado acima de
+  `LW_LLM_TIMEOUT_MS × (1 + LW_LLM_MAX_RETRIES)`) →
+  decisão numa transação (lock do evento → lock do NPC → relógio → seq) → resposta numa 2ª
+  transação, `phone.send_message` com chave `decision:<id>:reply` e `agent_decisions.replied_at`.
+- Reinício entre a decisão e a resposta: o worker recompõe a resposta da decisão gravada
+  (`agent_decisions.decision`, `reply_target`), sem reparsear.
+- Ordem por cidadão: grupos por número do NPC em série, na ordem de `ingest_seq`; dentro do lock
+  do NPC, mensagem anterior ainda pendente adia a posterior (`deferred`). NPCs diferentes rodam
+  em paralelo até `LW_AGENT_WORKER_CONCURRENCY`. Erro transitório deixa o evento na fila (backoff).
+- Erro não transitório em qualquer fase do turno (contexto, parse, decisão) vira
+  `agent.turn_failed` com resposta neutra: a fila do NPC nunca trava.
+- Destinatário validado e normalizado contra o contrato de `phone.send_message` (número só com
+  dígitos, citizenid alfanumérico) antes de criar tarefa; inválido ⇒ `agent.inbound_ignored`
+  (`reply_target_invalid`), sem tarefa nem comando. Erro permanente ao enfileirar a resposta
+  (`InvalidCommandError`/`ZodError`) ⇒ `agent.reply_failed` + `replied_at` preenchido (desfecho
+  final). Erro de rede ou de conexão (SQLSTATE transitório ou sem SQLSTATE, como "Connection
+  terminated", `ECONNRESET`) é transitório: a resposta fica pendente e o worker repete.
+- Mensagens velhas demais são marcadas na partida e a cada 60 s, com `pg_try_advisory_xact_lock`
+  no lock do evento (4101): evento com turno numa transação, ou em andamento nesta instância, fica
+  para a próxima varredura.
+- Limitações conhecidas entre instâncias: (1) duas instâncias podem chamar o LLM para o mesmo
+  evento (o lock do evento só vale dentro de cada transação; só uma decisão é gravada, a outra é
+  descartada como `duplicate`, mas o custo da chamada fica); (2) a ordem das RESPOSTAS de duas
+  mensagens seguidas do mesmo NPC pode inverter entre instâncias (as decisões saem na ordem, a 2ª
+  transação de cada uma corre em paralelo).
 
 ## Memória e contexto do agente (ADR 0004 §4.2 e §9, F2-03)
 
@@ -380,6 +447,66 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   alerta `position_jump` (evento `task.position_jump`) e fica a âncora do materialize.
 - A rotina (C4) não move quem tem a tarefa ativa (gancho `RoutineGuards`).
 
+### Densidade física por região (F3-08, `src/tasks/density.ts`)
+
+- Teto de NPCs fisicamente materializados por região: `LW_PHYS_MAX_PER_REGION` (padrão 15, faixa
+  10–20, documento §5.5). Ocupa vaga quem a tarefa mais recente com situação física marca como
+  `materialize_sent`, `materialized` ou `dematerialize_sent` (o pedido em voo já conta; terminal
+  encerrada há mais de 24 h não conta), mais os NPCs do ponto de extensão `PhysicalAmbient`
+  (ambientação da camada A do ADR 0007, vazio por ora). A região é a do ponto do `npc.materialize`
+  (`params.physical_region`, herdada pelos sucessores); o padrão de região por ponto é ilustrativo
+  (ao norte de y = 1300 é `sandy_shores`) e trocável (`regionOf`).
+- Sem vaga, o pedido **não falha**: fica adiado com `params.materialize_deferred` (código
+  `region_density_cap`) e um evento `task.materialize_deferred` no primeiro adiamento. O PICKUP
+  segue a viagem abstrata e pede de novo a cada tick rápido no raio; os outros esperam em
+  `queued` e o tick rápido (`tasks:density_retry`) reavalia.
+- Prioridade: tarefa com jogador, depois `slice_protagonist`, depois o mais perto do jogador
+  (empate pelo id). Pedido adiado fresco (reavaliado há ≤ 180 s virtuais) e de prioridade maior
+  segura a vez. Sem vaga, o de menor prioridade da extensão que não esteja em tarefa ativa de
+  PICKUP/DRIVE_TO recebe o pedido de sair (sempre fora da visão: `npc.dematerialize` `when_hidden`).
+  O teto nunca tira NPC de tarefa: um episódio físico em curso (retry, entidade herdada) mantém a vaga.
+- Episódio que acaba sem entidade sai da conta na hora: `npc.materialize` que falha de vez grava
+  `physical: 'none'`; `npc.dematerialize` que falha numa tarefa encerrada também, com `system_alerts`
+  `physical.dematerialize_failed`.
+- **O teto do motor manda.** O `lw_npc_max_physical` da ponte é rede de segurança (padrão 30, regra
+  `≥ LW_PHYS_MAX_PER_REGION × regiões com jogador`). Um `rejected capacity` da ponte vira adiamento
+  (`region_density_cap`, `reason: 'bridge_capacity'`), sem gastar tentativa; pede de novo depois de 15 s reais.
+- Índices parciais da contagem e da fila dos adiados: migração 0027.
+- Trava: advisory `physical:region:<r>` tomada sem esperar (`pg_try_advisory_xact_lock`); ocupada,
+  o pedido fica para o próximo tick. Dois pedidos nunca passam juntos e não há ciclo de travas
+  com o tick que percorre vários cidadãos.
+- `/v1/admin/metrics` → `physical`: `max_per_region`, `physical_npcs` (por região, do banco),
+  `deferred_requests` e `full_since` (do líder). O tick rápido (`tasks:density_watch`) grava um
+  `system_alerts` `physical.region_density_full` por episódio quando o teto fica cheio por mais de
+  `LW_PHYS_FULL_ALERT_MIN` minutos reais.
+
+## Camadas de atividade A/B/C (ADR 0007, F3-07)
+
+- **Estado**: `citizen_activity` (camada, relevância, `next_a_at`, `next_b_at`), `citizen_activity_log`
+  (trocas) e `activity_jobs` (fila). Só NPC **individualizado** tem linha: um trigger em `citizens`
+  (`INSERT` e `UPDATE OF population_tier`) cria a linha em A, ou a remove no rebaixamento para coorte.
+- **Ticks só enfileiram** (`src/activity/ticks.ts`), com `lock_timeout`/`statement_timeout` locais:
+  rápido ⇒ `layer_c_step` (quem está em C) e `layer_a` (chegadas no ETA); médio ⇒ `relevance` e
+  `layer_a`; lento ⇒ `layer_b_plan` (só com `LW_ACTIVITY_B_ENABLED`). Chaves de idempotência por tick
+  ou por vaga de plano; no máximo um job **pendente** por (cidadão, tipo).
+- **Worker** (`src/activity/worker.ts`, todas as instâncias): claim com lease por job, trabalho numa
+  transação própria que só fecha com o lease, backoff e `dead` após `LW_ACTIVITY_JOB_MAX_ATTEMPTS`
+  (`activity.job_dead` em `world_events`), reaper de lease vencido e retenção em lotes.
+- **Camadas**: mensagem/ligação para o NPC ou materialização sobem para C na hora (`activity.promote`,
+  `replay: false`), com teto `LW_ACTIVITY_C_MAX` (interação nunca é negada: acima do teto conta
+  `cOverCap`). A descida segue a histerese do ADR pelo job `relevance`. `layer_a` roda a rotina (C4)
+  por cidadão. Posição mudada por algo que não é a rotina (tarefa, ponte, admin) ou tarefa de
+  deslocamento terminada puxa `next_a_at` para agora (trigger); fora do lugar da agenda, o `layer_a`
+  confere de novo em 15 min virtuais. Com o padrão, a rotina do Carlos fica igual à do `main`
+  (teste de paridade, inclusive depois de uma tarefa).
+- **Camada B** (desligada por padrão): plano por regras com o evento sintético `agent.plan_due` (id
+  uuidv5 da vaga; não é tipo da ponte), `agent_decisions.channel = 'plan'`, sem resposta ao jogador.
+  Com `LW_ACTIVITY_B_USE_LLM` e um planner LLM, usa o `PgAiBudget` com o subteto `plan:global`.
+- Variáveis (`src/activity/config.ts`): `LW_ACTIVITY_ENABLED` (true), `LW_ACTIVITY_B_ENABLED` (false),
+  `LW_ACTIVITY_B_USE_LLM` (false), `LW_ACTIVITY_C_MAX` (20), dwell de C/B (10/60 min), janelas, lotes,
+  timeouts do tick (200/2000 ms), lease/heartbeat/tentativas (60 s/10 s/5), workers por camada,
+  retenções, `LW_ACTIVITY_WEIGHTS` (JSON dos pesos) e `LW_INSTANCE_ID`.
+
 ## População híbrida (ADR 0006, F3-01/F3-02/F3-05)
 
 - Migração 0017: `regions` (Los Santos, Sandy Shores), `population_cohorts` (células região ×
@@ -422,6 +549,21 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   domicílios por região acima de meta × 1,2. Agregado sai da rotina, da agenda da ponte
   (`npc-numbers`) e do agente: mensagem para ele vira `agent.inbound_ignored` (`npc_aggregated`) e
   resposta R04, sem turno.
+- **Migração (F3-04, handler `population.migration`, depois dos fluxos do F3-03 no tick
+  `demographic`):** emigração e imigração das coortes por faixa etária (desempregado emigra 2×;
+  imigrante entra no perfil da célula) e migração interna de célula para a célula equivalente da
+  outra região (`internal[origem][destino]`), com carry e PRNG semeado como no F3-03 (chaves
+  `emigration`, `immigration`, `to:<região>`, marcador `mtick`). Individualizados migram por
+  domicílio inteiro, só se todos os membros vivos estão livres (sem trava, tarefa, deslocamento,
+  materialização, contrato aberto ou proposta pendente; fora do slice). Emigrar: `emigrated` com
+  evento `emigration`, empregos sem contrato encerrados, casa liberada (`place_id` nulo); nada é
+  apagado e ninguém sai do domicílio (`left_at` fica nulo). Migração interna: só domicílio sem
+  emprego e com casa livre no destino. Imigrante vira individualizado só pela promoção. Taxas em
+  `LW_POP_MIGRATION_RATES`. Ponto de extensão `emigrationMultiplier` (desligado) para o indicador
+  de aperto financeiro do ADR 0008 §6.
+- O banco (migração 0021) confere o tipo do evento: morrer só com `death`, emigrar só com
+  `emigration`, trocar a região de um NPC só com `internal_migration`/`immigration` (ou
+  `adjustment` em todos).
 - Parâmetros: `LW_POP_*` (ver `.env.example`), com os padrões do ADR. A cota da promoção não
   obrigatória é serializada por região (advisory lock), então várias instâncias não a estouram.
 - O banco exige `demotion`/`adjustment` para virar `aggregated` e `promotion`/`adjustment` para

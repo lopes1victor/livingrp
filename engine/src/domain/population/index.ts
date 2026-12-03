@@ -4,6 +4,8 @@ export * from './demotion.js';
 export * from './generator.js';
 export * from './ledger.js';
 export * from './migration.js';
+export * from './migration-flows.js';
+export * from './migration-rates.js';
 export * from './promotion.js';
 export * from './random.js';
 export * from './reconcile.js';

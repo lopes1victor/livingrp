@@ -9,6 +9,7 @@ import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
+import { resolveMigrationRates } from './domain/population/migration-rates.js';
 import { resolvePopulationRates } from './domain/population/rates.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { registerRoutine } from './domain/routine/handler.js';
@@ -22,9 +23,14 @@ import { registerReplayableHandlers } from './events/replay-check.js';
 import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
+import { AgentTurnWorker } from './agent/TurnWorker.js';
+// Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
+import { createIntentParser, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
+import { ActivityService, loadActivityConfig } from './activity/index.js';
+import { PhysicalDensity } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
 export interface Engine {
@@ -40,6 +46,10 @@ export interface Engine {
   /** Orçamento de IA persistente (reservas em ai_usage; órfãs fechadas no tick lento). */
   aiBudget: PgAiBudget;
   metrics: EngineMetrics;
+  /** Camadas de atividade A/B/C (ADR 0007); null com LW_ACTIVITY_ENABLED=false. */
+  activity: ActivityService | null;
+  /** Worker de turno do agente (fila reconstruível de world_events). */
+  agentWorker: AgentTurnWorker;
   /** Para tudo na ordem certa (checkpoint final do relógio incluso). */
   stop(): Promise<void>;
 }
@@ -89,8 +99,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Handlers reexecutáveis (replay): mesma função que a ferramenta npm run replay usa.
   registerReplayableHandlers(eventRegistry);
   const tickRegistry = new TickRegistry();
-  // Rotina fora de cena (C4) no tick médio.
-  registerRoutine(tickRegistry);
+  // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
+  const activityCfg = loadActivityConfig(process.env);
+  if (!activityCfg.enabled) registerRoutine(tickRegistry);
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
   // População híbrida (ADR 0006): fluxos demográficos (F3-03), promoções, rebaixamentos e
@@ -111,6 +122,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       rates: resolvePopulationRates(config.LW_POP_RATES),
       protectSlice: config.LW_POP_PROTECT_SLICE,
     },
+    // Migração (F3-04): emigração, imigração e migração interna, depois dos fluxos do F3-03.
+    migration: {
+      seed: config.LW_POP_SEED,
+      rates: resolveMigrationRates(config.LW_POP_MIGRATION_RATES),
+      protectSlice: config.LW_POP_PROTECT_SLICE,
+    },
   });
 
   // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
@@ -122,6 +139,16 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   if (uncapped.length > 0) logger.warn({ purposes: uncapped }, 'orçamento de IA: sem teto efetivo para estes usos (a reserva os recusa)');
 
   const metrics = new EngineMetrics();
+
+  // Camadas de atividade (ADR 0007, F3-07): a rotina fora de cena (C4) roda como job layer_a por
+  // cidadão, fora da transação do tick. O plano da camada B reserva no MESMO orçamento (plan:global).
+  let activity: ActivityService | null = null;
+  if (activityCfg.enabled) {
+    activity = new ActivityService({ pool, clock, cfg: activityCfg, logger, budget: aiBudget });
+    if (activityCfg.bUseLlm) {
+      logger.warn('LW_ACTIVITY_B_USE_LLM ignorado: ainda não há planner com LLM (o plano da camada B usa regras)');
+    }
+  }
 
   const notifier = new PgCommandNotifier(pool, logger);
   await notifier.start();
@@ -139,16 +166,46 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
 
   // Motor de tarefas (C3) e turno do agente (phone.message.inbound → decisão → tarefas).
   const taskEngine = new TaskEngine(
-    { clock, logger },
+    {
+      clock,
+      logger,
+      density: new PhysicalDensity({ maxPerRegion: config.LW_PHYS_MAX_PER_REGION, fullAlertMin: config.LW_PHYS_FULL_ALERT_MIN }),
+    },
     { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
-  // Até existir o worker de turno (docs/BACKLOG.md), o turno roda na transação do evento e só
-  // com o parser por regras: um LLM ali seguraria a ponte e o pool de conexões.
-  if (/^(1|true|yes|on)$/i.test(process.env.LW_LLM_ENABLED ?? '')) {
-    logger.warn('LW_LLM_ENABLED ignorado: o turno do agente usa só regras até existir o worker de turno');
+  // Camadas ANTES do agente: na transação do evento, a ordem de travas é camada → cidadão.
+  activity?.register(tickRegistry, eventRegistry);
+  // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
+  // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que
+  // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
+  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger });
+  const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' } });
+  // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
+  // do SDK seria sempre cortada pelo prazo.
+  const turnTimeout = parser.name === 'llm' ? effectiveTurnTimeoutMs(config.LW_AGENT_TURN_TIMEOUT_MS, process.env) : { ms: config.LW_AGENT_TURN_TIMEOUT_MS };
+  if (turnTimeout.raisedFrom !== undefined) {
+    logger.warn(
+      { configured_ms: turnTimeout.raisedFrom, llm_worst_case_ms: turnTimeout.llmWorstCaseMs, turn_timeout_ms: turnTimeout.ms },
+      'agente: LW_AGENT_TURN_TIMEOUT_MS abaixo do pior caso do LLM; prazo do turno elevado',
+    );
   }
-  new AgentService({ clock, engine: taskEngine, logger }).register(eventRegistry);
+  const agent = new AgentService({
+    pool,
+    clock,
+    engine: taskEngine,
+    logger,
+    parser,
+    rulesParser,
+    config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
+  });
+  logger.info({ parser: agent.parserName }, 'agente: parser do turno');
+  const agentWorker = new AgentTurnWorker(
+    { pool, agent, logger },
+    { pollMs: config.LW_AGENT_WORKER_POLL_MS, concurrency: config.LW_AGENT_WORKER_CONCURRENCY },
+  );
+  agentWorker.register(eventRegistry);
+  await agentWorker.start();
 
   const scheduler = new TickScheduler({
     pool,
@@ -167,12 +224,22 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     lease: new PgLeaderLock(pool, logger),
   });
   scheduler.start();
+  activity?.start();
   const reconciliations = new ReconciliationWorker(pool, logger);
   reconciliations.start();
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
 
-  const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox, metrics });
+  const app = await buildApp({
+    config,
+    pool,
+    logger,
+    clock,
+    eventRegistry,
+    outbox,
+    metrics,
+    physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
+  });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });
   else await app.ready();
@@ -190,9 +257,13 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     app,
     aiBudget,
     metrics,
+    activity,
+    agentWorker,
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      await agentWorker.stop(); // turnos em andamento terminam antes de o pool fechar
+      await activity?.stop();
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
       await promotions.stop();

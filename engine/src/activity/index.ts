@@ -1,0 +1,116 @@
+import type { Logger } from 'pino';
+import type { TickRegistry } from '../clock/scheduler.js';
+import type { Pool, PoolClient } from '../db.js';
+import type { AiBudget } from '../domain/agent/budget/AiBudget.js';
+import type { EventHandlerRegistry, StoredEvent } from '../events/registry.js';
+import type { ActivityConfig } from './config.js';
+import type { Planner } from './plan.js';
+import { promoteToC, touchSignal, type PromoteResult } from './store.js';
+import { registerActivityTicks } from './ticks.js';
+import { ActivityWorker, type VirtualNow } from './worker.js';
+
+export * from './config.js';
+export * from './jobs.js';
+export * from './plan.js';
+export * from './relevance.js';
+export * from './store.js';
+export * from './ticks.js';
+export * from './worker.js';
+
+/**
+ * Camadas de atividade A/B/C (ADR 0007, F3-07). `registerActivity` liga:
+ * - os handlers de tick que só enfileiram (ticks.ts);
+ * - a subida imediata para C por evento (`activity.promote`, replay: false);
+ * - o worker com lease (worker.ts), que o runtime inicia e para.
+ */
+
+export interface ActivityMetrics {
+  /** NPC entrou em C acima de LW_ACTIVITY_C_MAX porque todos em C estavam materializados. */
+  cOverCap: number;
+}
+
+export interface ActivityDeps {
+  pool: Pool;
+  clock: VirtualNow;
+  cfg: ActivityConfig;
+  logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  budget?: AiBudget;
+  llmPlanner?: Planner;
+}
+
+async function npcByNumber(client: PoolClient, number: string): Promise<string | null> {
+  const { rows } = await client.query<{ id: string }>(`SELECT id FROM citizens WHERE kind = 'npc' AND phone_number = $1`, [number]);
+  return rows[0]?.id ?? null;
+}
+
+const at = (e: StoredEvent, fallback: VirtualNow) => e.virtual_time ?? fallback.now();
+
+export class ActivityService {
+  readonly worker: ActivityWorker;
+  readonly metrics: ActivityMetrics = { cOverCap: 0 };
+
+  constructor(private readonly deps: ActivityDeps) {
+    this.worker = new ActivityWorker({
+      pool: deps.pool,
+      clock: deps.clock,
+      cfg: deps.cfg,
+      logger: deps.logger,
+      ...(deps.budget ? { budget: deps.budget } : {}),
+      ...(deps.llmPlanner ? { llmPlanner: deps.llmPlanner } : {}),
+    });
+  }
+
+  private record(r: PromoteResult, citizenId: string, cause: string): void {
+    if (r.overCap) {
+      this.metrics.cOverCap++;
+      this.deps.logger.warn({ citizen_id: citizenId, caused_by: cause, alert: 'activity_c_over_cap' }, 'camadas: C acima do limite (todos materializados)');
+    }
+  }
+
+  /** Registra ticks e eventos. Chame ANTES do AgentService (ordem de travas: camada → cidadão). */
+  register(ticks: TickRegistry, events: EventHandlerRegistry): void {
+    registerActivityTicks(ticks, this.deps.cfg);
+    const cfg = this.deps.cfg;
+    const promoteByNumber = async (e: StoredEvent, client: PoolClient, toNumber: string) => {
+      const npc = await npcByNumber(client, toNumber);
+      if (!npc) return;
+      const cause = `event:${e.id}`;
+      this.record(await promoteToC(client, npc, cause, at(e, this.deps.clock), cfg), npc, cause);
+    };
+    // Todos com replay: false (padrão): camada é estado derivado, recalculável pelo job (§6.2).
+    events.on('phone.message.inbound', 'activity.promote', async (e, ctx) => {
+      await promoteByNumber(e, ctx.client, e.payload.to_number);
+    });
+    events.on('phone.call.inbound', 'activity.promote', async (e, ctx) => {
+      await promoteByNumber(e, ctx.client, e.payload.to_number);
+    });
+    events.on('npc.entity.state', 'activity.promote', async (e, ctx) => {
+      const p = e.payload;
+      const vt = at(e, this.deps.clock);
+      if (p.state === 'materialized') {
+        const cause = `event:${e.id}`;
+        this.record(await promoteToC(ctx.client, p.citizen_id, cause, vt, cfg), p.citizen_id, cause);
+      } else if (p.state === 'dematerialized') {
+        // Não rebaixa na hora: a relevância (com histerese) decide (§4.2).
+        await ctx.client.query(
+          `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
+           SELECT 'r:' || $1::text || ':event:' || $2::text, $1::uuid, 'relevance', $3, $4
+            WHERE EXISTS (SELECT 1 FROM citizen_activity WHERE citizen_id = $1::uuid)
+           ON CONFLICT DO NOTHING`,
+          [p.citizen_id, e.id, vt, `event:${e.id}`],
+        );
+        await touchSignal(ctx.client, p.citizen_id, vt);
+      } else {
+        await touchSignal(ctx.client, p.citizen_id, vt);
+      }
+    });
+  }
+
+  start(): void {
+    this.worker.start();
+  }
+
+  stop(): Promise<void> {
+    return this.worker.stop();
+  }
+}

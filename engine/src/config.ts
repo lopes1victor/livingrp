@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { migrationRatesOverrideSchema } from './domain/population/migration-rates.js';
 import { populationRatesOverrideSchema } from './domain/population/rates.js';
 
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
@@ -60,6 +61,10 @@ export const configFields = z
     LW_POP_DEMOTION_RECENT_DAYS: z.coerce.number().int().min(1).max(365).default(30),
     // Raio (m) entre a posição lógica do NPC e o jogador em que o PICKUP fora de cena materializa.
     LW_MATERIALIZE_RADIUS_M: z.coerce.number().positive().max(2000).default(300),
+    // Densidade física (F3-08, documento §5.5): teto de NPCs materializados por região (10–20) e
+    // minutos reais de teto cheio até virar alerta (system_alerts physical.region_density_full).
+    LW_PHYS_MAX_PER_REGION: z.coerce.number().int().min(10).max(20).default(15),
+    LW_PHYS_FULL_ALERT_MIN: z.coerce.number().int().min(1).max(1440).default(5),
     // Validade (s reais) do último player.position do jogador para o raio de materialização.
     LW_PLAYER_POSITION_TTL_S: z.coerce.number().positive().max(3600).default(30),
     // Folga somada ao deadline (prazo para COMEÇAR) e ao teto de execução antes de o motor
@@ -84,6 +89,13 @@ export const configFields = z
     // Idade (s reais) para uma reserva de IA aberta ser tratada como órfã e fechada pelo estimado
     // no tick lento (PgAiBudget.expireStale). Bem acima do teto de tempo de uma chamada.
     LW_AI_STALE_RESERVATION_S: z.coerce.number().int().min(60).max(86_400).default(900),
+    // Worker de turno do agente (ADR 0004 §4.1): varredura da fila (ms), NPCs em paralelo, idade
+    // máxima (s reais) de uma mensagem ainda sem turno para ser respondida (e janela da fila) e
+    // teto de tempo do parse do turno (ms; o LLM que estoura recai nas regras).
+    LW_AGENT_WORKER_POLL_MS: z.coerce.number().int().min(50).max(60_000).default(1000),
+    LW_AGENT_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(4),
+    LW_AGENT_INBOUND_MAX_AGE_S: z.coerce.number().int().min(60).max(7 * 86_400).default(3600),
+    LW_AGENT_TURN_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(20_000),
     // Semente dos fluxos demográficos (nascimentos, óbitos, envelhecimento; F3-03) e do gerador.
     LW_POP_SEED: z.string().min(1).max(64).default('mvp'),
     // Taxas anuais dos fluxos (JSON parcial sobre os padrões de src/domain/population/rates.ts),
@@ -96,6 +108,22 @@ export const configFields = z
           return populationRatesOverrideSchema.parse(JSON.parse(value));
         } catch {
           ctx.addIssue({ code: 'custom', message: 'JSON de taxas demográficas inválido (mortality/fertility por faixa, maleBirthRatio)' });
+          return z.NEVER;
+        }
+      }),
+    // Taxas anuais da migração (F3-04; JSON parcial sobre src/domain/population/migration-rates.ts),
+    // ex.: {"emigration":{"25_34":0.03},"unemployedEmigrationFactor":3,"internal":{"sandy_shores":{"los_santos":0.05}}}.
+    LW_POP_MIGRATION_RATES: z
+      .string()
+      .default('{}')
+      .transform((value, ctx) => {
+        try {
+          return migrationRatesOverrideSchema.parse(JSON.parse(value));
+        } catch {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'JSON de taxas de migração inválido (emigration/immigration por faixa, unemployedEmigrationFactor, internal[origem][destino])',
+          });
           return z.NEVER;
         }
       }),

@@ -22,14 +22,17 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0016 | (reservada: follow-up do #37) | — | — | reservada |
 | 0017 | População híbrida: regiões, coortes, livro demográfico, reconciliação, alertas (ADR 0006) | #41 | 0003, 0004, 0005, 0006 | main |
 | 0018 | Índices das métricas: BRIN em `world_events(received_at)`, `bridge_commands(completed_at)`, `ai_usage(created_at)` | #40 | 0002, 0012 | main |
-| 0019 | Promoção por importância e rebaixamento: `promotion_requests`, guarda de camada por tipo de evento, ações `population.*` em `admin_actions` (ADR 0006 §7, §8, §10) | #44 | 0007, 0015, 0017 | em revisão |
-| 0020 | Contrato encerrado por morte: `death` no CHECK de `occupations.ended_reason` | #45 | 0008 | em revisão |
-| 0021 | (reservada: F3-04, migração e imigração) | — | — | reservada |
-| 0022 | Camadas de atividade (ADR 0007) | #46 | — | em revisão |
-| 0023 | Economia dos NPCs (ADR 0008): emissão `tick:` só para `econ:wage:`/`econ:endow:` em `lw_ledger_check_restricted`, dote por pessoa, semanas fechadas em sequência, dívidas e pagamentos (só acréscimo), atraso de salário abstrato, consumo das coortes, conferências, `shelter` em `places.kind` | F4-01 (ADR no #48) | 0004, 0008, 0017, 0020 | reservada |
+| 0019 | Promoção por importância e rebaixamento: `promotion_requests`, guarda de camada por tipo de evento, ações `population.*` em `admin_actions` (ADR 0006 §7, §8, §10) | #44 | 0007, 0015, 0017 | main |
+| 0020 | Contrato encerrado por morte: `death` no CHECK de `occupations.ended_reason` | #45 | 0008 | main |
+| 0021 | Migração (F3-04): a guarda `lw_citizens_population_guard` confere o tipo do evento (`dead` só com `death`, `emigrated` só com `emigration`, troca de região só com `internal_migration`/`immigration`; `adjustment` sempre) | F3-04 | 0017, 0019 | main |
+| 0022 | Camadas de atividade A/B/C: `citizen_activity`, `citizen_activity_log`, `activity_jobs`, `agent_decisions.channel` (ADR 0007) | #46 | 0010, 0017 | em revisão |
+| 0023 | Economia dos NPCs (ADR 0008): emissão `tick:` só para `econ:wage:`/`econ:endow:` em `lw_ledger_check_restricted`, dote por pessoa, semanas fechadas em sequência, dívidas e pagamentos (só acréscimo), atraso de salário abstrato, consumo das coortes, conferências, `shelter` em `places.kind` (CHECK com a lista inteira, incluindo `police_station` e `prison` da 0026; ADR 0009 §10) | F4-01 (ADR no #48) | 0004, 0008, 0017, 0020 | reservada |
 | 0024 | Consequências da morte, parte 1: `household_members.left_reason/left_caused_by` (+ backfill dos mortos), `job_vacancies`, `business_successions` | #52 | 0001, 0003, 0005, 0008, 0017, 0020 | em revisão |
+| 0025 | Worker de turno do agente: `agent_decisions.decision`/`reply_target`/`replied_at`, índices da fila de `phone.message.inbound` e dos marcadores `agent.*` (ADR 0004 §4.1/§4.5, PER-04) | feat/C3-turn-worker | 0002, 0010 | em revisão |
+| 0026 | Polícia, mandado e custódia (ADR 0009): `incidents`, `perceptions`, `legal_cases`, `case_evidence`, `warrants`, `flagrante_records`, `police_operations` (+ membros, avistamentos), `capture_attempts`, `custody_slots`, `custody`, `prison_visits`, `justice_rules`; `police_station` e `prison` em `places.kind` (CHECK com a lista inteira, igual na 0023); `custody_arrests` (desfecho único); tipos de tarefa policiais em `tasks_movement_types` | ADR 0009 | 0003, 0010, 0017, 0022, 0023 | reservada |
+| 0027 | Índices parciais da densidade física (F3-08): `tasks_physical_open_idx`, `tasks_physical_recent_idx` (contagem de ocupantes) e `tasks_materialize_deferred_idx` (fila dos adiados) | #55 | 0010 | em revisão |
 
-Próximo livre: 0025.
+Próximo livre: 0028.
 
 ## Regras
 

@@ -39,7 +39,7 @@ Ordem = prioridade. "Lote" agrupa o que pode rodar em paralelo.
 - **C1** (F2-03) Memória: fatos com fonte, importância, resumo; contexto do agente limitado ao que o NPC sabe.
 - **C2** (F2-04, F2-12) Agente: `IntentParser` por regras (padrão/testes) + adaptador LLM opcional (Claude via env, orçamento de tokens). Saída = `Intent` zod (`PICKUP_PLAYER`, `DRIVE_TO`, `DECLINE`, `NEGOTIATE`, `SMALL_TALK`, `NOTIFY_CONTACT`).
 - **C3** (F2-05, F2-11) Motor de tarefas: validador (disponibilidade, expediente, contrato vigente, um deslocamento ativo, veículo ok) → `tasks` + comandos; máquina de estados; tarefas encadeadas (avisar outro NPC).
-  - Pendência (C3, revisão do #28): **worker de turno**. Hoje o turno do agente roda na transação do evento e só com o parser por regras (o `AgentService` recusa outro parser; `LW_LLM_ENABLED` é ignorado com aviso). Antes de ligar o LLM: fila reconstruível a partir de `world_events` não processados, turno fora da transação do evento e **resposta numa 2ª transação idempotente** (`decision:<id>:reply`), mais o reprocesso de decisão sem resposta (ADR 0004 §4.1/§4.5, PER-04).
+  - ~~Pendência (C3, revisão do #28): **worker de turno**~~ — feito (feat/C3-turn-worker, migração 0025): fila reconstruível de `world_events`, turno fora da transação do evento, resposta numa 2ª transação (`decision:<id>:reply`), reprocesso de decisão sem resposta, ordem por NPC e `AgentService` com o adaptador LLM quando `LW_LLM_ENABLED=true` e há teto global. Texto original: Hoje o turno do agente roda na transação do evento e só com o parser por regras (o `AgentService` recusa outro parser; `LW_LLM_ENABLED` é ignorado com aviso). Antes de ligar o LLM: fila reconstruível a partir de `world_events` não processados, turno fora da transação do evento e **resposta numa 2ª transação idempotente** (`decision:<id>:reply`), mais o reprocesso de decisão sem resposta (ADR 0004 §4.1/§4.5, PER-04).
   - ~~Pendência (depois do C1, #24): memória `fact/shared_location`~~ — feito (fix/F2-05-pendencias-c3).
 - **C4** (F2-02) Rotina fora de cena: agenda por tick, deslocamento abstrato com tempo de viagem coerente.
 - **C5** (F2-10) Contratar/demitir pelo celular; salário pago pelo ledger no tick lento.
@@ -55,6 +55,58 @@ Ordem = prioridade. "Lote" agrupa o que pode rodar em paralelo.
 
 ## Depois do slice
 Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), na ordem e dependências da planilha.
+
+## Decisões de produto registradas
+
+- **Um único jogador (decisão do usuário, 03/12/2026):** o servidor tem **só o usuário** como jogador online; todo o resto da sociedade são NPCs. Candidatos, adversários, sócios, deputados, juízes, policiais, alvos de prisão e eleitores são sempre NPCs. Nenhuma mecânica pode depender de outro jogador humano. Onde o código já fala em "jogadores" no plural (posição, relevância, privacidade), vale para N ≥ 1 sem exigir mais de um.
+
+- **Fase 5, política (decisão do usuário, 03/12/2026):** o personagem do usuário começa o jogo **já como governador eleito**, no primeiro mandato. Nas eleições seguintes ele disputa normalmente e **pode perder**. Requisito do F5-01 (estrutura política) e do F5-03 (eleições).
+  - **Estado:** governador (e vice). O mandato inicial do jogador é criado pelo seed como resultado de uma eleição fictícia já ocorrida, com histórico e votos, e não como cargo fixo.
+  - **Regiões = municípios** (Los Santos, Sandy Shores, Paleto Bay; documento §10.1), cada um com **prefeito** e **câmara de vereadores**.
+  - **Distritos/bairros** dentro dos municípios (base para zona eleitoral e opinião local).
+  - **Assembleia estadual** com **deputados eleitos por região**.
+  - O seed grava `demotion_locked_reason = office:<mandate_id>` em todo NPC com mandato (vice, prefeitos, vereadores, deputados) já na criação. Candidatos NPC em campanha não ficam travados.
+  - Critério de aceite do F5-01: os votos da eleição fictícia do seed cabem no eleitorado das células de cada região.
+  - Os titulares de cargo ficam protegidos contra rebaixamento (ver a pendência do PR #44 abaixo).
+- **Fase 4, temperamento, relações e carma (decisão do usuário, 03/12/2026):** requisito do F4-05 (relações) e do F4-06 (reputação), e entra no ADR da Fase 4 que tratar deles.
+  - **Temperamento:** cada NPC individualizado tem traços estáveis (por exemplo calmo, explosivo, rancoroso, leal, generoso), determinísticos a partir do seed e da promoção. Eles mudam a intensidade com que a raiva e o afeto sobem e a velocidade com que esfriam.
+  - **Temperatura de relacionamento:** cada par de pessoas (NPC↔NPC e NPC↔jogador) tem um estado emocional com eixos como afeto/amor, amizade/confiança, raiva e ódio/rancor. Ele sobe ou desce com eventos com fonte (ajuda, favor, traição, dívida paga ou calote, agressão, promessa cumprida ou quebrada) e **esfria com o tempo virtual**, mais devagar em quem é rancoroso.
+  - **Carma:** o acúmulo moral das ações de cada jogador e de cada NPC. Afeta como estranhos tratam a pessoa, preços e favores, votos (Fase 5) e o tratamento pela justiça.
+  - **Fala do jogador mexe no relacionamento:** quando o jogador xinga, elogia, ameaça, pede desculpa ou agradece a um NPC na conversa, a IA (ou o parser por regras, quando a IA está desligada) só **classifica** a mensagem num ato social tipado com intensidade (`insult`, `praise`, `threat`, `apology`, `thanks`...). Esse ato vira um evento com fonte (`caused_by` = a mensagem). O motor de regras aplica a variação na temperatura conforme o temperamento do NPC e o histórico do par. A IA nunca escreve o valor.
+  - **Regras:** tudo é calculado por regras determinísticas a partir de eventos com fonte, com `caused_by`, idempotência e livro só de acréscimo, e é reconstruível por replay. A IA **só lê** esses valores para dar o tom da conversa e **nunca** os define. O NPC só usa o que ele sabe (privacidade do ADR 0004).
+- **Referência de design da simulação política e econômica (decisão do usuário, 03/12/2026):** o motor das Fases 4–5 se inspira no *estilo* de simuladores geopolíticos de governo. Só as mecânicas genéricas servem de referência; nenhum nome, texto, dado ou arte de jogo existente entra no repo. Requisito dos ADRs da Fase 5 e do F4 no que tocar a economia.
+  - **Indicadores macro** do estado e de cada município: PIB, desemprego, inflação, dívida pública, criminalidade, saúde e educação. São derivados por regras da população (coortes e individualizados) e do ledger.
+  - **Aprovação do governante** segmentada por grupo social e por coorte (faixa, renda, região, ocupação). Alimenta as eleições (F5-03).
+  - **Orçamento por pasta** (secretarias), com impostos e alíquotas ajustáveis. Toda receita e despesa passa pelo ledger de dupla entrada.
+  - **Leis e decretos com efeito defasado** nos indicadores, com a curva de efeito definida por regras e versionada.
+  - **Atores coletivos:** partidos, sindicatos e grupos de pressão, cada um com interesses e reação a medidas.
+  - **Secretarias** com titulares NPC nomeados (com a trava `office:` contra rebaixamento).
+  - **Crises e eventos aleatórios** determinísticos por semente (PRNG com carry, como no F3-03).
+  - **Painel/app de governo** no jogo, pelo qual o governador (o usuário) opera orçamento, impostos, leis e nomeações. Toda ação vira um comando validado pelo motor, e a IA só propõe ou explica.
+- **Fases 4–5, governo jogável (decisão do usuário, 03/12/2026):** a experiência de governar deve ser viva, como um simulador de governo num mundo real e melhorado com IA. Requisito do F5 (e do F4 na economia).
+  - **Painéis de governo** no jogo (app/tablet do governador): economia (impostos, alíquotas, orçamento por secretaria, investimentos, indicadores com histórico), leis, nomeações e agenda. Cada ação vira um comando validado pelo motor e lançado no ledger quando mexe em dinheiro.
+  - **Projetos de lei com tramitação na assembleia:** o projeto é apresentado (pelo governador, por deputados NPC ou por bancadas), passa por comissão, emendas e votação em plenário, e depois por sanção ou veto, com prazos no tempo virtual. Se aprovado, os efeitos entram com defasagem nos indicadores.
+  - **Voto dos deputados NPC** calculado por regras a partir de:
+    - partido e orientação da bancada;
+    - interesses e base eleitoral da região;
+    - temperatura de relacionamento com o governador e com quem fez lobby;
+    - carma e reputação percebida;
+    - pressão de grupos e sindicatos;
+    - opinião dos eleitores dele.
+
+    A IA só explica o voto ou dá o tom da fala; ela nunca decide o voto.
+  - **Lobby e negociação política por conversa:** o jogador conversa com políticos NPC (telefone ou presencial) para pedir apoio, oferecer cargo, emenda ou apoio em troca de voto, ou pressionar. A IA classifica a fala em atos políticos tipados (`ask_support`, `offer_appointment`, `offer_amendment`, `threat`, `promise`...). As regras avaliam se o NPC aceita, conforme interesses, relacionamento e temperamento, e registram o acordo como **compromisso rastreável**: promessa cumprida ou quebrada mexe no relacionamento e no carma.
+  - **Corrupção e investigação:** ofertas ilegais (propina) são atos possíveis, mas deixam rastro no ledger e em eventos, e podem ser descobertas (documento §10). Nenhum atalho fora das regras.
+- **Fase 5, ordem de prisão executada no mundo (decisão do usuário, 03/12/2026):** uma prisão é cumprida de fato por NPCs policiais. Viaturas vão até o alvo, procuram, abordam, perseguem se ele fugir, prendem e levam à delegacia ou prisão. Usa a mesma base física do Carlos: `npc.materialize`, `npc.drive_to`, spawn fora da visão, stuck e recuperação, e encadeamento por resultado.
+  - **Base legal obrigatória:** o governador não prende ninguém diretamente. A ordem só vira tarefa policial com mandado judicial (juiz NPC decide por regras e provas) ou com flagrante registrado. O validador recusa uma ordem sem base (`no_legal_basis`).
+  - **Abuso de poder:** se o governador pressionar a polícia a prender sem base, a pressão é um ato político possível, mas gera escândalo, custo de aprovação e carma, e pode virar investigação ou impeachment (documento §10).
+  - **Alvo fora de cena:** os alvos são NPCs. Se o alvo não está materializado perto do jogador, a captura é resolvida pela simulação abstrata, com chance por regras conforme esconderijo, ajuda de terceiros e recursos da polícia, e o resultado é registrado do mesmo jeito. Se o jogador está por perto ou quer acompanhar, a prisão acontece fisicamente, com abordagem, fuga ou perseguição e condução.
+  - **Resultado sempre rastreável:** mandado, tarefa, tentativas, prisão ou fuga são eventos com `caused_by`, e a custódia entra no estado do cidadão.
+- **Fase 5, custódia persistente com visita (decisão do usuário, 03/12/2026; ADR 0009 §6):** o preso fica em custódia como estado persistente do cidadão, num lugar real (delegacia na triagem, depois a penitenciária), com rotina prisional da camada A (cela, refeitório, pátio, oficina).
+  - **Visita:** o jogador pode visitar o preso. O preso materializa num **ponto de entrada escondido** dentro da prisão e anda até a cela, o pátio ou a sala de visita. O raio que dispara a materialização fica antes da linha de visão do jogador, então ele nunca vê um preso surgir.
+  - **Captura abstrata também termina na cela:** o preso preso fora de cena ocupa uma vaga real na penitenciária, como o preso pela cena física.
+  - **Condução até a delegacia abstrata no MVP:** com o jogador vendo, o policial algema e leva o preso a pé até a viatura; a viatura sai e os dois desaparecem fora da visão, sem NPC passageiro. A custódia começa na chegada abstrata, contando a viagem. A condução física (`npc.transport_prisoner`) fica para a v0.4.
+  - **Telefone:** mensagens para o preso ficam sem resposta durante a custódia; depois da soltura, ele responde o que ainda fizer sentido.
 
 ## Pendências registradas
 

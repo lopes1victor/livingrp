@@ -7,6 +7,7 @@ import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
 import { EventHandlerRegistry } from '../events/registry.js';
 import type { EngineMetrics } from '../observability/metrics.js';
+import type { DensityWatch, PhysicalDensity } from '../tasks/density.js';
 import { adminMetrics } from './admin/metrics.js';
 import { populationAdmin } from './admin/population.js';
 import { worldListings } from './admin/world-listings.js';
@@ -37,6 +38,8 @@ export interface AppDeps {
   adminRateLimit?: AdminRateLimitOptions;
   /** Métricas em memória (ticks, ingestão) para GET /v1/admin/metrics. */
   metrics?: EngineMetrics;
+  /** Teto físico por região (F3-08) para physical_npcs{region} em /v1/admin/metrics. */
+  physical?: { density: PhysicalDensity; watch?: DensityWatch };
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
@@ -98,7 +101,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       token: deps.config.LW_ADMIN_TOKEN,
       pool: deps.pool,
       // Leitura de eventos, tarefas e comandos (#10, #26) pelo gancho de extensões.
-      extensions: [worldListings, adminMetrics(deps.metrics), populationAdmin],
+      extensions: [worldListings, adminMetrics(deps.metrics, deps.physical ? { physical: deps.physical } : {}), populationAdmin],
       ...(deps.adminRateLimit ? { rateLimit: deps.adminRateLimit } : {}),
     });
   }
