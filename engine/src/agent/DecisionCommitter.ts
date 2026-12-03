@@ -150,7 +150,8 @@ export class AgentService {
       queued.length = 0;
       queued.push({
         type: 'phone.send_message',
-        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, text: TURN_FAILED_REPLY },
+        // Contrato v0.2: to_number = número npwd de quem escreveu.
+        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: TURN_FAILED_REPLY },
         causedBy: `event:${eventId}`,
         idempotencyKey: `event:${eventId}:turn_failed`,
       });
@@ -263,7 +264,8 @@ export class AgentService {
       const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name });
       enqueue({
         type: 'phone.send_message',
-        payload: { from_number: npcPhone, to_citizenid: req.qbox_citizenid, text: reply.text },
+        // Contrato v0.2: to_number = número npwd de quem escreveu (responde no mesmo fio).
+        payload: { from_number: npcPhone, to_citizenid: req.qbox_citizenid, to_number: msg.from_number, text: reply.text },
         causedBy: `decision:${decisionId}`,
         idempotencyKey: `decision:${decisionId}:reply`,
       });

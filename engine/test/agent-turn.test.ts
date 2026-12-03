@@ -82,7 +82,7 @@ function inbound(npc: Npc, from: { citizenid: string }, text: string, id: string
     id,
     type: 'phone.message.inbound',
     occurred_at: new Date().toISOString(),
-    payload: { from_citizenid: from.citizenid, from_number: '5551234', to_number: npc.phone, text },
+    payload: { from_citizenid: from.citizenid, from_number: '5551234', to_number: npc.phone, text, has_embed: false },
   };
 }
 
