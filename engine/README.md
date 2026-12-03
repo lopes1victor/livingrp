@@ -422,6 +422,21 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   domicílios por região acima de meta × 1,2. Agregado sai da rotina, da agenda da ponte
   (`npc-numbers`) e do agente: mensagem para ele vira `agent.inbound_ignored` (`npc_aggregated`) e
   resposta R04, sem turno.
+- **Migração (F3-04, handler `population.migration`, depois dos fluxos do F3-03 no tick
+  `demographic`):** emigração e imigração das coortes por faixa etária (desempregado emigra 2×;
+  imigrante entra no perfil da célula) e migração interna de célula para a célula equivalente da
+  outra região (`internal[origem][destino]`), com carry e PRNG semeado como no F3-03 (chaves
+  `emigration`, `immigration`, `to:<região>`, marcador `mtick`). Individualizados migram por
+  domicílio inteiro, só se todos os membros vivos estão livres (sem trava, tarefa, deslocamento,
+  materialização, contrato aberto ou proposta pendente; fora do slice). Emigrar: `emigrated` com
+  evento `emigration`, empregos sem contrato encerrados, casa liberada (`place_id` nulo); nada é
+  apagado e ninguém sai do domicílio (`left_at` fica nulo). Migração interna: só domicílio sem
+  emprego e com casa livre no destino. Imigrante vira individualizado só pela promoção. Taxas em
+  `LW_POP_MIGRATION_RATES`. Ponto de extensão `emigrationMultiplier` (desligado) para o indicador
+  de aperto financeiro do ADR 0008 §6.
+- O banco (migração 0021) confere o tipo do evento: morrer só com `death`, emigrar só com
+  `emigration`, trocar a região de um NPC só com `internal_migration`/`immigration` (ou
+  `adjustment` em todos).
 - Parâmetros: `LW_POP_*` (ver `.env.example`), com os padrões do ADR. A cota da promoção não
   obrigatória é serializada por região (advisory lock), então várias instâncias não a estouram.
 - O banco exige `demotion`/`adjustment` para virar `aggregated` e `promotion`/`adjustment` para

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { migrationRatesOverrideSchema } from './domain/population/migration-rates.js';
 import { populationRatesOverrideSchema } from './domain/population/rates.js';
 
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
@@ -96,6 +97,22 @@ export const configFields = z
           return populationRatesOverrideSchema.parse(JSON.parse(value));
         } catch {
           ctx.addIssue({ code: 'custom', message: 'JSON de taxas demográficas inválido (mortality/fertility por faixa, maleBirthRatio)' });
+          return z.NEVER;
+        }
+      }),
+    // Taxas anuais da migração (F3-04; JSON parcial sobre src/domain/population/migration-rates.ts),
+    // ex.: {"emigration":{"25_34":0.03},"unemployedEmigrationFactor":3,"internal":{"sandy_shores":{"los_santos":0.05}}}.
+    LW_POP_MIGRATION_RATES: z
+      .string()
+      .default('{}')
+      .transform((value, ctx) => {
+        try {
+          return migrationRatesOverrideSchema.parse(JSON.parse(value));
+        } catch {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'JSON de taxas de migração inválido (emigration/immigration por faixa, unemployedEmigrationFactor, internal[origem][destino])',
+          });
           return z.NEVER;
         }
       }),

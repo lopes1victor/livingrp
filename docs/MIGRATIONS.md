@@ -24,7 +24,7 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0018 | Índices das métricas: BRIN em `world_events(received_at)`, `bridge_commands(completed_at)`, `ai_usage(created_at)` | #40 | 0002, 0012 | main |
 | 0019 | Promoção por importância e rebaixamento: `promotion_requests`, guarda de camada por tipo de evento, ações `population.*` em `admin_actions` (ADR 0006 §7, §8, §10) | #44 | 0007, 0015, 0017 | em revisão |
 | 0020 | Contrato encerrado por morte: `death` no CHECK de `occupations.ended_reason` | #45 | 0008 | em revisão |
-| 0021 | (reservada: F3-04, migração e imigração) | — | — | reservada |
+| 0021 | Migração (F3-04): a guarda `lw_citizens_population_guard` confere o tipo do evento (`dead` só com `death`, `emigrated` só com `emigration`, troca de região só com `internal_migration`/`immigration`; `adjustment` sempre) | F3-04 | 0017, 0019 | em revisão |
 | 0022 | Camadas de atividade (ADR 0007) | #46 | — | em revisão |
 | 0023 | Economia dos NPCs (ADR 0008): emissão `tick:` só para `econ:wage:`/`econ:endow:` em `lw_ledger_check_restricted`, dote por pessoa, semanas fechadas em sequência, dívidas e pagamentos (só acréscimo), atraso de salário abstrato, consumo das coortes, conferências, `shelter` em `places.kind` | F4-01 (ADR no #48) | 0004, 0008, 0017, 0020 | reservada |
 

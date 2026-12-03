@@ -68,7 +68,7 @@ export interface FlowOptions {
 }
 
 /** Cidadãos e domicílios fora do fluxo automático de individualizados. */
-function sliceIds(opts: FlowOptions): { citizens: string[]; households: string[] } {
+function sliceIds(opts: { protectSlice?: boolean | undefined }): { citizens: string[]; households: string[] } {
   return opts.protectSlice === false
     ? { citizens: [], households: [] }
     : { citizens: Object.values(SEED_IDS.citizens), households: [SEED_IDS.household] };
@@ -177,7 +177,7 @@ interface CellRow {
   carry: { death?: number; aging?: number; birth?: number; tick?: string };
 }
 
-type FlowCtx = Pick<TickContext, 'client' | 'tickNo' | 'virtualTime' | 'causedBy' | 'log'>;
+export type FlowCtx = Pick<TickContext, 'client' | 'tickNo' | 'virtualTime' | 'causedBy' | 'log'>;
 
 async function alert(ctx: FlowCtx, detail: Record<string, unknown>): Promise<void> {
   populationFlowMetrics.failedTotal++;
@@ -438,7 +438,8 @@ async function cohortFlows(ctx: FlowCtx, opts: FlowOptions, dt: number, region: 
   }
   if (carryIds.length > 0) {
     await client.query(
-      `UPDATE population_cohorts c SET carry = v.carry
+      // Mescla: as chaves da migração (F3-04: emigration, immigration, to:<r>, mtick) ficam.
+      `UPDATE population_cohorts c SET carry = c.carry || v.carry
          FROM unnest($1::uuid[], $2::jsonb[]) AS v(id, carry) WHERE c.id = v.id`,
       [carryIds, carryValues],
     );
@@ -472,6 +473,15 @@ export async function runDemographicFlows(ctx: FlowCtx, opts: FlowOptions): Prom
   ctx.log.info({ caused_by: ctx.causedBy, ...report }, 'população: fluxos demográficos do tick');
   return report;
 }
+
+/** Peças comuns aos fluxos do tick reaproveitadas pela migração (F3-04, migration-flows.ts). */
+export {
+  guarded as runGuardedFlow,
+  draw as drawWithCarry,
+  dtYearsOf as demographicDtYears,
+  probability as annualProbability,
+  sliceIds as sliceProtection,
+};
 
 export function flowsTickHandler(opts: FlowOptions = { seed: 'mvp', rates: DEFAULT_POPULATION_RATES }) {
   return async (ctx: TickContext): Promise<void> => {
