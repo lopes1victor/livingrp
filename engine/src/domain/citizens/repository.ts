@@ -705,3 +705,42 @@ export async function getStatusHistory(db: Db, citizenId: string): Promise<Statu
   );
   return rows;
 }
+
+// ---------------------------------------------------------------------------
+// Ponto lógico atual (inclusive no meio de um trajeto)
+// ---------------------------------------------------------------------------
+
+export interface Xyz {
+  x: number;
+  y: number;
+  z: number;
+}
+
+/** Coordenadas de uma ponta de deslocamento (UUID de lugar ou {x,y,z}). */
+export async function endpointXyz(db: Db, endpoint: string | Xyz): Promise<Xyz> {
+  if (typeof endpoint !== 'string') return { x: endpoint.x, y: endpoint.y, z: endpoint.z };
+  const { rows } = await db.query<Xyz>('SELECT x, y, z FROM places WHERE id = $1', [endpoint]);
+  if (!rows[0]) throw new CitizenInvariantError('unknown_place', `lugar inexistente: ${endpoint}`);
+  return { x: rows[0].x, y: rows[0].y, z: rows[0].z };
+}
+
+/** Fração percorrida de um trajeto no instante virtual `at` (0..1). */
+export function transitProgress(pos: Extract<LogicalPosition, { kind: 'in_transit' }>, at: Date): number {
+  const start = Date.parse(pos.departed_at_virtual);
+  const end = Date.parse(pos.eta_virtual);
+  return Math.min(1, Math.max(0, (at.getTime() - start) / (end - start)));
+}
+
+/**
+ * Ponto (x,y,z) onde o cidadão está logicamente no instante virtual `at`: o lugar, as coords
+ * ou, em deslocamento, o ponto interpolado em linha reta entre origem e destino (no destino
+ * se o ETA já passou).
+ */
+export async function positionXyzAt(db: Db, pos: LogicalPosition, at: Date): Promise<Xyz> {
+  if (pos.kind === 'coords') return { x: pos.x, y: pos.y, z: pos.z };
+  if (pos.kind === 'at_place') return endpointXyz(db, pos.place_id);
+  const a = await endpointXyz(db, pos.from);
+  const b = await endpointXyz(db, pos.to);
+  const f = transitProgress(pos, at);
+  return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f };
+}

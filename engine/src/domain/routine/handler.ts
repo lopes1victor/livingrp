@@ -66,13 +66,38 @@ async function usableCarHere(client: PoolClient, citizen: Citizen): Promise<stri
   return car?.id;
 }
 
+/**
+ * Trava o cidadão e confere de novo, SOB A TRAVA, se ele não ganhou tarefa de deslocamento
+ * nem foi materializado depois da varredura do tick. O turno do agente (C3) trava a mesma
+ * linha antes de criar a tarefa, então a checagem sob a trava fecha a corrida.
+ */
+async function lockIfFree(
+  client: PoolClient,
+  citizenId: string,
+  guards: RoutineGuards,
+  stats: Pick<RoutineStats, 'skippedBusy' | 'skippedMaterialized'>,
+): Promise<boolean> {
+  await client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [citizenId]);
+  if ((await guards.withActiveMovementTask(client, [citizenId])).size > 0) {
+    stats.skippedBusy++;
+    return false;
+  }
+  if ((await guards.materialized(client, [citizenId])).size > 0) {
+    stats.skippedMaterialized++;
+    return false;
+  }
+  return true;
+}
+
 async function processCitizen(
   client: PoolClient,
   ctx: TickContext,
   citizenId: string,
   travel: TravelParams,
+  guards: RoutineGuards,
   stats: RoutineStats,
 ): Promise<void> {
+  if (!(await lockIfFree(client, citizenId, guards, stats))) return;
   let citizen = await getCitizen(client, citizenId);
   if (!citizen || citizen.status !== 'alive' || citizen.schedule === null) return;
   if (citizen.position_caused_by === ctx.causedBy) {
@@ -188,7 +213,7 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
     }
     await client.query('SAVEPOINT lw_routine_citizen');
     try {
-      await processCitizen(client, ctx, id, travel, stats);
+      await processCitizen(client, ctx, id, travel, guards, stats);
       await client.query('RELEASE SAVEPOINT lw_routine_citizen');
     } catch (err) {
       await client.query('ROLLBACK TO SAVEPOINT lw_routine_citizen');
@@ -204,13 +229,68 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
   return stats;
 }
 
+export const ROUTINE_ARRIVALS_HANDLER_NAME = 'routine:arrivals';
+
+/**
+ * Tick rápido: fecha as chegadas da rotina cujo ETA já passou, sem esperar o próximo tick
+ * médio (um trajeto de 3 min não fica 15 min "na rua"). Só trajetos da própria rotina
+ * (causa tick:medium:*), sob a trava do cidadão e com as mesmas guardas. Devolve quantos
+ * chegaram. Erro num cidadão é isolado (alerta) e o tick segue.
+ */
+export async function runRoutineArrivals(ctx: TickContext, opts: RoutineOptions = {}): Promise<number> {
+  const guards = opts.guards ?? pgRoutineGuards;
+  const client = ctx.client;
+  const { rows } = await client.query<{ id: string }>(
+    `SELECT id FROM citizens
+      WHERE kind = 'npc' AND status = 'alive'
+        AND logical_position ->> 'kind' = 'in_transit'
+        AND position_caused_by LIKE 'tick:medium:%'
+        AND (logical_position ->> 'eta_virtual')::timestamptz <= $1
+      ORDER BY id`,
+    [ctx.virtualTime],
+  );
+  let arrived = 0;
+  const skipped = { skippedBusy: 0, skippedMaterialized: 0 };
+  for (const { id } of rows) {
+    await client.query('SAVEPOINT lw_routine_arrival');
+    try {
+      if (await lockIfFree(client, id, guards, skipped)) {
+        const c = await getCitizen(client, id);
+        const pos = c?.logical_position;
+        if (
+          pos?.kind === 'in_transit' &&
+          c!.position_caused_by?.startsWith('tick:medium:') &&
+          Date.parse(pos.eta_virtual) <= ctx.virtualTime.getTime()
+        ) {
+          const arrival: LogicalPosition =
+            typeof pos.to === 'string' ? { kind: 'at_place', place_id: pos.to } : { kind: 'coords', ...pos.to };
+          await moveCitizenTx(client, { citizenId: id, to: arrival, causedBy: ctx.causedBy, expectedFrom: pos });
+          arrived++;
+        }
+      }
+      await client.query('RELEASE SAVEPOINT lw_routine_arrival');
+    } catch (err) {
+      await client.query('ROLLBACK TO SAVEPOINT lw_routine_arrival');
+      await client.query('RELEASE SAVEPOINT lw_routine_arrival');
+      ctx.log.error(
+        { err, alert: 'routine_citizen_failed', citizen_id: id, caused_by: ctx.causedBy },
+        'rotina: falha ao registrar chegada (isolada; tick segue)',
+      );
+    }
+  }
+  return arrived;
+}
+
 export function createRoutineTickHandler(opts: RoutineOptions = {}): TickHandler {
   return async (ctx) => {
     await runRoutineTick(ctx, opts);
   };
 }
 
-/** Pluga a rotina no tick médio. */
+/** Pluga a rotina no tick médio (decisões) e as chegadas no tick rápido. */
 export function registerRoutine(registry: TickRegistry, opts: RoutineOptions = {}): void {
   registry.register('medium', ROUTINE_HANDLER_NAME, createRoutineTickHandler(opts));
+  registry.register('fast', ROUTINE_ARRIVALS_HANDLER_NAME, async (ctx) => {
+    await runRoutineArrivals(ctx, opts);
+  });
 }
