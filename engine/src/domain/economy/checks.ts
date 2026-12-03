@@ -6,7 +6,8 @@ import { weekByPeriod } from './weeks.js';
  * Conferência semanal E1–E5 (ADR 0008 §9), num retrato REPEATABLE READ READ ONLY aberto pelo
  * chamador. Só registra: divergência vira economy_checks.ok = false e system_alerts.
  *
- *  E1 emissão com tick: só nas famílias econ:wage:/econ:endow: (o banco já recusa o resto);
+ *  E1 emissão com tick: só nas famílias econ:wage:/econ:endow: e gov:cohort_tax: (ADR 0011 §6.4;
+ *     o banco já recusa o resto);
  *  E2 para TODO período abstrato que terminou na semana (de NPC contado no fim do período):
  *     pago (econ:wage:<occ>:<n>) + atraso criado na semana = salário do período; e nenhum
  *     pagamento sem período devido (os pagamentos de atraso, econ:wage:<occ>:<n>:arrears:<semana>,
@@ -14,7 +15,8 @@ import { weekByPeriod } from './weeks.js';
  *  E3 nenhuma conta de NPC/domicílio negativa;
  *  E4 cada dívida: Σ pagamentos = Σ das transações econ:debt:<id>:*;
  *  E5 balanço exato das contas de NPC na semana, separando o congelado: ΔM_ativo = emitido +
- *     entrada do jogador (ext:qbox) − absorvido (sys:world) − Δcongelado + outros; "outros" tem de
+ *     entrada do jogador (ext:qbox) − absorvido (sys:world) − impostos pagos ao governo
+ *     (gov:tax:income:/gov:tax:consumption:, ADR 0011 §6.4) − Δcongelado + outros; "outros" tem de
  *     ser 0 (não há outro caminho de dinheiro); e a emissão líquida que ficou ativa, per capita
  *     (sem o dote, que é único por pessoa, e sem o que entrou em conta congelada), fica dentro da
  *     faixa configurada (senão, alerta).
@@ -33,6 +35,7 @@ export interface EconomyCheck {
       endowment: number;
       qbox: number;
       sunk: number;
+      taxes: number;
       other: number;
       individuals: number;
       net_per_capita: number;
@@ -54,7 +57,7 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
       `SELECT DISTINCT x.idempotency_key FROM ledger_transactions x
          JOIN ledger_entries e ON e.transaction_id = x.id JOIN accounts a ON a.id = e.account_id AND a.code = 'sys:world'
         WHERE e.amount_cents < 0 AND x.caused_by LIKE 'tick:%' AND x.virtual_time >= $1 AND x.virtual_time < $2
-          AND x.idempotency_key !~ '^econ:(wage|endow):\\S'`,
+          AND x.idempotency_key !~ '^econ:(wage|endow):\\S' AND x.idempotency_key !~ '^gov:cohort_tax:\\S'`,
       [w.start, w.end],
     )
   ).rows.map((r) => r.idempotency_key);
@@ -135,20 +138,30 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
     .filter((r) => r.payments !== r.ledger);
 
   const flows = (
-    await client.query<{ delta: string; issued: string; qbox: string; sunk: string; endowment: string }>(
+    await client.query<{ delta: string; issued: string; qbox: string; sunk: string; endowment: string; taxes: string }>(
+      // ADR 0011 §6.4: a receita das coortes (gov:cohort_tax:) e o gasto do estado (gov:spend:) não
+      // tocam conta de NPC e ficam fora do emitido e do absorvido (wtx). Os impostos que as contas de
+      // NPC pagam ao tesouro (gov:tax:) são um termo próprio; como o emitido e o absorvido, somam
+      // também as contas congeladas, e essa parte cancela com o Δcongelado.
       `WITH npc AS (${NPC_ACCOUNTS}),
-            tx AS (SELECT x.id FROM ledger_transactions x WHERE x.virtual_time >= $1 AND x.virtual_time < $2)
+            tx AS (SELECT x.id FROM ledger_transactions x WHERE x.virtual_time >= $1 AND x.virtual_time < $2),
+            wtx AS (SELECT x.id FROM ledger_transactions x WHERE x.virtual_time >= $1 AND x.virtual_time < $2
+                       AND x.idempotency_key !~ '^gov:(cohort_tax|spend):'),
+            gtx AS (SELECT x.id FROM ledger_transactions x WHERE x.virtual_time >= $1 AND x.virtual_time < $2
+                       AND x.idempotency_key ~ '^gov:tax:(income|consumption):')
        SELECT
          coalesce((SELECT sum(e.amount_cents) FROM ledger_entries e WHERE e.transaction_id IN (SELECT id FROM tx) AND e.account_id IN (SELECT id FROM npc)), 0) AS delta,
          coalesce((SELECT -sum(e.amount_cents) FROM ledger_entries e JOIN accounts a ON a.id = e.account_id AND a.code = 'sys:world'
-                    WHERE e.transaction_id IN (SELECT id FROM tx) AND e.amount_cents < 0), 0) AS issued,
+                    WHERE e.transaction_id IN (SELECT id FROM wtx) AND e.amount_cents < 0), 0) AS issued,
          coalesce((SELECT -sum(e.amount_cents) FROM ledger_entries e JOIN accounts a ON a.id = e.account_id AND a.code = 'ext:qbox'
                     WHERE e.transaction_id IN (SELECT id FROM tx)), 0) AS qbox,
          coalesce((SELECT sum(e.amount_cents) FROM ledger_entries e JOIN accounts a ON a.id = e.account_id AND a.code = 'sys:world'
-                    WHERE e.transaction_id IN (SELECT id FROM tx) AND e.amount_cents > 0), 0) AS sunk,
+                    WHERE e.transaction_id IN (SELECT id FROM wtx) AND e.amount_cents > 0), 0) AS sunk,
          coalesce((SELECT -sum(e.amount_cents) FROM ledger_entries e JOIN accounts a ON a.id = e.account_id AND a.code = 'sys:world'
                      JOIN ledger_transactions x ON x.id = e.transaction_id
-                    WHERE e.transaction_id IN (SELECT id FROM tx) AND e.amount_cents < 0 AND x.idempotency_key LIKE 'econ:endow:%'), 0) AS endowment`,
+                    WHERE e.transaction_id IN (SELECT id FROM tx) AND e.amount_cents < 0 AND x.idempotency_key LIKE 'econ:endow:%'), 0) AS endowment,
+         coalesce((SELECT -sum(e.amount_cents) FROM ledger_entries e
+                    WHERE e.transaction_id IN (SELECT id FROM gtx) AND e.account_id IN (SELECT id FROM npc)), 0) AS taxes`,
       [w.start, w.end],
     )
   ).rows[0]!;
@@ -198,12 +211,14 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
   // das congeladas tem de fechar exatamente com os fluxos do mundo e do jogador. O Δcongelado cancela
   // dos dois lados (other = delta − issued − qbox + sunk): o balanço exato não depende da partição;
   // o congelado só pesa na faixa per capita, abaixo.
+  // Com o governo (ADR 0011 §6.4): − impostos pagos ao tesouro (gov:tax:).
+  const taxes = Number(flows.taxes);
   const activeDelta = delta - frozenDelta;
-  const other = activeDelta - (issued + qbox - sunk - frozenDelta);
+  const other = activeDelta - (issued + qbox - sunk - taxes - frozenDelta);
   const endowment = Number(flows.endowment);
   // A faixa per capita mede a emissão líquida que ficou ATIVA: sem o dote (único por pessoa,
   // §3.4) e sem o que entrou em conta congelada.
-  const net = individuals > 0 ? (issued - endowment - sunk - frozenDelta) / individuals : 0;
+  const net = individuals > 0 ? (issued - endowment - sunk - taxes - frozenDelta) / individuals : 0;
   const inBand = net >= o.netIssueBand[0] && net <= o.netIssueBand[1];
   const e5 = {
     delta,
@@ -212,6 +227,7 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
     endowment,
     qbox,
     sunk,
+    taxes,
     other,
     individuals,
     net_per_capita: Math.round(net),

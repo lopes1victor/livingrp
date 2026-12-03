@@ -441,7 +441,7 @@ r_área       = (gasto_área_W × pop_seed × 1000) / (gasto_área_seed × pop_W
 
 | Env | Padrão | Uso |
 |---|---|---|
-| `LW_GOV_ENABLED` | `false` | liga sessões, impostos, opinião e painel (o seed roda do mesmo jeito) |
+| `LW_GOV_ENABLED` | `false` | liga sessões, impostos, opinião e painel; o seed do governo só roda com a flag ligada ou com `npm run seed -- --gov` (Emenda 1) |
 | `LW_GOV_PLAYER_CITIZENID` | vazio | se dado, só esse `citizenid` vincula o mandato reservado |
 | `LW_GOV_TERM_DAYS` | `28` | mandato eletivo, dias virtuais (confirmado pelo usuário em 03/12/2026) |
 | `LW_GOV_TURNOUT_BPS` | `7000` | comparecimento |
@@ -594,3 +594,15 @@ Mesma convenção da Emenda 1 do ADR 0009: o guardião fixou estes valores para 
 - O ADR 0009 Emenda 1 ganha a linha de sucessão completa do estado, e a soltura da custódia passa a chamar `recomputeOfficeLock`. O contrato ganha a v0.5.
 - O ADR 0006 passa a excluir do rebaixamento quem tem mandato `pending`, `active` ou `on_leave`, lendo `mandates`.
 - A pendência do #44 (trava `office:`) é resolvida com o recálculo do §3.3; a trava fica só como informação.
+
+## Emenda 1 (03/12/2026): decisões do guardião na revisão do #80 (parte 1 da implementação)
+
+**Seed condicionado à flag (D1, muda o §10).** O seed do governo só roda com `LW_GOV_ENABLED=true` ou com a opção explícita `npm run seed -- --gov`. Com a flag desligada e sem a opção, `npm run seed` deixa o mundo idêntico ao de antes do governo: sem Paleto Bay, sem eleitos promovidos das coortes, sem mandatos nem `fiscal_params`. Com o governo, o seed do governo roda antes do gerador de individualizados, para os eleitos contarem na meta de individualizados de cada região. Paleto Bay entra integrada: está na lista de regiões do motor, tem residências e ponto de chegada, aluguel próprio na tabela de preços (mais barato que Los Santos) e teto de densidade física próprio. Tudo isso só vale quando a região existe, ou seja, depois do seed do governo.
+
+**Início do tesouro (B1, complementa o §6.2 e o §6.3).** A primeira linha de `fiscal_params` vale da semana seguinte à do seed, como o consumo das coortes, que pula a semana parcial. A semana do seed não tem `gov:cohort_tax:` nem `gov:spend:`. Além disso, uma semana sem receita (soma da `cohort_tax` de W igual a 0) não lança `gov:spend:`, e a E6 espera gasto 0 nela. O governo não nasce endividado.
+
+**Desvios aceitos da implementação:**
+
+1. **Worker próprio.** O job `gov_treasury` roda num worker próprio (`GovTreasuryWorker`), como o `EconomyWorker` do ADR 0008, só com `LW_GOV_ENABLED` e `LW_ECON_ENABLED`. Ele não é enfileirado pelo tick lento, e a causa dos lançamentos é `tick:gov:<semana>` em vez de `tick:slow:<N>`, o que a torna determinística na recuperação, como `tick:econ:<semana>`.
+2. **Tabela própria para a E6.** A E6 grava em `gov_treasury_checks (week, seq)`, e não em `economy_checks`, e alerta com `gov.treasury_check_failed`. O `seq` permite rodar de novo a E6 de uma semana reaberta por um lançamento atrasado. A E6 recalcula a `cohort_tax` com as constantes de teto gravadas na semana em `gov_cohort_tax_bases`, e não com a configuração atual.
+3. **Prefeitos pelo voto executivo.** No seed, o prefeito de cada município é eleito pela maioria simples do voto executivo do município (a tabela de voto do governador do §3.5). As câmaras saem por D'Hondt sobre o voto legislativo.

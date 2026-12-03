@@ -23,7 +23,8 @@ export interface EconomyPrices {
 }
 
 export const DEFAULT_ECONOMY_PRICES: EconomyPrices = {
-  rent: { los_santos: [25_000, 32_000, 40_000, 50_000], sandy_shores: [15_000, 19_000, 24_000, 30_000] },
+  // paleto_bay só tem coortes depois do seed do governo (ADR 0011 §3.1); interior, mais barato que Los Santos.
+  rent: { los_santos: [25_000, 32_000, 40_000, 50_000], sandy_shores: [15_000, 19_000, 24_000, 30_000], paleto_bay: [17_000, 21_000, 27_000, 33_000] },
   food: { child04: 3_000, child514: 5_000, adult: 8_000, elder: 7_000 },
   transportPerDay: 600,
   fuelPerLiter: 180,
