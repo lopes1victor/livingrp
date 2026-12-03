@@ -28,6 +28,7 @@ precedência sobre o `.env`.
 
 ```bash
 npm run migrate   # aplica engine/migrations/NNNN_*.sql pendentes (reexecutável)
+npm run seed      # Carlos + família Ramos (idempotente; rode depois do migrate)
 npm run dev       # tsx watch
 # ou
 npm run build && npm start
@@ -35,7 +36,7 @@ npm run build && npm start
 
 - `GET /v1/health` — público: `{ ok, version, virtual_time }`.
 - `/v1/bridge/*` — exige `Authorization: Bearer $LW_BRIDGE_TOKEN` (401 sem token).
-  Por ora só `GET /v1/bridge/ping`.
+  `GET /v1/bridge/ping` e `GET /v1/bridge/npc-numbers` (CONTRACT §4).
 
 ## Testar
 
@@ -72,3 +73,16 @@ um único usuário.
 
 O `postinstall` do esbuild (dependência de tsx/vitest) está negado em `allowScripts`: o
 binário vem do pacote opcional da plataforma e o script não é necessário.
+
+## Cidadãos (domínio)
+
+- Código em `src/domain/citizens/`: formatos zod (`schemas.ts`: `logical_position`, agenda
+  semanal, traços, `caused_by`), números de NPC (`phone.ts`) e repositório/serviço
+  (`repository.ts`).
+- Mudança de posição só por `moveCitizen` (um lugar por vez, causa obrigatória, deslocamento
+  parte da posição atual, controle otimista por `expectedFrom`). O banco registra cada mudança
+  em `citizen_position_log` por trigger e recusa `UPDATE` de posição sem novo carimbo.
+- Números npwd de NPC: `^5550\d{6}$` (ex.: `5550100001`), fora da faixa que o qbx_core gera
+  para jogadores. CHECK `citizens_npc_phone_format`.
+- Seed: `src/seed/carlos.ts` (UUIDs fixos, `ON CONFLICT DO NOTHING`; lugares com a origem das
+  coordenadas em `places.source`).
