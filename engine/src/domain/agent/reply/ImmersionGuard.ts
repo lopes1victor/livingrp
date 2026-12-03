@@ -9,7 +9,9 @@ import { normalizeText, stripAccents } from '../parser/rules/normalize.js';
 export const IMMERSION_LEXICON_VERSION = 'immersion_lexicon_v1';
 
 /** `output`: nível 1, nível 2 e autorreferência. `input`: só nível 1 e autorreferência. */
-export type ImmersionMode = 'output' | 'input';
+export type ImmersionMode = 'output' | 'input' | 'label';
+// `label`: rótulo vindo do jogador (nome salvo, lugar, contato). Só o nível 1 que vale em todo
+// lugar: nomes próprios como Claude ou Llama, `rp` e colocações de lugar ("Bar do Jogador") passam.
 
 export interface ImmersionViolation {
   level: 1 | 2 | 'selfref';
@@ -28,37 +30,34 @@ export interface ImmersionMetricsSink {
 // ---------------------------------------------------------------------------------------------
 // Nível 1: sempre barrado.
 // ---------------------------------------------------------------------------------------------
-const LEVEL1_RE = new RegExp(
-  `\\b(?:${[
-    'npcs?',
-    'nao jogaveis',
-    'nao jogavel',
-    'llms?',
-    'prompts?',
-    'chatbots?',
-    'modelo de linguagem',
-    'inteligencia artificial',
-    'assistente virtual',
-    'role ?play',
-    'rp',
-    'fivem',
-    'gta\\d*',
-    'qbox',
-    '(?:re)?spawn\\w*',
-    'quarta parede',
-    // fornecedores e modelos de IA
-    'openai',
-    'anthropic',
-    'chat ?gpt',
-    'gpt\\d*',
-    'claude',
-    'gemini',
-    'copilot',
-    'llama',
-    'deepseek',
-  ].join('|')})\\b`,
-  'g',
-);
+const LEVEL1_ALWAYS = [
+  'npcs?',
+  'nao jogaveis',
+  'nao jogavel',
+  'llms?',
+  'prompts?',
+  'chatbots?',
+  'modelo de linguagem',
+  'inteligencia artificial',
+  'assistente virtual',
+  'role ?play',
+  'fivem',
+  'gta\\d*',
+  'qbox',
+  '(?:re)?spawn\\w*',
+  'quarta parede',
+  // fornecedores e modelos de IA que não são nome de gente
+  'openai',
+  'anthropic',
+  'chat ?gpt',
+  'gpt\\d*',
+  'deepseek',
+];
+/** Só na saída: `rp` solto é "relações públicas" e Claude/Gemini/Copilot/Llama são nomes próprios. */
+const LEVEL1_OUTPUT_ONLY = ['rp', 'claude', 'gemini', 'copilot', 'llama'];
+const mk = (terms: string[]) => new RegExp(`\\b(?:${terms.join('|')})\\b`, 'g');
+const LEVEL1_ALWAYS_RE = mk(LEVEL1_ALWAYS);
+const LEVEL1_OUTPUT_RE = mk([...LEVEL1_ALWAYS, ...LEVEL1_OUTPUT_ONLY]);
 
 /** Termos que a comparação "frouxa" (n.p.c, np c, n9c) também procura; só no nível 1. */
 const LOOSE_TERMS = ['npc', 'llm', 'gta', 'fivem', 'qbox'] as const;
@@ -123,26 +122,72 @@ const ALLOWED: readonly RegExp[] = [
 // Todo padrão com o verbo `e` exige sujeito explícito: "trabalha na fabrica e uma maquina
 // quebrou" não casa.
 // ---------------------------------------------------------------------------------------------
+const ENT = 'npc|ia|ai|bot|robo|personagem|simulacao|i a|a i';
+// "vc e ia comigo?": `ia` sem artigo só é sigla no fim da frase (ou antes de "né/mesmo/hein"); no meio é o verbo.
+const ENT_BARE = 'npc|bot|robo|i a|a i|ia(?=\\s*$|\\s+(?:ne|mesmo|hein)\\b)';
 const SELFREF: ReadonlyArray<{ term: string; re: RegExp }> = [
   {
+    // "sou uma maquina no volante" e "sou um programa de indio" são expressões comuns.
     term: 'self_is_entity',
-    re: /\b(?:eu so sou|eu sou|sou so|sou|tu es)\s+(?:so\s+)?(?:um|uma)\s+(?:npc|ia|ai|bot|robo|programa|maquina|personagem|simulacao)\b/,
+    re: new RegExp(`\\b(?:eu so sou|eu sou|sou so|sou)\\s+(?:so\\s+)?(?:um|uma)\\s+(?:${ENT}|programa(?!\\s+de\\b))\\b`),
   },
   {
-    // "voce e uma maquina" é elogio comum em pt-BR: a máquina só reprova com "eu sou".
+    // Com sujeito de 2ª pessoa colado ao verbo o artigo é opcional ("vc e IA", "voce eh robo").
+    // "voce e uma maquina" é elogio comum em pt-BR e não entra.
     term: 'you_are_entity',
-    re: /\b(?:voce e|vc e|tu e|tu es|voces sao)\s+(?:so\s+)?(?:um|uma)\s+(?:npc|ia|ai|bot|robo|programa|personagem|simulacao)\b/,
+    re: new RegExp(
+      `\\b(?:voce|vc|ce|tu|voces)\\s+(?:e|eh|es|sao)\\s+(?:so\\s+)?(?:(?:um|uma)\\s+(?:${ENT}|programa(?!\\s+de\\b))|(?:${ENT_BARE}))\\b`,
+    ),
   },
   {
     term: 'this_is_a_game',
-    re: /\b(?:isso|isso aqui|aqui|tudo isso|este mundo|esse mundo|a vida)\s+(?:e so|e|eh|parece)\s+(?:um|uma)\s+(?:jogo|simulacao)\b/,
+    re: new RegExp(
+      `\\b(?:isso|isso aqui|aqui|tudo isso|este mundo|esse mundo|a vida)\\s+(?:e so|e|eh|parece)\\s+(?:um|uma)\\s+(?:(?:jogo|game)(?!\\s+(?:duro|limpo|rapido|justo|sujo|decisivo|adiado|cancelado|d[eoa]s?\\s+(?:cintura|futebol|cartas|bicho|baralho|tabuleiro|azar|truco|domino|damas|xadrez|bola|basquete|volei|sinuca|dados|bingo|poker|time|campeonato)))|simulacao)\\b`,
+    ),
   },
 ];
 
-/** Só no modo `input` (detecta a pergunta meta). Sem depender de "?" (a pontuação é removida). */
-const INPUT_ONLY: ReadonlyArray<{ term: string; re: RegExp }> = [
-  { term: 'are_you_real', re: /\b(?:voce|vc|tu)\s+(?:e|eh|es)\s+(?:de verdade|real|humano|humana)\b/ },
-];
+/**
+ * "Você é de verdade?" / "você é real". Só no `input` e por frase: com "?" aceita um enchimento
+ * ("mesmo", "né"); sem "?" a frase tem de ser só isso. "Você é real mesmo, amigo" e "você é
+ * humana demais" não são pergunta meta.
+ */
+const REAL_Q = /^(?:voce|vc|ce|tu)\s+(?:e|eh|es)\s+(?:de verdade|real|humano|humana)(?:\s+(?:mesmo|ne|hein))?$/;
+const REAL_BARE = /^(?:voce|vc|ce|tu)\s+(?:e|eh|es)\s+(?:de verdade|real|humano|humana)$/;
+
+interface Segment {
+  text: string;
+  /** Texto original da frase com a pontuação que a fecha. */
+  raw: string;
+  question: boolean;
+}
+
+const ELLIPSIS_MARK = '\u0001';
+const ACRONYM_MARK = '\u0002';
+
+/**
+ * Frases e orações (., !, ?, ;, vírgula, quebra de linha), antes de qualquer normalização. Ponto
+ * entre letras ("n.p.c", "i.a.") e reticências ("você é... um robô?") fazem parte da frase.
+ */
+function segments(text: string): Segment[] {
+  const guarded = text
+    .replace(/\.{2,}|…/g, (m) => ELLIPSIS_MARK.repeat(m.length))
+    .replace(/(?<=\p{L})\.(?=\p{L})/gu, ACRONYM_MARK);
+  const restore = (t: string) => t.replaceAll(ELLIPSIS_MARK, '.').replaceAll(ACRONYM_MARK, '.');
+  const out: Segment[] = [];
+  for (const m of guarded.matchAll(/([^.!?;,\n]*)([.!?;,\n]*)/g)) {
+    if (m[0].length === 0) continue;
+    out.push({ text: restore(m[1] ?? ''), raw: restore(m[0]), question: (m[2] ?? '').includes('?') });
+  }
+  return out;
+}
+
+function areYouReal(text: string): boolean {
+  return segments(text).some((g) => {
+    const t = plain(g.text);
+    return g.question ? REAL_Q.test(t) : REAL_BARE.test(t);
+  });
+}
 
 /** Texto sem pontuação, depois do `normalizeText` (sem acento, minúsculas, espaços colapsados). */
 function plain(text: string): string {
@@ -154,9 +199,10 @@ function plain(text: string): string {
 export function checkImmersion(text: string, mode: ImmersionMode): ImmersionViolation[] {
   const out: ImmersionViolation[] = [];
   const s = plain(text);
+  const l1 = mode === 'output' ? LEVEL1_OUTPUT_RE : LEVEL1_ALWAYS_RE;
   if (s.length === 0) return out;
 
-  for (const m of s.matchAll(LEVEL1_RE)) out.push({ level: 1, term: m[0] });
+  for (const m of s.matchAll(l1)) out.push({ level: 1, term: m[0] });
   if (out.length === 0) {
     for (const form of looseForms(text)) {
       for (const term of LOOSE_TERMS) {
@@ -165,9 +211,9 @@ export function checkImmersion(text: string, mode: ImmersionMode): ImmersionViol
     }
   }
 
-  for (const { term, re } of SELFREF) if (re.test(s)) out.push({ level: 'selfref', term });
-  if (mode === 'input') {
-    for (const { term, re } of INPUT_ONLY) if (re.test(s)) out.push({ level: 'selfref', term });
+  if (mode !== 'label') {
+    for (const { term, re } of SELFREF) if (re.test(s)) out.push({ level: 'selfref', term });
+    if (mode === 'input' && areYouReal(text)) out.push({ level: 'selfref', term: 'are_you_real' });
   }
 
   if (mode === 'output') {
@@ -189,6 +235,26 @@ export function isImmersionOk(text: string, mode: ImmersionMode): boolean {
  */
 export function isMetaQuestion(text: string): boolean {
   return checkImmersion(text, 'input').length > 0;
+}
+
+/**
+ * Pedido misto ("me busca no hospital; aliás vc é um NPC?"): descarta só as frases meta e devolve
+ * o resto. O deflect só vale quando não sobra nada (`rest` sem letra nem número).
+ */
+export function splitMeta(text: string): { rest: string; hadMeta: boolean; empty: boolean } {
+  const kept: string[] = [];
+  let hadMeta = false;
+  for (const g of segments(text)) {
+    if (g.text.trim().length > 0 && checkImmersion(g.raw, 'input').length > 0) hadMeta = true;
+    else kept.push(g.raw);
+  }
+  if (!hadMeta) {
+    // Nenhuma frase é meta, mas a mensagem inteira é (padrão que atravessa a pontuação).
+    if (checkImmersion(text, 'input').length > 0) return { rest: '', hadMeta: true, empty: true };
+    return { rest: text, hadMeta: false, empty: false };
+  }
+  const rest = kept.join('').replace(/^[\s.,;!?]+|[\s,;]+$/g, '').trim();
+  return { rest, hadMeta: true, empty: !/[\p{L}\p{N}]/u.test(rest) };
 }
 
 export interface GuardedText {
@@ -219,5 +285,5 @@ export function guardedText(
  */
 export function safeLabel(label: string | undefined, fallback: string): string {
   if (label === undefined) return fallback;
-  return isImmersionOk(label, 'output') ? label : fallback;
+  return isImmersionOk(label, 'label') ? label : fallback;
 }

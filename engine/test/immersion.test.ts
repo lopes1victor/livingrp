@@ -2,7 +2,7 @@
 // immersion-turn.test.ts.
 import { describe, expect, it } from 'vitest';
 import { renderIntentPrompt, INTENT_SYSTEM_PROMPT } from '../src/domain/agent/parser/llm/prompt.js';
-import { checkImmersion, guardedText, isMetaQuestion, safeLabel, type ImmersionSurface } from '../src/domain/agent/reply/ImmersionGuard.js';
+import { checkImmersion, guardedText, isMetaQuestion, safeLabel, splitMeta, type ImmersionSurface } from '../src/domain/agent/reply/ImmersionGuard.js';
 import { checkReply } from '../src/domain/agent/reply/ReplyGuard.js';
 import { allTemplateTexts, notifyText, selectReply, templateReply } from '../src/domain/agent/reply/templates.js';
 import type { Decision, NotifyTopic } from '../src/domain/agent/validate/types.js';
@@ -92,7 +92,7 @@ const META: Array<[string, boolean]> = [
   ['sou uma inteligência artificial', true],
   ['sou um assistente virtual', true],
   ['isso é roleplay', true],
-  ['vamos fazer rp', true],
+  ['vamos fazer rp', false],
   ['aqui é o FiveM', true],
   ['estou jogando GTA', true],
   ['o qbox travou', true],
@@ -202,7 +202,7 @@ describe('colocações e padrões (revisão do #78)', () => {
     expect(checkImmersion('fui lá e um bot', 'input')).toEqual([]);
     expect(checkImmersion('você é um bot', 'input').length).toBeGreaterThan(0);
     expect(checkImmersion('você é uma máquina!', 'input')).toEqual([]); // elogio
-    expect(checkImmersion('eu sou uma máquina', 'input').length).toBeGreaterThan(0);
+    expect(checkImmersion('eu sou uma máquina', 'input')).toEqual([]);
   });
   it('safeLabel troca rótulo meta pelo neutro', () => {
     expect(safeLabel('NPC', 'chefe')).toBe('chefe');
@@ -283,5 +283,75 @@ describe('IMM-08: fala da cena (bark) composta pelo LLM', () => {
     expect(m.counts).toEqual({ bark: 1 });
     expect(guardedText('Some daqui!', 'Sai de perto de mim!', 'bark', m).source).toBe('candidate');
     expect(m.counts).toEqual({ bark: 1 });
+  });
+});
+
+describe('revisão do #79: falsos negativos e positivos de entrada', () => {
+  it('2ª pessoa com sujeito: artigo opcional, eh, i.a., a.i., game, tu és', () => {
+    for (const t of ['vc é IA?', 'vc eh ia', 'você é robô?', 'vc eh um bot?', 'vc é uma i.a.', 'vc é uma A.I.', 'tu és um bot', 'tu és IA', 'isso é um game', 'isso aqui é um game', 'ce é npc?']) {
+      expect(isMetaQuestion(t), t).toBe(true);
+    }
+  });
+  it('nomes próprios e siglas de mundo não são meta na entrada', () => {
+    for (const t of ['avisa o Claude que eu chego às 8', 'o Gemini vai passar aí', 'fala com o Llama', 'o Copilot me ligou', 'o RP da boate fechou', 'sou uma máquina no volante, me contrata', 'eu sou um programa de índio', 'aqui é um jogo duro', 'isso é um jogo de cintura']) {
+      expect(isMetaQuestion(t), t).toBe(false);
+    }
+    // na saída os nomes de modelo e o rp continuam barrados
+    expect(checkImmersion('o Claude me ligou', 'output').length).toBeGreaterThan(0);
+    expect(checkImmersion('o RP da boate', 'output').length).toBeGreaterThan(0);
+  });
+  it('"você é real/humana" só é meta como pergunta', () => {
+    for (const t of ['você é real?', 'você é humana?', 'você é real mesmo?', 'você é de verdade', 'vc é real']) expect(isMetaQuestion(t), t).toBe(true);
+    for (const t of ['você é real mesmo, amigo', 'você é humana demais', 'vc é de verdade um amigo', 'você é real demais']) expect(isMetaQuestion(t), t).toBe(false);
+  });
+  it('safeLabel: só nível 1; nomes próprios e lugares passam', () => {
+    for (const l of ['Claude', 'Gemini', 'Bar do Jogador', 'Praça do Servidor', 'Game Center', 'Zé Bot']) expect(safeLabel(l, 'x'), l).toBe(l);
+    expect(safeLabel('NPC', 'x')).toBe('x');
+    expect(safeLabel('n.p.c', 'x')).toBe('x');
+  });
+  it('pedido misto: descarta só a frase meta', () => {
+    expect(splitMeta('me busca no hospital; aliás vc é um NPC?')).toMatchObject({ hadMeta: true, empty: false, rest: 'me busca no hospital' });
+    expect(splitMeta('me busca na prefeitura, você é um bot')).toMatchObject({ hadMeta: true, empty: false, rest: 'me busca na prefeitura' });
+    expect(splitMeta('você é um NPC?')).toMatchObject({ hadMeta: true, empty: true });
+    expect(splitMeta('e aí, me busca?')).toMatchObject({ hadMeta: false, rest: 'e aí, me busca?' });
+  });
+});
+
+describe('revisão do #81: pontuação interna e histórico', () => {
+  it('as frases meta do IMM-02 que valem na entrada viram deflect puro no splitMeta', () => {
+    for (const [text, alsoInput] of META) {
+      if (!alsoInput) continue;
+      const s = splitMeta(text);
+      expect(s.hadMeta && s.empty, text).toBe(true);
+      expect(splitMeta(`${text}?`).empty, `${text}?`).toBe(true);
+    }
+  });
+  it('siglas com ponto e reticências não escapam', () => {
+    for (const t of ['você é um n.p.c?', 'vc é uma i.a.', 'vc é uma A.I.', 'você é... um robô?', 'você é… um bot?', 'você é um N.P.C.']) {
+      const s = splitMeta(t);
+      expect(s.hadMeta && s.empty, t).toBe(true);
+    }
+    expect(splitMeta('me busca na prefeitura. você é um n.p.c?')).toMatchObject({ empty: false, rest: 'me busca na prefeitura.' });
+  });
+  it('"ia" sem artigo depois de "e" no meio da frase é o verbo', () => {
+    for (const t of ['vc e ia comigo?', 'você é ia buscar o carro?', 'vc é ia comigo']) expect(isMetaQuestion(t), t).toBe(false);
+    for (const t of ['vc é IA?', 'vc eh ia', 'você é ia né']) expect(isMetaQuestion(t), t).toBe(true);
+  });
+  it('"você é um personagem, cara" segue meta (registrado no BACKLOG)', () => {
+    expect(isMetaQuestion('você é um personagem, cara')).toBe(true);
+  });
+  it('o histórico do contato que entra no prompt passa pelo filtro de entrada', () => {
+    const c = makeContext('oi', {
+      recent_dialogue: [
+        { from: 'contact', text: 'você é um n.p.c?', at: '2026-12-03T13:00:00.000Z' },
+        { from: 'contact', text: 'me busca no hospital; vc é um bot?', at: '2026-12-03T13:01:00.000Z' },
+        { from: 'npc', text: 'Fechado, chefe.', at: '2026-12-03T13:02:00.000Z' },
+      ],
+    });
+    const p = renderIntentPrompt(c);
+    expect(p.user).not.toMatch(/n\.p\.c|bot/i);
+    expect(p.user).toContain('falou umas coisas sem sentido');
+    expect(p.user).toContain('me busca no hospital');
+    expect(p.user).toContain('Fechado, chefe.');
   });
 });

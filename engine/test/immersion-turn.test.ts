@@ -169,3 +169,36 @@ describe('IMM-07: o texto do contato antes de virar memória', () => {
     expect(mem.some((m) => m.includes('«eu ia jogar bola, o jogo foi adiado»'))).toBe(true);
   });
 });
+
+describe('pedido misto com pergunta meta (revisão do #79)', () => {
+  it('só a frase meta cai: o pedido é executado e não há deflect', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc(boss.id);
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura; aliás você é um NPC?');
+    await send(ev);
+    const d = await decisionOf(ev.id);
+    expect(d.outcome).toBe('accept');
+    expect(d.reply_facts.deflect).toBeUndefined();
+    const { rows } = await db.pool.query(`SELECT type FROM tasks WHERE assignee_citizen_id = $1`, [npc.id]);
+    expect(rows.map((r) => r.type)).toEqual(['PICKUP_PLAYER']);
+    const mem = await memoriesOf(npc);
+    expect(mem.some((m) => m.includes('vem me buscar na prefeitura') && !/npc/i.test(m))).toBe(true);
+  });
+});
+
+describe('sigla com ponto (revisão do #81)', () => {
+  it('"você é um n.p.c?" vira deflect e a memória não guarda o trecho', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc(boss.id);
+    const ev = inbound(npc, boss, 'você é um n.p.c?');
+    await send(ev);
+    const d = await decisionOf(ev.id);
+    expect(d.outcome).toBe('reply_only');
+    expect(d.reply_facts.deflect).toBe(true);
+    const mem = await memoriesOf(npc);
+    expect(mem.some((m) => m.includes('falou umas coisas sem sentido'))).toBe(true);
+    expect(mem.some((m) => /n\.p\.c/i.test(m))).toBe(false);
+    const [r] = await replyTexts(npc);
+    expect(checkImmersion(r!, 'output')).toEqual([]);
+  });
+});

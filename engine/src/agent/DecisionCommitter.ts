@@ -27,8 +27,8 @@ import {
   DEFAULT_VALIDATOR_CONFIG,
   RuleBasedIntentParser,
   selectReply,
-  isImmersionOk,
-  isMetaQuestion,
+  safeLabel,
+  splitMeta,
   type ImmersionMetricsSink,
   validate,
   type AgentContext,
@@ -196,6 +196,12 @@ type Routed =
   | { kind: 'turn'; msg: InboundMsg; npcId: string; ingestSeq: string; receivedAt: Date };
 
 type Prepared = Extract<Routed, { kind: 'turn' }> & { context: AgentContext };
+
+/** Texto do contato sem as frases meta (ADR 0013 §3.2); vazio se só havia pergunta meta. */
+function spokenText(text: string): string {
+  const s = splitMeta(text);
+  return s.hadMeta ? (s.empty ? '' : s.rest) : text;
+}
 
 /** Turno fixo da pergunta meta (ADR 0013 §3.2): SMALL_TALK, nenhum ato social. */
 const META_TURN: ParsedTurn = {
@@ -506,7 +512,7 @@ export class AgentService {
       requester_citizen_id: requesterId,
       requester_qbox_citizenid: req.qbox_citizenid,
     });
-    const validated = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, { message_text: msg.text });
+    const validated = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, { message_text: spokenText(msg.text) });
 
     // Destinatário validado e normalizado NESTA transação, antes de qualquer tarefa: sem endereço
     // que a ponte aceite, recusa o turno (sem decisão, sem tarefa, sem comando).
@@ -526,7 +532,7 @@ export class AgentService {
       speakerId: requesterId,
       speakerLabel: req.label,
       // Pergunta meta (ADR 0013 §3.2): nenhum ato social, nem pela detecção por léxico do texto.
-      text: turn.intents[0]?.kind === 'SMALL_TALK' && turn.intents[0].topic === 'meta' ? '' : msg.text,
+      text: turn.intents[0]?.kind === 'SMALL_TALK' && turn.intents[0].topic === 'meta' ? '' : spokenText(msg.text),
       turn,
       decision: validated,
       at: vt,
@@ -700,8 +706,13 @@ export class AgentService {
    */
   private async parseWithDeadline(context: AgentContext, eventId: string): Promise<ParsedTurn> {
     // ADR 0013 §3.2: pergunta meta ('você é um NPC?') vira conversa fiada com deflect, sem ato
-    // social e sem chamar o parser (nem o LLM).
-    if (isMetaQuestion(context.message.text)) return META_TURN;
+    // social e sem chamar o parser (nem o LLM). Num pedido misto só as frases meta caem; o resto
+    // segue para o parser, e o deflect só acontece se não sobrar nada.
+    const split = splitMeta(context.message.text);
+    if (split.hadMeta) {
+      if (split.empty) return META_TURN;
+      context = { ...context, message: { ...context.message, text: split.rest } };
+    }
     try {
       return await this.raceDeadline(this.parser, context, eventId);
     } catch (err) {
@@ -757,11 +768,13 @@ export class AgentService {
     const smallTalk = d.primary_intent === 'SMALL_TALK';
     // ADR 0013 §3.2: o texto do contato com trecho meta vira 'falou umas coisas sem sentido'
     // antes de virar memória (só nível 1 e autorreferência; o nível 2 não roda na entrada).
-    const clipped = text.length > 160 ? `${text.slice(0, 157)}...` : text;
-    const meta = !isImmersionOk(text, 'input');
+    const split = splitMeta(text);
+    const meta = split.hadMeta && split.empty;
+    const spoken = split.hadMeta ? split.rest : text;
+    const clipped = spoken.length > 160 ? `${spoken.slice(0, 157)}...` : spoken;
     const decided =
       d.outcome === 'accept'
-        ? `Aceitei o pedido de ${label}${d.reply_facts.place_label ? ` (${d.reply_facts.place_label})` : ''}.`
+        ? `Aceitei o pedido de ${label}${d.reply_facts.place_label ? ` (${safeLabel(d.reply_facts.place_label, 'um lugar')})` : ''}.`
         : d.outcome === 'decline'
           ? `Recusei o pedido de ${label} (${d.reasons[0] ?? 'sem motivo'}).`
           : `Respondi a ${label} (${d.outcome}).`;
