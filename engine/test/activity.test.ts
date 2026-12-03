@@ -2,7 +2,7 @@
 // teste, handlers de tick chamados numa transação que imita a do tick, worker chamado à mão.
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ActivityService,
   ActivityWorker,
@@ -20,13 +20,24 @@ import { TickRegistry } from '../src/clock/scheduler.js';
 import { withTransaction, type PoolClient } from '../src/db.js';
 import { moveCitizen } from '../src/domain/citizens/repository.js';
 import { PgAiBudget, type PgAiBudgetOptions } from '../src/domain/ai/PgAiBudget.js';
+import {
+  demote as demotePopulation,
+  processPromotion,
+  requestPromotion,
+  seedPopulationMvp,
+  worldVirtualTime,
+} from '../src/domain/population/index.js';
 import { ensureCell, moveCell, moveCitizen as moveCitizenLedger, openEvent } from '../src/domain/population/ledger.js';
+import { runRoutineArrivals, runRoutineTick } from '../src/domain/routine/handler.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { replayEvents } from '../src/events/replay.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, SEED_PHONES, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+// Cada teste monta um mundo (migração + seed); sob carga do Postgres compartilhado, 30 s não bastam.
+vi.setConfig({ testTimeout: 180_000 });
 
 const logger = pino({ level: 'silent' });
 const VT0 = new Date('2026-03-02T08:00:00.000Z'); // segunda-feira
@@ -269,6 +280,99 @@ describe('linhas de camada: só NPC individualizado (ACT-28, ACT-42)', () => {
     expect(log.rows[4]!.caused_by).toBe(`demographic:${demEv}`);
     expect(await count(w, 'SELECT count(*) AS n FROM citizens WHERE id = $1', [CARLOS])).toBe(1);
     expect(await count(w, 'SELECT count(*) AS n FROM memories WHERE citizen_id = $1', [CARLOS])).toBe(memBefore);
+  });
+});
+
+describe('rotina do Carlos: camadas (padrão) x rotina no tick do main', () => {
+  it('mesmas posições e veículo, passo a passo, ao longo de um dia', async () => {
+    // Mundo "main": rotina no tick médio + chegadas no rápido. Mundo "camadas": layer_a no worker.
+    const main = await makeWorld();
+    const layers = await makeWorld();
+    const FAST = 5 * MIN; // passo do teste; o tick médio a cada 15 min
+    const start = new Date('2026-03-02T05:00:00.000Z').getTime();
+    const snap = async (w: World) =>
+      (
+        await w.db.pool.query(
+          `SELECT c.id, c.logical_position, v.logical_position AS vehicle FROM citizens c
+             LEFT JOIN vehicles v ON v.owner_citizen_id = c.id WHERE c.kind = 'npc' ORDER BY c.id, v.id`,
+        )
+      ).rows;
+    // As linhas nasceram com next_a_at = hora do seed (08:00); o dia do teste começa às 05:00.
+    await layers.db.pool.query('UPDATE citizen_activity SET next_a_at = $1', [new Date(start)]);
+    let moves = 0;
+    let last = JSON.stringify(await snap(main));
+    for (let t = start; t <= start + 21 * 60 * MIN; t += FAST) {
+      const vt = new Date(t);
+      for (const w of [main, layers]) {
+        w.clock.t = vt;
+        await w.db.pool.query('UPDATE world_clock SET virtual_time = GREATEST(virtual_time, $1)', [vt]);
+      }
+      const fastNo = Math.floor(t / MIN);
+      const mediumNo = Math.floor(t / (15 * MIN));
+      const isMedium = t % (15 * MIN) === 0;
+      // main
+      await tick(main, 'fast', fastNo, vt, async (ctx) => {
+        await runRoutineArrivals(ctx);
+      });
+      if (isMedium) await tick(main, 'medium', mediumNo, vt, async (ctx) => {
+        await runRoutineTick(ctx);
+      });
+      // camadas
+      await tick(layers, 'fast', fastNo, vt);
+      if (isMedium) await tick(layers, 'medium', mediumNo, vt);
+      await layers.worker.drain();
+      const a = JSON.stringify(await snap(main));
+      expect(JSON.stringify(await snap(layers)), vt.toISOString()).toBe(a);
+      if (a !== last) moves++;
+      last = a;
+    }
+    expect(moves).toBeGreaterThan(1); // o Carlos de fato saiu e chegou no dia
+  });
+});
+
+describe('promoção e rebaixamento reais (#44)', () => {
+  it('promoção da coorte cria a linha em A; rebaixamento remove; re-promoção (mesmo cidadão) volta em A', async () => {
+    const w = await makeWorld();
+    await seedPopulationMvp(w.db.pool);
+    const subject = `hire:${randomUUID()}`;
+    const hire = async () =>
+      requestPromotion(w.db.pool, {
+        subject_key: subject,
+        trigger_kind: 'hire',
+        region: 'los_santos',
+        cell_filter: { age_bands: ['25_34', '35_44', '45_54', '55_64'], work_statuses: ['employed', 'unemployed'] },
+        caused_by: `contract:${randomUUID()}`,
+        virtual_time: await worldVirtualTime(w.db.pool),
+      });
+    await hire();
+    const first = await processPromotion(w.db.pool, subject);
+    expect(first.outcome).toBe('promoted');
+    const ana = (first as { citizen_id: string }).citizen_id;
+    const row = await layerOf(w, ana);
+    expect(row).toMatchObject({ layer: 'A' });
+    expect(row!.layer_caused_by).toMatch(/^demographic:[0-9a-f-]{36}$/);
+
+    await tick(w, 'medium', 1, VT0); // pendente layer_a da Ana
+    await w.db.pool.query(`UPDATE world_clock SET virtual_time = virtual_time + interval '31 days' WHERE id`);
+    const d = await demotePopulation(w.db.pool, {
+      citizenId: ana,
+      source: `admin:${randomUUID()}`,
+      causedBy: 'admin:auditor',
+      reason: 'teste',
+      virtualTime: await worldVirtualTime(w.db.pool),
+    });
+    expect(d.outcome).toBe('demoted');
+    expect(await layerOf(w, ana)).toBeNull();
+    expect(await count(w, `SELECT count(*) AS n FROM activity_jobs WHERE citizen_id = $1 AND status = 'pending'`, [ana])).toBe(0);
+    const demLog = await w.db.pool.query('SELECT to_layer, caused_by FROM citizen_activity_log WHERE citizen_id = $1 ORDER BY id DESC LIMIT 1', [ana]);
+    expect(demLog.rows[0]).toEqual({ to_layer: 'none', caused_by: `demographic:${(d as { event_id: string }).event_id}` });
+
+    await hire();
+    const second = await processPromotion(w.db.pool, subject);
+    expect(second).toMatchObject({ outcome: 'repromoted', citizen_id: ana });
+    expect(await layerOf(w, ana)).toMatchObject({ layer: 'A' });
+    const all = await w.db.pool.query<{ to_layer: string }>('SELECT to_layer FROM citizen_activity_log WHERE citizen_id = $1 ORDER BY id', [ana]);
+    expect(all.rows.map((r) => r.to_layer)).toEqual(['A', 'none', 'A']);
   });
 });
 
