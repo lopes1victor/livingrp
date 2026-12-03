@@ -13,6 +13,8 @@ import { registerLoggingHandlers } from './events/ingest.js';
 import { EventHandlerRegistry } from './events/registry.js';
 import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
+import { AgentService } from './agent/DecisionCommitter.js';
+import { TaskEngine } from './tasks/TaskEngine.js';
 
 export interface Engine {
   config: Config;
@@ -83,6 +85,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Resultados de money.* → ledger (B3) na mesma transação do resultado.
   registerMoneyResultHandlers(outbox, { logger });
   outbox.startExpiry(opts.expiryIntervalMs);
+
+  // Motor de tarefas (C3) e turno do agente (phone.message.inbound → decisão → tarefas).
+  const taskEngine = new TaskEngine({ clock, logger });
+  taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
+  new AgentService({ clock, engine: taskEngine, logger }).register(eventRegistry);
 
   const scheduler = new TickScheduler({
     pool,
