@@ -7,6 +7,8 @@ name: livingworld
 services:
   postgres:
     image: postgres:16
+    # vários testes e worktrees em paralelo usam o mesmo Postgres de dev
+    command: ["postgres", "-c", "max_connections=${LW_PG_MAX_CONNECTIONS:-400}"]
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${LW_PG_USER:-livingworld}
