@@ -9,6 +9,7 @@ import { markCitizenDead } from '../src/domain/citizens/repository.js';
 import {
   closeCohortWeek,
   computeEconomyCheck,
+  economyUnits,
   economyOptions,
   resolveEconomyPrices,
   runEconomyPass,
@@ -393,6 +394,54 @@ describe('ECO-06: membro morre no meio da semana', () => {
     const check = await computeEconomyCheck(pool, P(2), OPT);
     expect(e2Of(check, [occ])).toEqual([{ key: `econ:wage:${occ}:0`, paid: 0, arrears: 0, salary: 40_000 }]);
     expect(check.ok).toBe(false);
+  });
+});
+
+describe('domicílio de mortos sem semana qualificável (não bloqueante da revisão do #58)', () => {
+  const listed = async (hh: string) => (await economyUnits(pool)).some((u) => u.key === hh);
+  const econTxOf = async (keys: string[]) =>
+    (
+      await pool.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM ledger_transactions
+          WHERE idempotency_key LIKE 'econ:%' AND EXISTS (SELECT 1 FROM unnest($1::text[]) k WHERE strpos(idempotency_key, k) > 0)`,
+        [keys],
+      )
+    ).rows[0]!.n;
+
+  it('todos morreram antes da 1ª semana inteira: a semana congela como extinta e o domicílio sai da lista', async () => {
+    const h = await mkHousehold(pool, { people: [{ salary: 40_000 }, {}] });
+    // Entrada na quarta da W00; as mortes são na quinta e na sexta da W00, antes da 1ª semana inteira (W02 neste calendário).
+    await markCitizenDead(pool, { citizenId: h.ids[0]!, causedBy: 'tick:demographic:ecodd', virtualTime: at(0, 3) });
+    await markCitizenDead(pool, { citizenId: h.ids[1]!, causedBy: 'tick:demographic:ecodd', virtualTime: at(0, 4) });
+    expect(await listed(h.hh)).toBe(true);
+    await pass(pool, at(3), [h.unit]);
+    expect((await markers(pool, h.hh)).map((x) => [x.period, x.status, x.summary.frozen, x.summary.members])).toEqual([[P(2), 'frozen', 'extinct', 0]]);
+    // Ninguém estava contado na W01: nada pago, nada cobrado.
+    expect(await econTxOf([h.hh, ...h.ids, ...h.occs])).toBe(0);
+    expect(await listed(h.hh)).toBe(false);
+    // Passadas seguintes não fazem mais nada com ele.
+    await pass(pool, at(6), [h.unit]);
+    expect(await markers(pool, h.hh)).toHaveLength(1);
+  });
+
+  it('morto sem evento `death` no livro (agregado; vínculo fechado por morte, como no backfill da 0024): congela e sai da lista', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    // Rebaixado antes da 1ª semana inteira; depois morre como agregado, sem movimento próprio no livro
+    // (a troca de status vai com um evento adjustment, como no §6.5), e a 0024 fecha o vínculo por morte.
+    expect(await demote(pool, { householdId: h.hh, source: 'tick:ecodd', causedBy: 'tick:ecodd', virtualTime: at(0, 3) })).toMatchObject({ outcome: 'demoted' });
+    await withTransaction(pool, async (c) => {
+      await openEvent(c, { idempotency_key: `ecodd:dead:${h.hh}`, type: 'adjustment', caused_by: 'admin:ecodd', reason: 'teste: morte de agregado', virtual_time: at(0, 4) });
+      await c.query(`SELECT lw_set_cause('status_cause', 'admin:ecodd')`);
+      await c.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [h.ids[0]]);
+      await c.query(`UPDATE household_members SET left_at = now(), left_reason = 'death' WHERE household_id = $1 AND left_at IS NULL`, [h.hh]);
+    });
+    expect((await pool.query(`SELECT 1 FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id WHERE m.citizen_id = $1 AND e.type = 'death'`, [h.ids[0]])).rowCount).toBe(0);
+    expect(await listed(h.hh)).toBe(true);
+    await pass(pool, at(3), [h.unit]);
+    // Pelo histórico, a última saída dele do livro é o rebaixamento.
+    expect((await markers(pool, h.hh)).map((x) => [x.period, x.status, x.summary.frozen])).toEqual([[P(2), 'frozen', 'demoted']]);
+    expect(await econTxOf([h.hh, ...h.ids])).toBe(0);
+    expect(await listed(h.hh)).toBe(false);
   });
 });
 

@@ -25,7 +25,8 @@ export interface EconomyPassReport {
   pending: boolean;
 }
 
-async function units(pool: Pool): Promise<EconomyUnit[]> {
+/** Unidades que a passada visita (exportada para os testes). */
+export async function economyUnits(pool: Pool): Promise<EconomyUnit[]> {
   // Domicílios com vínculo aberto, e os que têm membro que saiu por MORTE (0024) a partir do início
   // da próxima semana deles: a semana da morte ainda é deles (salário do período anterior à morte;
   // congelar e extinguir quando o último membro morre). Mesma filiação de close.ts (MEMBER_SINCE_SQL).
@@ -68,7 +69,7 @@ export async function runEconomyPass(
 ): Promise<EconomyPassReport> {
   const now = opts.now ?? (await pool.query<{ v: Date }>('SELECT virtual_time AS v FROM world_clock WHERE id')).rows[0]!.v;
   const report: EconomyPassReport = { closed: 0, frozen: 0, cohorts: 0, checks: 0, failed: 0, pending: false };
-  for (const unit of opts.units ?? (await units(pool))) {
+  for (const unit of opts.units ?? (await economyUnits(pool))) {
     for (let i = 0; i < o.maxWeeksPerRun; i++) {
       try {
         // Pré-checagem sem trava (revisão do #58): só abre a transação, e trava os membros, se
