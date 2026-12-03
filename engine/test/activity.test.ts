@@ -207,7 +207,7 @@ describe('linhas de camada: só NPC individualizado (ACT-28, ACT-42)', () => {
       DROP TRIGGER citizens_activity_position_changed ON citizens;
       DROP TRIGGER tasks_activity_movement_ended ON tasks;
       DROP FUNCTION lw_activity_position_changed(), lw_activity_movement_task_ended();
-      DROP INDEX world_events_phone_to_number_idx, world_events_player_position_idx;
+      DROP INDEX world_events_phone_to_number_idx; -- o índice de posição da 0022 é o da 0029 (o nome da 0022 é o da 0009)
       DROP TABLE activity_jobs, citizen_activity_log, citizen_activity;
       DROP FUNCTION lw_citizens_activity_sync(), lw_activity_add(uuid, text), lw_activity_remove(uuid, text),
                     lw_activity_population_cause(uuid), lw_activity_now(), lw_citizen_activity_npc_only(), lw_activity_cause_ok(text);

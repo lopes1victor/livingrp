@@ -30,8 +30,10 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0025 | Worker de turno do agente: `agent_decisions.decision`/`reply_target`/`replied_at`, índices da fila de `phone.message.inbound` e dos marcadores `agent.*` (ADR 0004 §4.1/§4.5, PER-04) | feat/C3-turn-worker | 0002, 0010 | em revisão |
 | 0026 | Polícia, mandado e custódia (ADR 0009): `incidents`, `perceptions`, `legal_cases`, `case_evidence`, `warrants`, `flagrante_records`, `police_operations` (+ membros, avistamentos), `capture_attempts`, `custody_slots`, `custody`, `prison_visits`, `justice_rules`; `police_station` e `prison` em `places.kind` (CHECK com a lista inteira, igual na 0023); `custody_arrests` (desfecho único); tipos de tarefa policiais em `tasks_movement_types` | ADR 0009 | 0003, 0010, 0017, 0022, 0023 | reservada |
 | 0027 | Índices parciais da densidade física (F3-08): `tasks_physical_open_idx`, `tasks_physical_recent_idx` (contagem de ocupantes) e `tasks_materialize_deferred_idx` (fila dos adiados) | #55 | 0010 | em revisão |
+| 0028 | (reservada: ADR 0010) | #60 | — | reservada |
+| 0029 | Índice `world_events_player_position_vt_idx` (`virtual_time`, só `player.position`) que a 0022 nunca criou: o nome que ela usou já era do índice da 0009, e o `IF NOT EXISTS` pulou. O índice da 0009 não muda | fix/0029-indice-posicao-virtual | 0009, 0022 | em revisão |
 
-Próximo livre: 0028.
+Próximo livre: 0030.
 
 ## Regras
 

@@ -396,6 +396,8 @@ O que entrou e onde difere do texto acima:
 - **Orçamento**: com `LW_ACTIVITY_B_USE_LLM` e um planner LLM injetado, o job reserva no `PgAiBudget` (`purpose = 'plan'`, escopos `global` → `plan:global` → `npc`), reusa a reserva aberta da mesma vaga na retentativa e **libera** a reserva quando o job vira `dead`. O commit do uso real acontece logo depois da T2 (não dentro dela); uma queda entre as duas deixa a reserva para o `expireStale`.
 - **Ordem de travas**: promoção para C e job `relevance` pegam primeiro o advisory `lw:activity:c` e depois a linha de `citizen_activity`; na transação do evento, a camada roda antes do agente (camada → cidadão).
 
+- **Índice por `virtual_time` de `player.position`: corrigido na 0029.** A 0022 pediu `CREATE INDEX IF NOT EXISTS world_events_player_position_idx ... (virtual_time)`, mas esse nome já era do índice da 0009 (por `citizenid` e `ingest_seq`), e o `IF NOT EXISTS` pulou a criação sem erro. A 0029 cria o índice com o nome `world_events_player_position_vt_idx`; o da 0009 não muda. `test/arch/migration-index-names.test.ts` reprova nomes de índice repetidos entre migrações.
+
 ## 8. Casos de teste (Given / When / Then)
 
 Vitest contra Postgres do docker-compose, relógio virtual controlado pelo teste (`VirtualClock` falso), `TickScheduler.runDue()` e o worker chamados à mão.
