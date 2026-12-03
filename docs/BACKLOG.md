@@ -56,6 +56,15 @@ Ordem = prioridade. "Lote" agrupa o que pode rodar em paralelo.
 ## Depois do slice
 Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), na ordem e dependências da planilha.
 
+## Decisões de produto registradas
+
+- **Fase 5, política (decisão do usuário, 03/12/2026):** o personagem do usuário começa o jogo **já como governador eleito**, no primeiro mandato. Nas eleições seguintes ele disputa normalmente e **pode perder**. Requisito do F5-01 (estrutura política) e do F5-03 (eleições).
+  - **Estado:** governador (e vice). O mandato inicial do jogador é criado pelo seed como resultado de uma eleição fictícia já ocorrida, com histórico e votos, e não como cargo fixo.
+  - **Regiões = municípios** (Los Santos, Sandy Shores, Paleto Bay; documento §5), cada um com **prefeito** e **câmara de vereadores**.
+  - **Distritos/bairros** dentro dos municípios (base para zona eleitoral e opinião local).
+  - **Assembleia estadual** com **deputados eleitos por região**.
+  - Os titulares de cargo ficam protegidos contra rebaixamento (ver a pendência do PR #44 acima).
+
 ## Pendências registradas
 
 - **Consequências da morte de NPC (F3-03, revisão do #45; documento §6.2):** hoje a morte só muda o status e o livro demográfico, encerra os contratos (`death`) e cancela as cobranças ainda não entregues. Ficam pendentes:
