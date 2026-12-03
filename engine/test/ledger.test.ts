@@ -344,3 +344,41 @@ describe('concorrência real', () => {
     expect(await getGlobalSum(pool)).toBe(0);
   });
 });
+
+describe('lock de moeda/titular', () => {
+  it('moeda da conta não muda enquanto um lançamento nela está aberto; depois fica congelada', async () => {
+    const npc = await newNpcAccount('Moeda');
+    const c1 = await wide.connect();
+    const c2 = await wide.connect();
+    try {
+      await c1.query('BEGIN');
+      await postTransaction(c1, {
+        idempotency_key: `moeda-${randomUUID()}`,
+        description: 'emissão',
+        caused_by: 'test:moeda',
+        virtual_time: VT,
+        entries: [
+          { account_code: SYSTEM_ACCOUNTS.WORLD, amount_cents: -100 },
+          { account_id: npc.id, amount_cents: 100 },
+        ],
+      });
+      // Conta ainda sem lançamentos confirmados: sem o lock, a troca passaria.
+      await c2.query(`SET statement_timeout = '300ms'`);
+      await expect(c2.query(`UPDATE accounts SET currency = 'BRL' WHERE id = $1`, [npc.id])).rejects.toMatchObject({
+        code: '57014',
+      });
+      await expect(
+        c2.query(`UPDATE accounts SET currency = 'BRL' WHERE code = $1`, [SYSTEM_ACCOUNTS.WORLD]),
+      ).rejects.toMatchObject({ code: '57014' });
+      await c1.query('COMMIT');
+      await expect(c2.query(`UPDATE accounts SET currency = 'BRL' WHERE id = $1`, [npc.id])).rejects.toThrow(
+        /moeda e titular não podem mudar/,
+      );
+    } finally {
+      await c1.query('ROLLBACK').catch(() => undefined);
+      await c2.query('RESET statement_timeout').catch(() => undefined);
+      c1.release();
+      c2.release();
+    }
+  });
+});

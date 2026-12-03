@@ -87,29 +87,52 @@ function contentDiff(
 }
 
 /**
- * Trava (em ordem de id, para não haver deadlock) as contas sujeitas à política de
- * saldo não negativo que serão debitadas, e valida o saldo disponível ANTES de
- * inserir qualquer linha. O trigger adiado da 0004 repete a verificação no COMMIT
- * (defesa em profundidade para escritas fora deste serviço).
+ * Trava as contas da transação e valida moeda e saldo ANTES de inserir qualquer linha.
+ *
+ * - Contas de cidadão/residência/empresa: FOR UPDATE, em ordem de id (sem deadlock
+ *   entre lançamentos). Serializa débitos da mesma conta; o trigger adiado da 0004
+ *   repete a verificação de saldo no COMMIT (defesa para escritas fora do serviço).
+ * - Contas externas/de sistema/governo: FOR SHARE. Não serializa lançamentos entre
+ *   si (ext:qbox e sys:world são pontos quentes), mas impede que moeda/titular
+ *   mudem enquanto a transação está aberta — a 0001 só congela a conta depois que
+ *   ela tem lançamentos confirmados.
+ * - A moeda é relida depois do lock: é ela que vale para a regra de moeda única.
  */
-async function lockAndCheckDebits(
+async function lockAccountsAndCheck(
   client: PoolClient,
   accounts: Account[],
   entries: LedgerEntry[],
   reserved: ReadonlyMap<string, number>,
 ): Promise<void> {
+  const owned = [...new Set(accounts.filter((a) => a.non_negative).map((a) => a.id))].sort();
+  const free = [...new Set(accounts.filter((a) => !a.non_negative).map((a) => a.id))].sort();
+  const currencies = new Set<string>();
+  if (owned.length > 0) {
+    const r = await client.query<{ currency: string }>(
+      'SELECT currency FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE',
+      [owned],
+    );
+    r.rows.forEach((row) => currencies.add(row.currency));
+  }
+  if (free.length > 0) {
+    const r = await client.query<{ currency: string }>(
+      'SELECT currency FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR SHARE',
+      [free],
+    );
+    r.rows.forEach((row) => currencies.add(row.currency));
+  }
+  if (currencies.size > 1) {
+    throw new LedgerValidationError('ledger: transação mistura moedas', { currencies: [...currencies] });
+  }
+
   const debits = new Map<string, number>();
   entries.forEach((e, i) => {
-    if (e.amount_cents < 0 && accounts[i]!.non_negative) {
-      debits.set(e.account_id, (debits.get(e.account_id) ?? 0) - e.amount_cents);
-    }
+    if (e.amount_cents < 0 && accounts[i]!.non_negative) debits.set(e.account_id, -e.amount_cents);
   });
   if (debits.size === 0) return;
-  const ids = [...debits.keys()].sort();
-  await client.query('SELECT id FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [ids]);
   const { rows } = await client.query<{ id: string; available: string }>(
     'SELECT id, lw_account_available_cents(id) AS available FROM unnest($1::uuid[]) AS id',
-    [ids],
+    [[...debits.keys()]],
   );
   for (const row of rows) {
     // A reserva que está sendo liquidada nesta mesma transação volta a ficar disponível.
@@ -149,7 +172,9 @@ export async function postTransactionWithReservations(
     const entries: LedgerEntry[] = tx.entries.map((e, i) => ({ account_id: accounts[i]!.id, amount_cents: e.amount_cents }));
 
     if (new Set(entries.map((e) => e.account_id)).size !== entries.length) {
-      throw new LedgerValidationError('ledger: a mesma conta aparece mais de uma vez na transação');
+      // Inclui débito e crédito na mesma conta: seria movimento sem efeito que
+      // esconderia o valor real e burlaria a checagem de saldo por lançamento.
+      throw new LedgerValidationError('ledger: a mesma conta aparece mais de uma vez na transação (débito e crédito na mesma conta não são permitidos)');
     }
     const currencies = new Set(accounts.map((a) => a.currency));
     if (currencies.size > 1) {
@@ -167,7 +192,7 @@ export async function postTransactionWithReservations(
     const already = await getTransactionByKey(client, tx.idempotency_key);
     if (already) return returnExisting(already);
 
-    await lockAndCheckDebits(client, accounts, entries, reserved);
+    await lockAccountsAndCheck(client, accounts, entries, reserved);
 
     // Corrida com outra conexão usando a mesma chave: ON CONFLICT espera a outra
     // terminar; se ela confirmou, não inserimos nada e devolvemos a dela.
