@@ -59,6 +59,22 @@ export function publicRoleOf(titles: readonly string[]): PublicRole {
   return null;
 }
 
+/** Provocação confirmada (ADR 0013 §4.2): insulto ou ameaça do jogador ao NPC, no turno. */
+export interface ProvocationEvent {
+  npcId: string;
+  speakerId: string;
+  speakerQboxId: string | null;
+  act: 'insult' | 'threat';
+  /** Intensidade aplicada (já com o teto e a corroboração). */
+  intensity: number;
+  /** `msg:<id>` do evento do turno. */
+  eventId: string;
+  at: Date;
+}
+
+/** Gancho da agressão autônoma; roda na transação do turno (quem injeta cuida de SAVEPOINT e de erro). */
+export type ProvocationHook = (client: PoolClient, e: ProvocationEvent) => Promise<void>;
+
 export interface SocialTurnInput {
   eventId: string;
   npcId: string;
@@ -153,7 +169,10 @@ async function worldFacts(client: PoolClient, npcId: string, speakerId: string, 
 }
 
 export class SocialActRules {
-  constructor(private readonly cfg: RelConfig) {}
+  constructor(
+    private readonly cfg: RelConfig,
+    private readonly onProvocation?: ProvocationHook,
+  ) {}
 
   /**
    * Aplica os atos do turno e devolve a decisão com o tom (e, se for o caso, R-REL-01 e a
@@ -269,6 +288,17 @@ export class SocialActRules {
         }
         const text = MEMORY_TEXT[r.act];
         if (text) await this.moralMemory(client, input, r, text(input.speakerLabel));
+        if (this.onProvocation && (r.act === 'insult' || r.act === 'threat') && r.applied > 0) {
+          await this.onProvocation(client, {
+            npcId,
+            speakerId,
+            speakerQboxId: input.speakerQboxId,
+            act: r.act,
+            intensity: r.applied,
+            eventId: causedBy,
+            at,
+          });
+        }
         if (OBJECT_ACTS.has(r.act)) answer = ANSWER[r.act] ?? answer;
       }
     }

@@ -1,5 +1,7 @@
 import type { Logger } from 'pino';
 import type { PoolClient } from '../db.js';
+import { runAgrClose, runAgrEval, type AgrDeps, type AgrTaskPort } from '../domain/aggression/jobs.js';
+import type { ConfrontEmitter } from '../domain/aggression/confront.js';
 import { getCitizen } from '../domain/citizens/repository.js';
 import { minutesOf, type WeeklySchedule } from '../domain/citizens/schemas.js';
 import { readPresence, recordUnknownPresence, type PresenceRow } from '../domain/routine/guards.js';
@@ -19,7 +21,7 @@ export interface JobRow {
   id: string;
   dedupe_key: string;
   citizen_id: string;
-  kind: 'layer_a' | 'layer_b_plan' | 'layer_c_step' | 'relevance';
+  kind: 'layer_a' | 'layer_b_plan' | 'layer_c_step' | 'relevance' | 'agr_eval' | 'agr_close';
   virtual_time: Date;
   caused_by: string;
   attempts: number;
@@ -38,6 +40,37 @@ export interface JobContext {
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
   /** Cache da passada do worker (posições dos jogadores lidas uma vez por passada). */
   pass?: PassCache;
+  /** Ligações da agressão (ADR 0013): motor de tarefas e, com a AGR-03, o emissor do comando. */
+  agr?: AgrRuntime;
+}
+
+/** O que o runtime injeta para os jobs `agr_eval` e `agr_close`. */
+export interface AgrRuntime {
+  tasks: AgrTaskPort;
+  emitter?: ConfrontEmitter;
+}
+
+function agrDeps(ctx: JobContext): AgrDeps | null {
+  if (!ctx.agr) {
+    // Sem as ligações não há como encerrar tarefa nem concluir a cena: com a agressão ligada, é erro de montagem.
+    if (ctx.cfg.agr.enabled || ctx.job.kind === 'agr_close') throw new Error(`job ${ctx.job.kind}: ligações da agressão ausentes (AgrRuntime)`);
+    return null;
+  }
+  return { cfg: ctx.cfg.agr, tasks: ctx.agr.tasks, ...(ctx.agr.emitter ? { emitter: ctx.agr.emitter } : {}), presenceTimeoutMs: ctx.cfg.presence.timeoutMs };
+}
+
+/** agr_eval: avalia o gatilho do NPC com a regra pura e abre, sobe ou encerra a cena (ADR 0013 §4). Sem LLM. */
+export async function runAgrEvalJob(ctx: JobContext): Promise<void> {
+  const deps = agrDeps(ctx);
+  if (!deps) return;
+  await runAgrEval({ client: ctx.client, citizenId: ctx.job.citizen_id, now: ctx.now, deps, log: ctx.log });
+}
+
+/** agr_close: fecha a cena do NPC (resultado, disengage ou duração máxima). Sem LLM. */
+export async function runAgrCloseJob(ctx: JobContext): Promise<void> {
+  const deps = agrDeps(ctx);
+  if (!deps) return;
+  await runAgrClose({ client: ctx.client, citizenId: ctx.job.citizen_id, now: ctx.now, deps, log: ctx.log });
 }
 
 const DAY_MS = 86_400_000;

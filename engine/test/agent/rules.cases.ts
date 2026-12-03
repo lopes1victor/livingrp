@@ -5,6 +5,8 @@ export interface RuleCase {
   text: string;
   intents: Array<Record<string, unknown>>;
   confidence?: number;
+  /** Há oferta de emprego (job_wage) viva no contexto: só aí "te pago 200" é contraproposta. */
+  jobOfferLive?: boolean;
 }
 
 export const RULE_CASES: RuleCase[] = [
@@ -70,6 +72,36 @@ export const RULE_CASES: RuleCase[] = [
   { text: 'quer trabalhar pra mim? pago R$ 300 por dia', intents: [{ kind: 'ACCEPT_JOB', role: 'driver', offered_wage_cents_per_day: 30_000 }] },
   { text: 'te contrato como motorista por 250 reais', intents: [{ kind: 'ACCEPT_JOB', offered_wage_cents_per_day: 25_000 }] },
   { text: 'tem vaga de motorista, R$1.500,00 por dia', intents: [{ kind: 'ACCEPT_JOB', offered_wage_cents_per_day: 150_000 }] },
+  // contratar pelo celular (teste em jogo): proposta, contraproposta e "sim" com pedido junto
+  { text: 'carlos, quer trabalhar de motorista para mim', intents: [{ kind: 'ACCEPT_JOB', role: 'driver' }] },
+  { text: 'quer trabalhar de motorista pra mim por $200 por dia?', intents: [{ kind: 'ACCEPT_JOB', offered_wage_cents_per_day: 20_000 }] },
+  { text: 'quer ser meu motorista', intents: [{ kind: 'ACCEPT_JOB' }] },
+  { text: 'trabalhar pra mim', intents: [{ kind: 'ACCEPT_JOB' }] },
+  { text: 'motorista', intents: [{ kind: 'ASK_CLARIFICATION', missing: ['intent'] }] },
+  { text: 'eu vou te pagar 200', jobOfferLive: true, intents: [{ kind: 'ACCEPT_JOB', offered_wage_cents_per_day: 20_000 }] },
+  { text: 'te pago 200', jobOfferLive: true, intents: [{ kind: 'ACCEPT_JOB', offered_wage_cents_per_day: 20_000 }] },
+  { text: 'pago 200 por dia', jobOfferLive: true, intents: [{ kind: 'ACCEPT_JOB', offered_wage_cents_per_day: 20_000 }] },
+  { text: 'faz 180', jobOfferLive: true, intents: [{ kind: 'ACCEPT_JOB', offered_wage_cents_per_day: 18_000 }] },
+  // negativos: sem oferta de emprego viva, ou a oração é outro pedido, ou o número não é salário
+  { text: 'te pago 200', intents: [{ kind: 'ASK_CLARIFICATION' }] },
+  { text: 'faz 180', intents: [{ kind: 'ASK_CLARIFICATION' }] },
+  { text: 'te pago 50 pra me buscar no aeroporto', intents: [{ kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'aeroporto' } }] },
+  { text: 'te pago 50 pra me buscar no aeroporto', jobOfferLive: true, intents: [{ kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'aeroporto' } }] },
+  { text: 'me busca na prefeitura que eu te pago 30', intents: [{ kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'prefeitura' } }] },
+  { text: 'me busca na prefeitura que eu te pago 30', jobOfferLive: true, intents: [{ kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'prefeitura' } }] },
+  ...['faz 1 favor pra mim', 'que tal 8 da noite?', 'faz 5 que to te esperando', 'eu faço 3 corridas por dia', 'pago 100 pela corrida', 'faz 10 minutos que espero', 'faz 3 meses que procuro'].flatMap(
+    (text): RuleCase[] => [
+      { text, intents: [{ kind: 'ASK_CLARIFICATION' }] },
+      { text, jobOfferLive: true, intents: [{ kind: 'ASK_CLARIFICATION' }] },
+    ],
+  ),
+  { text: 'quer ser meu motorista? faz 3 meses que procuro', intents: [{ kind: 'ACCEPT_JOB' }] },
+  // oferta viva de outro tipo + "ok, me busca": confirmação + pedido (o Validator pede uma coisa de cada vez)
+  { text: 'ok, me busca', intents: [{ kind: 'CONFIRM_OFFER', answer: 'yes' }, { kind: 'PICKUP_PLAYER' }] },
+  { text: 'sim, vem me buscar', intents: [{ kind: 'CONFIRM_OFFER', answer: 'yes' }, { kind: 'PICKUP_PLAYER', pickup: { kind: 'requester_position' } }] },
+  { text: 'fechado, me busca na prefeitura', intents: [{ kind: 'CONFIRM_OFFER', answer: 'yes' }, { kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'prefeitura' } }] },
+  { text: 'fechado', intents: [{ kind: 'CONFIRM_OFFER', answer: 'yes' }] },
+  { text: 'não, tá caro', intents: [{ kind: 'CONFIRM_OFFER', answer: 'no' }] },
   // --- negociação
   { text: 'quanto você cobra de hora extra?', intents: [{ kind: 'NEGOTIATE', topic: 'overtime_fee' }] },
   { text: 'quero um desconto de r$ 50', intents: [{ kind: 'NEGOTIATE', topic: 'overtime_fee', proposed_amount_cents: 5_000 }] },

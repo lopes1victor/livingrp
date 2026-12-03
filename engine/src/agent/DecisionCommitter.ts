@@ -39,10 +39,11 @@ import {
 } from '../domain/agent/index.js';
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
-import { SocialActRules } from '../domain/relations/SocialActRules.js';
+import { SocialActRules, type ProvocationHook } from '../domain/relations/SocialActRules.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
+import { applyOfferEffects, loadPendingOffers } from './offers.js';
 import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
 
 /** Classe da chave do advisory lock por NPC (forma de 2 chaves: não colide com as de 1 chave). */
@@ -171,6 +172,8 @@ export interface AgentDeps {
   relations?: RelConfig;
   /** Contador de rejeições do ImmersionGuard (immersion_guard_rejections_total). */
   metrics?: ImmersionMetricsSink;
+  /** Gatilho de provocação da agressão autônoma (ADR 0013 §4.2). Sem ele (agressão desligada), nada acontece. */
+  provocation?: ProvocationHook;
 }
 
 /** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
@@ -255,7 +258,7 @@ export class AgentService {
     this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
-    this.social = new SocialActRules(deps.relations ?? DEFAULT_REL_CONFIG);
+    this.social = new SocialActRules(deps.relations ?? DEFAULT_REL_CONFIG, deps.provocation);
   }
 
   get parserName(): IntentParser['name'] {
@@ -465,6 +468,8 @@ export class AgentService {
       lock: false,
     });
     const req = await readRequesterSnapshot(client, snapshot, requesterId, vt);
+    // Proposta viva (só para o parser entender o rumo da conversa; quem a resolve é o Validator).
+    const live = (await loadPendingOffers(client, npcId, requesterId)).find((o) => Date.parse(o.expires_at) > vt.getTime());
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
@@ -479,6 +484,17 @@ export class AgentService {
         ...(snapshot.shift_ends_at ? { shift_ends_at: snapshot.shift_ends_at } : {}),
         vehicle_ok: snapshot.vehicle?.state === 'ok',
       },
+      ...(live
+        ? {
+            pending_offer: {
+              kind: live.kind,
+              expires_at: live.expires_at,
+              ...(live.amount_cents !== undefined ? { amount_cents: live.amount_cents } : {}),
+              ...(live.unit ? { unit: live.unit } : {}),
+              ...(live.delay_minutes !== undefined ? { delay_minutes: live.delay_minutes } : {}),
+            },
+          }
+        : {}),
     });
     return { ...route, context };
   }
@@ -507,12 +523,17 @@ export class AgentService {
       defaultReservationWageCents: this.cfg.defaultReservationWageCents,
     });
     const req = await readRequesterSnapshot(client, snapshot, requesterId, vt);
+    // Oferta pendente gravada (só a mais recente do par vale): o "sim" responde a ela.
+    snapshot.pending_offers = await loadPendingOffers(client, npcId, requesterId);
     const resolved = await this.resolver.resolve(client, turn.intents, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_qbox_citizenid: req.qbox_citizenid,
     });
-    const validated = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, { message_text: spokenText(msg.text) });
+    const validated = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, {
+      message_text: spokenText(msg.text),
+      inbound_event_id: eventId,
+    });
 
     // Destinatário validado e normalizado NESTA transação, antes de qualquer tarefa: sem endereço
     // que a ponte aceite, recusa o turno (sem decisão, sem tarefa, sem comando).
@@ -526,7 +547,7 @@ export class AgentService {
     // decision.reply_facts.tone, R-REL-01 e a pergunta/resposta social. Antes de compor e
     // conferir a resposta: o texto conferido aqui é o mesmo que deliverReply recompõe.
     // Travas: o NPC já está travado (readNpcSnapshot); daqui só o par NPC → falante (§8.3).
-    const decision = await this.social.apply(client, {
+    const social = await this.social.apply(client, {
       eventId,
       npcId,
       speakerId: requesterId,
@@ -544,11 +565,22 @@ export class AgentService {
         (o) => o.requester_citizen_id === requesterId && o.npc_citizen_id === npcId && Date.parse(o.expires_at) > vt.getTime(),
       ),
     });
+    // O id da decisão nasce aqui porque é a semente da variante do template (a mesma que a 2ª
+    // transação vai recompor) e a causa do contrato/oferta.
+    const decisionId = randomUUID();
+    // Ofertas (ADR 0004 §4.6): encerra/confirma a respondida (contrato em occupations ANTES das
+    // tarefas do plano) e grava a nova. Regra dura do emprego que falhar muda a decisão (R14).
+    const decision = await applyOfferEffects(client, {
+      decision: social,
+      npcId,
+      requesterId,
+      eventId,
+      decisionId,
+      vt,
+      ttlMinutes: this.cfg.validator.offerTtlMinutes,
+    });
     // A resposta (template + ReplyGuard) já é composta e conferida contra o contrato aqui: um
     // payload que o outbox recusaria derruba o turno antes de criar tarefa (vira turno falho).
-    // O id da decisão nasce aqui porque é a semente da variante do template (a mesma que a 2ª
-    // transação vai recompor).
-    const decisionId = randomUUID();
     const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name }, undefined, this.deps.metrics);
     assertSendable({ ...addr, text: reply.text });
 
