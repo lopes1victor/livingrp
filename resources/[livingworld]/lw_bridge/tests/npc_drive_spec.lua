@@ -150,16 +150,15 @@ describe('recovery (escada de stuck e rota bloqueada)', function()
         end
     end)
 
-    it('sonda falhando durante uma escada de stuck recente conta (sem progresso)', function()
+    it('sonda falhando durante escada de stuck com destino a 3000 m NÃO bloqueia (só a regra das escadas)', function()
         local r = Recovery.new()
         r:on_stuck(0, A) -- recover:1, longe do destino
-        assert.is_nil(r:on_route_probe(false, 10000, 3000))
-        assert.is_nil(r:on_route_probe(false, 20000, 3000))
-        assert.are.equal('route_blocked', r:on_route_probe(false, 30000, 3000))
-        -- escada antiga (> 60 s sem novo stuck) não conta mais
+        for i = 1, 10 do assert.is_nil(r:on_route_probe(false, i * 10000, 3000), 'sonda ' .. i) end
+        -- no limite (350 m) conta
         local r2 = Recovery.new()
-        r2:on_stuck(0, A)
-        for i = 1, 5 do assert.is_nil(r2:on_route_probe(false, 61000 + i * 10000, 3000)) end
+        assert.is_nil(r2:on_route_probe(false, 0, 350))
+        assert.is_nil(r2:on_route_probe(false, 0, 350))
+        assert.are.equal('route_blocked', r2:on_route_probe(false, 0, 350))
     end)
 
     it('teto de saltos por comando: depois de 3, o degrau 3 vira give_up; novo comando zera', function()

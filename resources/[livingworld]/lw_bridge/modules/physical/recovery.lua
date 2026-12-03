@@ -12,8 +12,9 @@
 -- Rota bloqueada: `blocked_ladders` escadas iniciadas em `blocked_window_ms` dentro de
 -- `same_area_m`, OU `route_fail_limit` sondas seguidas do dono sem rota — mas a sonda
 -- (CalculateTravelDistanceBetweenPoints) devolve 100000 também em viagem longa ou com nós não
--- carregados, então "sem rota" só CONTA perto do destino (nós carregados) ou durante uma escada
--- de stuck recente (sem progresso). Fora disso é "desconhecido" e não conta.
+-- carregados, então "sem rota" só CONTA com o destino a até `route_near_m` (nós carregados).
+-- Longe do destino é sempre "desconhecido" (mesmo durante uma escada de stuck): ali,
+-- route_blocked vale só pela regra das escadas na mesma área.
 local geo = require 'modules.physical.geo'
 
 local M = {}
@@ -24,8 +25,7 @@ M.DEFAULTS = {
     blocked_window_ms = 180000,
     blocked_ladders = 3,
     route_fail_limit = 3,
-    route_near_m = 350.0,      -- destino a menos disso: área carregada, a sonda é confiável
-    ladder_recent_ms = 60000,  -- stuck há menos disso: sem progresso, a sonda conta
+    route_near_m = 350.0,      -- destino a até isso: área carregada, a sonda é confiável
     max_jumps = 3,
     jump_min_m = 40.0,
     jump_max_m = 80.0,
@@ -96,10 +96,8 @@ function M:on_route_probe(ok, now_ms, dist_to_dest_m)
         self.route_fails = 0
         return nil
     end
-    local near = (dist_to_dest_m or math.huge) <= self.o.route_near_m
-    local in_ladder = self.ladder ~= nil and (now_ms - (self.ladder.last_at or self.ladder.at)) <= self.o.ladder_recent_ms
-    if not near and not in_ladder then
-        return nil -- 100000 em viagem longa / nós não carregados: desconhecido, não conta
+    if (dist_to_dest_m or math.huge) > self.o.route_near_m then
+        return nil -- longe do destino: 100000 é desconhecido (viagem longa / nós não carregados)
     end
     self.route_fails = self.route_fails + 1
     if self.route_fails >= self.o.route_fail_limit then
