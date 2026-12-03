@@ -18,6 +18,7 @@ import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
 let db: TestDatabase;
@@ -61,11 +62,15 @@ describe('ordem de travas com movimentos', () => {
     for (let i = 0; i < 8; i++) {
       const id = randomUUID();
       npcs.push(id);
-      await db.pool.query(
-        `INSERT INTO citizens (id, kind, first_name, status, logical_position, position_caused_by, position_updated_at, phone_number)
-         VALUES ($1, 'npc', 'N', 'alive', $2, 'seed:t', clock_timestamp(), $3)`,
-        [id, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.ramosHome }), `5550${String(900000 + i)}`],
-      );
+      await insertNpc(db.pool, {
+        id,
+        first_name: 'N',
+        status: 'alive',
+        logical_position: { kind: 'at_place', place_id: SEED_IDS.places.ramosHome },
+        position_caused_by: 'seed:t',
+        position_updated_at: new Date(),
+        phone_number: `5550${String(900000 + i)}`,
+      });
       await db.pool.query(`INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`, [
         id,
         randomBytes(3).toString('hex').toUpperCase(),
@@ -164,11 +169,14 @@ describe('ordem de travas com movimentos', () => {
     const engine = new TaskEngine({ clock, logger });
     const vt = clock.now();
     const id = randomUUID();
-    await db.pool.query(
-      `INSERT INTO citizens (id, kind, first_name, status, logical_position, position_caused_by, position_updated_at)
-       VALUES ($1, 'npc', 'R', 'alive', $2, 'seed:t', clock_timestamp())`,
-      [id, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.ramosHome })],
-    );
+    await insertNpc(db.pool, {
+      id,
+      first_name: 'R',
+      status: 'alive',
+      logical_position: { kind: 'at_place', place_id: SEED_IDS.places.ramosHome },
+      position_caused_by: 'seed:t',
+      position_updated_at: new Date(),
+    });
     await withTransaction(db.pool, async (c) => {
       await c.query(`SELECT lw_set_cause('position_cause', 'tick:medium:2')`);
       await c.query('UPDATE citizens SET logical_position = $2 WHERE id = $1', [

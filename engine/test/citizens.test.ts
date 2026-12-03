@@ -505,12 +505,12 @@ describe('garantias no banco', () => {
 describe('regra de movimento endurecida (revisão do #39)', () => {
   // Relógio do mundo nestes testes: 2026-12-05T00:00:00Z (beforeAll).
   async function walker(pos: LogicalPosition): Promise<string> {
-    const { rows } = await pool.query<{ id: string }>(
-      `INSERT INTO citizens (kind, first_name, logical_position, position_caused_by, position_updated_at)
-       VALUES ('npc', 'Andarilho', $1, 'seed:teste', clock_timestamp()) RETURNING id`,
-      [JSON.stringify(pos)],
-    );
-    return rows[0]!.id;
+    return insertNpc(pool, {
+      first_name: 'Andarilho',
+      logical_position: pos,
+      position_caused_by: 'seed:teste',
+      position_updated_at: new Date(),
+    });
   }
   const trip = (): LogicalPosition => ({
     kind: 'in_transit',
