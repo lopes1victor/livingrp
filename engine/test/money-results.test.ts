@@ -13,6 +13,7 @@ import {
 } from '../src/domain/ledger/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2030-01-01T12:00:00Z');
@@ -27,7 +28,7 @@ beforeAll(async () => {
   notifier = new PgCommandNotifier(db.pool, logger);
   outbox = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0, execTimeoutsS: { 'money.charge_player': 0.1 } });
   registerMoneyResultHandlers(outbox, { logger, maxAutoRetries: 2 });
-  const { rows } = await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Carlos') RETURNING id`);
+  const rows = [{ id: await insertNpc(db.pool, { first_name: 'Carlos' }) }];
   accountId = (await ensureCitizenAccount(db.pool, rows[0]!.id)).id;
 });
 

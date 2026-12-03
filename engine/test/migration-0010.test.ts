@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEFAULT_MIGRATIONS_DIR, runMigrations } from '../src/migrate.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 let db: TestDatabase;
 let dir: string;
@@ -24,7 +25,7 @@ afterAll(async () => {
 describe('migração 0010 sobre banco usado', () => {
   it('aplica com tarefas antigas abertas (PICKUP pending sem prazo/is_movement, DRIVE_TO ativo sem prazo, SMALL_TALK)', async () => {
     await runMigrations(db.pool, { dir });
-    const { rows } = await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Velho') RETURNING id`);
+    const rows = [{ id: await insertNpc(db.pool, { first_name: 'Velho' }) }];
     const npc = rows[0]!.id;
     await db.pool.query(
       `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by) VALUES

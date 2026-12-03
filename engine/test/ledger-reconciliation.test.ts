@@ -29,6 +29,7 @@ import {
 } from '../src/domain/ledger/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 let db: TestDatabase;
 let pool: Pool;
@@ -51,10 +52,7 @@ afterAll(async () => {
 });
 
 async function newNpcAccount(): Promise<Account> {
-  const { rows } = await pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Carlos') RETURNING id`,
-  );
-  return ensureCitizenAccount(pool, rows[0]!.id);
+  return ensureCitizenAccount(pool, await insertNpc(pool, { first_name: 'Carlos' }));
 }
 
 async function fund(accountId: string, cents: number): Promise<void> {

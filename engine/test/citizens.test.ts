@@ -16,6 +16,7 @@ import {
 import { runMigrations } from '../src/migrate.js';
 import { SEED_CAUSE, SEED_IDS, SEED_PHONES, SEED_PLACES, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 let db: TestDatabase;
 let pool: Pool;
@@ -291,10 +292,8 @@ describe('invariantes de posição do cidadão', () => {
   });
 
   it('cidadão morto não se move', async () => {
-    const { rows } = await pool.query<{ id: string }>(
-      `INSERT INTO citizens (kind, first_name, status) VALUES ('npc', 'Fulano', 'dead') RETURNING id`,
-    );
-    await expectInvariant(moveCitizen(pool, { citizenId: rows[0]!.id, to: AT_HOME, causedBy: 'test:x' }), 'not_alive');
+    const dead = await insertNpc(pool, { first_name: 'Fulano', status: 'dead' });
+    await expectInvariant(moveCitizen(pool, { citizenId: dead, to: AT_HOME, causedBy: 'test:x' }), 'not_alive');
   });
 });
 
@@ -451,7 +450,7 @@ describe('garantias no banco', () => {
   it('número de NPC fora do formato 5550XXXXXX é recusado (jogador não é afetado)', async () => {
     for (const phone of ['555-0100', '1234567890', '55501000011']) {
       await expect(
-        pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'X', $1)`, [phone]),
+        pool.query(`INSERT INTO citizens (kind, first_name, phone_number, sex, region) VALUES ('npc', 'X', $1, 'm', 'los_santos')`, [phone]),
       ).rejects.toThrow(/citizens_npc_phone_format/);
     }
     await pool.query(
@@ -461,7 +460,7 @@ describe('garantias no banco', () => {
 
   it('número de telefone é único', async () => {
     await expect(
-      pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'X', $1)`, [SEED_PHONES.carlos]),
+      pool.query(`INSERT INTO citizens (kind, first_name, phone_number, sex, region) VALUES ('npc', 'X', $1, 'm', 'los_santos')`, [SEED_PHONES.carlos]),
     ).rejects.toThrow(/duplicate key/);
   });
 

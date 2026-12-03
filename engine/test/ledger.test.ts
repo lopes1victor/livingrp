@@ -20,6 +20,7 @@ import {
 } from '../src/domain/ledger/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 let db: TestDatabase;
 let pool: Pool;
@@ -41,11 +42,7 @@ afterAll(async () => {
 });
 
 async function newNpcAccount(name = 'Npc'): Promise<Account> {
-  const { rows } = await pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name, last_name) VALUES ('npc', $1, 'Teste') RETURNING id`,
-    [name],
-  );
-  return ensureCitizenAccount(pool, rows[0]!.id);
+  return ensureCitizenAccount(pool, await insertNpc(pool, { first_name: name, last_name: 'Teste' }));
 }
 
 /** Emite dinheiro do mundo para a conta (única fonte fora do Qbox). */
@@ -96,10 +93,7 @@ describe('contas', () => {
   });
 
   it('criação de conta de cidadão é idempotente, inclusive em paralelo', async () => {
-    const { rows } = await pool.query<{ id: string }>(
-      `INSERT INTO citizens (kind, first_name) VALUES ('npc', 'Carlos') RETURNING id`,
-    );
-    const citizenId = rows[0]!.id;
+    const citizenId = await insertNpc(pool, { first_name: 'Carlos' });
     const results = await Promise.all(Array.from({ length: 10 }, () => ensureCitizenAccount(wide, citizenId)));
     expect(new Set(results.map((a) => a.id)).size).toBe(1);
     expect(results[0]).toMatchObject({ owner_kind: 'citizen', owner_id: citizenId, type: 'checking', non_negative: true });

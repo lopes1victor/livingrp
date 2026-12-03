@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type { z } from 'zod';
 import type { Pool, PoolClient } from '../../db.js';
+import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { withTransaction } from '../../db.js';
 import {
   causedBySchema,
@@ -661,6 +662,9 @@ export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): 
     }
 
     await client.query(`SELECT lw_set_cause('status_cause', $1)`, [causedBy.data]);
+    // Livro demográfico (ADR 0006): a morte de um individualizado é um evento 'death' com −1
+    // na região dele, na mesma transação (R3 conferida no COMMIT).
+    await recordIndividualDeath(client, citizen.id, causedBy.data);
     if (final !== undefined && !deepEqual(final, current)) {
       await client.query(`SELECT lw_set_cause('position_cause', $1)`, [causedBy.data]);
       await client.query(`UPDATE citizens SET status = 'dead', logical_position = $2::jsonb WHERE id = $1`, [
@@ -673,6 +677,24 @@ export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): 
     const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
     return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved };
   });
+}
+
+/** Evento 'death' (−1 na região) para npc individual contado; nada para os demais. */
+async function recordIndividualDeath(client: PoolClient, citizenId: string, causedBy: string): Promise<void> {
+  const { rows } = await client.query<{ region: string | null; counted: boolean }>(
+    `SELECT region, (kind = 'npc' AND population_tier = 'individual' AND status IN ('alive', 'missing')) AS counted
+       FROM citizens WHERE id = $1`,
+    [citizenId],
+  );
+  const r = rows[0];
+  if (!r?.counted || !r.region) return;
+  const ev = await openEvent(client, {
+    idempotency_key: `death:${citizenId}`,
+    type: 'death',
+    caused_by: causedBy,
+    virtual_time: await worldVirtualTime(client),
+  });
+  if (ev) await moveIndividual(client, ev, citizenId, r.region, -1);
 }
 
 export interface PositionLogEntry {

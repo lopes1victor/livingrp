@@ -5,6 +5,7 @@ import { buildApp } from '../src/http/app.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, SEED_PHONES, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const TOKEN = 'token-de-teste-com-mais-de-32-caracteres-npc-numbers';
 
@@ -49,7 +50,7 @@ describe('GET /v1/bridge/npc-numbers', () => {
   it('lista o Carlos (e a esposa) com token, conforme CONTRACT §4', async () => {
     await seedCarlos(db.pool);
     // NPC morto e jogador não aparecem.
-    await db.pool.query(`INSERT INTO citizens (kind, first_name, phone_number, status) VALUES ('npc', 'Morto', '5550199999', 'dead')`);
+    await insertNpc(db.pool, { first_name: 'Morto', phone_number: '5550199999', status: 'dead' });
     await db.pool.query(
       `INSERT INTO citizens (kind, first_name, phone_number, qbox_citizenid) VALUES ('player', 'Jogador', '4155550000', 'QBX00001')`,
     );

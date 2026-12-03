@@ -19,6 +19,7 @@ import { CARLOS_SCHEDULE, SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
 const RADIUS = 300;
@@ -73,11 +74,15 @@ const inMinutes = (m: number) => new Date(clock.nowMs() + m * 60_000).toISOStrin
 async function npcAt(at: { x: number; y: number; z: number }): Promise<{ npc: string; car: string }> {
   const npc = randomUUID();
   const pos = JSON.stringify({ kind: 'coords', ...at });
-  await db.pool.query(
-    `INSERT INTO citizens (id, kind, first_name, last_name, logical_position, position_caused_by, position_updated_at, phone_number)
-     VALUES ($1, 'npc', 'Carlos', 'Teste', $2::jsonb, 'seed:teste', clock_timestamp(), $3)`,
-    [npc, pos, `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
-  );
+  await insertNpc(db.pool, {
+    id: npc,
+    first_name: 'Carlos',
+    last_name: 'Teste',
+    logical_position: JSON.parse(pos),
+    position_caused_by: 'seed:teste',
+    position_updated_at: new Date(),
+    phone_number: `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`,
+  });
   const { rows } = await db.pool.query<{ id: string }>(
     `INSERT INTO vehicles (owner_citizen_id, model, plate, logical_position, position_caused_by, position_updated_at)
      VALUES ($1, 'asea', $2, $3::jsonb, 'seed:teste', clock_timestamp()) RETURNING id`,

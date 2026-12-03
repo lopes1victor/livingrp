@@ -17,6 +17,7 @@ import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 import { FsmBridge } from './helpers/fsmBridge.js';
+import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
 let db: TestDatabase;
@@ -75,12 +76,15 @@ function plan(): PlannedTask[] {
 
 async function newNpc(): Promise<string> {
   const id = randomUUID();
-  await db.pool.query(
-    `INSERT INTO citizens (id, kind, first_name, last_name, status, region, logical_position, position_caused_by,
-                           position_updated_at, phone_number)
-     VALUES ($1, 'npc', 'Carlos', 'Teste', 'alive', 'los_santos', $2, 'seed:teste', clock_timestamp(), $3)`,
-    [id, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.cityHall }), `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
-  );
+  await insertNpc(db.pool, {
+    id,
+    first_name: 'Carlos',
+    last_name: 'Teste',
+    logical_position: { kind: 'at_place', place_id: SEED_IDS.places.cityHall },
+    position_caused_by: 'seed:teste',
+    position_updated_at: new Date(),
+    phone_number: `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`,
+  });
   await db.pool.query(`INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`, [
     id,
     randomBytes(3).toString('hex').toUpperCase(),

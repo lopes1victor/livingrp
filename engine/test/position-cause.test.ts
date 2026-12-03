@@ -17,8 +17,11 @@ import {
   type TransitEndpoint,
 } from '../src/domain/citizens/index.js';
 import { DEFAULT_MIGRATIONS_DIR, runMigrations } from '../src/migrate.js';
-import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
+import { moveCitizen as moveDemographic, openEvent } from '../src/domain/population/ledger.js';
+import type { PoolClient } from '../src/db.js';
+import { SEED_IDS, SEED_PLACES, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { insertNpc } from './helpers/npc.js';
 
 let db: TestDatabase;
 let pool: Pool;
@@ -54,12 +57,12 @@ afterAll(async () => {
 
 /** Motorista novo em casa com carro próprio estacionado ao lado. */
 async function newDriver(): Promise<{ citizen: string; car: string }> {
-  const c = await pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name, logical_position, position_caused_by, position_updated_at)
-     VALUES ('npc', 'Motorista', $1::jsonb, 'test:setup', now()) RETURNING id`,
-    [JSON.stringify(AT_HOME)],
-  );
-  const citizen = c.rows[0]!.id;
+  const citizen = await insertNpc(pool, {
+    first_name: 'Motorista',
+    logical_position: AT_HOME,
+    position_caused_by: 'test:setup',
+    position_updated_at: new Date(),
+  });
   const v = await pool.query<{ id: string }>(
     `INSERT INTO vehicles (owner_citizen_id, model, plate, logical_position, position_caused_by, position_updated_at)
      VALUES ($1, 'asea', $2, $3::jsonb, 'test:setup', now()) RETURNING id`,
@@ -149,18 +152,21 @@ describe('status do cidadão com causa', () => {
 
   it('UPDATE cru de status sem causa é recusado, inclusive "ressuscitar"', async () => {
     const { citizen } = await newDriver();
-    await expect(pool.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [citizen])).rejects.toThrow(/sem causa/);
+    // Sem causa de status (e, desde a 0017, sem evento demográfico): recusado.
+    await expect(pool.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [citizen])).rejects.toThrow(/sem causa|sem evento demográfico/);
     await markCitizenDead(pool, { citizenId: citizen, causedBy: 'event:m3' });
-    await expect(pool.query(`UPDATE citizens SET status = 'alive' WHERE id = $1`, [citizen])).rejects.toThrow(/sem causa/);
+    await expect(pool.query(`UPDATE citizens SET status = 'alive' WHERE id = $1`, [citizen])).rejects.toThrow(/sem causa|sem evento demográfico/);
     // A causa de posição não serve para status.
     await expect(
       withTransaction(pool, async (c) => {
+        await reviveEvent(c, citizen, 'pos');
         await c.query(`SELECT lw_set_cause('position_cause', 'admin:x')`);
         await c.query(`UPDATE citizens SET status = 'alive' WHERE id = $1`, [citizen]);
       }),
     ).rejects.toThrow(/sem causa/);
 
     await withTransaction(pool, async (c) => {
+      await reviveEvent(c, citizen, 'ok');
       await c.query(`SELECT lw_set_cause('status_cause', 'admin:erro_de_registro')`);
       await c.query(`UPDATE citizens SET status = 'alive' WHERE id = $1`, [citizen]);
     });
@@ -294,6 +300,9 @@ describe('carro não fica preso em in_transit', () => {
     await moveCitizen(pool, { citizenId: citizen, to: transit(HOME, CITY_HALL, car), causedBy: 'task:d2' });
     await expect(
       withTransaction(pool, async (c) => {
+        // Com a causa de status e o evento demográfico da morte (0017), sobra a CHECK.
+        const ev = await openEvent(c, { idempotency_key: `death:${citizen}`, type: 'death', caused_by: 'admin:x', virtual_time: new Date() });
+        await moveDemographic(c, ev!, citizen, 'los_santos', -1);
         await c.query(`SELECT lw_set_cause('status_cause', 'admin:x')`);
         await c.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [citizen]);
       }),
@@ -363,9 +372,26 @@ describe('upgrade para a 0005 com morto em trânsito', () => {
         await copyFile(join(DEFAULT_MIGRATIONS_DIR, f), join(dir, f));
       }
       await runMigrations(old.pool, { dir });
-      await seedCarlos(old.pool);
       const carlos = SEED_IDS.citizens.carlos;
       const car = SEED_IDS.carlosVehicle;
+      // Retrato do banco antes da 0005 (o seed de hoje já grava colunas da 0017): lugares,
+      // Carlos e o carro dele, em casa.
+      for (const pl of SEED_PLACES.filter((x) => x.id === HOME || x.id === CITY_HALL)) {
+        await old.pool.query(
+          `INSERT INTO places (id, code, name, kind, region, x, y, z, heading, source) VALUES ($1, $2, $3, $4, 'los_santos', $5, $6, $7, $8, $9)`,
+          [pl.id, pl.code, pl.name, pl.kind, pl.x, pl.y, pl.z, pl.heading, pl.source],
+        );
+      }
+      await old.pool.query(
+        `INSERT INTO citizens (id, kind, first_name, last_name, region, logical_position, position_caused_by, position_updated_at)
+         VALUES ($1, 'npc', 'Carlos', 'Ramos', 'los_santos', $2::jsonb, 'seed:carlos', now())`,
+        [carlos, JSON.stringify({ kind: 'at_place', place_id: HOME })],
+      );
+      await old.pool.query(
+        `INSERT INTO vehicles (id, owner_citizen_id, model, plate, logical_position, position_caused_by, position_updated_at)
+         VALUES ($1, $2, 'asea', 'CRL 1981', $3::jsonb, 'seed:carlos', now())`,
+        [car, carlos, JSON.stringify({ kind: 'at_place', place_id: HOME })],
+      );
       const route = transit(HOME, CITY_HALL, car);
       // Estado possível antes da 0005: trajeto com carro e depois morte por UPDATE cru.
       await withTransaction(old.pool, async (c) => {
@@ -394,3 +420,15 @@ describe('upgrade para a 0005 com morto em trânsito', () => {
     }
   });
 });
+
+/** "Ressuscitar" exige evento demográfico (0017): ajuste admin com +1 na região. */
+async function reviveEvent(c: PoolClient, citizen: string, tag: string): Promise<void> {
+  const ev = await openEvent(c, {
+    idempotency_key: `adjust:revive:${citizen}:${tag}`,
+    type: 'adjustment',
+    caused_by: 'admin:erro_de_registro',
+    reason: 'erro de registro',
+    virtual_time: new Date(),
+  });
+  await moveDemographic(c, ev!, citizen, 'los_santos', 1);
+}
