@@ -23,8 +23,12 @@ import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from './weeks.
  * pessoal com transações até o fim de W. Todas as transações da semana têm virtual_time = último
  * ms de W e causa `tick:econ:<semana>`. Assim, fechar W em tempo real ou na recuperação (em
  * qualquer ordem de jobs) grava o mesmo.
- * Limite conhecido: a filiação ao domicílio usa household_members aberto (left_at nulo); a
- * saída do domicílio com hora virtual é de outro PR (0024).
+ * O congelamento (extinto × rebaixado × vazio) também vem do histórico (última saída de cada
+ * membro no livro demográfico), não do status atual.
+ * Limites conhecidos (estado atual, não histórico): a filiação ao domicílio usa household_members
+ * aberto (left_at nulo; a saída com hora virtual é de outro PR, 0024); a casa (households.place_id);
+ * a proteção do recorte (demotion_locked_reason); o "ocupado" que adia o despejo (inerente: é o
+ * estado do jogo agora); e o disponível do repasse e das despesas é limitado pelas reservas atuais.
  *
  * Ordem de travas (§5.3): cidadãos do domicílio (id) → domicílio → contas (pessoais em ordem de
  * id; a do domicílio pelo ledger) → casa (só no despejo) → relógio no COMMIT.
@@ -102,6 +106,8 @@ const PERIOD_MS: Record<string, number> = { hourly: 3_600_000, daily: 86_400_000
 const floor100 = (v: number) => Math.floor(v / 100) * 100;
 const round100 = (v: number) => Math.round(v / 100) * 100;
 const causeOf = (w: Week) => `tick:econ:${w.period}`;
+/** Dote só para adultos (§3.4): quem faz 18 anos recebe ao virar adulto. */
+const ENDOWMENT_MIN_AGE = 18;
 
 function ageAt(birth: string | null, t: Date): number {
   if (!birth) return 40;
@@ -135,6 +141,121 @@ async function lockMembers(client: PoolClient, unit: EconomyUnit): Promise<Membe
       : `SELECT id, birth_date::text AS birth_date, status, population_tier, demotion_locked_reason
            FROM citizens WHERE id = $1 AND kind = 'npc' FOR UPDATE`;
   return (await client.query<Member>(sql, [unit.key])).rows;
+}
+
+/** Ids dos membros, sem trava (pré-checagem barata do worker). */
+export async function memberIdsOf(client: Pick<PoolClient, 'query'>, unit: EconomyUnit): Promise<string[]> {
+  const sql =
+    unit.kind === 'household'
+      ? `SELECT c.id FROM household_members m JOIN citizens c ON c.id = m.citizen_id
+          WHERE m.household_id = $1 AND m.left_at IS NULL AND c.kind = 'npc' ORDER BY c.id`
+      : `SELECT id FROM citizens WHERE id = $1 AND kind = 'npc'`;
+  return (await client.query<{ id: string }>(sql, [unit.key])).rows.map((r) => r.id);
+}
+
+/**
+ * Por que ninguém da unidade está contado no fim de W, pelo HISTÓRICO (livro demográfico), não
+ * pelo status atual: a última saída de cada membro antes do fim de W. Todos saíram por morte ou
+ * emigração → 'extinct'; alguém saiu por rebaixamento → 'demoted'; senão 'empty'. Assim um
+ * domicílio rebaixado em W03 que depois morre inteiro fecha W03 como 'demoted' em tempo real e na
+ * recuperação.
+ */
+async function frozenReason(client: PoolClient, ids: string[], t: Date): Promise<'extinct' | 'demoted' | 'empty'> {
+  const { rows } = await client.query<{ citizen_id: string; type: string }>(
+    `SELECT DISTINCT ON (m.citizen_id) m.citizen_id, e.type
+       FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id
+      WHERE m.citizen_id = ANY($1::uuid[]) AND m.delta = -1 AND e.virtual_time < $2
+      ORDER BY m.citizen_id, e.virtual_time DESC, e.id DESC`,
+    [ids, t],
+  );
+  const last = new Map(rows.map((r) => [r.citizen_id, r.type]));
+  if (ids.every((id) => ['death', 'emigration'].includes(last.get(id) ?? ''))) return 'extinct';
+  if (ids.some((id) => last.get(id) === 'demotion')) return 'demoted';
+  return 'empty';
+}
+
+interface AbstractOccupation {
+  id: string;
+  citizen_id: string;
+  salary_cents: string;
+  pay_period: string;
+  valid_from: Date;
+  valid_to: Date | null;
+}
+
+/** Ocupações com empregador abstrato vigentes em W, de TODOS os membros (inclusive quem morreu ou emigrou em W). */
+async function abstractOccupations(client: PoolClient, ids: string[], w: Week): Promise<AbstractOccupation[]> {
+  return (
+    await client.query<AbstractOccupation>(
+      `SELECT id, citizen_id, salary_cents, pay_period, valid_from, valid_to FROM occupations
+        WHERE citizen_id = ANY($1::uuid[]) AND employment_type = 'employee'
+          AND employer_citizen_id IS NULL AND employer_business_id IS NULL
+          AND valid_from < $3 AND (valid_to IS NULL OR valid_to > $2)
+        ORDER BY id`,
+      [ids, w.start, w.end],
+    )
+  ).rows;
+}
+
+/**
+ * Salário de cada período abstrato que TERMINOU em W (§3.3, §7), pela ocupação vigente no fim do
+ * período, se a pessoa estava contada nesse instante — inclusive quem morreu ou emigrou depois,
+ * ainda em W. O que passar do teto vira atraso. Devolve o teto que sobrou.
+ */
+async function payEndedPeriods(
+  client: PoolClient,
+  unit: EconomyUnit,
+  occs: AbstractOccupation[],
+  w: Week,
+  account: string,
+  capLeft: number,
+  summary: WeekSummary,
+): Promise<number> {
+  const cause = causeOf(w);
+  const vt = weekInstant(w);
+  for (const occ of occs) {
+    const len = PERIOD_MS[occ.pay_period] ?? PERIOD_MS.weekly!;
+    const from = occ.valid_from.getTime();
+    const salary = Number(occ.salary_cents);
+    if (salary <= 0) continue;
+    const nFirst = Math.max(0, Math.ceil((w.start.getTime() - from) / len) - 1);
+    for (let n = nFirst; ; n++) {
+      const end = from + (n + 1) * len;
+      if (end >= w.end.getTime()) break;
+      if (end < w.start.getTime()) continue;
+      if (occ.valid_to && end > occ.valid_to.getTime()) break;
+      const alive = await countedAt(client, [occ.citizen_id], new Date(end));
+      if (!alive.has(occ.citizen_id)) continue;
+      const pay = Math.min(salary, Math.max(0, capLeft));
+      if (pay > 0) {
+        await issueFromWorld(client, {
+          idempotency_key: `econ:wage:${occ.id}:${n}`,
+          description: `Salário de empregador abstrato (período ${n + 1})`,
+          caused_by: cause,
+          virtual_time: vt,
+          account: { account_id: account },
+          amount_cents: pay,
+        });
+        capLeft -= pay;
+        summary.income.wages += pay;
+      }
+      if (pay < salary) {
+        const r = await client.query(
+          `INSERT INTO abstract_wage_arrears (occupation_id, period_no, household_id, period, amount_cents, caused_by)
+           VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+          [occ.id, n, unit.key, w.period, salary - pay, cause],
+        );
+        if ((r.rowCount ?? 0) > 0) {
+          summary.income.arrears_new += salary - pay;
+          await client.query(
+            `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('economy.wage_cap_exceeded', 'warning', $1, $2::jsonb)`,
+            [cause, JSON.stringify({ household_id: unit.key, occupation_id: occ.id, period_no: n, arrears_cents: salary - pay })],
+          );
+        }
+      }
+    }
+  }
+  return capLeft;
 }
 
 /** Quem é individual contado no instante t (livro demográfico) e em que região. */
@@ -320,9 +441,18 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   summary.protected = isProtected;
 
   const counted = await countedAt(client, ids, w.end);
+  // Ocupações abstratas de todos os membros (B1): os períodos que terminaram em W são pagos mesmo
+  // para quem morreu, emigrou ou foi rebaixado depois, ainda em W.
+  const occs = await abstractOccupations(client, ids, w);
+  const workers = new Set(occs.map((x) => x.citizen_id)).size;
   if (counted.size === 0) {
-    const extinct = members.every((m) => m.status === 'dead' || m.status === 'emigrated');
-    summary.frozen = extinct ? 'extinct' : members.some((m) => m.population_tier === 'aggregated') ? 'demoted' : 'empty';
+    const reason = await frozenReason(client, ids, w.end);
+    const extinct = reason === 'extinct';
+    summary.frozen = reason;
+    if (occs.length > 0) {
+      // A unidade congela nesta semana, mas os períodos que terminaram antes da saída são devidos.
+      await payEndedPeriods(client, unit, occs, w, await unitAccount(client, unit), o.wageCapPerWorkerWeek * workers, summary);
+    }
     if (extinct && !isProtected) {
       summary.debts_paid = 0;
       await writeOffOpen(client, unit, cause, 'domicílio extinto');
@@ -363,17 +493,6 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   }
 
   // 2. Atrasos e salários abstratos (§3.3, §3.5): períodos que terminam em W, dentro do teto.
-  const occs = (
-    await client.query<{ id: string; citizen_id: string; salary_cents: string; pay_period: string; valid_from: Date; valid_to: Date | null }>(
-      `SELECT id, citizen_id, salary_cents, pay_period, valid_from, valid_to FROM occupations
-        WHERE citizen_id = ANY($1::uuid[]) AND employment_type = 'employee'
-          AND employer_citizen_id IS NULL AND employer_business_id IS NULL
-          AND valid_from < $3 AND (valid_to IS NULL OR valid_to > $2)
-        ORDER BY id`,
-      [liveIds, w.start, w.end],
-    )
-  ).rows;
-  const workers = new Set(occs.map((x) => x.citizen_id)).size;
   let capLeft = o.wageCapPerWorkerWeek * workers;
   const arrears = (
     await client.query<{ occupation_id: string; period_no: number; amount_cents: string }>(
@@ -412,50 +531,10 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
       await client.query(`UPDATE abstract_wage_arrears SET status = 'paid' WHERE occupation_id = $1 AND period_no = $2`, [a.occupation_id, a.period_no]);
     }
   }
-  for (const occ of occs) {
-    const len = PERIOD_MS[occ.pay_period] ?? PERIOD_MS.weekly!;
-    const from = occ.valid_from.getTime();
-    const salary = Number(occ.salary_cents);
-    if (salary <= 0) continue;
-    const nFirst = Math.max(0, Math.ceil((w.start.getTime() - from) / len) - 1);
-    for (let n = nFirst; ; n++) {
-      const end = from + (n + 1) * len;
-      if (end >= w.end.getTime()) break;
-      if (end < w.start.getTime()) continue;
-      if (occ.valid_to && end > occ.valid_to.getTime()) break;
-      const alive = await countedAt(client, [occ.citizen_id], new Date(end));
-      if (!alive.has(occ.citizen_id)) continue;
-      const pay = Math.min(salary, Math.max(0, capLeft));
-      if (pay > 0) {
-        await issueFromWorld(client, {
-          idempotency_key: `econ:wage:${occ.id}:${n}`,
-          description: `Salário de empregador abstrato (período ${n + 1})`,
-          caused_by: cause,
-          virtual_time: vt,
-          account: { account_id: account },
-          amount_cents: pay,
-        });
-        capLeft -= pay;
-        summary.income.wages += pay;
-      }
-      if (pay < salary) {
-        const r = await client.query(
-          `INSERT INTO abstract_wage_arrears (occupation_id, period_no, household_id, period, amount_cents, caused_by)
-           VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
-          [occ.id, n, unit.key, w.period, salary - pay, cause],
-        );
-        if ((r.rowCount ?? 0) > 0) {
-          summary.income.arrears_new += salary - pay;
-          await client.query(
-            `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('economy.wage_cap_exceeded', 'warning', $1, $2::jsonb)`,
-            [cause, JSON.stringify({ household_id: unit.key, occupation_id: occ.id, period_no: n, arrears_cents: salary - pay })],
-          );
-        }
-      }
-    }
-  }
+  capLeft = await payEndedPeriods(client, unit, occs, w, account, capLeft, summary);
 
-  // 3. Dote por pessoa (§3.4): adultos contados ainda sem dote.
+  // 3. Dote por pessoa (§3.4): adultos (18+) contados ainda sem dote. Quem nasceu ou chegou
+  // criança recebe a parte dele na semana em que faz 18 anos.
   const hasPlace =
     unit.kind === 'household' &&
     ((await client.query<{ place_id: string | null }>('SELECT place_id FROM households WHERE id = $1', [unit.key])).rows[0]?.place_id ?? null) !== null;
@@ -465,7 +544,7 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
       (r) => r.citizen_id,
     ),
   );
-  const newcomers = live.filter((m) => !endowed.has(m.id) && ageAt(m.birth_date, w.end) >= 15);
+  const newcomers = live.filter((m) => !endowed.has(m.id) && ageAt(m.birth_date, w.end) >= ENDOWMENT_MIN_AGE);
   if (newcomers.length > 0) {
     // Parte da pessoa na despesa semanal × semanas, limitada pela faixa de renda dela no fim da
     // semana (célula derivada da ocupação vigente e da idade, como no rebaixamento).

@@ -170,6 +170,8 @@ async function repromote(p: Pool, ids: string[], vt: Date): Promise<void> {
 }
 
 const pass = (p: Pool, now: Date, units: EconomyUnit[], o: EconomyOptions = OPT) => runEconomyPass(p, o, { now, units });
+/** Divergências da E2 só das ocupações dadas (o banco do arquivo é compartilhado entre os testes). */
+const e2Of = (check: { detail: { e2: Array<{ key: string }> } }, occs: string[]) => check.detail.e2.filter((r) => occs.some((o) => r.key.includes(o)));
 
 async function hhAccount(p: Pool, hh: string): Promise<string> {
   return (await ensureOwnerAccount(p, { owner_kind: 'household', owner_id: hh })).id;
@@ -334,6 +336,93 @@ describe('ECO-06: membro morre no meio da semana', () => {
     expect(await txByKey(pool, `econ:expense:${h.hh}:rent:${P(3)}`)).toMatchObject({ amount: 25_000 });
     expect((await markers(pool, h.hh)).map((x) => x.summary.members)).toEqual([2, 1]);
   });
+
+  it('B1, salário semanal: morte na quinta, depois do fim do período (quarta), na mesma semana: o período é pago e a E2 confere', async () => {
+    const h = await mkHousehold(pool, { people: [{ salary: 40_000 }, { salary: 40_000 }] });
+    // Período 0 termina na quarta da W02; a morte é na quinta da W02.
+    await markCitizenDead(pool, { citizenId: h.ids[1]!, causedBy: 'tick:demographic:eco6b', virtualTime: at(1, 3) });
+    await pass(pool, at(2), [h.unit]);
+    expect(await txByKey(pool, `econ:wage:${h.occs[1]}:0`)).toMatchObject({ amount: 40_000, caused_by: cause(2) });
+    expect(await txByKey(pool, `econ:wage:${h.occs[0]}:0`)).toMatchObject({ amount: 40_000, caused_by: cause(2) });
+    expect((await markers(pool, h.hh)).map((x) => [x.period, x.summary.members, x.summary.income.wages])).toEqual([[P(2), 1, 80_000]]);
+    expect(e2Of(await computeEconomyCheck(pool, P(2), OPT), h.occs)).toEqual([]);
+  });
+
+  it('B1, salário diário: morte na quarta à 01h: os períodos que terminam segunda, terça e quarta 00h são pagos; o resto não', async () => {
+    const h = await mkHousehold(pool, { people: [{}, {}] });
+    const occ = randomUUID();
+    // Diário a partir da quarta da W01 (00h): na W02, os períodos 4, 5 e 6 terminam segunda, terça e quarta 00h.
+    await pool.query(
+      `INSERT INTO occupations (id, citizen_id, title, salary_cents, pay_period, valid_from, caused_by, employment_type)
+       VALUES ($1, $2, 'Diarista', 6000, 'daily', $3, 'seed:eco', 'employee')`,
+      [occ, h.ids[1], at(0, 2)],
+    );
+    await markCitizenDead(pool, { citizenId: h.ids[1]!, causedBy: 'tick:demographic:eco6c', virtualTime: at(1, 2, 3_600_000) });
+    await pass(pool, at(2), [h.unit]);
+    const keys = (
+      await pool.query<{ k: string }>(`SELECT idempotency_key AS k FROM ledger_transactions WHERE idempotency_key LIKE $1 ORDER BY 1`, [`econ:wage:${occ}:%`])
+    ).rows.map((r) => r.k);
+    expect(keys).toEqual([4, 5, 6].map((n) => `econ:wage:${occ}:${n}`));
+    expect((await markers(pool, h.hh)).map((x) => [x.period, x.summary.income.wages])).toEqual([[P(2), 3 * 6_000]]);
+    expect(e2Of(await computeEconomyCheck(pool, P(2), OPT), [occ])).toEqual([]);
+  });
+
+  it('B1: o único membro morre na quinta; a semana congela (extinto) e o período encerrado na quarta é pago', async () => {
+    const h = await mkHousehold(pool, { people: [{ salary: 40_000 }] });
+    await markCitizenDead(pool, { citizenId: h.ids[0]!, causedBy: 'tick:demographic:eco6d', virtualTime: at(1, 3) });
+    await pass(pool, at(2), [h.unit]);
+    expect((await markers(pool, h.hh)).map((x) => [x.period, x.status, x.summary.frozen])).toEqual([[P(2), 'frozen', 'extinct']]);
+    expect(await txByKey(pool, `econ:wage:${h.occs[0]}:0`)).toMatchObject({ amount: 40_000, caused_by: cause(2) });
+    const check = await computeEconomyCheck(pool, P(2), OPT);
+    expect(e2Of(check, h.occs)).toEqual([]);
+    // O salário entrou numa conta congelada: aparece no Δcongelado da E5, não na emissão ativa.
+    expect(check.detail.e5.frozen_delta).toBeGreaterThanOrEqual(40_000);
+    expect(check.detail.e5.other).toBe(0);
+  });
+
+  it('E2 parte das ocupações: um período devido numa semana fechada, sem pagamento nem atraso, aparece', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    await pass(pool, at(2), [h.unit]);
+    // Ocupação gravada depois do fechamento, vigente desde a W01: o período 0 (quarta da W02) ficou sem pagar.
+    const occ = randomUUID();
+    await pool.query(
+      `INSERT INTO occupations (id, citizen_id, title, salary_cents, pay_period, valid_from, caused_by, employment_type)
+       VALUES ($1, $2, 'Atendente', 40000, 'weekly', $3, 'seed:eco', 'employee')`,
+      [occ, h.ids[0], at(0, 2)],
+    );
+    const check = await computeEconomyCheck(pool, P(2), OPT);
+    expect(e2Of(check, [occ])).toEqual([{ key: `econ:wage:${occ}:0`, paid: 0, arrears: 0, salary: 40_000 }]);
+    expect(check.ok).toBe(false);
+  });
+});
+
+describe('§6.5: extinção e rebaixamento pelo histórico, não pelo status atual', () => {
+  it('domicílio rebaixado na W02 e morto por inteiro depois fecha a W02 como rebaixado, em tempo real e na recuperação', async () => {
+    const rt = await mkHousehold(pool, { people: [{}, {}] });
+    const rec = await mkHousehold(pool, { people: [{}, {}] });
+    for (const h of [rt, rec]) {
+      expect(await demote(pool, { householdId: h.hh, source: 'tick:eco65', causedBy: 'tick:eco65', virtualTime: at(1, 1) })).toMatchObject({ outcome: 'demoted' });
+    }
+    // Tempo real: fecha a W02 logo depois dela.
+    await pass(pool, at(2), [rt.unit]);
+    // Depois, todos morrem (status atual 'dead'); a recuperação só fecha a W02 agora.
+    // (Agregados não têm movimento próprio no livro; a troca de status vai com um evento adjustment.)
+    for (const h of [rt, rec]) {
+      await withTransaction(pool, async (c) => {
+        await openEvent(c, { idempotency_key: `eco65:dead:${h.hh}`, type: 'adjustment', caused_by: 'admin:eco65', reason: 'teste: mortes de agregados', virtual_time: at(4) });
+        for (const id of h.ids) {
+          await c.query(`SELECT lw_set_cause('status_cause', 'admin:eco65')`);
+          await c.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [id]);
+        }
+      });
+    }
+    await pass(pool, at(6), [rt.unit]);
+    await pass(pool, at(6), [rec.unit]);
+    for (const h of [rt, rec]) {
+      expect((await markers(pool, h.hh)).map((x) => [x.period, x.status, x.summary.frozen])).toEqual([[P(2), 'frozen', 'demoted']]);
+      expect((await debts(pool, h.hh)).filter((d) => d.status === 'written_off')).toEqual([]);
+    }
+  });
 });
 
 describe('ECO-07: combustível pelos trechos com o carro próprio', () => {
@@ -461,7 +550,7 @@ describe('ECO-14: salário acima do teto', () => {
     for (const period of [P(2), P(3)]) {
       const check = await computeEconomyCheck(pool, period, OPT);
       expect(check.detail.e1).toEqual([]);
-      expect(check.detail.e2).toEqual([]);
+      expect(e2Of(check, h.occs)).toEqual([]);
       expect(check.detail.e4).toEqual([]);
       expect(check.detail.e5.other).toBe(0);
     }
@@ -512,6 +601,21 @@ describe('§3.4: dote limitado pela faixa de renda', () => {
     const by = Object.fromEntries(rows.rows.map((r) => [r.citizen_id, r.amount]));
     expect(by).toEqual({ [h.ids[0]!]: 20_000, [h.ids[1]!]: 60_000, [h.ids[2]!]: 60_000 });
     expect(await txByKey(pool, `econ:endow:${h.hh}:${P(2)}`)).toMatchObject({ amount: 140_000 });
+  });
+});
+
+describe('§3.4: dote só para adultos (18+)', () => {
+  it('quem tem 17 anos não recebe; recebe a parte dele no fechamento da semana em que faz 18', async () => {
+    // 18 anos na quarta da W04 (2027-01-27).
+    const h = await mkHousehold(pool, { people: [{}, { birth: '2009-01-27' }] });
+    await pass(pool, at(4), [h.unit]);
+    const rows = await pool.query<{ citizen_id: string; period: string }>('SELECT citizen_id, period FROM economy_endowments WHERE household_id = $1 ORDER BY period', [h.hh]);
+    expect(rows.rows).toEqual([
+      { citizen_id: h.ids[0], period: P(2) },
+      { citizen_id: h.ids[1], period: P(4) },
+    ]);
+    expect(await txByKey(pool, `econ:endow:${h.hh}:${P(3)}`)).toBeNull();
+    expect(await txByKey(pool, `econ:endow:${h.hh}:${P(4)}`)).toMatchObject({ caused_by: cause(4) });
   });
 });
 
@@ -607,8 +711,10 @@ describe('ECO-19: pagamento de dívida reprocessado', () => {
 
 describe('ECO-20: concorrência com a folha do C5 e com a morte de outro membro', () => {
   it('sem deadlock; repasse com o disponível; o morto entra ou não na semana, coerente com E2–E5', async () => {
+    const occs20: string[] = [];
     for (let round = 0; round < 3; round++) {
       const h = await mkHousehold(pool, { people: [{ salary: 30_000 }, { salary: 30_000 }] });
+      occs20.push(...h.occs);
       const personal = (await ensureCitizenAccount(pool, h.ids[0]!)).id;
       const key = `eco20-${h.ids[0]}`.slice(0, 60);
       await requestChargePlayer(pool, { idempotency_key: key, citizenid: 'QB-ECO20', account: { account_id: personal }, amount_cents: 5_000, reason: 'Folha', caused_by: 'task:eco20', virtual_time: at(1, 3) });
@@ -622,14 +728,15 @@ describe('ECO-20: concorrência com a folha do C5 e com a morte de outro membro'
       const [m] = await markers(pool, h.hh);
       expect([1, 2]).toContain(m!.summary.members);
       const wageB = await txByKey(pool, `econ:wage:${h.occs[1]}:0`);
-      expect(wageB !== null).toBe(m!.summary.members === 2);
+      // B1: o período 0 do morto terminou na quarta, antes da morte (sexta): é pago nos dois casos.
+      expect(wageB).toMatchObject({ amount: 30_000, caused_by: cause(2) });
       const transfer = await txByKey(pool, `econ:transfer:${h.ids[0]}:${P(2)}`);
       expect([0, 5_000]).toContain(transfer?.amount ?? 0);
       expect((await getBalance(pool, { account_id: personal })).balance_cents).toBe(5_000 - (transfer?.amount ?? 0));
     }
     const check = await computeEconomyCheck(pool, P(2), OPT);
     expect(check.detail.e1).toEqual([]);
-    expect(check.detail.e2).toEqual([]);
+    expect(e2Of(check, occs20)).toEqual([]);
     expect(check.detail.e3).toEqual([]);
     expect(check.detail.e4).toEqual([]);
     expect(check.detail.e5.other).toBe(0);

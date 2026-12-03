@@ -1,7 +1,7 @@
 import type { Logger } from 'pino';
 import { withTransaction, type Pool } from '../../db.js';
 import { computeEconomyCheck } from './checks.js';
-import { closeNextWeek, type EconomyOptions, type EconomyUnit } from './close.js';
+import { closeNextWeek, dueWeek, memberIdsOf, type EconomyOptions, type EconomyUnit } from './close.js';
 import { closeCohortWeek } from './cohorts.js';
 import { nextWeek, weekByPeriod, weekOf } from './weeks.js';
 
@@ -32,7 +32,12 @@ async function units(pool: Pool): Promise<EconomyUnit[]> {
   );
   const solo = await pool.query<{ id: string }>(
     `SELECT c.id FROM citizens c
-      WHERE c.kind = 'npc' AND c.population_tier = 'individual' AND c.status IN ('alive', 'missing')
+      WHERE c.kind = 'npc'
+        AND ((c.population_tier = 'individual' AND c.status IN ('alive', 'missing'))
+          -- quem morreu ou emigrou sozinho ainda tem a semana da saída a fechar (salário dos
+          -- períodos encerrados antes dela), até o marcador congelado
+          OR (EXISTS (SELECT 1 FROM economy_household_weeks k WHERE k.household_id = c.id)
+              AND NOT EXISTS (SELECT 1 FROM economy_household_weeks k WHERE k.household_id = c.id AND k.status = 'frozen')))
         AND NOT EXISTS (SELECT 1 FROM household_members m WHERE m.citizen_id = c.id AND m.left_at IS NULL)
       ORDER BY c.id`,
   );
@@ -55,6 +60,10 @@ export async function runEconomyPass(
   for (const unit of opts.units ?? (await units(pool))) {
     for (let i = 0; i < o.maxWeeksPerRun; i++) {
       try {
+        // Pré-checagem sem trava (revisão do #58): só abre a transação, e trava os membros, se
+        // há semana devida. O closeNextWeek reconfere tudo sob as travas.
+        const ids = await memberIdsOf(pool, unit);
+        if (ids.length === 0 || !(await dueWeek(pool, unit, ids, now))) break;
         const r = await withTransaction(pool, (client) => closeNextWeek(client, unit, now, o));
         if (!r) break;
         if (r.summary.frozen) report.frozen++;

@@ -123,11 +123,12 @@ CREATE TABLE economy_endowments (
 );
 ```
 
-- **Quando:** no primeiro fechamento do domicílio que tenha membro vivo e adulto (15+) ainda sem linha em `economy_endowments`. A pessoa veio do gerador, da promoção (F3-06), ou é do seed sem dote.
+- **Quando:** no primeiro fechamento do domicílio que tenha membro contado e **adulto (18+)** no fim da semana, ainda sem linha em `economy_endowments`. A pessoa veio do gerador, da promoção (F3-06), ou é do seed sem dote.
 - **Valor:** por pessoa nova, `LW_ECON_ENDOWMENT_WEEKS` (padrão 4) × a parte dela na despesa semanal estimada (§4), limitado pela faixa de renda dela.
 - **Lançamento:** uma transação `issueFromWorld` com chave `econ:endow:<household_id>:<semana>` e causa `tick:slow:<N>`. As linhas de `economy_endowments` (PK por cidadão) entram na mesma transação, então uma corrida que tente dotar a mesma pessoa duas vezes falha na PK.
 - **Por que `tick:`:** a promoção tem causa `event:`/`contract:`, que não pode emitir. Por isso o dote é sempre do fechamento seguinte.
 - **Sem dote:** crianças e nascimentos (F3-03); o bebê é mais um consumidor do domicílio.
+- **Ao virar adulto (decisão da revisão do #58):** quem nasceu no mundo, ou chegou criança, recebe a parte dele no fechamento da semana em que faz **18 anos**, com o mesmo valor e o mesmo teto pela faixa de renda. Não há dote aos 15: a idade de trabalho do modelo de população não muda a regra do dote.
 
 ### 3.5 Teto de emissão por região e semana
 
@@ -212,8 +213,11 @@ CREATE TABLE economy_household_weeks (
 - **Entradas que dependem só de W:**
   - os salários de W (períodos que terminam em W);
   - preços, membros vivos no **fim** de W, km com chegada em W;
-  - o saldo deixado pela W−1.
+  - o saldo deixado pela W−1;
+  - o motivo do congelamento (revisão do #58): extinto, rebaixado ou vazio sai da **última saída** de cada membro no livro demográfico antes do fim de W (morte/emigração × rebaixamento), não do `status` atual. Um domicílio rebaixado na W03 e morto por inteiro depois fecha a W03 como `demoted` em tempo real e na recuperação.
   - Nada depende da hora em que o job roda.
+- **O que ainda é estado atual (limites conhecidos):** a filiação (`household_members` aberto, até a 0024), a casa (`place_id`), a proteção do recorte (`demotion_locked_reason`), o "ocupado" que adia o despejo (inerente: é o jogo agora) e as reservas que limitam o disponível. O ECO-15 cobre o histórico demográfico e de ocupações.
+- **Custo da passada:** o worker faz uma pré-checagem sem trava (há semana devida?) e só então abre a transação e trava os membros (§5.3); o `closeNextWeek` reconfere tudo sob as travas.
 - **Chaves por período:** reprocessar uma semana já fechada não grava nada.
 - **Recuperação:** 8 semanas atrasadas fecham em ordem, pelo mesmo cálculo. As transações, dívidas, memórias e marcadores são idênticos aos do fechamento semana a semana em tempo real (teste ECO-15).
 
@@ -326,7 +330,7 @@ A 0023 estende o CHECK de `places.kind` com `'shelter'` (`DROP`/`ADD CONSTRAINT`
 ## 7. Demografia
 
 - **Morte (F3-03):** o `endEmploymentOnDeath` passa também a encerrar a ocupação **abstrata** do morto (`valid_to`, `ended_reason = 'death'`, que já é aceito pela 0020).
-  - Os períodos que terminaram até a morte são pagos na semana deles; os seguintes não.
+  - Os períodos que terminaram até a morte são pagos na semana deles; os seguintes não. Isso vale também para o período que terminou **na própria semana da morte**, antes dela (revisão do #58, B1): o fechamento olha as ocupações de **todos** os membros, inclusive quem morreu ou emigrou em W, e paga cada período encerrado em W se a pessoa estava contada no fim dele, pela ocupação vigente nesse instante. Se o domicílio congela em W (último membro morreu, emigrou ou foi rebaixado), esses períodos são pagos na conta dele, que fica congelada.
   - O morto deixa de contar em `food` e `transport` a partir da semana em que morreu, porque o fechamento usa os membros vivos no **fim** da semana.
   - O saldo pessoal dele **não** é repassado (§6.4). O veículo dele só gasta combustível se outro membro dirigir.
 - **Nascimento:** o bebê entra em `food` na semana em que nasceu (membros vivos no fim da semana).
@@ -365,14 +369,15 @@ O ledger garante no banco a soma zero por transação, que `sys:world` só se mo
 **Conferência semanal** (job `economy_check:<semana>`, `REPEATABLE READ READ ONLY`, como a reconciliação demográfica), gravada em `economy_checks (period PK, ok, detail jsonb)`, com `system_alerts` se divergir:
 
 - **E1:** toda emissão com causa `tick:` da semana tem chave `econ:wage:` ou `econ:endow:`. O banco já recusa o resto; aqui é confirmação.
-- **E2:** Σ `econ:wage:` da semana + Σ atrasos novos em `abstract_wage_arrears` = Σ `salary_cents` dos períodos abstratos que terminaram na semana, por ocupação.
+- **E2:** Σ `econ:wage:` da semana + Σ atrasos novos em `abstract_wage_arrears` = Σ `salary_cents` dos períodos abstratos que terminaram na semana, por ocupação. A conferência parte das **ocupações** (revisão do #58): gera todos os períodos que terminaram em W, de NPC contado no fim do período e cuja unidade fechou ou congelou W, e compara com o pago e o atraso de cada um. Assim aparece tanto o período devido sem pagamento quanto o pagamento sem período devido.
 - **E3:** nenhuma conta `household` ou `citizen` negativa (o banco já recusa).
 - **E4:** para cada dívida, Σ `household_debt_payments` = Σ das transações `econ:debt:<id>:*`, e o status é coerente.
 - **E5, balanço da semana**, sobre as contas de NPC (`citizen` de npc e `household`):
   - ΔM_ativo = emitido (`econ:wage:` + `econ:endow:` + `seed:` + `admin:`) + entrada líquida do jogador (`ext:qbox`) − absorvido (`sinkToWorld` da economia) − Δcongelado;
-  - congelado = saldos das contas de domicílio rebaixado ou extinto e das contas pessoais de mortos e emigrados;
+  - congelado = saldos das contas de domicílio rebaixado ou extinto e das contas pessoais de mortos e emigrados. O conjunto sai do histórico: conta pessoal de NPC não contado no fim de W cuja última saída no livro demográfico foi morte ou emigração, e conta de domicílio cujo último marcador até W é `frozen`. Δcongelado é o movimento dessas contas na semana (por exemplo, o salário do período encerrado antes da morte, pago na conta que congela);
   - a igualdade tem de ser **exata**: confirma que não há outro caminho de dinheiro;
-  - além disso, a **emissão líquida per capita** da semana ((emitido − absorvido) ÷ individualizados vivos) tem de ficar dentro de `LW_ECON_NET_ISSUE_BAND` (padrão −$200 a +$200 por pessoa e semana). Fora da faixa, alerta `economy.balance_out_of_band`, para pegar inflação ou colapso antes de virar regra.
+  - além disso, a **emissão líquida per capita** da semana que ficou **ativa** ((emitido − dote − absorvido − Δcongelado) ÷ individualizados vivos) tem de ficar dentro de `LW_ECON_NET_ISSUE_BAND` (padrão −$200 a +$200 por pessoa e semana). O dote fica de fora por ser único por pessoa, e o Δcongelado porque não circula. Fora da faixa, alerta `economy.balance_out_of_band`, para pegar inflação ou colapso antes de virar regra.
+  - O detalhe grava `frozen` (estoque congelado no fim de W), `frozen_delta` e `active_delta`.
 
 **Métricas:**
 
@@ -414,7 +419,7 @@ O resultado é o mesmo em qualquer ordem relativa às migrações já existentes
 - **ECO-03** Given saldo menor que a comida da semana. Then paga o que der (múltiplo de 100), abre dívida `food`, a conta não fica negativa e a memória é gravada. With renda na semana seguinte, a dívida é paga antes das despesas novas, com uma linha em `household_debt_payments`.
 - **ECO-04** Given aluguel em atraso há 4 semanas, sem membro ocupado. Then despejo: `place_id` nulo, dívida `written_off` com causa `tick:`, casa livre para o gerador.
 - **ECO-05** Given NPC com contrato de jogador, salário recebido pela ponte. When fechamento. Then repasse pessoal → domicílio com o disponível (reservas de `pay_player` pendentes ficam); depois disso o domicílio pode ser rebaixado sem `nonzero_balance`.
-- **ECO-06** Given membro morre no meio da semana (F3-03). Then a ocupação abstrata é encerrada com `death`; os períodos que terminaram antes são pagos na semana deles; o seguinte não; comida e transporte da semana sem ele.
+- **ECO-06** Given membro morre no meio da semana (F3-03). Then a ocupação abstrata é encerrada com `death`; os períodos que terminaram antes são pagos na semana deles, inclusive o que terminou na própria semana da morte (salário semanal e diário; também quando o domicílio congela nessa semana); o seguinte não; comida e transporte da semana sem ele; a E2 confere todos os períodos terminados na semana.
 - **ECO-07** Given Carlos dirigiu 12 km em trechos com o carro dele na semana. Then `fuel` = 12 × 1,3 × consumo × preço, arredondado para dólar, com a base na descrição, **sem nomes**.
 - **ECO-08** Given um domicílio promovido por `event:` (F3-06). Then o dote só aparece no fechamento seguinte, com causa `tick:`; um `issueFromWorld` com causa `event:` é recusado pelo ledger.
 - **ECO-09** Given domicílio rebaixado com saldo. Then nenhum fechamento enquanto agregado; saldo intacto; na re-promoção, volta a fechar só a partir dessa semana e sem dote novo.

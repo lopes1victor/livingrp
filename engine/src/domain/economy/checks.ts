@@ -7,14 +7,17 @@ import { weekByPeriod } from './weeks.js';
  * chamador. Só registra: divergência vira economy_checks.ok = false e system_alerts.
  *
  *  E1 emissão com tick: só nas famílias econ:wage:/econ:endow: (o banco já recusa o resto);
- *  E2 cada salário abstrato da semana + o atraso criado para o mesmo período = salário do período
- *     (os pagamentos de atraso, econ:wage:<occ>:<n>:arrears:<semana>, ficam de fora);
+ *  E2 para TODO período abstrato que terminou na semana (de NPC contado no fim do período):
+ *     pago (econ:wage:<occ>:<n>) + atraso criado na semana = salário do período; e nenhum
+ *     pagamento sem período devido (os pagamentos de atraso, econ:wage:<occ>:<n>:arrears:<semana>,
+ *     ficam de fora);
  *  E3 nenhuma conta de NPC/domicílio negativa;
  *  E4 cada dívida: Σ pagamentos = Σ das transações econ:debt:<id>:*;
- *  E5 balanço exato das contas de NPC na semana: ΔM = emitido + entrada do jogador (ext:qbox)
- *     − absorvido (sys:world) + outros; "outros" tem de ser 0 (não há outro caminho de dinheiro);
- *     e a emissão líquida per capita (sem o dote, que é único por pessoa) fica dentro da faixa
- *     configurada (senão, alerta).
+ *  E5 balanço exato das contas de NPC na semana, separando o congelado: ΔM_ativo = emitido +
+ *     entrada do jogador (ext:qbox) − absorvido (sys:world) − Δcongelado + outros; "outros" tem de
+ *     ser 0 (não há outro caminho de dinheiro); e a emissão líquida que ficou ativa, per capita
+ *     (sem o dote, que é único por pessoa, e sem o que entrou em conta congelada), fica dentro da
+ *     faixa configurada (senão, alerta).
  */
 export interface EconomyCheck {
   ok: boolean;
@@ -23,7 +26,20 @@ export interface EconomyCheck {
     e2: Array<{ key: string; paid: number; arrears: number; salary: number }>;
     e3: string[];
     e4: Array<{ debt_id: string; payments: number; ledger: number }>;
-    e5: { delta: number; issued: number; endowment: number; qbox: number; sunk: number; other: number; individuals: number; net_per_capita: number; in_band: boolean; frozen: number };
+    e5: {
+      delta: number;
+      active_delta: number;
+      issued: number;
+      endowment: number;
+      qbox: number;
+      sunk: number;
+      other: number;
+      individuals: number;
+      net_per_capita: number;
+      in_band: boolean;
+      frozen: number;
+      frozen_delta: number;
+    };
   };
 }
 
@@ -43,17 +59,52 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
     )
   ).rows.map((r) => r.idempotency_key);
 
+  // E2 a partir das ocupações: os períodos abstratos que TERMINARAM em W (fim ≤ valid_to), de NPC
+  // contado no fim do período e cuja unidade fechou W, contra o pago (econ:wage:<occ>:<n> da
+  // semana) e o atraso criado na semana. Um período devido sem pagamento nem atraso aparece
+  // (salary > 0, paid = arrears = 0), assim como um pagamento sem período devido. A unidade que
+  // ainda não fechou W não é conferida aqui: as conferências só rodam depois de a passada fechar
+  // todas as unidades (worker.ts).
   const e2 = (
     await client.query<{ key: string; paid: string; arrears: string; salary: string }>(
-      `SELECT x.idempotency_key AS key, e.amount_cents AS paid,
-              coalesce((SELECT amount_cents FROM abstract_wage_arrears r
-                         WHERE r.occupation_id = split_part(x.idempotency_key, ':', 3)::uuid
-                           AND r.period_no = split_part(x.idempotency_key, ':', 4)::int AND r.period = $3), 0) AS arrears,
-              o.salary_cents AS salary
-         FROM ledger_transactions x
-         JOIN ledger_entries e ON e.transaction_id = x.id AND e.amount_cents > 0
-         JOIN occupations o ON o.id = split_part(x.idempotency_key, ':', 3)::uuid
-        WHERE x.idempotency_key ~ '^econ:wage:[0-9a-f-]{36}:[0-9]+$' AND x.virtual_time >= $1 AND x.virtual_time < $2`,
+      `WITH occ AS (
+         SELECT o.id, o.citizen_id, o.salary_cents, o.valid_from, o.valid_to,
+                (CASE o.pay_period WHEN 'hourly' THEN 3600000 WHEN 'daily' THEN 86400000
+                                   WHEN 'monthly' THEN 2592000000 ELSE 604800000 END)::bigint AS len
+           FROM occupations o JOIN citizens c ON c.id = o.citizen_id AND c.kind = 'npc'
+          WHERE o.employment_type = 'employee' AND o.employer_citizen_id IS NULL AND o.employer_business_id IS NULL
+            AND o.salary_cents > 0 AND o.valid_from < $2 AND (o.valid_to IS NULL OR o.valid_to > $1)
+       ), per AS (
+         SELECT occ.id, occ.citizen_id, occ.salary_cents, occ.valid_to, n,
+                occ.valid_from + ((n + 1) * occ.len) * interval '1 millisecond' AS pend
+           FROM occ, generate_series(
+                  greatest(0, floor(extract(epoch FROM ($1::timestamptz - occ.valid_from)) * 1000 / occ.len)::int - 1),
+                  greatest(0, ceil(extract(epoch FROM ($2::timestamptz - occ.valid_from)) * 1000 / occ.len)::int)) AS n
+       ), expected AS (
+         SELECT 'econ:wage:' || per.id || ':' || per.n AS key, per.salary_cents AS salary
+           FROM per
+          WHERE per.pend >= $1 AND per.pend < $2 AND (per.valid_to IS NULL OR per.pend <= per.valid_to)
+            AND (SELECT coalesce(sum(m.delta), 0) FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id
+                  WHERE m.citizen_id = per.citizen_id AND e.virtual_time < per.pend) = 1
+            -- só pessoas de unidade que fechou (ou congelou) W: a semana parcial de entrada não é
+            -- fechada (§5.2), e os períodos dela não são devidos
+            AND EXISTS (SELECT 1 FROM economy_household_weeks k
+                         WHERE k.period = $3 AND (k.household_id = per.citizen_id
+                            OR k.household_id IN (SELECT hm.household_id FROM household_members hm WHERE hm.citizen_id = per.citizen_id)))
+       ), paid AS (
+         SELECT x.idempotency_key AS key, sum(e.amount_cents) AS s
+           FROM ledger_transactions x JOIN ledger_entries e ON e.transaction_id = x.id AND e.amount_cents > 0
+          WHERE x.idempotency_key ~ '^econ:wage:[0-9a-f-]{36}:[0-9]+$' AND x.virtual_time >= $1 AND x.virtual_time < $2
+          GROUP BY 1
+       ), arr AS (
+         SELECT 'econ:wage:' || occupation_id || ':' || period_no AS key, amount_cents AS s FROM abstract_wage_arrears WHERE period = $3
+       )
+       SELECT coalesce(expected.key, paid.key, arr.key) AS key, coalesce(paid.s, 0) AS paid,
+              coalesce(arr.s, 0) AS arrears, coalesce(expected.salary, 0) AS salary
+         FROM expected
+         FULL JOIN paid ON paid.key = expected.key
+         FULL JOIN arr ON arr.key = coalesce(expected.key, paid.key)
+        WHERE coalesce(paid.s, 0) + coalesce(arr.s, 0) <> coalesce(expected.salary, 0)`,
       [w.start, w.end, period],
     )
   ).rows
@@ -111,29 +162,61 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
       )
     ).rows[0]!.n,
   );
-  const frozen = Number(
-    (
-      await client.query<{ s: string }>(
-        `SELECT coalesce(sum(e.amount_cents), 0) AS s FROM ledger_entries e JOIN ledger_transactions x ON x.id = e.transaction_id
-           JOIN accounts a ON a.id = e.account_id
-          WHERE x.virtual_time < $1 AND (
-                (a.owner_kind = 'citizen' AND EXISTS (SELECT 1 FROM citizens c WHERE c.id = a.owner_id AND c.kind = 'npc' AND c.status IN ('dead', 'emigrated')))
-             OR (a.owner_kind = 'household' AND EXISTS (SELECT 1 FROM economy_household_weeks k
-                   WHERE k.household_id = a.owner_id AND k.period = $2 AND k.status = 'frozen')))`,
-        [w.end, period],
-      )
-    ).rows[0]!.s,
-  );
+  // Congelado no fim de W, pelo HISTÓRICO: contas pessoais de NPC que saiu do mundo (última saída
+  // no livro demográfico por morte ou emigração, não contado no fim de W) e contas de domicílio
+  // cujo último marcador até W é 'frozen' (rebaixado, extinto ou vazio). Desse conjunto saem o
+  // saldo congelado (estoque) e o movimento dele na semana (o que entrou em conta congelada, como o
+  // salário do período encerrado antes da morte, não circula).
+  const frozenRow = (
+    await client.query<{ stock: string; flow: string }>(
+      `WITH frz AS (
+         SELECT a.id FROM accounts a
+          WHERE (a.owner_kind = 'citizen' AND EXISTS (SELECT 1 FROM citizens c WHERE c.id = a.owner_id AND c.kind = 'npc')
+                 AND (SELECT coalesce(sum(m.delta), 0) FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id
+                       WHERE m.citizen_id = a.owner_id AND e.virtual_time < $1) = 0
+                 AND (SELECT e.type FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id
+                       WHERE m.citizen_id = a.owner_id AND m.delta = -1 AND e.virtual_time < $1
+                       ORDER BY e.virtual_time DESC, e.id DESC LIMIT 1) IN ('death', 'emigration'))
+             OR (a.owner_kind = 'household'
+                 AND (SELECT k.status FROM economy_household_weeks k WHERE k.household_id = a.owner_id AND k.period <= $3
+                       ORDER BY k.seq DESC LIMIT 1) = 'frozen')
+       )
+       SELECT coalesce(sum(e.amount_cents) FILTER (WHERE x.virtual_time < $1), 0) AS stock,
+              coalesce(sum(e.amount_cents) FILTER (WHERE x.virtual_time >= $2 AND x.virtual_time < $1), 0) AS flow
+         FROM ledger_entries e JOIN ledger_transactions x ON x.id = e.transaction_id
+        WHERE e.account_id IN (SELECT id FROM frz)`,
+      [w.end, w.start, period],
+    )
+  ).rows[0]!;
+  const frozen = Number(frozenRow.stock);
+  const frozenDelta = Number(frozenRow.flow);
   const issued = Number(flows.issued);
   const sunk = Number(flows.sunk);
   const qbox = Number(flows.qbox);
   const delta = Number(flows.delta);
-  const other = delta - (issued + qbox - sunk);
+  // ΔM_ativo = emitido + qbox − absorvido − Δcongelado (§9): o movimento das contas ativas mais o
+  // das congeladas tem de fechar exatamente com os fluxos do mundo e do jogador.
+  const activeDelta = delta - frozenDelta;
+  const other = activeDelta - (issued + qbox - sunk - frozenDelta);
   const endowment = Number(flows.endowment);
-  // O dote é único por pessoa (§3.4): entra no balanço exato, mas não na faixa per capita da semana.
-  const net = individuals > 0 ? (issued - endowment - sunk) / individuals : 0;
+  // A faixa per capita mede a emissão líquida que ficou ATIVA: sem o dote (único por pessoa,
+  // §3.4) e sem o que entrou em conta congelada.
+  const net = individuals > 0 ? (issued - endowment - sunk - frozenDelta) / individuals : 0;
   const inBand = net >= o.netIssueBand[0] && net <= o.netIssueBand[1];
-  const e5 = { delta, issued, endowment, qbox, sunk, other, individuals, net_per_capita: Math.round(net), in_band: inBand, frozen };
+  const e5 = {
+    delta,
+    active_delta: activeDelta,
+    issued,
+    endowment,
+    qbox,
+    sunk,
+    other,
+    individuals,
+    net_per_capita: Math.round(net),
+    in_band: inBand,
+    frozen,
+    frozen_delta: frozenDelta,
+  };
   const ok = e1.length === 0 && e2.length === 0 && e3.length === 0 && e4.length === 0 && other === 0 && inBand;
   return { ok, detail: { e1, e2, e3, e4, e5 } };
 }
