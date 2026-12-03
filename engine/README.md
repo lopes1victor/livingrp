@@ -195,6 +195,32 @@ Cada arquivo de teste cria um banco `lw_test_*` próprio no Postgres do compose,
 migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_TEST_DATABASE_URL`.
 O Redis dos testes pode ser trocado com `LW_TEST_REDIS_URL`.
 
+A suíte roda em duas fases (`vitest.config.ts`), para não estourar prazo quando várias suítes
+dividem o mesmo Postgres:
+
+1. `rapidos` + `migracoes`, em paralelo (`LW_TEST_MAX_WORKERS`, padrão 4). `migracoes` são os
+   arquivos que aplicam/reaplicam migrações dentro do teste (prazo de 90 s).
+2. `mundo`, depois da fase 1: testes de mundo inteiro (população de 1.000, motor completo em
+   HTTP, CLIs como processo filho, replay), no máximo 3 arquivos por vez, prazo de 180 s.
+
+`LW_TEST_HEAVY` escolhe as fases: `on` (padrão), `off` (só a fase 1, para o ciclo rápido de
+desenvolvimento) ou `only` (só a fase 2). No PowerShell: `$env:LW_TEST_HEAVY='off'; npm test`.
+
+Testes que montam o mesmo mundo várias vezes usam `createTestDatabaseFrom` (`test/helpers/db.ts`):
+migrações e seed rodam uma vez por execução num banco-modelo (`lw_test_tpl_*`) e cada teste
+ganha uma cópia (`CREATE DATABASE ... TEMPLATE`). Os modelos são apagados no fim da execução.
+
+Modelos e clones guardam a hora de criação em `COMMENT ON DATABASE` (`lw_test criado em <ISO>`).
+Se uma execução for interrompida, o `globalSetup` da próxima apaga os `lw_test_*` (modelos e
+clones) de outras execuções com mais de 30 minutos e sem conexão. Se o modelo ainda tiver conexão
+na hora da cópia, o erro lista os processos (`pg_stat_activity`) que o seguram.
+
+`LW_TEST_MAX_WORKERS` aceita um inteiro de 1 a 32; outro valor interrompe a suíte com erro.
+
+Os prazos ficam no projeto (`test/helpers/suite-groups.ts`). Um `vi.setConfig` no arquivo
+substitui o prazo do projeto; `test/suite-config.test.ts` falha se um arquivo baixar o prazo do
+seu grupo, e todo padrão das listas de grupos precisa achar arquivos.
+
 ## Ponta a ponta sem FXServer (`test/e2e/`)
 
 `FakeBridge` (`test/e2e/fake-bridge.ts`) simula a `lw_bridge` falando o `docs/CONTRACT.md` por HTTP
@@ -379,6 +405,33 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   se for plausível (≤ velocidade do carro × tempo desde o materialize × 1,5 + 250 m); senão,
   alerta `position_jump` (evento `task.position_jump`) e fica a âncora do materialize.
 - A rotina (C4) não move quem tem a tarefa ativa (gancho `RoutineGuards`).
+
+## Camadas de atividade A/B/C (ADR 0007, F3-07)
+
+- **Estado**: `citizen_activity` (camada, relevância, `next_a_at`, `next_b_at`), `citizen_activity_log`
+  (trocas) e `activity_jobs` (fila). Só NPC **individualizado** tem linha: um trigger em `citizens`
+  (`INSERT` e `UPDATE OF population_tier`) cria a linha em A, ou a remove no rebaixamento para coorte.
+- **Ticks só enfileiram** (`src/activity/ticks.ts`), com `lock_timeout`/`statement_timeout` locais:
+  rápido ⇒ `layer_c_step` (quem está em C) e `layer_a` (chegadas no ETA); médio ⇒ `relevance` e
+  `layer_a`; lento ⇒ `layer_b_plan` (só com `LW_ACTIVITY_B_ENABLED`). Chaves de idempotência por tick
+  ou por vaga de plano; no máximo um job **pendente** por (cidadão, tipo).
+- **Worker** (`src/activity/worker.ts`, todas as instâncias): claim com lease por job, trabalho numa
+  transação própria que só fecha com o lease, backoff e `dead` após `LW_ACTIVITY_JOB_MAX_ATTEMPTS`
+  (`activity.job_dead` em `world_events`), reaper de lease vencido e retenção em lotes.
+- **Camadas**: mensagem/ligação para o NPC ou materialização sobem para C na hora (`activity.promote`,
+  `replay: false`), com teto `LW_ACTIVITY_C_MAX` (interação nunca é negada: acima do teto conta
+  `cOverCap`). A descida segue a histerese do ADR pelo job `relevance`. `layer_a` roda a rotina (C4)
+  por cidadão. Posição mudada por algo que não é a rotina (tarefa, ponte, admin) ou tarefa de
+  deslocamento terminada puxa `next_a_at` para agora (trigger); fora do lugar da agenda, o `layer_a`
+  confere de novo em 15 min virtuais. Com o padrão, a rotina do Carlos fica igual à do `main`
+  (teste de paridade, inclusive depois de uma tarefa).
+- **Camada B** (desligada por padrão): plano por regras com o evento sintético `agent.plan_due` (id
+  uuidv5 da vaga; não é tipo da ponte), `agent_decisions.channel = 'plan'`, sem resposta ao jogador.
+  Com `LW_ACTIVITY_B_USE_LLM` e um planner LLM, usa o `PgAiBudget` com o subteto `plan:global`.
+- Variáveis (`src/activity/config.ts`): `LW_ACTIVITY_ENABLED` (true), `LW_ACTIVITY_B_ENABLED` (false),
+  `LW_ACTIVITY_B_USE_LLM` (false), `LW_ACTIVITY_C_MAX` (20), dwell de C/B (10/60 min), janelas, lotes,
+  timeouts do tick (200/2000 ms), lease/heartbeat/tentativas (60 s/10 s/5), workers por camada,
+  retenções, `LW_ACTIVITY_WEIGHTS` (JSON dos pesos) e `LW_INSTANCE_ID`.
 
 ## População híbrida (ADR 0006, F3-01/F3-02/F3-05)
 

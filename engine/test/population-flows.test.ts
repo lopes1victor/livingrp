@@ -2,7 +2,7 @@
 // envelhecimento no tick `demographic`, com reconciliação R1–R3 sempre fechando.
 import { pino } from 'pino';
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry, TickScheduler, type TickContext } from '../src/clock/scheduler.js';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
@@ -30,11 +30,9 @@ import { markCitizenDead } from '../src/domain/citizens/repository.js';
 import { confirmJobOffer, createJobOffer, runPayrollTick } from '../src/domain/employment/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
-import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { createTestDatabase, createTestDatabaseFrom, type TestDatabase } from './helpers/db.js';
 
-// Arquivo pesado (vários bancos/mundos e DROP DATABASE com a suíte em paralelo): folga só aqui;
-// o padrão global (30 s / 60 s) segue valendo para o resto da suíte (revisão do #45).
-vi.setConfig({ testTimeout: 120_000, hookTimeout: 300_000 });
+// Arquivo pesado: roda na fase "mundo" do vitest.config.ts (prazo de 180 s, hook de 300 s).
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T12:00:00.000Z');
@@ -58,10 +56,17 @@ async function freshDb(name: string): Promise<TestDatabase> {
 
 /** Mundo do MVP: Carlos e família + coortes até 1.000 + gerador até 10%. */
 async function mvpDb(name: string, seed = 's1'): Promise<TestDatabase> {
-  const db = await freshDb(name);
-  await seedCarlos(db.pool);
-  await seedPopulationMvp(db.pool);
-  for (const region of ['los_santos', 'sandy_shores']) await generateIndividuals(db.pool, { seed, region, virtualTime: VT });
+  // Clonado de um modelo montado uma vez por execução e por `seed` (ver createTestDatabaseFrom).
+  const db = await createTestDatabaseFrom(name, {
+    key: `population_flows_${seed.replace(/[^a-z0-9]/gi, '_')}`,
+    build: async (pool) => {
+      await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [VT]);
+      await seedCarlos(pool);
+      await seedPopulationMvp(pool);
+      for (const region of ['los_santos', 'sandy_shores']) await generateIndividuals(pool, { seed, region, virtualTime: VT });
+    },
+  });
+  dbs.push(db);
   return db;
 }
 

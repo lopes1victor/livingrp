@@ -26,6 +26,7 @@ import { AgentService } from './agent/DecisionCommitter.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
+import { ActivityService, loadActivityConfig } from './activity/index.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
 export interface Engine {
@@ -41,6 +42,8 @@ export interface Engine {
   /** Orçamento de IA persistente (reservas em ai_usage; órfãs fechadas no tick lento). */
   aiBudget: PgAiBudget;
   metrics: EngineMetrics;
+  /** Camadas de atividade A/B/C (ADR 0007); null com LW_ACTIVITY_ENABLED=false. */
+  activity: ActivityService | null;
   /** Para tudo na ordem certa (checkpoint final do relógio incluso). */
   stop(): Promise<void>;
 }
@@ -90,8 +93,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Handlers reexecutáveis (replay): mesma função que a ferramenta npm run replay usa.
   registerReplayableHandlers(eventRegistry);
   const tickRegistry = new TickRegistry();
-  // Rotina fora de cena (C4) no tick médio.
-  registerRoutine(tickRegistry);
+  // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
+  const activityCfg = loadActivityConfig(process.env);
+  if (!activityCfg.enabled) registerRoutine(tickRegistry);
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
   // População híbrida (ADR 0006): fluxos demográficos (F3-03), promoções, rebaixamentos e
@@ -130,6 +134,16 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
 
   const metrics = new EngineMetrics();
 
+  // Camadas de atividade (ADR 0007, F3-07): a rotina fora de cena (C4) roda como job layer_a por
+  // cidadão, fora da transação do tick. O plano da camada B reserva no MESMO orçamento (plan:global).
+  let activity: ActivityService | null = null;
+  if (activityCfg.enabled) {
+    activity = new ActivityService({ pool, clock, cfg: activityCfg, logger, budget: aiBudget });
+    if (activityCfg.bUseLlm) {
+      logger.warn('LW_ACTIVITY_B_USE_LLM ignorado: ainda não há planner com LLM (o plano da camada B usa regras)');
+    }
+  }
+
   const notifier = new PgCommandNotifier(pool, logger);
   await notifier.start();
   const outbox = new CommandOutbox({
@@ -155,6 +169,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   if (/^(1|true|yes|on)$/i.test(process.env.LW_LLM_ENABLED ?? '')) {
     logger.warn('LW_LLM_ENABLED ignorado: o turno do agente usa só regras até existir o worker de turno');
   }
+  // Camadas ANTES do agente: na transação do evento, a ordem de travas é camada → cidadão.
+  activity?.register(tickRegistry, eventRegistry);
   new AgentService({ clock, engine: taskEngine, logger }).register(eventRegistry);
 
   const scheduler = new TickScheduler({
@@ -174,6 +190,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     lease: new PgLeaderLock(pool, logger),
   });
   scheduler.start();
+  activity?.start();
   const reconciliations = new ReconciliationWorker(pool, logger);
   reconciliations.start();
   const promotions = new PromotionWorker(pool, logger);
@@ -197,9 +214,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     app,
     aiBudget,
     metrics,
+    activity,
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      await activity?.stop();
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
       await promotions.stop();

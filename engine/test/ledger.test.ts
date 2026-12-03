@@ -33,7 +33,7 @@ beforeAll(async () => {
   db = await createTestDatabase('ledger');
   pool = db.pool;
   await runMigrations(pool);
-  wide = createPool(db.url, 20);
+  wide = createPool(db.url, 10); // concorrência real com até 10 conexões; mais só pesa no Postgres compartilhado
 });
 
 afterAll(async () => {
