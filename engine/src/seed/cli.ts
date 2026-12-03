@@ -4,6 +4,7 @@ import { createPool } from '../db.js';
 import { loadDotEnv } from '../env.js';
 import { createLogger } from '../logger.js';
 import { seedWorld } from './world.js';
+import { loadJusticeRules } from '../domain/justice/rules.js';
 
 // `npm run seed` — popula o Carlos e a família Ramos, os lugares do slice e a população do MVP; com
 // LW_GOV_ENABLED=true ou `npm run seed -- --gov`, também o governo do estado (ADR 0011: Paleto Bay,
@@ -47,6 +48,7 @@ async function main(): Promise<void> {
       pool,
       {
         gov: withGov,
+        justiceTriggerRadiusM: loadJusticeRules(process.env).custody.triggerRadiusM,
         popSeed: process.env.LW_POP_SEED ?? 'mvp',
         individualRatio: c.LW_POP_INDIVIDUAL_RATIO,
         prices: c.LW_ECON_PRICES,

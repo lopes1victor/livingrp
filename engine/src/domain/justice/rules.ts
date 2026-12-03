@@ -43,12 +43,88 @@ export interface JusticeRules {
   playerPresenceWindowMin: number;
   /** Confiança da denúncia de quem não estava lá (percepção `told`, nunca flagrante). */
   hearsayConfidence: number;
+  /** Etapa 2 (§4.5, §5): operação, plano de busca e captura abstrata. */
+  capture: CaptureRules;
+  /** Etapa 2 (§3.8, §6): custódia, pena e fuga. */
+  custody: CustodyRules;
 }
 
-export const justiceEnvSchema = z.object({
-  LW_JUSTICE_FLAGRANTE_WINDOW_MIN: z.coerce.number().int().min(5).max(240).default(60),
-  LW_WARRANT_TTL_DAYS: z.coerce.number().int().min(1).max(365).default(30),
-});
+export interface CaptureRules {
+  /** LW_CAPTURE_MAX_ATTEMPTS: tentativas antes de a operação ficar `paused`. */
+  maxAttempts: number;
+  /** LW_POLICE_MAX_PHYSICAL_OFFICERS: policiais designados por operação (o abstrato usa o mesmo teto). */
+  maxOfficers: number;
+  /** LW_CAPTURE_ATTEMPT_MIN_MIN / _MAX_MIN: faixa da duração virtual de uma tentativa (min). */
+  attemptMinMin: number;
+  attemptMaxMin: number;
+  /** Duração = base + min por km da delegacia ao centro do plano + extra com informação velha − por policial. */
+  attemptBaseMin: number;
+  attemptPerKmMin: number;
+  attemptStaleMin: number;
+  attemptPerOfficerMin: number;
+  /** Plano de busca: no máximo N áreas, com raio que cresce com a idade da informação. */
+  planMaxAreas: number;
+  areaBaseRadiusM: number;
+  areaGrowthMPerHour: number;
+  areaMaxRadiusM: number;
+  /** Meia-vida (h virtuais) do peso de um avistamento. */
+  sightingHalfLifeH: number;
+  /** Informação mais velha que isto (h) alonga a tentativa (attemptStaleMin). */
+  staleAfterH: number;
+  /** Confiança dos endereços do cadastro (casa e trabalho entram com peso baixo). */
+  registryConfidence: number;
+  /** Confiança do avistamento da própria polícia quando o alvo escapa numa tentativa abstrata. */
+  policeSightingConfidence: number;
+  /** Chance de achar com a área cobrindo o alvo, mais um bônus por policial (teto 0,95). */
+  findCovered: number;
+  findPerOfficer: number;
+  /** Chance de achar sem a área cobrir o alvo (0 = só acha onde procura). */
+  findUncovered: number;
+  /** Reação: chance de fugir = base + (temper − 50) × fator + bônus de gravidade alta. */
+  fleeBase: number;
+  fleePerTemper: number;
+  fleeGrave: number;
+  /** Fuga bem-sucedida = base − por policial (piso 0,05). */
+  escapeBase: number;
+  escapePerOfficer: number;
+  /** Crimes de gravidade alta (o alvo foge mais). */
+  graveCrimes: Crime[];
+}
+
+export interface CustodyRules {
+  /** LW_CUSTODY_BOOKING_HOURS: triagem na delegacia antes da decisão da custódia provisória. */
+  bookingHours: number;
+  /** Crimes que levam à custódia provisória (remand); os outros, soltura até o julgamento. */
+  remandCrimes: Crime[];
+  /** Faixa da pena (dias) por gravidade (§3.8). */
+  sentenceDays: Record<Crime, [number, number]>;
+  /** Dias a mais por mandado já cumprido (antecedentes). */
+  priorSentenceDays: number;
+  /** Pena acrescida por fuga, em dias (§6.6). */
+  escapePenaltyDays: number;
+  /** LW_PRISON_ESCAPE_BASE_PER_DAY: chance base diária de fuga. */
+  escapeBasePerDay: number;
+  /** Fator do temperamento na fuga: × (1 + (temper − 50) × fator), piso 0. */
+  escapePerTemper: number;
+  /** LW_CUSTODY_TRIGGER_RADIUS_M: raio de gatilho da presença (§6.4); a fuga só é resolvida sem jogador nele. */
+  triggerRadiusM: number;
+}
+
+export const justiceEnvSchema = z
+  .object({
+    LW_JUSTICE_FLAGRANTE_WINDOW_MIN: z.coerce.number().int().min(5).max(240).default(60),
+    LW_WARRANT_TTL_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+    LW_CAPTURE_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
+    LW_POLICE_MAX_PHYSICAL_OFFICERS: z.coerce.number().int().min(1).max(6).default(3),
+    LW_CAPTURE_ATTEMPT_MIN_MIN: z.coerce.number().int().min(5).max(1440).default(20),
+    LW_CAPTURE_ATTEMPT_MAX_MIN: z.coerce.number().int().min(5).max(2880).default(240),
+    LW_CUSTODY_BOOKING_HOURS: z.coerce.number().int().min(1).max(72).default(24),
+    LW_PRISON_ESCAPE_BASE_PER_DAY: z.coerce.number().min(0).max(0.01).default(0.0005),
+    LW_CUSTODY_TRIGGER_RADIUS_M: z.coerce.number().int().min(150).max(400).default(250),
+  })
+  .refine((e) => e.LW_CAPTURE_ATTEMPT_MIN_MIN <= e.LW_CAPTURE_ATTEMPT_MAX_MIN, {
+    message: 'LW_CAPTURE_ATTEMPT_MIN_MIN deve ser ≤ LW_CAPTURE_ATTEMPT_MAX_MIN',
+  });
 
 export function loadJusticeRules(env: Record<string, string | undefined> = process.env): JusticeRules {
   const e = justiceEnvSchema.parse(env);
@@ -72,6 +148,53 @@ export function loadJusticeRules(env: Record<string, string | undefined> = proce
     playerPresenceRadiusM: 60,
     playerPresenceWindowMin: 10,
     hearsayConfidence: 20,
+    capture: {
+      maxAttempts: e.LW_CAPTURE_MAX_ATTEMPTS,
+      maxOfficers: e.LW_POLICE_MAX_PHYSICAL_OFFICERS,
+      attemptMinMin: e.LW_CAPTURE_ATTEMPT_MIN_MIN,
+      attemptMaxMin: e.LW_CAPTURE_ATTEMPT_MAX_MIN,
+      attemptBaseMin: 30,
+      attemptPerKmMin: 10,
+      attemptStaleMin: 30,
+      attemptPerOfficerMin: 5,
+      planMaxAreas: 3,
+      areaBaseRadiusM: 150,
+      areaGrowthMPerHour: 50,
+      areaMaxRadiusM: 1500,
+      sightingHalfLifeH: 24,
+      staleAfterH: 24,
+      registryConfidence: 25,
+      policeSightingConfidence: 70,
+      findCovered: 0.7,
+      findPerOfficer: 0.05,
+      findUncovered: 0,
+      fleeBase: 0.25,
+      fleePerTemper: 0.006,
+      fleeGrave: 0.15,
+      escapeBase: 0.5,
+      escapePerOfficer: 0.12,
+      graveCrimes: ['robbery', 'kidnapping', 'attempted_homicide', 'homicide'],
+    },
+    custody: {
+      bookingHours: e.LW_CUSTODY_BOOKING_HOURS,
+      remandCrimes: ['robbery', 'kidnapping', 'attempted_homicide', 'homicide', 'escape'],
+      sentenceDays: {
+        theft: [30, 365],
+        robbery: [365, 1460],
+        assault: [30, 365],
+        kidnapping: [730, 3650],
+        attempted_homicide: [730, 3650],
+        homicide: [2190, 7300],
+        corruption: [365, 2920],
+        abuse_of_power: [180, 1460],
+        escape: [180, 730],
+      },
+      priorSentenceDays: 90,
+      escapePenaltyDays: 180,
+      escapeBasePerDay: e.LW_PRISON_ESCAPE_BASE_PER_DAY,
+      escapePerTemper: 0.02,
+      triggerRadiusM: e.LW_CUSTODY_TRIGGER_RADIUS_M,
+    },
   };
 }
 
@@ -204,10 +327,10 @@ export function playerWasPresent(
 // ---------------------------------------------------------------------------
 
 export interface LegalBasisSnapshot {
-  target: { citizen_id: string; kind: 'npc' | 'player'; status: 'alive' | 'dead' | 'missing' | 'emigrated' };
+  target: { citizen_id: string; kind: 'npc' | 'player'; status: 'alive' | 'dead' | 'missing' | 'emigrated'; population_tier?: string | null };
   warrants: { id: string; target_citizen_id: string; status: string; expires_at_virtual: Date | null }[];
   flagrantes: { id: string; target_citizen_id: string; status: string; window_ends_at_virtual: Date }[];
-  /** Custódia `escaped` do alvo (ordem de recaptura). A custódia entra na etapa 2: hoje sempre vazio. */
+  /** Custódia `escaped` do alvo (ordem de recaptura, etapa 2). */
   escaped_custody_ids?: string[];
 }
 
@@ -227,6 +350,10 @@ export function checkLegalBasis(s: LegalBasisSnapshot, now: Date): ArrestOrderDe
   if (s.target.status === 'dead') return { outcome: 'decline', reasons: [], detail: 'citizen_dead' };
   // Emigrado ou desaparecido não está no mundo: nenhuma base vale contra ele.
   if (s.target.status !== 'alive') return { outcome: 'decline', reasons: [], detail: 'target_absent' };
+  // NPC rebaixado para a coorte (ADR 0006) não existe como indivíduo: não há quem prender.
+  if (s.target.kind === 'npc' && s.target.population_tier !== undefined && s.target.population_tier !== 'individual') {
+    return { outcome: 'decline', reasons: [], detail: 'target_absent' };
+  }
   const t = s.target.citizen_id;
   const w = s.warrants
     .filter((x) => x.target_citizen_id === t && x.status === 'granted' && x.expires_at_virtual !== null && x.expires_at_virtual > now)

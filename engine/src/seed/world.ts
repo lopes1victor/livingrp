@@ -3,6 +3,7 @@ import type { Pool } from '../db.js';
 import { resolveEconomyPrices, type EconomyPricesOverride } from '../domain/economy/index.js';
 import { govOptions, resolveCohortWage, seedGovernment, type CohortWageOverride } from '../domain/government/index.js';
 import { generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
+import { seedJusticeFacilities } from '../domain/justice/facilities.js';
 import { seedCarlos } from './carlos.js';
 import { seedSlicePlaces } from './slice-places.js';
 
@@ -13,6 +14,8 @@ import { seedSlicePlaces } from './slice-places.js';
  */
 export interface SeedWorldOptions {
   gov: boolean;
+  /** Raio de gatilho da custódia (LW_CAPTURE_*); com ele, semeia delegacia e penitenciária (ADR 0009 §6.3). */
+  justiceTriggerRadiusM?: number;
   /** Semente do gerador (LW_POP_SEED, padrão 'mvp'). */
   popSeed?: string;
   individualRatio?: number;
@@ -30,6 +33,9 @@ const silent: Log = { info: () => undefined };
 export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = silent): Promise<void> {
   logger.info(await seedCarlos(pool), 'seed do Carlos concluído');
   logger.info(await seedSlicePlaces(pool), 'lugares do slice e apelidos semeados');
+  if (o.justiceTriggerRadiusM !== undefined) {
+    logger.info(await seedJusticeFacilities(pool, { triggerRadiusM: o.justiceTriggerRadiusM }), 'instalações da custódia semeadas');
+  }
   // População do MVP (ADR 0006): 1.000 no estado = individualizados vivos + coortes. Idempotente.
   logger.info(await seedPopulationMvp(pool), 'coortes e residências do MVP semeadas');
   if (o.gov) {

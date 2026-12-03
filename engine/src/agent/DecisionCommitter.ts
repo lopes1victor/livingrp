@@ -438,6 +438,17 @@ export class AgentService {
       }
       return { kind: 'done', result: { status: 'ignored' } };
     }
+    // Preso (ADR 0009 §6.4, etapa 2): o celular ficou retido na custódia. Sem turno, sem resposta
+    // e sem tarefa; a mensagem fica só no registro (idempotente pela chave do evento).
+    const held = await client.query(
+      `SELECT 1 FROM custody WHERE citizen_id = $1 AND status IN ('booking', 'remand', 'serving')
+       UNION ALL SELECT 1 FROM custody_arrests WHERE citizen_id = $1 AND custody_id IS NULL LIMIT 1`,
+      [npcId],
+    );
+    if (held.rows.length > 0) {
+      await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { citizen_id: npcId, reason: 'recipient_in_custody' }, null);
+      return { kind: 'done', result: { status: 'ignored' } };
+    }
     // Destinatário que a ponte não aceita (número com letras, citizenid fora do contrato): sem
     // como responder, sem turno e sem tarefa (antes de qualquer parse ou custo de IA).
     if (!replyAddress(msg.to_number, msg.from_citizenid, msg.from_number)) {

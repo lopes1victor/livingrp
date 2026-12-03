@@ -277,6 +277,7 @@ O alvo aparece no payload só por `target_citizen_id`. A ponte só o encontra se
 ### 5.3 Onde roda
 
 - O tick médio enfileira `activity_jobs` com `dedupe_key = 'capture_resolve:<attempt_id>'` para tentativas `pending` com `resolve_at_virtual ≤ agora`. Como no ADR 0007, o tick só enfileira.
+- **Nota de implementação (etapa 2, migração 0034):** os jobs da justiça (`capture_resolve`, `custody_arrive`, `custody_settle`, `custody_review`, `custody_release`, `custody_escape`, `warrant_expire`) usam uma fila própria, `justice_jobs`, com as mesmas regras (tick só enfileira, `dedupe_key`, um job por transação, `FOR UPDATE SKIP LOCKED`, `dead` depois de 5 tentativas). A `activity_jobs` é por NPC individual e o worker dela trava `citizen_activity` antes de rodar o job, o que inverteria a ordem global operação → tentativa → prisão → custódia → base legal → cidadão → tarefa.
 - O worker resolve numa transação, na ordem global (§4.3): trava a operação, depois a tentativa, depois o alvo. Se `arrested`, grava o desfecho único e começa a condução abstrata (§6.3) na mesma transação.
 - A decisão de mandado, a custódia provisória, a sentença, a soltura e a fuga seguem o mesmo molde, cada uma com `dedupe_key` própria (`warrant_decide:<id>`, `custody_review:<id>`, `custody_release:<id>`, `custody_escape:<custody_id>:<dia>`).
 

@@ -18,6 +18,7 @@ import {
 import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
 import { ensureCell, moveCell, moveCitizen, openEvent } from '../src/domain/population/index.js';
+import { orderArrest, recordArrest, recordIncident, recordPerception } from '../src/domain/justice/index.js';
 import { InMemoryAiBudget, RuleBasedIntentParser, selectReply, type Decision, type IntentParser } from '../src/domain/agent/index.js';
 import { createIntentParser, effectiveTurnTimeoutMs, llmWorstCaseMs, TURN_DEADLINE_MARGIN_MS } from '../src/domain/agent/parser/factory.js';
 import type { LlmMessagesClient } from '../src/domain/agent/parser/llm/LlmIntentParser.js';
@@ -459,6 +460,54 @@ describe('NPC rebaixado (agregado) fora da camada ativa (ADR 0006 §8, revisão 
     ]);
     const ignored = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.inbound_ignored' AND caused_by = $1`, [`event:${ev.id}`]);
     expect(ignored.rows).toEqual([{ payload: expect.objectContaining({ reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE', citizen_id: npc.id }) }]);
+  });
+});
+
+describe('NPC preso (ADR 0009 §6.4, etapa 2)', () => {
+  it('mensagem para quem está sob custódia (ou sendo conduzido) é ignorada: sem turno, sem decisão, sem tarefa e sem resposta', async () => {
+    const npc = await newNpc({ employers: [] });
+    const player = await newPlayer();
+    const officer = await insertNpc(db.pool, { first_name: 'Policial', last_name: 'Teste' });
+    await db.pool.query(
+      `INSERT INTO occupations (citizen_id, title, employment_type, salary_cents, valid_from, caused_by)
+       VALUES ($1, 'Policial militar', 'self_employed', 300000, '2000-01-01', 'seed:teste')`,
+      [officer],
+    );
+    const vt = (await db.pool.query<{ v: Date }>('SELECT virtual_time AS v FROM world_clock WHERE id')).rows[0]!.v;
+    await withTransaction(db.pool, async (c) => {
+      const inc = await recordIncident(c, {
+        key: `incident:${randomUUID()}`,
+        crime: 'theft',
+        perpetrator_citizen_id: npc.id,
+        coords: { x: 0, y: 0, z: 30 },
+        at: vt,
+        caused_by: 'test:incident',
+      });
+      await recordPerception(c, {
+        key: `perception:${randomUUID()}`,
+        incident_id: inc.id,
+        observer_citizen_id: officer,
+        channel: 'witnessed',
+        identified_citizen_id: npc.id,
+        confidence: 95,
+        at: vt,
+        caused_by: 'test:perception',
+      });
+      const o = await orderArrest(c, { key: randomUUID(), target_citizen_id: npc.id, at: vt, caused_by: 'test:arrest_order' });
+      const attempt = (await c.query<{ id: string }>('SELECT id FROM capture_attempts WHERE operation_id = $1', [o.operation_id])).rows[0]!.id;
+      expect(
+        await recordArrest(c, { operation_id: o.operation_id!, attempt_id: attempt, mode: 'abstract', at: vt, now: vt, from: null, caused_by: 'test:arrest' }),
+      ).toBe(true);
+    });
+
+    const ev = inbound(npc, player, 'vem me buscar no aeroporto');
+    await send(ev);
+    await send(ev); // reentrega: nada duplicado
+    expect(await decisionOf(ev.id)).toEqual([]);
+    expect(await tasksOf(npc)).toEqual([]);
+    expect((await commandsOf(npc)).filter((c) => c.type === 'phone.send_message')).toEqual([]);
+    const ignored = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.inbound_ignored' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(ignored.rows).toEqual([{ payload: { citizen_id: npc.id, reason: 'recipient_in_custody' } }]);
   });
 });
 
