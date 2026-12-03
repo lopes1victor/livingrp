@@ -167,6 +167,71 @@ CREATE TRIGGER money_requests_transition
   BEFORE UPDATE OR DELETE ON money_requests
   FOR EACH ROW EXECUTE FUNCTION lw_money_request_transition();
 
+-- Todo pedido nasce 'requested', sem resultado, sem liquidação e sem comando: o
+-- único jeito de chegar a confirmed/failed/uncertain é pela máquina de estados.
+CREATE FUNCTION lw_money_request_insert_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.status <> 'requested'
+     OR NEW.command_id IS NOT NULL OR NEW.retry_count <> 0
+     OR NEW.bridge_status IS NOT NULL OR NEW.bridge_data IS NOT NULL
+     OR NEW.ledger_transaction_id IS NOT NULL OR NEW.failure_reason IS NOT NULL
+     OR NEW.uncertain_at IS NOT NULL OR NEW.resolution_caused_by IS NOT NULL
+     OR NEW.resolved_at IS NOT NULL THEN
+    RAISE EXCEPTION 'money_requests: pedido novo deve nascer em requested, sem resultado nem comando'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER money_requests_insert_guard
+  BEFORE INSERT ON money_requests
+  FOR EACH ROW EXECUTE FUNCTION lw_money_request_insert_guard();
+
+-- Histórico dos comandos (outbox) ligados ao pedido. Após 'retryable' o comando é
+-- desligado e outro é ligado; o resultado de cada comando fica gravado aqui, para
+-- que um relatório atrasado de um comando antigo seja idempotente (mesmo
+-- status+data) ou conflito — nunca altere o pedido.
+CREATE TABLE money_request_commands (
+  command_id    uuid PRIMARY KEY REFERENCES bridge_commands (id),
+  request_id    uuid NOT NULL REFERENCES money_requests (id),
+  linked_at     timestamptz NOT NULL DEFAULT now(),
+  unlinked_at   timestamptz,
+  result_status text CHECK (result_status IN ('ok', 'failed', 'rejected')),
+  result_data   jsonb,
+  result_class  text CHECK (result_class IN ('ok', 'failed', 'uncertain', 'retryable', 'rejected')),
+  recorded_at   timestamptz,
+  CHECK ((result_status IS NULL) = (result_data IS NULL)),
+  CHECK ((result_status IS NULL) = (result_class IS NULL)),
+  CHECK ((result_status IS NULL) = (recorded_at IS NULL))
+);
+
+CREATE INDEX money_request_commands_request_idx ON money_request_commands (request_id);
+
+-- Só acréscimo: o resultado é gravado uma vez; o desligamento também.
+CREATE FUNCTION lw_money_request_commands_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'money_request_commands: DELETE não é permitido' USING ERRCODE = 'restrict_violation';
+  END IF;
+  IF (NEW.command_id, NEW.request_id, NEW.linked_at) IS DISTINCT FROM (OLD.command_id, OLD.request_id, OLD.linked_at)
+     OR (OLD.result_status IS NOT NULL
+         AND (NEW.result_status, NEW.result_data, NEW.result_class, NEW.recorded_at)
+             IS DISTINCT FROM (OLD.result_status, OLD.result_data, OLD.result_class, OLD.recorded_at))
+     OR (OLD.unlinked_at IS NOT NULL AND NEW.unlinked_at IS DISTINCT FROM OLD.unlinked_at) THEN
+    RAISE EXCEPTION 'money_request_commands: histórico do comando % é imutável', OLD.command_id
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER money_request_commands_guard
+  BEFORE UPDATE OR DELETE ON money_request_commands
+  FOR EACH ROW EXECUTE FUNCTION lw_money_request_commands_guard();
+
 -- Saldo disponível = saldo derivado dos lançamentos - pagamentos a jogador ainda
 -- não finalizados (reserva: 'requested' e 'uncertain'). A reserva garante que um
 -- pay_player confirmado (o jogador já recebeu no Qbox) sempre consiga ser lançado.
@@ -242,6 +307,45 @@ LANGUAGE sql IMMUTABLE AS $$
   SELECT p_caused_by ~ '^(seed|tick|admin):\S';
 $$;
 
+-- A transação de liquidação tem EXATAMENTE os lançamentos do pedido: dois, na
+-- conta do pedido e em 'ext:qbox', com o valor e o sinal do tipo do pedido.
+CREATE FUNCTION lw_money_settlement_matches(p_request_id uuid) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM money_requests mr
+      JOIN accounts q ON q.code = 'ext:qbox'
+     WHERE mr.id = p_request_id
+       AND mr.status = 'confirmed'
+       AND (SELECT count(*) FROM ledger_entries e WHERE e.transaction_id = mr.ledger_transaction_id) = 2
+       AND EXISTS (SELECT 1 FROM ledger_entries e
+                    WHERE e.transaction_id = mr.ledger_transaction_id AND e.account_id = mr.account_id
+                      AND e.amount_cents = CASE mr.kind WHEN 'charge_player' THEN mr.amount_cents ELSE -mr.amount_cents END)
+       AND EXISTS (SELECT 1 FROM ledger_entries e
+                    WHERE e.transaction_id = mr.ledger_transaction_id AND e.account_id = q.id
+                      AND e.amount_cents = CASE mr.kind WHEN 'charge_player' THEN -mr.amount_cents ELSE mr.amount_cents END)
+       AND EXISTS (SELECT 1 FROM ledger_transactions t
+                    WHERE t.id = mr.ledger_transaction_id AND t.idempotency_key = 'money_request:' || mr.id::text)
+  );
+$$;
+
+-- Pedido que passa a 'confirmed' precisa apontar para uma liquidação exata.
+CREATE FUNCTION lw_money_request_check_settlement() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.status = 'confirmed' AND NOT lw_money_settlement_matches(NEW.id) THEN
+    RAISE EXCEPTION 'money_requests: pedido % confirmado sem liquidação exata (conta, ext:qbox, valor e sinal)', NEW.id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER money_requests_settlement_exact
+  AFTER UPDATE ON money_requests
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION lw_money_request_check_settlement();
+
 -- No COMMIT (adiado, para enxergar o UPDATE do pedido na mesma transação):
 --  * lançamento em 'ext:qbox' só numa transação que é a liquidação de um
 --    money_request confirmado — a confirmação da ponte (ou a conciliação manual)
@@ -270,8 +374,8 @@ BEGIN
   SELECT code INTO v_code FROM accounts WHERE id = NEW.account_id;
   IF v_code = 'ext:qbox' THEN
     IF NOT EXISTS (SELECT 1 FROM money_requests
-                    WHERE ledger_transaction_id = NEW.transaction_id AND status = 'confirmed') THEN
-      RAISE EXCEPTION 'ledger: lançamento em ext:qbox só pela liquidação de um pedido de dinheiro confirmado'
+                    WHERE ledger_transaction_id = NEW.transaction_id AND lw_money_settlement_matches(id)) THEN
+      RAISE EXCEPTION 'ledger: lançamento em ext:qbox só pela liquidação exata de um pedido de dinheiro confirmado'
         USING ERRCODE = 'check_violation';
     END IF;
   ELSIF v_code = 'sys:world' AND NEW.amount_cents < 0 THEN

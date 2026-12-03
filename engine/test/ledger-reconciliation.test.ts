@@ -605,3 +605,149 @@ describe('ligação com a outbox (B1) e garantias do banco', () => {
     expect(await getGlobalSum(pool)).toBe(0);
   });
 });
+
+describe('endurecimento: nascimento do pedido e liquidação exata (SQL direto)', () => {
+  it('INSERT só aceita pedido requested, sem resultado nem comando', async () => {
+    const npc = await newNpcAccount();
+    const insert = (extraCols: string, extraVals: string) =>
+      pool.query(
+        `INSERT INTO money_requests (kind, idempotency_key, citizenid, account_id, amount_cents, reason, caused_by, virtual_time${extraCols})
+         VALUES ('charge_player', $1, 'X', $2, 100, 'r', 'test:x', now()${extraVals})`,
+        [randomUUID(), npc.id],
+      );
+    await expect(insert(', status, resolved_at, failure_reason', `, 'failed', now(), 'x'`)).rejects.toThrow(/nascer em requested/);
+    await expect(insert(', status, uncertain_at, bridge_status, bridge_data', `, 'uncertain', now(), 'failed', '{}'`)).rejects.toThrow(
+      /nascer em requested/,
+    );
+    const cmd = await fakeCommand({});
+    await expect(insert(', command_id', `, '${cmd}'`)).rejects.toThrow(/nascer em requested/);
+    await expect(insert('', '')).resolves.toBeDefined();
+  });
+
+  async function rawSettle(requestId: string, entries: [string, number][]): Promise<void> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query<{ id: string }>(
+        `INSERT INTO ledger_transactions (idempotency_key, description, caused_by, virtual_time)
+         VALUES ($1, 'raw', 'admin:raw', now()) RETURNING id`,
+        [`money_request:${requestId}`],
+      );
+      for (const [account, amount] of entries) {
+        await client.query('INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, $3)', [
+          rows[0]!.id,
+          account,
+          amount,
+        ]);
+      }
+      await client.query(
+        `UPDATE money_requests SET status = 'confirmed', ledger_transaction_id = $2, resolved_at = now() WHERE id = $1`,
+        [requestId, rows[0]!.id],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  it('confirmação por SQL só passa com os lançamentos exatos do pedido', async () => {
+    const npc = await newNpcAccount();
+    const other = await newNpcAccountFunded(10_000);
+    const qbox = (await balance({ account_code: SYSTEM_ACCOUNTS.QBOX })).account_id;
+    const { request } = await charge(npc.id, 500);
+
+    await expect(rawSettle(request.id, [[npc.id, 1_000], [qbox, -1_000]])).rejects.toThrow(/liquidação exata/); // valor
+    await expect(rawSettle(request.id, [[npc.id, -500], [qbox, 500]])).rejects.toThrow(/saldo insuficiente|exata/); // sinal
+    await expect(rawSettle(request.id, [[other.id, 500], [qbox, -500]])).rejects.toThrow(/liquidação exata/); // conta
+    await expect(rawSettle(request.id, [[npc.id, 500], [other.id, -500]])).rejects.toThrow(/liquidação exata/); // sem ext:qbox
+    await expect(
+      rawSettle(request.id, [
+        [npc.id, 500],
+        [qbox, -600],
+        [other.id, 100],
+      ]),
+    ).rejects.toThrow(/liquidação exata/); // lançamento extra
+    expect((await getMoneyRequest(pool, { request_id: request.id }))?.status).toBe('requested');
+
+    await rawSettle(request.id, [[npc.id, 500], [qbox, -500]]); // exata: aceita
+    expect((await getMoneyRequest(pool, { request_id: request.id }))?.status).toBe('confirmed');
+    expect((await balance({ account_id: npc.id })).balance_cents).toBe(500);
+  });
+});
+
+describe('endurecimento: histórico de comandos', () => {
+  it('resultado de comando desligado não altera o pedido: idêntico → duplicate, diferente → 409', async () => {
+    const npc = await newNpcAccount();
+    const { request, command } = await charge(npc.id, 400);
+    const cmd1 = await fakeCommand(command.payload);
+    await linkMoneyRequestCommand(pool, request.id, cmd1);
+    const offline = { status: 'rejected', detail: 'player_offline', data: {} } as const;
+    expect((await applyBridgeMoneyResult(pool, { request_id: request.id, command_id: cmd1, ...offline })).outcome).toBe(
+      'retryable',
+    );
+
+    // Relatório repetido do comando antigo (sem comando novo ainda): idempotente, sem novo retry.
+    const dup = await applyBridgeMoneyResult(pool, { request_id: request.id, command_id: cmd1, ...offline, detail: 'player_offline' });
+    expect(dup).toMatchObject({ outcome: 'duplicate', resultClass: 'retryable' });
+    expect(dup.request).toMatchObject({ status: 'requested', retry_count: 1, command_id: null });
+
+    // Comando antigo não pode ser religado; o novo sim.
+    await expect(linkMoneyRequestCommand(pool, request.id, cmd1)).rejects.toThrow(/desligado/);
+    const cmd2 = await fakeCommand(command.payload);
+    await linkMoneyRequestCommand(pool, request.id, cmd2);
+
+    // Comando antigo dizendo ok: conflito, e o pedido não muda.
+    await expect(
+      applyBridgeMoneyResult(pool, { request_id: request.id, command_id: cmd1, status: 'ok', data: { charged: true } }),
+    ).rejects.toBeInstanceOf(MoneyResultConflictError);
+    expect(await getMoneyRequest(pool, { request_id: request.id })).toMatchObject({
+      status: 'requested',
+      command_id: cmd2,
+      retry_count: 1,
+    });
+
+    const ok = await applyBridgeMoneyResult(pool, {
+      request_id: request.id,
+      command_id: cmd2,
+      status: 'ok',
+      data: { charged: true },
+    });
+    expect(ok.outcome).toBe('confirmed');
+    // Depois de confirmado, o relatório atrasado do comando antigo continua idempotente.
+    expect((await applyBridgeMoneyResult(pool, { request_id: request.id, command_id: cmd1, ...offline })).outcome).toBe(
+      'duplicate',
+    );
+    expect((await getMoneyRequest(pool, { request_id: request.id }))?.status).toBe('confirmed');
+
+    const { rows } = await pool.query(
+      `SELECT command_id, result_class, unlinked_at IS NOT NULL AS unlinked
+         FROM money_request_commands WHERE request_id = $1 ORDER BY linked_at`,
+      [request.id],
+    );
+    expect(rows).toEqual([
+      { command_id: cmd1, result_class: 'retryable', unlinked: true },
+      { command_id: cmd2, result_class: 'ok', unlinked: false },
+    ]);
+    expect((await balance({ account_id: npc.id })).balance_cents).toBe(400);
+  });
+
+  it('comando de outro pedido é recusado; histórico é imutável', async () => {
+    const npc = await newNpcAccount();
+    const a = await charge(npc.id, 100);
+    const b = await charge(npc.id, 100);
+    const cmd = await fakeCommand(a.command.payload);
+    await linkMoneyRequestCommand(pool, a.request.id, cmd);
+    await expect(linkMoneyRequestCommand(pool, b.request.id, cmd)).rejects.toBeInstanceOf(LedgerValidationError);
+    await expect(
+      applyBridgeMoneyResult(pool, { request_id: b.request.id, command_id: cmd, status: 'ok' }),
+    ).rejects.toBeInstanceOf(LedgerValidationError);
+    await applyBridgeMoneyResult(pool, { request_id: a.request.id, command_id: cmd, status: 'failed', data: { charged: false } });
+    await expect(
+      pool.query(`UPDATE money_request_commands SET result_status = 'ok' WHERE command_id = $1`, [cmd]),
+    ).rejects.toThrow(/imutável/);
+    await expect(pool.query('DELETE FROM money_request_commands WHERE command_id = $1', [cmd])).rejects.toThrow(/DELETE/);
+  });
+});

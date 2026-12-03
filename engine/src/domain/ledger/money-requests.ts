@@ -17,6 +17,9 @@ import {
   describeBridgeResult,
   settlementEntries,
   settlementIdempotencyKey,
+  sameBridgeResult,
+  type BridgeResult,
+  type BridgeStatus,
   type MoneyCommand,
   type MoneyRequest,
   type MoneyResultClass,
@@ -160,19 +163,68 @@ export function requestPayPlayer(db: Db, input: Omit<MoneyRequestInput, 'kind'>)
  * anterior é desligado e um novo pode ser ligado (mesma idempotency_key).
  */
 export async function linkMoneyRequestCommand(db: Db, requestId: string, commandId: string): Promise<MoneyRequest> {
-  const { rows } = await db.query<MoneyRequestRow>(
-    `UPDATE money_requests SET command_id = $2
-      WHERE id = $1 AND status = 'requested' AND (command_id IS NULL OR command_id = $2)
-      RETURNING ${REQUEST_COLUMNS}`,
-    [requestId, commandId],
+  return inTransaction(db, async (client) => {
+    const request = await lockRequest(client, { request_id: requestId });
+    if (request.command_id === commandId) return request;
+    const hist = await getCommandHistory(client, commandId);
+    if (hist) {
+      throw new LedgerValidationError(
+        hist.request_id === requestId
+          ? `ledger: comando ${commandId} já foi desligado do pedido ${requestId}; enfileire um comando novo`
+          : `ledger: comando ${commandId} pertence a outro pedido (${hist.request_id})`,
+      );
+    }
+    if (request.status !== 'requested' || request.command_id !== null) {
+      throw new LedgerValidationError(
+        `ledger: pedido ${requestId} (${request.status}) não pode ser ligado ao comando ${commandId}` +
+          (request.command_id ? ` (já ligado a ${request.command_id})` : ''),
+      );
+    }
+    await client.query('INSERT INTO money_request_commands (command_id, request_id) VALUES ($1, $2)', [commandId, requestId]);
+    const { rows } = await client.query<MoneyRequestRow>(
+      `UPDATE money_requests SET command_id = $2 WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
+      [requestId, commandId],
+    );
+    return toRequest(rows[0]!);
+  });
+}
+
+interface CommandHistoryRow {
+  command_id: string;
+  request_id: string;
+  unlinked_at: Date | null;
+  result_status: BridgeStatus | null;
+  result_data: Record<string, unknown> | null;
+  result_class: MoneyResultClass | null;
+}
+
+async function getCommandHistory(client: PoolClient, commandId: string): Promise<CommandHistoryRow | null> {
+  const { rows } = await client.query<CommandHistoryRow>(
+    `SELECT command_id, request_id, unlinked_at, result_status, result_data, result_class
+       FROM money_request_commands WHERE command_id = $1`,
+    [commandId],
   );
-  if (rows[0]) return toRequest(rows[0]);
-  const existing = await getMoneyRequest(db, { request_id: requestId });
-  if (!existing) throw new MoneyRequestNotFoundError(requestId);
-  if (existing.command_id === commandId) return existing;
-  throw new LedgerValidationError(
-    `ledger: pedido ${requestId} (${existing.status}) não pode ser ligado ao comando ${commandId}` +
-      (existing.command_id ? ` (já ligado a ${existing.command_id})` : ''),
+  return rows[0] ?? null;
+}
+
+/** Grava (uma vez) o resultado no histórico do comando; desliga-o se for retryable. */
+async function recordCommandResult(
+  client: PoolClient,
+  requestId: string,
+  commandId: string,
+  result: BridgeResult,
+  cls: MoneyResultClass,
+): Promise<void> {
+  await client.query(
+    'INSERT INTO money_request_commands (command_id, request_id) VALUES ($1, $2) ON CONFLICT (command_id) DO NOTHING',
+    [commandId, requestId],
+  );
+  await client.query(
+    `UPDATE money_request_commands
+        SET result_status = $2, result_data = $3, result_class = $4, recorded_at = now(),
+            unlinked_at = CASE WHEN $4 = 'retryable' THEN now() ELSE unlinked_at END
+      WHERE command_id = $1 AND result_status IS NULL`,
+    [commandId, result.status, JSON.stringify(result.data ?? {}), cls],
   );
 }
 
@@ -236,16 +288,48 @@ export async function applyBridgeMoneyResult(db: Db, input: BridgeMoneyResultInp
       result.request_id !== undefined ? { request_id: result.request_id } : { idempotency_key: result.idempotency_key! },
     );
 
-    if (result.command_id && request.command_id && result.command_id !== request.command_id) {
-      throw new LedgerValidationError(
-        `ledger: resultado do comando ${result.command_id} não pertence ao pedido ${request.id} (comando ${request.command_id})`,
-      );
+    const loadSettlement = (r: MoneyRequest): Promise<LedgerTransaction | null> =>
+      r.ledger_transaction_id ? getTransaction(client, r.ledger_transaction_id) : Promise.resolve(null);
+
+    if (result.command_id && result.command_id !== request.command_id) {
+      const hist = await getCommandHistory(client, result.command_id);
+      if (hist && hist.request_id !== request.id) {
+        throw new LedgerValidationError(
+          `ledger: resultado do comando ${result.command_id} pertence a outro pedido (${hist.request_id})`,
+        );
+      }
+      if (hist) {
+        // Comando antigo (desligado): nunca altera o pedido. Mesmo status+data já
+        // gravado para ESTE comando → idempotente; qualquer outra coisa → 409.
+        if (
+          hist.result_status !== null &&
+          sameBridgeResult({ bridge_status: hist.result_status, bridge_data: hist.result_data }, result)
+        ) {
+          return {
+            request,
+            outcome: 'duplicate',
+            resultClass: hist.result_class!,
+            transaction: await loadSettlement(request),
+          };
+        }
+        throw new MoneyResultConflictError(
+          request.id,
+          `comando desligado ${result.command_id}`,
+          `${result.status} ${JSON.stringify(data)}`,
+        );
+      }
+      if (request.command_id) {
+        throw new LedgerValidationError(
+          `ledger: resultado do comando ${result.command_id} não pertence ao pedido ${request.id} (comando ${request.command_id})`,
+        );
+      }
     }
     const commandId = request.command_id ?? result.command_id ?? null;
     const cls = classifyMoneyResult(request.kind, result);
     const decision = decideMoneyResult(request, result, cls);
-    const loadSettlement = (r: MoneyRequest): Promise<LedgerTransaction | null> =>
-      r.ledger_transaction_id ? getTransaction(client, r.ledger_transaction_id) : Promise.resolve(null);
+    if (commandId && (decision === 'confirm' || decision === 'fail' || decision === 'mark_uncertain' || decision === 'retry')) {
+      await recordCommandResult(client, request.id, commandId, result, cls);
+    }
 
     switch (decision) {
       case 'conflict':
