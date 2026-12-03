@@ -61,6 +61,8 @@ export interface Citizen {
   logical_position: LogicalPosition | null;
   position_caused_by: string | null;
   position_updated_at: Date | null;
+  status_caused_by: string | null;
+  status_changed_at: Date | null;
   phone_number: string | null;
 }
 
@@ -77,11 +79,14 @@ interface CitizenRow {
   logical_position: unknown;
   position_caused_by: string | null;
   position_updated_at: Date | null;
+  status_caused_by: string | null;
+  status_changed_at: Date | null;
   phone_number: string | null;
 }
 
 const CITIZEN_COLUMNS = `id, kind, first_name, last_name, to_char(birth_date, 'YYYY-MM-DD') AS birth_date, status,
-  region, traits, schedule, logical_position, position_caused_by, position_updated_at, phone_number`;
+  region, traits, schedule, logical_position, position_caused_by, position_updated_at,
+  status_caused_by, status_changed_at, phone_number`;
 
 function isEmptyObject(value: unknown): boolean {
   return typeof value === 'object' && value !== null && Object.keys(value).length === 0;
@@ -114,6 +119,8 @@ function toCitizen(row: CitizenRow): Citizen {
       : parseStored('logical_position', row.id, logicalPositionSchema, row.logical_position),
     position_caused_by: row.position_caused_by,
     position_updated_at: row.position_updated_at,
+    status_caused_by: row.status_caused_by,
+    status_changed_at: row.status_changed_at,
     phone_number: row.phone_number,
   };
 }
@@ -390,7 +397,7 @@ async function writePosition(
   pos: LogicalPosition,
   causedBy: string,
 ): Promise<void> {
-  await client.query(`SELECT set_config('lw.position_cause', $1, true)`, [causedBy]);
+  await client.query(`SELECT lw_set_cause('position_cause', $1)`, [causedBy]);
   await client.query(`UPDATE ${table} SET logical_position = $2::jsonb WHERE id = $1`, [id, JSON.stringify(pos)]);
 }
 
@@ -471,7 +478,7 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
     if (jump.authorizedBy.trim() === '') throw new CitizenInvariantError('invalid_input', 'directJump.authorizedBy vazio');
   }
 
-  return withTransaction(pool, async (client) => {
+  const result = await withTransaction(pool, async (client) => {
     const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
       input.citizenId,
     ]);
@@ -485,7 +492,7 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
       throw new CitizenInvariantError('position_conflict', 'posição atual difere da esperada (expectedFrom)');
     }
     const current = citizen.logical_position;
-    if (deepEqual(current, target)) return { changed: false, citizen, vehicleMoved: null };
+    if (deepEqual(current, target)) return { changed: false, citizen, vehicleMoved: null, from: current };
 
     const placeIds = [...new Set(referencedPlaceIds(target))];
     const places = new Map<string, Place>();
@@ -509,13 +516,6 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
       vehicleMoved = await lockFollowingVehicle(client, current);
     }
 
-    if (jump !== undefined) {
-      jump.logger.warn(
-        { citizen_id: citizen.id, from: current, to: target, caused_by: cause, authorized_by: jump.authorizedBy },
-        'salto direto de posição (sem deslocamento) autorizado',
-      );
-    }
-
     // Na chegada/interrupção, o trigger citizens_vehicle_follow move o veículo junto.
     await writePosition(client, 'citizens', citizen.id, target, cause);
     if (target.kind === 'in_transit' && vehicleMoved !== null) {
@@ -523,8 +523,23 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
     }
 
     const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
-    return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved };
+    return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved, from: current };
   });
+
+  // Só depois de gravado (COMMIT): o log não registra salto que não aconteceu.
+  if (jump !== undefined && result.changed) {
+    jump.logger.warn(
+      {
+        citizen_id: input.citizenId,
+        from: result.from,
+        to: target,
+        caused_by: cause,
+        authorized_by: jump.authorizedBy,
+      },
+      'salto direto de posição (sem deslocamento) autorizado',
+    );
+  }
+  return { changed: result.changed, citizen: result.citizen, vehicleMoved: result.vehicleMoved };
 }
 
 /**
@@ -556,8 +571,14 @@ export interface MarkCitizenDeadInput {
 }
 
 /**
- * Registra a morte de um cidadão. Se ele estava em deslocamento com veículo, o veículo
- * fica onde ele ficou (trigger citizens_vehicle_follow), com a mesma causa.
+ * Registra a morte de um cidadão com causa (status_caused_by + citizen_status_log). Se ele
+ * estava em deslocamento com veículo, o veículo fica onde ele ficou (trigger
+ * citizens_vehicle_follow), com a mesma causa.
+ *
+ * Nota para C6 (ponte → morte do ped): morte e chegada podem disputar o mesmo cidadão. Quem
+ * reporta a morte deve passar `expectedFrom` com a posição que viu; se vier
+ * 'position_conflict' (a chegada gravou antes), relê o cidadão e repete com a posição nova
+ * (fora de trânsito, sem finalPosition). Sem isso, uma das duas é perdida.
  */
 export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): Promise<MoveCitizenResult> {
   const causedBy = causedBySchema.safeParse(input.causedBy);
@@ -599,8 +620,9 @@ export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): 
       throw new CitizenInvariantError('invalid_input', 'fora de deslocamento, a morte não muda a posição (use moveCitizen)');
     }
 
+    await client.query(`SELECT lw_set_cause('status_cause', $1)`, [causedBy.data]);
     if (final !== undefined && !deepEqual(final, current)) {
-      await client.query(`SELECT set_config('lw.position_cause', $1, true)`, [causedBy.data]);
+      await client.query(`SELECT lw_set_cause('position_cause', $1)`, [causedBy.data]);
       await client.query(`UPDATE citizens SET status = 'dead', logical_position = $2::jsonb WHERE id = $1`, [
         citizen.id,
         JSON.stringify(final),
@@ -635,6 +657,23 @@ export async function getVehiclePositionHistory(db: Db, vehicleId: string): Prom
     `SELECT id, from_position, to_position, caused_by, changed_at
        FROM vehicle_position_log WHERE vehicle_id = $1 ORDER BY id`,
     [vehicleId],
+  );
+  return rows;
+}
+
+export interface StatusLogEntry {
+  id: string;
+  from_status: string;
+  to_status: string;
+  caused_by: string;
+  changed_at: Date;
+}
+
+export async function getStatusHistory(db: Db, citizenId: string): Promise<StatusLogEntry[]> {
+  const { rows } = await db.query<StatusLogEntry>(
+    `SELECT id, from_status, to_status, caused_by, changed_at
+       FROM citizen_status_log WHERE citizen_id = $1 ORDER BY id`,
+    [citizenId],
   );
   return rows;
 }

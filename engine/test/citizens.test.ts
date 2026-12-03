@@ -86,7 +86,7 @@ async function expectInvariant(promise: Promise<unknown>, code: string): Promise
 /** Escrita "crua" de posição de veículo, como faria uma correção administrativa. */
 async function adminSetVehiclePosition(pos: LogicalPosition, cause = 'admin:test'): Promise<void> {
   await withTransaction(pool, async (c) => {
-    await c.query(`SELECT set_config('lw.position_cause', $1, true)`, [cause]);
+    await c.query(`SELECT lw_set_cause('position_cause', $1)`, [cause]);
     await c.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1`, [CAR, JSON.stringify(pos)]);
   });
 }
@@ -393,14 +393,14 @@ describe('garantias no banco', () => {
   it('a causa vale para uma única mudança e é gravada no histórico', async () => {
     await expect(
       withTransaction(pool, async (c) => {
-        await c.query(`SELECT set_config('lw.position_cause', 'admin:uma_vez', true)`);
+        await c.query(`SELECT lw_set_cause('position_cause', 'admin:uma_vez')`);
         await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [CARLOS, JSON.stringify(AT_CITY_HALL)]);
         await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [CARLOS, JSON.stringify(AT_HOME)]);
       }),
     ).rejects.toThrow(/sem causa/);
 
     await withTransaction(pool, async (c) => {
-      await c.query(`SELECT set_config('lw.position_cause', 'admin:uma_vez', true)`);
+      await c.query(`SELECT lw_set_cause('position_cause', 'admin:uma_vez')`);
       await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [CARLOS, JSON.stringify(AT_CITY_HALL)]);
     });
     expect((await getPositionHistory(pool, CARLOS)).at(-1)).toMatchObject({

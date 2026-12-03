@@ -89,15 +89,24 @@ binário vem do pacote opcional da plataforma e o script não é necessário.
   **e** causa `admin:`/`seed:`; o prefixo sozinho não dá privilégio. Cada uso gera log `warn`
   com quem autorizou. Quem pode usar: seed, CLI/painel admin (D3) e correções feitas por
   pessoas; nunca código que age a partir de intenção do agente ou de evento da ponte.
-- Morte: `markCitizenDead`. Em trânsito exige `finalPosition` (coords ou o destino declarado);
-  o banco recusa cidadão não vivo em `in_transit` (CHECK `citizens_not_in_transit_unless_alive`).
-- No banco: a causa de cada mudança de posição (cidadão ou veículo) vem de
-  `set_config('lw.position_cause', '<tipo>:<id>', true)` na mesma transação; o trigger a
-  consome — inclusive se tiver sido definida para a sessão (`false`) —, carimba a hora e grava
-  `citizen_position_log` / `vehicle_position_log`. `UPDATE` de posição sem causa é recusado;
-  CHECK valida a forma mínima da posição (`at_place` exige `place_id` etc.). Quando o cidadão sai
-  de um `in_transit` com veículo por qualquer caminho, o trigger `citizens_vehicle_follow` deixa
-  o veículo (se ainda estava nesse trajeto) onde o cidadão ficou, com a mesma causa.
+- Morte: `markCitizenDead` (grava `status_caused_by` e `citizen_status_log`). Em trânsito exige
+  `finalPosition` (coords ou o destino declarado); o banco recusa cidadão não vivo em
+  `in_transit` (CHECK `citizens_not_in_transit_unless_alive`). **Nota para C6:** morte e
+  chegada podem disputar o mesmo cidadão; quem reporta a morte passa `expectedFrom` e, em
+  `position_conflict`, relê o cidadão e repete com a posição nova.
+- No banco, toda mudança de `logical_position` (cidadão/veículo) e de `status` (cidadão)
+  precisa da causa daquela mudança, definida na **mesma transação**:
+  `SELECT lw_set_cause('position_cause' | 'status_cause', '<tipo>:<id>')`. O trigger recusa
+  causa ausente ou definida em outra transação (guarda o id da transação; uma causa de sessão
+  "pendurada" não é herdada), consome a causa (vale uma mudança só), carimba a hora e grava
+  `citizen_position_log` / `vehicle_position_log` / `citizen_status_log`. Inclui "ressuscitar"
+  (`status = 'alive'`). CHECK valida a forma mínima da posição (`at_place` exige `place_id`
+  etc.). Quando o cidadão sai de um `in_transit` com veículo por qualquer caminho, o trigger
+  `citizens_vehicle_follow` deixa o veículo (se ainda estava nesse trajeto) onde o cidadão
+  ficou, com a mesma causa.
+- **Ordem de travas: cidadão → veículo.** O serviço e o trigger `citizens_vehicle_follow`
+  travam nessa ordem; qualquer escrita fora do serviço que toque os dois (ex.: guincho que
+  também mexe no motorista) deve seguir a mesma ordem, ou pode dar deadlock (`40P01`).
 - Números npwd de NPC: `^5550\d{6}$` (ex.: `5550100001`), fora da faixa que o qbx_core gera
   para jogadores. CHECK `citizens_npc_phone_format`.
 - Seed: `src/seed/carlos.ts` (UUIDs fixos, `ON CONFLICT DO NOTHING`; lugares com a origem das
