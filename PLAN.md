@@ -75,7 +75,7 @@ Princípios técnicos (derivados do documento §4 e §13):
 
 **Lote D** — testes do slice ponta a ponta, observabilidade, painel admin mínimo, limites de custo (F2-12, F2-13, F1-14, F1-15)
 
-Depois: Fase 3 (população híbrida), 4 (economia/social), 5 (política/justiça/imprensa; o governador condenado cumpre pena curta na cela e nunca fica inelegível, ADR 0009 §7), 6 (expansão).
+Depois: Fase 3 (população híbrida), 4 (economia/social), 5 (política/justiça/imprensa; o governador condenado cumpre pena curta na cela e nunca fica inelegível, ADR 0009 §7; a vida pessoal do governador entra em ondas: equipe e agenda, depois família, finanças pessoais e corrupção, conforme o BACKLOG), 6 (expansão).
 
 ## 5. Critérios de aceitação do slice (check de produto)
 

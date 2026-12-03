@@ -113,6 +113,17 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
   - **Tarefa F5, pena do jogador:** custódia do jogador com timer persistente, `player.jail`/`player.release` na ponte, afastamento com posse do vice e regra E1, com os testes 32–36 do ADR 0009.
   - **Futuro:** pular a pena inteira com a simulação avançando pelo tempo da pena. Precisa de um avanço rápido da simulação, ainda sem desenho.
 
+- **Fase 5, vida do governador em ondas (decisão do usuário, 03/12/2026):** além do cargo, o jogador vive a vida pessoal de um governador. Para o projeto não virar um monstro, a entrega vai em ondas, e cada onda reaproveita o que já existe: relações e carma (ADR 0010), economia e ledger (ADR 0008), percepção (ADR 0004) e governo (ADR 0011).
+  - **Onda 1, rotina de governo:**
+    - **Equipe pessoal:** motorista, seguranças e secretários NPC, com salário pago pelo ledger, lealdade e temperamento. Um secretário maltratado pode vazar informação para a imprensa, por percepção e com fonte.
+    - **Agenda de reuniões por conversa:** deputados, prefeitos, sindicatos e empresários, usando o turno do agente e o lobby do ADR 0011.
+    - **Agenda pública:** inaugurar obra, visitar bairro e enfrentar protesto ao vivo. Esses eventos se ligam aos efeitos visíveis do ADR 0012.
+  - **Onda 2, vida pessoal e dinheiro:**
+    - **Família:** cônjuge e filhos NPC, com relacionamento conjugal (par do ADR 0010) e a possibilidade de caso extraconjugal. O caso tem risco de descoberta, com efeito no casamento, na imprensa e na aprovação. O conteúdo é só relacional, sem cenas explícitas.
+    - **Finanças pessoais do jogador:** patrimônio separado do tesouro do estado e salário de governador pelo ledger. Investimentos para multiplicar o patrimônio (empresas, imóveis e aplicações) seguem a economia simulada, com retorno determinado por regras e sem dinheiro criado fora das famílias de emissão permitidas.
+    - **Corrupção ligada às finanças pessoais:** desvio, propina e lavagem deixam rastro no ledger (`caused_by`). Patrimônio incompatível com a renda pode abrir investigação (ADR 0009), e o processo pode chegar à pena curta da Emenda 1. A elegibilidade nunca é bloqueada (E1).
+  - **Depois:** campanha completa (comícios, debate, alianças), crises com prazo e atentados.
+
 ## Pendências registradas
 
 - **Consequências da morte de NPC (F3-03, revisão do #45; documento §6.2):** hoje a morte só muda o status e o livro demográfico, encerra os contratos (`death`) e cancela as cobranças ainda não entregues. Ficam pendentes:
