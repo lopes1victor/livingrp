@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitest/config';
+import { HEAVY, MIGRATIONS_HEAVY, parseHeavyMode, parseMaxWorkers, TIMEOUTS } from './test/helpers/suite-groups.js';
 
 /**
  * Cada arquivo cria e destrói os próprios bancos no MESMO Postgres do docker-compose, e várias
@@ -11,30 +12,16 @@ import { defineConfig } from 'vitest/config';
  *     completo em HTTP, CLIs como processo filho, cópias de banco do replay), com no máximo
  *     3 arquivos ao mesmo tempo e prazos proporcionais ao trabalho.
  *
+ * Grupos e prazos em test/helpers/suite-groups.ts. ATENÇÃO: um `vi.setConfig` no arquivo
+ * SOBREPÕE o prazo do projeto; test/suite-config.test.ts recusa prazo menor que o do grupo.
+ *
  * LW_TEST_HEAVY: `on` (padrão: tudo), `off` (só a fase 1, para o ciclo rápido de
  * desenvolvimento) ou `only` (só a fase 2).
- * LW_TEST_MAX_WORKERS: workers da fase 1 (padrão 4).
+ * LW_TEST_MAX_WORKERS: workers da fase 1 (inteiro de 1 a 32, padrão 4).
+ * Bancos de teste órfãos (> 30 min, sem conexão) são apagados no início (test/helpers/global-setup.ts).
  */
-const HEAVY = [
-  'test/promotion.test.ts',
-  'test/population.test.ts',
-  'test/population-flows.test.ts', // #45
-  'test/cli-smoke.test.ts',
-  'test/observability.test.ts',
-  'test/e2e/**/*.test.ts',
-];
-const MIGRATIONS_HEAVY = [
-  'test/migrate.test.ts',
-  'test/migration-0010.test.ts',
-  'test/memory-migration.test.ts',
-  'test/position-cause.test.ts',
-  'test/clock.test.ts',
-  'test/routine.test.ts',
-];
-
-const mode = process.env.LW_TEST_HEAVY ?? 'on';
-if (!['on', 'off', 'only'].includes(mode)) throw new Error(`LW_TEST_HEAVY inválido: ${mode} (use on, off ou only)`);
-const maxWorkers = Number(process.env.LW_TEST_MAX_WORKERS ?? 4);
+const mode = parseHeavyMode(process.env.LW_TEST_HEAVY);
+const maxWorkers = parseMaxWorkers(process.env.LW_TEST_MAX_WORKERS);
 
 const rapidos = {
   extends: true,
@@ -42,26 +29,17 @@ const rapidos = {
 };
 const migracoes = {
   extends: true,
-  test: { name: 'migracoes', include: MIGRATIONS_HEAVY, testTimeout: 90_000, hookTimeout: 120_000, sequence: { groupOrder: 0 } },
+  test: { name: 'migracoes', include: MIGRATIONS_HEAVY, ...TIMEOUTS.migracoes, sequence: { groupOrder: 0 } },
 };
 const mundo = {
   extends: true,
-  test: {
-    name: 'mundo',
-    include: HEAVY,
-    // Cada teste monta um mundo ou sobe o motor inteiro; o afterAll apaga dezenas de bancos.
-    testTimeout: 180_000,
-    hookTimeout: 300_000,
-    maxWorkers: 3,
-    sequence: { groupOrder: 1 },
-  },
+  test: { name: 'mundo', include: HEAVY, ...TIMEOUTS.mundo, maxWorkers: 3, sequence: { groupOrder: 1 } },
 };
 
 export default defineConfig({
   test: {
     environment: 'node',
-    testTimeout: 30_000,
-    hookTimeout: 60_000,
+    ...TIMEOUTS.rapidos,
     maxWorkers,
     globalSetup: ['test/helpers/global-setup.ts'],
     projects: mode === 'off' ? [rapidos, migracoes] : mode === 'only' ? [mundo] : [rapidos, migracoes, mundo],
