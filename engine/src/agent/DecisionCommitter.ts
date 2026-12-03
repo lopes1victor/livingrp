@@ -48,6 +48,8 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
 
 /** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
 export const TURN_FAILED_REPLY = 'Agora não consigo, te respondo já.';
+/** Resposta R04 a mensagem para NPC rebaixado (agregado): sem turno do agente. */
+export const AGGREGATED_REPLY = 'Agora não consigo. Depois te falo.';
 
 /** Erros transitórios de infraestrutura: só esses viram 503 (a ponte reenvia o lote). */
 /** Código/classe do erro e hash da mensagem (para casar com o log sem gravar o texto). */
@@ -118,12 +120,37 @@ export class AgentService {
     msg: EventPayload<'phone.message.inbound'>,
     enqueue?: (input: EnqueueInput) => void,
   ): Promise<TurnResult | null> {
-    const npc = await client.query<{ id: string }>(`SELECT id FROM citizens WHERE kind = 'npc' AND phone_number = $1`, [
+    const npc = await client.query<{ id: string; population_tier: string | null }>(
+      `SELECT id, population_tier FROM citizens WHERE kind = 'npc' AND phone_number = $1`, [
       msg.to_number,
     ]);
     const npcId = npc.rows[0]?.id;
     if (!npcId) {
       await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { to_number: msg.to_number, reason: 'not_npc_number' }, null);
+      return null;
+    }
+    if (npc.rows[0]!.population_tier !== 'individual') {
+      // Rebaixado (ADR 0006 §8): fora das camadas de atividade. Sem turno, sem decisão e sem
+      // tarefa; recusa R04 (indisponível), uma vez por evento (idempotente pela chave).
+      await this.event(
+        client,
+        'agent.inbound_ignored',
+        `event:${eventId}`,
+        { to_number: msg.to_number, citizen_id: npcId, reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE' },
+        null,
+      );
+      await this.dispatch(
+        client,
+        [
+          {
+            type: 'phone.send_message',
+            payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: AGGREGATED_REPLY },
+            causedBy: `event:${eventId}`,
+            idempotencyKey: `event:${eventId}:npc_aggregated`,
+          },
+        ],
+        enqueue,
+      );
       return null;
     }
     await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [NPC_LOCK_CLASS, npcId]);

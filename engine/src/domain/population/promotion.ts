@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { TickContext } from '../../clock/scheduler.js';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { currentCellOf } from './cells.js';
+import { populationConfig } from './config.js';
 import { birthDate, FIRST_F, FIRST_M, JOBS, LAST, regionState, WEEKLY_WAGE, type Cell } from './generator.js';
 import { AGE_BANDS, INCOME_BANDS, moveCell, moveCitizen, openEvent, SEXES, WORK_STATUSES, worldVirtualTime } from './ledger.js';
 import { prng, weightedPick } from './random.js';
@@ -53,14 +54,18 @@ export interface PromotionConfig {
   perDay: number;
 }
 
-export const PROMOTION_DEFAULTS: PromotionConfig = {
-  threshold: 50,
-  mandatoryPoints: 100,
-  windowDays: 14,
-  ratio: 0.1,
-  margin: 0.2,
-  perDay: 10,
-};
+/** Padrões vindos de LW_POP_* (./config.ts), lidos na hora da chamada. */
+export function promotionDefaults(): PromotionConfig {
+  const c = populationConfig();
+  return {
+    threshold: c.threshold,
+    mandatoryPoints: c.mandatoryPoints,
+    windowDays: c.windowDays,
+    ratio: c.ratio,
+    margin: c.margin,
+    perDay: c.promotionsPerDay,
+  };
+}
 
 const cellFilterSchema = z.strictObject({
   age_bands: z.array(z.enum(AGE_BANDS)).min(1).optional(),
@@ -163,7 +168,7 @@ export async function processPromotion(
   subjectKey: string,
   cfgIn: Partial<PromotionConfig> = {},
 ): Promise<PromotionOutcome> {
-  const cfg = { ...PROMOTION_DEFAULTS, ...cfgIn };
+  const cfg = { ...promotionDefaults(), ...cfgIn };
   try {
     return await withTransaction(pool, (client) => promoteTx(client, subjectKey, cfg));
   } catch (err) {
@@ -246,6 +251,9 @@ async function promoteTx(client: PoolClient, subjectKey: string, cfg: PromotionC
   const region = prior?.region ?? crossing.region_code;
 
   if (!mandatory) {
+    // Meta e cota são da REGIÃO: serializa as avaliações não obrigatórias dela (várias instâncias do
+    // worker não estouram a cota). Ordem dos locks: subject_key → região.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('lw:promote:region:' || $1))`, [region]);
     const st = await regionState(client, region);
     const overTarget = st.individuals >= cfg.ratio * st.total * (1 + cfg.margin);
     const dayStart = new Date(`${day(vt)}T00:00:00.000Z`);
@@ -354,8 +362,8 @@ export async function processPendingPromotions(
  * fora da janela. SQL curto, isolado por savepoint: nunca derruba o tick.
  */
 export function promotionsTickHandler(cfgIn: Partial<PromotionConfig> = {}) {
-  const cfg = { ...PROMOTION_DEFAULTS, ...cfgIn };
   return async (ctx: TickContext): Promise<void> => {
+    const cfg = { ...promotionDefaults(), ...cfgIn };
     await ctx.client.query('SAVEPOINT lw_population_promotions');
     try {
       await ctx.client.query(

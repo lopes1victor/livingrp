@@ -10,6 +10,8 @@ import { withTransaction, type Pool } from '../src/db.js';
 import { PgSelfStateReader } from '../src/domain/memory/readers.js';
 import {
   computeReconciliation,
+  configurePopulation,
+  POPULATION_ADR_DEFAULTS,
   demote,
   demotionsTickHandler,
   ensureCell,
@@ -26,6 +28,7 @@ import {
   worldVirtualTime,
 } from '../src/domain/population/index.js';
 import { runRoutineTick } from '../src/domain/routine/index.js';
+import { configFields } from '../src/config.js';
 import { buildApp } from '../src/http/app.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
@@ -634,5 +637,107 @@ describe('API admin da população (§10)', () => {
     expect(res.json().locks).toEqual({ household: ['player_in_household'] });
     expect(res.body).not.toContain(player);
     expect(res.body).not.toContain('Joana');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Revisão do #44
+// ---------------------------------------------------------------------------
+
+describe('revisão do #44', () => {
+  it('família do slice nasce travada (slice_protagonist): admin e tick não a rebaixam', async () => {
+    const db = await world('slice');
+    const locks = await db.pool.query(`SELECT DISTINCT demotion_locked_reason FROM citizens WHERE id = ANY($1::uuid[])`, [
+      Object.values(SEED_IDS.citizens),
+    ]);
+    expect(locks.rows).toEqual([{ demotion_locked_reason: 'slice_protagonist' }]);
+    const hh = (await db.pool.query(`SELECT household_id FROM household_members WHERE citizen_id = $1`, [CARLOS])).rows[0].household_id;
+    const r = await demote(db.pool, { householdId: hh, source: 'admin:x', causedBy: 'admin:x', reason: 'r', virtualTime: VT });
+    expect(r.outcome).toBe('locked');
+    expect((r as { locks: Record<string, string[]> }).locks[CARLOS]).toContain('locked_reason');
+    // Tick com meta quase zero: candidatos sem memória primeiro, e os Ramos continuam individuais.
+    await withTransaction(db.pool, (c) => demotionsTickHandler({ ratio: 0.0001, perDay: 50 })(tick(c, VT, 3n)));
+    expect((await citizen(db.pool, CARLOS)).population_tier).toBe('individual');
+    // Seed de novo num banco já semeado mantém a trava (e não sobrescreve outra).
+    await db.pool.query(`UPDATE citizens SET demotion_locked_reason = 'outra' WHERE id = $1`, [SEED_IDS.citizens.lucas]);
+    await seedCarlos(db.pool);
+    expect((await db.pool.query(`SELECT demotion_locked_reason FROM citizens WHERE id = $1`, [SEED_IDS.citizens.lucas])).rows[0]).toEqual({
+      demotion_locked_reason: 'outra',
+    });
+  });
+
+  it('contrato vigente (empregado ou empregador) e conversa recente com jogador bloqueiam; conversa antiga não', async () => {
+    const db = await world('protect44');
+    const rows = await generated(db, 20);
+    const singles = rows.filter((r) => r.members.length === 1).map((r) => r.members[0]!);
+    expect(singles.length).toBeGreaterThanOrEqual(4);
+    const [emp, boss, talk, old] = singles as [string, string, string, string];
+    await db.pool.query(
+      `INSERT INTO occupations (citizen_id, employer_citizen_id, title, salary_cents, pay_period, valid_from, caused_by)
+       VALUES ($1, $2, 'Ajudante', 40000, 'weekly', $3, 'contract:y')`,
+      [emp, boss, new Date(VT.getTime() - 86_400_000)],
+    );
+    const player = (
+      await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'P', 'PRT00001') RETURNING id`)
+    ).rows[0]!.id;
+    await db.pool.query(`INSERT INTO memories (citizen_id, content, source, importance, virtual_time) VALUES ($1, 'pediu corrida', $2, 3, $3)`, [
+      talk,
+      `told_by:${player}`,
+      new Date(VT.getTime() - 5 * 86_400_000),
+    ]);
+    await db.pool.query(`INSERT INTO memories (citizen_id, content, source, importance, virtual_time) VALUES ($1, 'pediu corrida', $2, 3, $3)`, [
+      old,
+      `told_by:${player}`,
+      new Date(VT.getTime() - 45 * 86_400_000),
+    ]);
+    const lockOf = async (id: string) => {
+      const r = await demote(db.pool, { citizenId: id, source: 'tick:44', causedBy: 'tick:demographic:44', virtualTime: VT });
+      return r.outcome === 'locked' ? (r as { locks: Record<string, string[]> }).locks[id] : r.outcome;
+    };
+    expect(await lockOf(emp)).toEqual(['active_contract']);
+    expect(await lockOf(boss)).toEqual(['active_contract']);
+    expect(await lockOf(talk)).toEqual(['player_conversation']);
+    expect(await lockOf(old)).toBe('demoted');
+    await ok(db.pool);
+  });
+
+  it('cota diária com 12 pedidos não obrigatórios em paralelo: exatamente 10 promovidos', async () => {
+    const db = await world('quota12');
+    const subjects = Array.from({ length: 12 }, () => `story:${randomUUID()}`);
+    for (const s of subjects) {
+      await requestPromotion(db.pool, { subject_key: s, trigger_kind: 'story', region: 'los_santos', caused_by: `event:${randomUUID()}`, virtual_time: VT });
+    }
+    const outs = await Promise.all(subjects.map((s) => processPromotion(db.pool, s)));
+    expect(outs.filter((o) => o.outcome === 'promoted')).toHaveLength(10);
+    expect(outs.filter((o) => o.outcome === 'deferred')).toHaveLength(2);
+    await ok(db.pool);
+  });
+
+  it('parâmetros LW_POP_* (configurePopulation) valem na hora da chamada', async () => {
+    const db = await world('popcfg');
+    configurePopulation({ promotionsPerDay: 1 });
+    try {
+      const outs = [];
+      for (let i = 0; i < 2; i++) {
+        const s = `story:${randomUUID()}`;
+        await requestPromotion(db.pool, { subject_key: s, trigger_kind: 'story', region: 'los_santos', caused_by: `event:${randomUUID()}`, virtual_time: VT });
+        outs.push((await processPromotion(db.pool, s)).outcome);
+      }
+      expect(outs).toEqual(['promoted', 'deferred']);
+    } finally {
+      configurePopulation(POPULATION_ADR_DEFAULTS);
+    }
+    const popKeys = Object.fromEntries(Object.keys(configFields.shape).filter((k) => k.startsWith('LW_POP_')).map((k) => [k, true as const]));
+    expect(Object.keys(popKeys)).toHaveLength(8);
+    expect(configFields.pick(popKeys as never).parse({})).toEqual({
+      LW_POP_INDIVIDUAL_RATIO: 0.1,
+      LW_POP_RATIO_MARGIN: 0.2,
+      LW_POP_PROMOTION_THRESHOLD: 50,
+      LW_POP_PROMOTION_MANDATORY: 100,
+      LW_POP_PROMOTION_WINDOW_DAYS: 14,
+      LW_POP_PROMOTIONS_PER_DAY: 10,
+      LW_POP_DEMOTIONS_PER_DAY: 5,
+      LW_POP_DEMOTION_RECENT_DAYS: 30,
+    });
   });
 });

@@ -267,6 +267,7 @@ export async function listNpcNumbers(db: Db): Promise<NpcNumber[]> {
     `SELECT phone_number AS number, id AS citizen_id, first_name, last_name
        FROM citizens
       WHERE kind = 'npc' AND status = 'alive' AND phone_number IS NOT NULL
+        AND population_tier = 'individual' -- rebaixado sai da agenda da ponte (ADR 0006 §8)
       ORDER BY phone_number`,
   );
   return rows.map((r) => ({ number: r.number, citizen_id: r.citizen_id, display_name: displayName(r) }));

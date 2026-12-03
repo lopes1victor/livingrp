@@ -1,6 +1,7 @@
 import type { TickContext } from '../../clock/scheduler.js';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { currentCellOf } from './cells.js';
+import { populationConfig } from './config.js';
 import { regionState } from './generator.js';
 import { ensureCell, moveCell, moveCitizen, openEvent, REGIONS } from './ledger.js';
 
@@ -9,7 +10,9 @@ import { ensureCell, moveCell, moveCitizen, openEvent, REGIONS } from './ledger.
  * família, memórias, contas e histórico, e volta a ser contado na célula atual dele.
  *
  * Rebaixa-se o DOMICÍLIO inteiro num evento só (ou ninguém). Proteções (qualquer uma impede):
- * ocupação vigente com jogador; tarefa não terminada; conta pessoal com saldo ≠ 0; memória
+ * ocupação vigente com jogador; qualquer contrato vigente (empregado ou empregador cidadão);
+ * conversa com jogador nos últimos `recentDays` (memória com fonte told_by/conversation de
+ * jogador, ou decisão do agente pedida por jogador); tarefa não terminada; conta pessoal com saldo ≠ 0; memória
  * importance ≥ 8 nos últimos 30 dias virtuais ou citado (nome completo) em memória recente de
  * outro individualizado; pedido de promoção aberto, ou promovido nos últimos 30 dias;
  * `demotion_locked_reason`; jogador no domicílio.
@@ -19,10 +22,24 @@ import { ensureCell, moveCell, moveCitizen, openEvent, REGIONS } from './ledger.
  * do household_id. Repetir a mesma chave não rebaixa de novo.
  */
 
-export const DEMOTION_DEFAULTS = { ratio: 0.1, margin: 0.2, perDay: 5, recentDays: 30, scan: 50 };
+export interface DemotionConfig {
+  ratio: number;
+  margin: number;
+  perDay: number;
+  recentDays: number;
+  scan: number;
+}
+
+/** Padrões vindos de LW_POP_* (./config.ts), lidos na hora da chamada. */
+export function demotionDefaults(): DemotionConfig {
+  const c = populationConfig();
+  return { ratio: c.ratio, margin: c.margin, perDay: c.demotionsPerDay, recentDays: c.demotionRecentDays, scan: 50 };
+}
 
 export type DemotionLock =
   | 'player_employment'
+  | 'active_contract'
+  | 'player_conversation'
   | 'active_task'
   | 'nonzero_balance'
   | 'important_memory'
@@ -58,13 +75,22 @@ export async function demotionLocks(
   client: Pick<PoolClient, 'query'>,
   citizenIds: string[],
   at: Date,
-  recentDays = DEMOTION_DEFAULTS.recentDays,
+  recentDays = demotionDefaults().recentDays,
 ): Promise<Record<string, DemotionLock[]>> {
   const { rows } = await client.query<{ id: string; locks: DemotionLock[] }>(
     `SELECT c.id, array_remove(ARRAY[
         CASE WHEN EXISTS (SELECT 1 FROM occupations o JOIN citizens e ON e.id = o.employer_citizen_id
                            WHERE o.citizen_id = c.id AND e.kind = 'player' AND o.valid_from <= $2
                              AND (o.valid_to IS NULL OR o.valid_to > $2)) THEN 'player_employment' END,
+        CASE WHEN EXISTS (SELECT 1 FROM occupations o WHERE (o.citizen_id = c.id OR o.employer_citizen_id = c.id)
+                             AND o.employer_citizen_id IS NOT NULL AND o.valid_from <= $2
+                             AND (o.valid_to IS NULL OR o.valid_to > $2)) THEN 'active_contract' END,
+        CASE WHEN EXISTS (SELECT 1 FROM memories m JOIN citizens p ON p.kind = 'player'
+                                AND m.source IN ('told_by:' || p.id::text, 'conversation:' || p.id::text)
+                           WHERE m.citizen_id = c.id AND m.virtual_time >= $2::timestamptz - make_interval(days => $3))
+               OR EXISTS (SELECT 1 FROM agent_decisions d JOIN citizens p ON p.id = d.requester_citizen_id AND p.kind = 'player'
+                           WHERE d.citizen_id = c.id AND d.virtual_time >= $2::timestamptz - make_interval(days => $3))
+             THEN 'player_conversation' END,
         CASE WHEN EXISTS (SELECT 1 FROM tasks t WHERE (t.assignee_citizen_id = c.id OR t.requester_citizen_id = c.id)
                              AND t.status NOT IN ('completed', 'failed', 'cancelled')) THEN 'active_task' END,
         CASE WHEN EXISTS (SELECT 1 FROM accounts a WHERE a.owner_kind = 'citizen' AND a.owner_id = c.id
@@ -165,9 +191,9 @@ export async function demote(pool: Pool, input: DemoteInput): Promise<DemotionOu
  * `perDay` domicílios dos menos relevantes (sem memória recente primeiro). Cada domicílio num
  * savepoint: proteção ou erro não derrubam o tick (erro vira log de alerta).
  */
-export function demotionsTickHandler(cfgIn: Partial<typeof DEMOTION_DEFAULTS> = {}) {
-  const cfg = { ...DEMOTION_DEFAULTS, ...cfgIn };
+export function demotionsTickHandler(cfgIn: Partial<DemotionConfig> = {}) {
   return async (ctx: TickContext): Promise<void> => {
+    const cfg = { ...demotionDefaults(), ...cfgIn };
     for (const region of REGIONS) {
       let st: { total: number; individuals: number };
       try {

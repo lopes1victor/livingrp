@@ -48,6 +48,15 @@ export const configFields = z
     LW_TICK_MEDIUM_S: z.coerce.number().positive().default(900),
     LW_TICK_SLOW_S: z.coerce.number().positive().default(3600),
     LW_TICK_DEMOGRAPHIC_S: z.coerce.number().positive().default(86_400),
+    // População híbrida (ADR 0006 §7.1 e §8): padrões do ADR.
+    LW_POP_INDIVIDUAL_RATIO: z.coerce.number().gt(0).max(1).default(0.1),
+    LW_POP_RATIO_MARGIN: z.coerce.number().min(0).max(5).default(0.2),
+    LW_POP_PROMOTION_THRESHOLD: z.coerce.number().int().min(1).max(1000).default(50),
+    LW_POP_PROMOTION_MANDATORY: z.coerce.number().int().min(1).max(1000).default(100),
+    LW_POP_PROMOTION_WINDOW_DAYS: z.coerce.number().int().min(1).max(365).default(14),
+    LW_POP_PROMOTIONS_PER_DAY: z.coerce.number().int().min(0).max(10_000).default(10),
+    LW_POP_DEMOTIONS_PER_DAY: z.coerce.number().int().min(0).max(10_000).default(5),
+    LW_POP_DEMOTION_RECENT_DAYS: z.coerce.number().int().min(1).max(365).default(30),
     // Raio (m) entre a posição lógica do NPC e o jogador em que o PICKUP fora de cena materializa.
     LW_MATERIALIZE_RADIUS_M: z.coerce.number().positive().max(2000).default(300),
     // Validade (s reais) do último player.position do jogador para o raio de materialização.

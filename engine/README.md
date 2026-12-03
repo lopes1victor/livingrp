@@ -415,9 +415,15 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   novo nasce sem casa e sem posição conhecida.
 - **Rebaixamento:** domicílio inteiro num evento `demotion` (`demote:<household>:tick:<N>` ou
   `demote:<household>:admin:<request_id>`; sem domicílio, `citizen:<id>`), nunca apaga. Proteções:
-  emprego com jogador, tarefa aberta, saldo ≠ 0, memória importante ou citação recente, pedido de
-  promoção aberto/recente, `demotion_locked_reason`, jogador no domicílio. O tick rebaixa até 5
-  domicílios por região acima de meta × 1,2. Agregado sai da rotina.
+  emprego com jogador, qualquer contrato vigente, conversa com jogador nos últimos 30 dias (memória
+  `told_by:`/`conversation:` de jogador ou decisão do agente), tarefa aberta, saldo ≠ 0, memória
+  importante ou citação recente, pedido de promoção aberto/recente, `demotion_locked_reason` (o seed
+  grava `slice_protagonist` na família do Carlos) e jogador no domicílio. O tick rebaixa até 5
+  domicílios por região acima de meta × 1,2. Agregado sai da rotina, da agenda da ponte
+  (`npc-numbers`) e do agente: mensagem para ele vira `agent.inbound_ignored` (`npc_aggregated`) e
+  resposta R04, sem turno.
+- Parâmetros: `LW_POP_*` (ver `.env.example`), com os padrões do ADR. A cota da promoção não
+  obrigatória é serializada por região (advisory lock), então várias instâncias não a estouram.
 - O banco exige `demotion`/`adjustment` para virar `aggregated` e `promotion`/`adjustment` para
   voltar a `individual`.
 - **API admin (§10):** `GET /v1/admin/population/summary` (só números),

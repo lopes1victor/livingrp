@@ -1,4 +1,5 @@
 export * from './cells.js';
+export * from './config.js';
 export * from './demotion.js';
 export * from './generator.js';
 export * from './ledger.js';

@@ -23,6 +23,9 @@ import {
 export const SEED_CAUSE = 'seed:carlos';
 
 /** UUIDs fixos (v4 válidos) — chaves naturais do seed. */
+/** Trava de rebaixamento da família do slice (ADR 0006 §8). */
+export const SLICE_PROTAGONIST = 'slice_protagonist';
+
 export const SEED_IDS = {
   places: {
     ramosHome: '30000000-0000-4000-8000-000000000001',
@@ -268,8 +271,8 @@ export async function seedCarlos(pool: Pool): Promise<SeedReport> {
       const inserted = await insertCount(
         client,
         `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, status, traits, schedule, region,
-                               logical_position, position_caused_by, position_updated_at, phone_number, sex)
-         VALUES ($1, 'npc', $2, $3, $4, 'alive', $5::jsonb, $6::jsonb, $7, $8::jsonb, $9, clock_timestamp(), $10, $11)
+                               logical_position, position_caused_by, position_updated_at, phone_number, sex, demotion_locked_reason)
+         VALUES ($1, 'npc', $2, $3, $4, 'alive', $5::jsonb, $6::jsonb, $7, $8::jsonb, $9, clock_timestamp(), $10, $11, $12)
          ON CONFLICT (id) DO NOTHING`,
         [
           c.id,
@@ -283,9 +286,15 @@ export async function seedCarlos(pool: Pool): Promise<SeedReport> {
           SEED_CAUSE,
           c.phone_number,
           c.sex,
+          SLICE_PROTAGONIST,
         ],
       );
       report.inserted.citizens += inserted;
+      // Protagonistas do slice nunca são rebaixados (documento §5.4); vale também para bancos já semeados.
+      await client.query(
+        `UPDATE citizens SET demotion_locked_reason = $2 WHERE id = $1 AND demotion_locked_reason IS NULL`,
+        [c.id, SLICE_PROTAGONIST],
+      );
       // Livro demográfico (ADR 0006 §4.4): npc novo só junto de um evento 'seed' (+1 na região).
       if (inserted > 0) {
         const ev = await openEvent(client, {
