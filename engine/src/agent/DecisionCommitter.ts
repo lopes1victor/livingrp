@@ -40,7 +40,7 @@ import {
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
 import type { PoliticsPort } from '../domain/relations/politics.js';
-import { SocialActRules } from '../domain/relations/SocialActRules.js';
+import { SocialActRules, type ProvocationHook } from '../domain/relations/SocialActRules.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
@@ -175,6 +175,8 @@ export interface AgentDeps {
   politics?: PoliticsPort;
   /** Contador de rejeições do ImmersionGuard (immersion_guard_rejections_total). */
   metrics?: ImmersionMetricsSink;
+  /** Gatilho de provocação da agressão autônoma (ADR 0013 §4.2). Sem ele (agressão desligada), nada acontece. */
+  provocation?: ProvocationHook;
 }
 
 /** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
@@ -259,7 +261,7 @@ export class AgentService {
     this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
-    this.social = new SocialActRules(deps.relations ?? DEFAULT_REL_CONFIG, deps.politics);
+    this.social = new SocialActRules(deps.relations ?? DEFAULT_REL_CONFIG, deps.provocation, deps.politics);
   }
 
   get parserName(): IntentParser['name'] {

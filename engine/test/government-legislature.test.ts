@@ -438,7 +438,7 @@ describe('lobby por conversa e posse adiada (§4.3, §4.4)', () => {
     ).rows[0]!.h;
     const bill = await propose(INCOME_900, t);
     await setRelation(dep, player, 50, t, 'turn');
-    const rules = new SocialActRules(REL, politics);
+    const rules = new SocialActRules(REL, undefined, politics);
     const turnOf = (text: string) => ({
       parser: 'rules',
       social_acts: classifySocial(text).map((a) => ({ act: a.act, intensity: a.intensity, ...(a.object ? { object: a.object } : {}) })),
