@@ -64,6 +64,9 @@ export const PAYROLL_TEXTS = {
     periods > 1
       ? `Chefe, ${periods} pagamentos meus não caíram (${usd(amount)} cada). Se não acertar, vou ter que parar.`
       : `Chefe, o pagamento de ${usd(amount)} não caiu. Consegue acertar?`,
+  /** Cobrança que não chegou ao jogador (offline por mais de 3 dias): não é recusa, mas conta como falta. */
+  unreachable: (amount: number) =>
+    `Chefe, não consegui te cobrar os ${usd(amount)} do meu serviço (você estava fora). Se continuar assim, vou ter que parar.`,
   fired: () => 'Chefe, sem pagamento não dá para continuar. Estou encerrando nosso acordo.',
 };
 
@@ -93,10 +96,13 @@ async function processContract(ctx: TickContext, contract: Contract, opts: Resol
     });
   };
 
-  // Demissão por regra: os últimos N períodos falharam. Cobra o devido até a saída ANTES de
-  // encerrar (endContract cobra períodos completos e o parcial pró-rata).
+  // Demissão por regra: os últimos N períodos JÁ RESOLVIDOS (pagos ou com falha) falharam —
+  // cobranças ainda em aberto e 'uncertain' não contam nem quebram a sequência. Cobra o devido
+  // até a saída ANTES de encerrar (endContract cobra períodos completos e o parcial pró-rata).
   const last = await client.query<{ status: string }>(
-    `SELECT status FROM contract_pay_periods WHERE occupation_id = $1 ORDER BY period_no DESC LIMIT $2`,
+    `SELECT status FROM contract_pay_periods
+      WHERE occupation_id = $1 AND status IN ('paid', 'failed')
+      ORDER BY period_no DESC LIMIT $2`,
     [contract.occupation_id, opts.maxMissedInARow],
   );
   if (last.rows.length === opts.maxMissedInARow && last.rows.every((r) => r.status === 'failed')) {
@@ -118,13 +124,18 @@ async function processContract(ctx: TickContext, contract: Contract, opts: Resol
   }
 
   // Aviso de falha (uma vez por período).
-  const unwarned = await client.query<{ period_no: number }>(
-    `UPDATE contract_pay_periods SET warned_virtual = $2
-      WHERE occupation_id = $1 AND status = 'failed' AND warned_virtual IS NULL
-      RETURNING period_no`,
+  const unwarned = await client.query<{ period_no: number; unreachable: boolean }>(
+    `UPDATE contract_pay_periods p SET warned_virtual = $2
+       FROM money_requests mr
+      WHERE mr.id = p.money_request_id AND p.occupation_id = $1 AND p.status = 'failed' AND p.warned_virtual IS NULL
+      RETURNING p.period_no, coalesce(mr.failure_reason LIKE 'cancelled:%', false) AS unreachable`,
     [contract.occupation_id, now],
   );
-  if (unwarned.rows.length > 0) {
+  if (unwarned.rows.length > 0 && unwarned.rows.every((r) => r.unreachable)) {
+    // Não chegou ao jogador (offline): texto diferente de "não caiu", mesma regra de falta.
+    say(PAYROLL_TEXTS.unreachable(contract.wage_cents));
+    stats.warned++;
+  } else if (unwarned.rows.length > 0) {
     const { rows } = await client.query<{ n: string }>(
       `SELECT count(*) AS n FROM contract_pay_periods WHERE occupation_id = $1 AND status = 'failed'`,
       [contract.occupation_id],

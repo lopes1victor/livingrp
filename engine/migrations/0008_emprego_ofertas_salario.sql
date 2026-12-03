@@ -68,9 +68,11 @@ ALTER TABLE occupations ADD CONSTRAINT occupations_ended_consistent CHECK (
   (valid_to IS NULL) = (ended_reason IS NULL) OR job_offer_id IS NULL
 );
 
--- Um NPC tem no máximo um contrato vigente com empregador cidadão.
-CREATE UNIQUE INDEX occupations_one_open_employer_contract
-  ON occupations (citizen_id) WHERE employer_citizen_id IS NOT NULL AND valid_to IS NULL;
+-- Um NPC pode ter vários contratantes (o Carlos é motorista autônomo; "um deslocamento por
+-- vez" já impede conflito físico — ADR 0004 CON-01), mas cada jogador tem no máximo um
+-- contrato vigente com o mesmo NPC.
+CREATE UNIQUE INDEX occupations_one_open_contract_per_pair
+  ON occupations (citizen_id, employer_citizen_id) WHERE employer_citizen_id IS NOT NULL AND valid_to IS NULL;
 
 -- ---------------------------------------------------------------------------
 -- Períodos de salário

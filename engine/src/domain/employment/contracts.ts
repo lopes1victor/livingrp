@@ -9,9 +9,8 @@ export interface NpcEmploymentState {
   status: string;
   phone_number: string | null;
   display_name: string;
-  /** Empregador do contrato aberto (occupations com employer_citizen_id e valid_to nulo). */
-  employer_citizen_id: string | null;
-  open_contract_id: string | null;
+  /** Contratantes com contrato aberto (occupations com employer_citizen_id e valid_to nulo). */
+  employers: string[];
   /** Ocupação autônoma vigente (ex.: "Motorista particular autônomo" do Carlos). */
   self_employed_occupation_id: string | null;
   self_employed_schedule: unknown;
@@ -32,7 +31,8 @@ export async function lockNpcForEmployment(client: PoolClient, npcId: string): P
   if (!c || c.kind !== 'npc') throw new EmploymentError('npc_not_found', `NPC ${npcId} não existe`);
   const open = await client.query<{ id: string; employer_citizen_id: string }>(
     `SELECT id, employer_citizen_id FROM occupations
-      WHERE citizen_id = $1 AND employer_citizen_id IS NOT NULL AND valid_to IS NULL`,
+      WHERE citizen_id = $1 AND employer_citizen_id IS NOT NULL AND valid_to IS NULL
+      ORDER BY valid_from, id`,
     [npcId],
   );
   const self = await client.query<{ id: string; available_for_hire: boolean; schedule: unknown }>(
@@ -47,8 +47,7 @@ export async function lockNpcForEmployment(client: PoolClient, npcId: string): P
     status: c.status,
     phone_number: c.phone_number,
     display_name: c.name,
-    employer_citizen_id: open.rows[0]?.employer_citizen_id ?? null,
-    open_contract_id: open.rows[0]?.id ?? null,
+    employers: open.rows.map((r) => r.employer_citizen_id),
     self_employed_occupation_id: self.rows[0]?.id ?? null,
     self_employed_schedule: self.rows[0]?.schedule ?? null,
     available_for_hire: self.rows[0]?.available_for_hire ?? false,
@@ -71,13 +70,22 @@ export async function contractByOccupation(db: Db, occupationId: string): Promis
   return rows[0] ? toContract(rows[0]) : null;
 }
 
-/** Contrato aberto do NPC com um jogador (ou null). */
-export async function getOpenContract(db: Db, npcId: string): Promise<Contract | null> {
+/** Contrato aberto do NPC com o jogador dado (no máximo um por par) ou null. */
+export async function getOpenContract(db: Db, npcId: string, employerId: string): Promise<Contract | null> {
   const { rows } = await db.query<ContractRow>(
-    `${CONTRACT_SELECT} WHERE citizen_id = $1 AND job_offer_id IS NOT NULL AND valid_to IS NULL`,
-    [npcId],
+    `${CONTRACT_SELECT} WHERE citizen_id = $1 AND employer_citizen_id = $2 AND job_offer_id IS NOT NULL AND valid_to IS NULL`,
+    [npcId, employerId],
   );
   return rows[0] ? toContract(rows[0]) : null;
+}
+
+/** Todos os contratos abertos do NPC (um por contratante). */
+export async function getOpenContracts(db: Db, npcId: string): Promise<Contract[]> {
+  const { rows } = await db.query<ContractRow>(
+    `${CONTRACT_SELECT} WHERE citizen_id = $1 AND job_offer_id IS NOT NULL AND valid_to IS NULL ORDER BY valid_from, id`,
+    [npcId],
+  );
+  return rows.map(toContract);
 }
 
 export async function listOpenContracts(db: Db): Promise<Contract[]> {
@@ -98,8 +106,9 @@ export interface EndContractResult {
  * Encerra o contrato (demissão pelo empregador, pedido do NPC, falta de pagamento ou
  * admin). Antes de fechar, na mesma transação e sob a trava do NPC, cobra os períodos
  * completos vencidos até a saída e o período parcial pró-rata por dia completo (regra em
- * charges.ts). Depois o NPC perde a renda (a folha só cobra contrato aberto) e volta a
- * available_for_hire na ocupação autônoma (criada se não existir). Idempotente: encerrar de
+ * charges.ts). Depois o NPC perde a renda DESTE contrato (a folha só cobra contrato aberto;
+ * os outros contratantes seguem) e volta a available_for_hire na ocupação autônoma (criada
+ * se não existir), pois abriu vaga. Idempotente: encerrar de
  * novo devolve changed = false. Ordem de travas: NPC → ocupação.
  * `enqueue`: no tick, o ctx.enqueueCommand adiado; fora dele (padrão), enfileira direto.
  */

@@ -14,6 +14,13 @@ import {
   type JobOffer,
 } from './types.js';
 
+/**
+ * Contratantes simultâneos por NPC. Um NPC autônomo pode atender vários jogadores (um contrato
+ * por par; "um deslocamento por vez" evita conflito físico). Ao lotar, available_for_hire vira
+ * false; ao sair um, volta a true.
+ */
+export const MAX_OPEN_CONTRACTS = 3;
+
 const OFFER_COLUMNS = `id, idempotency_key, npc_citizen_id, employer_citizen_id, role, wage_cents, pay_period, status,
   created_virtual, expires_at_virtual, caused_by, resolved_virtual, resolved_caused_by, decline_reason, occupation_id`;
 
@@ -47,7 +54,7 @@ export interface CreateJobOfferResult {
  * anterior do mesmo par NPC ↔ empregador vira 'superseded'.
  *
  * Regras: NPC vivo, disponível para contratação (ocupação autônoma com available_for_hire)
- * e sem contrato aberto; empregador é jogador. Trava a linha do NPC (ordem: NPC → oferta).
+ * sem contrato aberto com ESTE contratante e com vaga (MAX_OPEN_CONTRACTS); empregador é jogador. Trava a linha do NPC (ordem: NPC → oferta).
  */
 export async function createJobOffer(db: Db, input: CreateJobOfferInput): Promise<CreateJobOfferResult> {
   const req = parse(createJobOfferSchema, input);
@@ -74,8 +81,11 @@ export async function createJobOffer(db: Db, input: CreateJobOfferInput): Promis
     const npc = await lockNpcForEmployment(client, req.npc_citizen_id);
     await assertEmployer(client, req.employer_citizen_id);
     if (npc.status !== 'alive') throw new EmploymentError('npc_not_alive', `NPC ${npc.id} não está vivo`);
-    if (npc.employer_citizen_id !== null) {
-      throw new EmploymentError('npc_already_employed', `NPC ${npc.id} já tem contrato com ${npc.employer_citizen_id}`);
+    if (npc.employers.includes(req.employer_citizen_id)) {
+      throw new EmploymentError('npc_already_employed', `NPC ${npc.id} já tem contrato com ${req.employer_citizen_id}`);
+    }
+    if (npc.employers.length >= MAX_OPEN_CONTRACTS) {
+      throw new EmploymentError('npc_at_capacity', `NPC ${npc.id} já tem ${npc.employers.length} contratantes`);
     }
     if (!npc.available_for_hire) throw new EmploymentError('npc_not_available', `NPC ${npc.id} não está disponível para contratação`);
 
@@ -127,8 +137,9 @@ export type ConfirmJobOfferResult =
  * - vencida (hora virtual ≥ expiração) → 'expired'; substituída/recusada → sem contrato;
  * - o decisor (Validator do #17) e as regras duras (NPC vivo, disponível, sem contrato)
  *   decidem; recusa grava o motivo na oferta;
- * - aceite cria o contrato em occupations com o valor e a unidade DA OFERTA, copia a agenda
- *   de trabalho da ocupação autônoma e tira o NPC de available_for_hire.
+ * - aceite cria o contrato em occupations com o valor e a unidade DA OFERTA e copia a agenda
+ *   de trabalho da ocupação autônoma; o NPC só sai de available_for_hire ao lotar
+ *   (MAX_OPEN_CONTRACTS contratantes).
  * Ordem de travas: NPC → oferta (igual a createJobOffer).
  */
 export async function confirmJobOffer(
@@ -181,7 +192,7 @@ export async function confirmJobOffer(
         citizen_id: npc.id,
         status: npc.status,
         available_for_hire: npc.available_for_hire,
-        employer_citizen_id: npc.employer_citizen_id,
+        employers: npc.employers,
       },
       employer: { citizen_id: offer.employer_citizen_id, kind: employer.kind },
     };
@@ -189,8 +200,10 @@ export async function confirmJobOffer(
     const hard =
       npc.status !== 'alive'
         ? 'npc_not_alive'
-        : npc.employer_citizen_id !== null
+        : npc.employers.includes(offer.employer_citizen_id)
           ? 'npc_already_employed'
+          : npc.employers.length >= MAX_OPEN_CONTRACTS
+            ? 'npc_at_capacity'
           : !npc.available_for_hire
             ? 'npc_not_available'
             : null;
@@ -216,7 +229,8 @@ export async function confirmJobOffer(
       ],
     );
     const occupationId = occ.rows[0]!.id;
-    if (npc.self_employed_occupation_id) {
+    // Lotou (MAX_OPEN_CONTRACTS contratantes): deixa de aceitar novos até alguém sair.
+    if (npc.self_employed_occupation_id && npc.employers.length + 1 >= MAX_OPEN_CONTRACTS) {
       await client.query('UPDATE occupations SET available_for_hire = false WHERE id = $1', [npc.self_employed_occupation_id]);
     }
     const accepted = await client.query<OfferRow>(

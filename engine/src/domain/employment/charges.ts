@@ -162,6 +162,13 @@ export interface MaintenanceResult {
 }
 
 /**
+ * REGRA DE PRODUTO (jogador offline): cobrança que não chega ao jogador — a ponte devolve
+ * player_offline, o B3 reentrega e desiste, e os reenvios daqui também — conta como FALTA DE
+ * PAGAMENTO depois de 3 dias virtuais do vencimento (`unpaidFailAfterMs`). Com a regra de
+ * demissão (2 períodos resolvidos seguidos com falha, payroll.ts), um contratante diário que
+ * fique offline ~4 dias perde o motorista sem nunca ter recusado. O NPC avisa com um texto
+ * próprio ("não consegui te cobrar"), diferente de "não caiu".
+ *
  * Manutenção das cobranças ainda 'requested' (de qualquer contrato, aberto ou encerrado):
  * - liga ao pedido o comando enfileirado pelo tick anterior (o enqueue adiado não devolve id);
  * - pedido sem comando ligado nem pendente (ex.: jogador offline além das reentregas do B3)

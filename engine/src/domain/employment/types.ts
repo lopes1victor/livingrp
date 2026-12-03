@@ -54,8 +54,8 @@ export interface HireSnapshot {
     status: string;
     /** Tem ocupação autônoma vigente com available_for_hire. */
     available_for_hire: boolean;
-    /** Empregador vigente (contrato aberto), se houver. */
-    employer_citizen_id: string | null;
+    /** Contratantes com contrato aberto (um NPC pode ter vários; um contrato por par). */
+    employers: string[];
   };
   employer: { citizen_id: string; kind: string; online?: boolean };
 }
@@ -119,6 +119,7 @@ export class EmploymentError extends Error {
       | 'npc_not_alive'
       | 'npc_not_available'
       | 'npc_already_employed'
+      | 'npc_at_capacity'
       | 'employer_not_player'
       | 'offer_not_found'
       | 'offer_conflict'

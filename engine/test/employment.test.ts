@@ -11,6 +11,7 @@ import {
   EmploymentError,
   endContract,
   getOpenContract,
+  getOpenContracts,
   registerPayroll,
   runPayrollTick,
   type HireDecider,
@@ -81,14 +82,14 @@ describe('oferta pendente em dois turnos', () => {
     const r = await confirmJobOffer(pool, { offer_id: o.id, employer_citizen_id: player, caused_by: 'event:c0', virtual_time: minutes(30) }, acceptAll);
     expect(r.outcome).toBe('expired');
     expect(r.offer.status).toBe('expired');
-    expect(await getOpenContract(pool, CARLOS)).toBeNull();
+    expect(await getOpenContract(pool, CARLOS, player)).toBeNull();
   });
 
   it('recusa do decisor fica registrada e não contrata', async () => {
     const { offer: o } = await offer('d-recusa', minutes(1));
     const r = await confirmJobOffer(pool, { offer_id: o.id, employer_citizen_id: player, caused_by: 'event:c1', virtual_time: minutes(2) }, declineAll);
     expect(r).toMatchObject({ outcome: 'declined', reason: 'R14_JOB_RULES', offer: { status: 'declined', decline_reason: 'R14_JOB_RULES' } });
-    expect(await getOpenContract(pool, CARLOS)).toBeNull();
+    expect(await getOpenContract(pool, CARLOS, player)).toBeNull();
     expect(await selfJobAvailable()).toBe(true);
   });
 
@@ -127,7 +128,8 @@ describe('contratação', () => {
       job_offer_id: o.id,
     });
     contractId = r.contract.occupation_id;
-    expect(await selfJobAvailable()).toBe(false);
+    // Continua aceitando outros contratantes (só sai do mercado ao lotar).
+    expect(await selfJobAvailable()).toBe(true);
 
     const twice = await confirmJobOffer(pool, { offer_id: o.id, employer_citizen_id: player, caused_by: 'event:ok2', virtual_time: minutes(12) }, acceptAll);
     expect(twice).toMatchObject({ outcome: 'hired', created: false, contract: { occupation_id: contractId } });
@@ -135,7 +137,7 @@ describe('contratação', () => {
     expect(jobs.map((j) => j.employment_type).sort()).toEqual(['employee', 'self_employed']);
   });
 
-  it('contratado não recebe nova oferta', async () => {
+  it('o mesmo contratante não recebe nova oferta (um contrato por par)', async () => {
     await expect(offer('d-de-novo', minutes(13))).rejects.toMatchObject({ code: 'npc_already_employed' });
   });
 });
@@ -225,7 +227,7 @@ describe('folha no tick lento', () => {
     const fired = await tickAt(minutes(11 + 3 * DAY_MIN + 240));
     expect(fired).toMatchObject({ fired: 1 });
     expect(messages().map((s) => (s.payload as { text: string }).text)).toEqual([expect.stringContaining('encerrando')]);
-    expect(await getOpenContract(pool, CARLOS)).toBeNull();
+    expect(await getOpenContract(pool, CARLOS, player)).toBeNull();
     const ended = await pool.query(`SELECT ended_reason, ended_caused_by FROM occupations WHERE id = $1`, [contractId]);
     expect(ended.rows[0]).toMatchObject({ ended_reason: 'nonpayment', ended_caused_by: expect.stringMatching(/^tick:slow:/) });
     expect(await selfJobAvailable()).toBe(true);
@@ -249,7 +251,6 @@ describe('demissão pelo empregador', () => {
     const { offer: o } = await offer('d-recontrata', minutes(8 * DAY_MIN));
     const hired = await confirmJobOffer(pool, { offer_id: o.id, employer_citizen_id: player, caused_by: 'event:h2', virtual_time: minutes(8 * DAY_MIN + 1) }, acceptAll);
     if (hired.outcome !== 'hired') throw new Error(hired.outcome);
-    expect(await selfJobAvailable()).toBe(false);
     const r = await endContract(pool, {
       occupation_id: hired.contract.occupation_id,
       reason: 'employer',
@@ -357,5 +358,128 @@ describe('revisão do #22: cobrança no encerramento, reenvio e sincronização'
     expect(late.timedOut).toBe(1);
     expect((await periodsOf(occ))[0]!.status).toBe('failed');
     await endContract(pool, { occupation_id: occ, reason: 'admin', caused_by: 'admin:limpa', virtual_time: minutes(due + 3 * DAY_MIN + 1) });
+  });
+});
+
+describe('vários contratantes (decisão da guardiã: opção a)', () => {
+  const T = 40 * DAY_MIN;
+  async function newPlayer(cid: string): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO citizens (kind, first_name, qbox_citizenid, phone_number) VALUES ('player', 'P', $1, $2) RETURNING id`,
+      [cid, `4155${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
+    );
+    return rows[0]!.id;
+  }
+  async function hireBy(employer: string, key: string, at: Date) {
+    const { offer: o } = await createJobOffer(pool, {
+      idempotency_key: key,
+      npc_citizen_id: CARLOS,
+      employer_citizen_id: employer,
+      wage_cents: 30_000,
+      pay_period: 'daily',
+      caused_by: `decision:${key}`,
+      virtual_time: at,
+    });
+    return confirmJobOffer(pool, { offer_id: o.id, employer_citizen_id: employer, caused_by: `event:${key}`, virtual_time: at }, acceptAll);
+  }
+
+  it('cada jogador tem no máximo um contrato com o Carlos; até 3 contratantes; ao lotar sai do mercado', async () => {
+    const a = await newPlayer('MULTI001');
+    const b = await newPlayer('MULTI002');
+    const c = await newPlayer('MULTI003');
+    const d = await newPlayer('MULTI004');
+    expect((await hireBy(a, 'm-a', minutes(T))).outcome).toBe('hired');
+    expect((await hireBy(b, 'm-b', minutes(T + 1))).outcome).toBe('hired');
+    expect(await selfJobAvailable()).toBe(true);
+    expect((await hireBy(c, 'm-c', minutes(T + 2))).outcome).toBe('hired');
+    expect(await selfJobAvailable()).toBe(false); // lotou (3)
+    await expect(hireBy(d, 'm-d', minutes(T + 3))).rejects.toBeInstanceOf(EmploymentError);
+    expect((await getOpenContracts(pool, CARLOS)).map((k) => k.employer_citizen_id).sort()).toEqual([a, b, c].sort());
+    // O banco também impede dois contratos abertos do mesmo par.
+    const open = await getOpenContract(pool, CARLOS, a);
+    await expect(
+      pool.query(
+        `INSERT INTO occupations (citizen_id, employer_citizen_id, title, salary_cents, valid_from, employment_type)
+         VALUES ($1, $2, 'x', 100, now(), 'employee')`,
+        [CARLOS, a],
+      ),
+    ).rejects.toThrow(/occupations_one_open_contract_per_pair/);
+
+    // Demitido por um: os outros seguem; abriu vaga.
+    await endContract(pool, { occupation_id: open!.occupation_id, reason: 'employer', caused_by: 'event:sai-a', virtual_time: minutes(T + 10) });
+    expect(await getOpenContract(pool, CARLOS, a)).toBeNull();
+    expect((await getOpenContracts(pool, CARLOS)).length).toBe(2);
+    expect(await selfJobAvailable()).toBe(true);
+    for (const k of await getOpenContracts(pool, CARLOS)) {
+      await endContract(pool, { occupation_id: k.occupation_id, reason: 'admin', caused_by: 'admin:limpa', virtual_time: minutes(T + 11) });
+    }
+  });
+});
+
+describe('regra de produto: jogador offline (3 dias sem cobrança = falta; 2 faltas = demissão)', () => {
+  it('contratante diário offline: cobranças viram falta após 3 dias, aviso "não consegui te cobrar" e demissão na 2ª falta', async () => {
+    const T = 50 * DAY_MIN;
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO citizens (kind, first_name, qbox_citizenid, phone_number) VALUES ('player', 'Off', 'OFFLINE1', '4155559999') RETURNING id`,
+    );
+    const off = rows[0]!.id;
+    const { offer: o } = await createJobOffer(pool, {
+      idempotency_key: 'off-1',
+      npc_citizen_id: CARLOS,
+      employer_citizen_id: off,
+      wage_cents: 30_000,
+      pay_period: 'daily',
+      caused_by: 'decision:off-1',
+      virtual_time: minutes(T),
+    });
+    const hired = await confirmJobOffer(pool, { offer_id: o.id, employer_citizen_id: off, caused_by: 'event:off-1', virtual_time: minutes(T) }, acceptAll);
+    if (hired.outcome !== 'hired') throw new Error(hired.outcome);
+    const occ = hired.contract.occupation_id;
+    const texts: string[] = [];
+    let fired = 0;
+    // A ponte nunca alcança o jogador: todo money.charge_player termina rejeitado (player_offline,
+    // reentregas do B3 esgotadas). Tick lento a cada 2 h por 6 dias.
+    for (let h = 2; h <= 6 * 24 && fired === 0; h += 2) {
+      await pool.query(
+        `UPDATE bridge_commands SET status = 'rejected', result = '{"detail":"player_offline"}'::jsonb, completed_at = now()
+          WHERE status = 'pending' AND idempotency_key LIKE $1`,
+        [`salary:${occ}:%`],
+      );
+      const r = await withTransaction(pool, async (client) => {
+        const at = minutes(T + h * 60);
+        const tickNo = BigInt(Math.floor(at.getTime() / 3_600_000));
+        const deferred = new DeferredCommands();
+        const ctx: TickContext = {
+          client,
+          kind: 'slow',
+          tickNo,
+          virtualTime: at,
+          causedBy: `tick:slow:${tickNo}`,
+          enqueueCommand: (input) => {
+            if (input.type === 'phone.send_message') texts.push((input.payload as { text: string }).text);
+            deferred.add(input);
+          },
+          log: logger,
+        };
+        const out = await runPayrollTick(ctx);
+        await deferred.flush(client);
+        return out;
+      });
+      fired += r.fired;
+    }
+    expect(fired).toBe(1);
+    const ended = await pool.query(`SELECT ended_reason FROM occupations WHERE id = $1`, [occ]);
+    expect(ended.rows[0].ended_reason).toBe('nonpayment');
+    expect(texts[0]).toContain('não consegui te cobrar');
+    expect(texts.at(-1)).toContain('encerrando');
+    // Dia 0 venceu em T+1d e virou falta em T+4d; dia 1 em T+5d → demissão nesse tick.
+    const p = await pool.query<{ period_no: number; status: string; charge_attempts: number }>(
+      `SELECT period_no, status, charge_attempts FROM contract_pay_periods WHERE occupation_id = $1 AND period_no <= 1 ORDER BY period_no`,
+      [occ],
+    );
+    expect(p.rows).toEqual([
+      { period_no: 0, status: 'failed', charge_attempts: 3 },
+      { period_no: 1, status: 'failed', charge_attempts: 3 },
+    ]);
   });
 });
