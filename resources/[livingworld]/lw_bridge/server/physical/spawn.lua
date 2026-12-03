@@ -28,6 +28,16 @@ local function exists(e)
 end
 M.exists = exists
 
+---Aplica o routing bucket assim que a entidade existe e confirma (para usar dentro de wait_until).
+local function in_bucket(e, bucket)
+    if not exists(e) then return false end
+    if GetEntityRoutingBucket(e) ~= bucket then
+        SetEntityRoutingBucket(e, bucket)
+        return GetEntityRoutingBucket(e) == bucket
+    end
+    return true
+end
+
 local function tag(ent, o)
     local st = Entity(ent).state
     st:set('lw:citizen_id', o.citizen_id, true)
@@ -85,16 +95,11 @@ function M.create(o)
         -- 1. veículo: bucket do jogador ANTES de esperar o dono (senão a posse/RPC cairia em clientes
         --    do bucket 0, onde a revalidação de "ninguém perto" não olhou); depois existe + dono (5 s).
         veh = CreateVehicleServerSetter(joaat(o.vehicle.model), o.vehicle_type or 'automobile', x, y, z + 0.5, h)
-        if exists(veh) then
-            SetEntityRoutingBucket(veh, o.bucket)
-            SetEntityOrphanMode(veh, 2)
-        end
         local ok = wait_until(function()
-            return exists(veh) and NetworkGetEntityOwner(veh) ~= -1
+            return in_bucket(veh, o.bucket) and NetworkGetEntityOwner(veh) ~= -1
         end, 5000, o.alive)
         if not o.alive() then return fail('cancelled') end
         if not ok then return fail('spawn_error:vehicle') end
-        SetEntityRoutingBucket(veh, o.bucket)
         SetEntityOrphanMode(veh, 2)
         -- placa e cor são RPC: confirmar (a placa é identidade e base do plate_conflict)
         local plate_ok = false
@@ -118,8 +123,14 @@ function M.create(o)
             end
         end
         tag(veh, o)
-        local fuel = M.clamp_fuel(o.vehicle.condition and o.vehicle.condition.fuel_pct) or 60.0
+        local cond = o.vehicle.condition or {}
+        local fuel = M.clamp_fuel(cond.fuel_pct) or 60.0
         Entity(veh).state:set('fuel', fuel, true)
+        -- motor/lataria: não há setter no servidor; o cliente dono aplica min(atual, alvo)
+        -- (idempotente e nunca conserta dano, mesmo reaplicado a cada migração de posse)
+        if cond.engine_health or cond.body_health then
+            Entity(veh).state:set('lw:condition', { engine = cond.engine_health, body = cond.body_health }, true)
+        end
         pcall(function() exports.qbx_core:CreateSessionId(veh) end)
         -- tranca explícita: evita o sorteio do qbx_vehiclekeys no cliente; destranca para a viagem
         M.set_locked(veh, false)
@@ -127,11 +138,10 @@ function M.create(o)
 
     -- 2. ped (RPC: só roda com cliente com o ponto no escopo) — 3 s
     ped = CreatePed(PED_TYPE_CIVMALE, joaat(o.ped_model), x, y, z + 1.0, h, true, true)
-    if exists(ped) then SetEntityRoutingBucket(ped, o.bucket) end -- bucket antes de esperar
-    local ok = wait_until(function() return exists(ped) end, 3000, o.alive)
+    -- bucket aplicado assim que o ped existe e CONFIRMADO dentro da mesma espera (não no tick seguinte)
+    local ok = wait_until(function() return in_bucket(ped, o.bucket) end, 3000, o.alive)
     if not o.alive() then return fail('cancelled') end
     if not ok then return fail('spawn_error:ped') end
-    SetEntityRoutingBucket(ped, o.bucket)
     SetEntityOrphanMode(ped, 2)
     tag(ped, o)
 
@@ -223,18 +233,17 @@ function M.set_drive(ped, veh, intent, rev)
     Entity(ped).state:set('lw:drive', intent, true)
 end
 
----Entidades marcadas com lw:citizen_id (para APAGAR no start). A marca pode ter sido escrita por
----um cliente: o chamador só usa a lista para limpeza, nunca como fonte de ids ou posição.
----@return table<string, { ents: integer[] }>
+---Entidades marcadas com lw:citizen_id (candidatas à limpeza no start), com o net id de cada uma.
+---A marca pode ter sido escrita por um cliente: quem decide apagar é Registry.cleanup_plan,
+---comparando citizen_id E net id com o registro do servidor.
+---@return { ent: integer, cid: string, net: integer }[]
 function M.scan_tagged()
     local out = {}
     local function visit(list)
         for _, e in ipairs(list) do
             local cid = Entity(e).state['lw:citizen_id']
             if type(cid) == 'string' then
-                local it = out[cid] or { ents = {} }
-                it.ents[#it.ents + 1] = e
-                out[cid] = it
+                out[#out + 1] = { ent = e, cid = cid, net = NetworkGetNetworkIdFromEntity(e) }
             end
         end
     end

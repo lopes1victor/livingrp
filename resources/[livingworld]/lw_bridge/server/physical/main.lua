@@ -1,4 +1,5 @@
--- Orquestrador físico do NPC (ADR 0002; F2-08 + drive_to básico da F2-09).
+-- Orquestrador físico do NPC (ADR 0002; F2-08 + F2-09). Direção, estacionar, espera e a escada
+-- de stuck ficam em server/physical/drive.lua.
 -- Comandos npc.* são ASSÍNCRONOS: o handler aceita, roda numa thread própria e reporta o
 -- resultado no fim; o progresso vai por eventos npc.entity.state.
 -- A ponte só executa e reporta: decidir abortar, trocar de carro etc. é do motor.
@@ -13,6 +14,7 @@ local Registry = require 'modules.physical.registry'
 local Journal = require 'modules.command_journal'
 local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
+local Drive = require 'server.physical.drive'
 
 local M = {}
 
@@ -20,6 +22,7 @@ local SCOPE_M = 424.0 -- escopo padrão do OneSync
 
 local cfg, deps, registry
 local entries = {} -- citizen_id -> entry
+local C -- contexto de ajudantes para drive.lua (montado depois dos ajudantes)
 
 local function log(level, msg) deps.log(level, '[física] ' .. msg) end
 
@@ -138,7 +141,10 @@ local function apply_event(entry, event, detail, extra)
     entry.state = r.next
     if r.broken then entry.broken = true end
     if r.terminal then entry.terminal = true end
-    if r.delete_now then entry.delete_now = true end
+    -- entidade sumiu sem a ponte apagar: esquece o net id (pode ser reaproveitado pelo jogo)
+    if detail == 'entity_lost' and (event == 'ped_dead' or event == 'vehicle_destroyed') then
+        registry:clear_net(entry.citizen_id, event == 'ped_dead' and 'ped_net' or 'veh_net')
+    end
     if r.emit then emit_state(entry, r.emit, r.detail, extra) end
     if r.fail and entry.job then finish(entry, entry.job, 'failed', r.fail) end
     if r.stop and entry.ped then
@@ -274,6 +280,9 @@ local function run_materialize(entry, job, p)
     registry:put(entry.citizen_id, {
         task_id = entry.task_id, command_id = job.cmd_id,
         coords = chosen.coords, heading = chosen.heading,
+        -- net ids: no start só são apagadas entidades marcadas cujo net id esteja aqui
+        ped_net = NetworkGetNetworkIdFromEntity(ents.ped),
+        veh_net = ents.veh and NetworkGetNetworkIdFromEntity(ents.veh) or nil,
     })
     apply_event(entry, 'spawned')
     finish(entry, job, 'ok', nil, {
@@ -288,65 +297,18 @@ local function run_materialize(entry, job, p)
 end
 
 ---------------------------------------------------------------------------
--- npc.drive_to (básico: sem estacionar nem escada de recuperação; F2-09)
+-- npc.drive_to / npc.wait_for_player (server/physical/drive.lua)
 ---------------------------------------------------------------------------
-local function run_drive(entry, job, p)
-    local st = Style.resolve(p.driving_style)
-    local dest = p.destination
-    local function publish()
-        set_drive(entry, {
-            op = 'longrange', x = dest.x, y = dest.y, z = dest.z,
-            speed = st.speed, flags = st.flags, stop_range = Style.stop_range(p.arrive_radius_m, st.name),
-            ability = st.ability, aggressiveness = st.aggressiveness,
-        })
-    end
-    publish()
-    entry.health:start_drive(GetGameTimer(), st.stuck_window_ms)
-    entry.drive_dest = dest
-    entry.target_src = p.target_citizenid and deps.get_source(p.target_citizenid) or nil
-    if p.target_citizenid and not entry.target_src then
-        return apply_event(entry, 'player_dropped')
-    end
-    local timeout_at = p.timeout_s and (GetGameTimer() + p.timeout_s * 1000) or nil
-    local last_emit, last_follow = -math.huge, GetGameTimer()
+local function run_drive(entry, job, p) return Drive.run_drive(C, entry, job, p) end
 
-    while not stale(job) do
-        local now = GetGameTimer()
-        if deadline_passed(job) or (timeout_at and now >= timeout_at) then
-            return apply_event(entry, 'deadline')
-        end
-        -- seguir o jogador-alvo: destino atualizado a cada 5 s se ele andou > 30 m
-        if entry.target_src and now - last_follow >= 5000 then
-            last_follow = now
-            local c = player_coords(entry.target_src)
-            if c and geo.dist(c, dest) > 30.0 then
-                dest = c
-                entry.drive_dest = dest
-                publish()
-            end
-        end
-        local snap = Spawn.snapshot(entry.ped, entry.veh)
-        if snap then
-            local remaining = geo.dist(snap.coords, dest)
-            if remaining <= p.arrive_radius_m then
-                if entry.health then entry.health:stop_drive() end
-                set_drive(entry, { op = 'stop' })
-                apply_event(entry, 'arrived', nil, { distance_remaining_m = geo.round(remaining, 1) })
-                return finish(entry, job, 'ok', nil, {
-                    coords = { x = geo.round(snap.coords.x), y = geo.round(snap.coords.y), z = geo.round(snap.coords.z) },
-                    heading = geo.round(snap.heading, 1),
-                    parked = false,
-                    distance_m = geo.round(remaining, 1),
-                })
-            end
-            if now - last_emit >= deps.position_interval_ms then
-                last_emit = now
-                emit_state(entry, 'en_route', nil, { distance_remaining_m = geo.round(remaining, 1) })
-            end
-        end
-        Wait(1000)
-    end
+---Banco do jogador src no carro do NPC (nil se não está nele).
+local function seat_of(entry, src)
+    local ped = GetPlayerPed(src)
+    if not ped or ped == 0 or not Spawn.exists(entry.veh) then return nil end
+    return Spawn.occupants(entry.veh, { [ped] = src })[src]
 end
+
+local function run_wait(entry, job, p) return Drive.run_wait(C, entry, job, p, seat_of) end
 
 ---------------------------------------------------------------------------
 -- npc.dematerialize (when_hidden | now) e despawn interno (safety_ttl)
@@ -388,8 +350,8 @@ local function run_dematerialize(entry, job, p)
                 despawn_aborted(entry)
                 return
             end
-        elseif not snap or entry.delete_now or entry.broken then
-            delete = true -- nada mais existe, ou carro destruído/ped morto: apaga direto
+        elseif not snap then
+            delete = true -- nada mais existe
         elseif p.mode == 'now' then
             delete, detail = true, detail or 'now' -- decisão explícita do motor (pode ser visto)
         else
@@ -398,7 +360,7 @@ local function run_dematerialize(entry, job, p)
             if owner == -1 then
                 delete = true -- fora do escopo de todos: ninguém vê
             elseif far and not visible_to_someone(entry, snap.coords) then
-                delete = true
+                delete = true -- inclusive carro quebrado: espera ficar escondido (não some à vista)
             elseif timed_out and far then
                 delete, detail = true, detail or 'forced'
             end
@@ -453,6 +415,7 @@ end
 local RUNNERS = {
     ['npc.materialize'] = { validate = Payload.materialize, run = run_materialize },
     ['npc.drive_to'] = { validate = Payload.drive_to, run = run_drive },
+    ['npc.wait_for_player'] = { validate = Payload.wait_for_player, run = run_wait },
     ['npc.dematerialize'] = { validate = Payload.dematerialize, run = run_dematerialize },
 }
 
@@ -471,12 +434,12 @@ local function make_handler(cmd_type)
         if not p then return 'rejected', err end
         local entry = entries[p.citizen_id] or { citizen_id = p.citizen_id, state = Fsm.S.IDLE }
 
-        local d = Fsm.on_command(entry.state, cmd_type)
+        local d = Fsm.on_command(entry.state, cmd_type, { passenger = p.passenger_citizenid ~= nil })
         if not d.accept then return 'rejected', d.detail end
         if cmd_type == 'npc.materialize' and entry.state == Fsm.S.IDLE and count_physical() >= cfg.max_physical then
             return 'rejected', 'capacity'
         end
-        if cmd_type == 'npc.drive_to' and not entry.has_vehicle then
+        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player') and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
         end
         -- Jogador dentro do carro: nem when_hidden nem now apagam com ele a bordo.
@@ -488,6 +451,8 @@ local function make_handler(cmd_type)
         entry.task_id = p.task_id
         entry.last_cmd_id = cmd.id
         entry.state = d.next_state
+        -- sem tarefa de direção no novo estado: o detector de stuck desliga
+        if entry.health and not Fsm.is_moving(d.next_state) then entry.health:stop_drive() end
         if d.immediate_ok then
             if entry.state == Fsm.S.IDLE then drop_entry(entry) end
             -- coords/heading só quando a ponte conhece a última posição física (senão ausentes)
@@ -541,11 +506,19 @@ local function sample(entry, now)
     if main then
         s.owner = NetworkGetEntityOwner(main)
         s.speed = GetEntitySpeed(main)
-        if entry.state == Fsm.S.DRIVING and entry.drive_dest then
+        if (entry.state == Fsm.S.DRIVING or entry.state == Fsm.S.CARRYING) and entry.drive_dest then
             local c = GetEntityCoords(main)
             s.dist_to_dest = geo.dist({ x = c.x, y = c.y, z = c.z }, entry.drive_dest)
         end
     end
+    if veh_exists then
+        local burst = 0
+        for wheel = 0, 5 do
+            if IsVehicleTyreBurst(entry.veh, wheel, false) then burst = burst + 1 end
+        end
+        s.tyres_burst = burst
+    end
+    s.owner_reports_dead = entry.owner_reports_dead == true
     return s
 end
 
@@ -590,7 +563,11 @@ local function monitor()
             if entry.health and not entry.deleting and Fsm.has_entity(entry.state) then
                 local ok, err = pcall(function()
                     for _, v in ipairs(entry.health:observe(sample(entry, now))) do
-                        apply_event(entry, v.state, v.detail)
+                        if v.state == 'stuck' then
+                            Drive.on_stuck(C, entry) -- escada: rev++, ré, salto sem testemunha, desistir
+                        else
+                            apply_event(entry, v.state, v.detail)
+                        end
                     end
                     track_occupants(entry, peds)
                     if persist then
@@ -612,15 +589,15 @@ end
 -- então servem apenas para achar o que apagar, nunca como fonte de citizen_id/task_id/coords.
 local function recover_after_restart()
     local known = registry:drain()
-    local deleted, unknown = 0, 0
-    for cid, it in pairs(Spawn.scan_tagged()) do
-        for _, e in ipairs(it.ents) do
-            if DoesEntityExist(e) then DeleteEntity(e); deleted = deleted + 1 end
-        end
-        if not known[cid] then unknown = unknown + 1 end
+    -- Só apaga entidade cuja marca E net id estão no registro do servidor. Marca fora do registro
+    -- (ou com net id que não bate) é ignorada: um cliente pode marcar o carro de outro jogador.
+    local to_delete, ignored = Registry.cleanup_plan(Spawn.scan_tagged(), known)
+    local deleted = 0
+    for _, e in ipairs(to_delete) do
+        if DoesEntityExist(e) then DeleteEntity(e); deleted = deleted + 1 end
     end
-    if unknown > 0 then
-        log('warn', ('%d marca(s) lw:citizen_id fora do registro do servidor: entidades apagadas, sem evento'):format(unknown))
+    if ignored > 0 then
+        log('warn', ('%d entidade(s) com marca lw:citizen_id fora do registro do servidor: ignoradas (não apagadas)'):format(ignored))
     end
     local events, invalid = Registry.restart_events(known)
     for _, ev in ipairs(events) do
@@ -634,6 +611,29 @@ local function recover_after_restart()
         log('warn', ('reinício: %d entidade(s) apagada(s), %d bridge_restart emitido(s)'):format(deleted, #events))
     end
 end
+
+---------------------------------------------------------------------------
+-- Sondas do cliente dono (aceitas só se source for o dono atual da entidade)
+---------------------------------------------------------------------------
+local function entry_by_owned_ped(src, ped_net)
+    ped_net = math.tointeger(tonumber(ped_net))
+    if not ped_net then return nil end
+    for _, entry in pairs(entries) do
+        if Spawn.exists(entry.ped) and NetworkGetNetworkIdFromEntity(entry.ped) == ped_net then
+            if NetworkGetEntityOwner(entry.ped) == src then return entry end
+            return nil
+        end
+    end
+    return nil
+end
+
+C = {
+    set_drive = set_drive, apply_event = apply_event, finish = finish, stale = stale,
+    emit_state = emit_state, deadline_passed = deadline_passed, player_coords = player_coords,
+    client_call = client_call, nobody_near = nobody_near, visible_to_someone = visible_to_someone,
+    get_source = function(cid) return deps.get_source(cid) end,
+    log = function(level, msg) log(level, msg) end,
+}
 
 ---------------------------------------------------------------------------
 -- Início
@@ -665,12 +665,25 @@ function M.start(d)
         d.dispatcher:register_async(cmd_type, make_handler(cmd_type), hooks)
     end
 
+    C.position_interval_ms = d.position_interval_ms
     CreateThread(monitor)
+
+    -- IsPedDeadOrDying só existe no cliente: o dono avisa; só vale vindo do dono atual do ped.
+    RegisterNetEvent('lw_bridge:physical:ped_dead', function(ped_net)
+        local entry = entry_by_owned_ped(source, ped_net)
+        if entry then entry.owner_reports_dead = true end
+    end)
+    -- Rota: CalculateTravelDistanceBetweenPoints no dono (sem rota -> route_blocked após 3 seguidas).
+    RegisterNetEvent('lw_bridge:physical:route', function(ped_net, ok)
+        local entry = entry_by_owned_ped(source, ped_net)
+        if entry then Drive.on_route_probe(C, entry, ok == true) end
+    end)
 
     AddEventHandler('playerDropped', function()
         local src = source
         for _, entry in pairs(entries) do
-            if entry.relevant_src == src or entry.target_src == src then
+            if entry.relevant_src == src or entry.target_src == src or entry.passenger_src == src
+                or entry.wait_src == src then
                 apply_event(entry, 'player_dropped')
             end
         end

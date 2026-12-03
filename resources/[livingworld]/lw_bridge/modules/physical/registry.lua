@@ -36,6 +36,28 @@ function Registry.restart_events(items)
     return out, invalid
 end
 
+---Plano de limpeza no start: quais entidades marcadas com lw:citizen_id apagar.
+---Só apaga se o citizen_id está no registro do SERVIDOR **e** o net id da entidade é um dos
+---net ids gravados para ele (ped_net/veh_net). Marca fora do registro (ou com net id que não
+---bate) é IGNORADA: um cliente pode marcar qualquer entidade que controla (inclusive o carro de
+---outro jogador) e a ponte não pode apagar por isso.
+---@param tagged { ent: integer, cid: any, net: integer? }[]
+---@param items table<string, table> registro drenado
+---@return integer[] to_delete, integer ignored
+function Registry.cleanup_plan(tagged, items)
+    local del, ignored = {}, 0
+    for _, t in ipairs(tagged or {}) do
+        local k = type(t.cid) == 'string' and items and items[t.cid] or nil
+        local net = math.tointeger(t.net)
+        if type(k) == 'table' and net and net > 0 and (net == k.ped_net or net == k.veh_net) then
+            del[#del + 1] = t.ent
+        else
+            ignored = ignored + 1
+        end
+    end
+    return del, ignored
+end
+
 ---@param opts { store: { get: fun(k: string): table?, set: fun(k: string, v: table) }, key?: string }
 function Registry.new(opts)
     local self = setmetatable({ store = opts.store, key = opts.key or KEY, items = {}, seqs = {} }, Registry)
@@ -64,6 +86,18 @@ function Registry:update(citizen_id, fields)
     local it = self.items[citizen_id]
     if not it then return end
     for k, v in pairs(fields) do it[k] = v end
+    self:_save()
+end
+
+---Esquece o net id de uma entidade que sumiu sem a ponte apagar (entity_lost): o net id pode
+---ser reaproveitado pelo jogo para a entidade de outro jogador, e a limpeza no start não pode
+---apagá-la por engano.
+---@param citizen_id string
+---@param field 'ped_net'|'veh_net'
+function Registry:clear_net(citizen_id, field)
+    local it = self.items[citizen_id]
+    if not it or it[field] == nil then return end
+    it[field] = nil
     self:_save()
 end
 
