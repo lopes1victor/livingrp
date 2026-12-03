@@ -285,15 +285,18 @@ async function promoteTx(client: PoolClient, subjectKey: string, cfg: PromotionC
   if (prior) {
     // §7.3: o mesmo cidadão; sai da célula atual dele (ou da célula em que foi agregado).
     const cur = await currentCellOf(client, prior.id, vt);
-    const cand = await client.query<{ id: string; size: number }>(
-      `SELECT id, size FROM population_cohorts
+    const cand = await client.query<{ id: string; size: number; age_band: string; sex: string; income_band: string; work_status: string }>(
+      `SELECT id, size, age_band, sex, income_band, work_status FROM population_cohorts
         WHERE ((region_code, age_band, sex, income_band, work_status) = ($1, $2, $3, $4, $5) OR id = $6)
           AND region_code = $1 AND size > 0
-        ORDER BY ((region_code, age_band, sex, income_band, work_status) = ($1, $2, $3, $4, $5)) DESC
+        ORDER BY region_code, age_band, sex, income_band, work_status
         FOR UPDATE`,
       [cur.region_code, cur.age_band, cur.sex, cur.income_band, cur.work_status, prior.aggregated_in_cohort],
     );
-    const cell = cand.rows[0];
+    // Travadas na ordem única do domínio (ver flows.ts); a preferência (célula atual) é escolhida aqui.
+    const isCurrent = (c: { age_band: string; sex: string; income_band: string; work_status: string }) =>
+      c.age_band === cur.age_band && c.sex === cur.sex && c.income_band === cur.income_band && c.work_status === cur.work_status;
+    const cell = cand.rows.find(isCurrent) ?? cand.rows[0];
     if (!cell) throw new PromotionFailure('no_cohort_member', `sem pessoa na célula de ${prior.id} em ${region}`);
     await moveCell(client, ev, cell.id, -1);
     await moveCitizen(client, ev, prior.id, region, 1);

@@ -2,7 +2,7 @@
 // envelhecimento no tick `demographic`, com reconciliação R1–R3 sempre fechando.
 import { pino } from 'pino';
 import { randomUUID } from 'node:crypto';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry, TickScheduler, type TickContext } from '../src/clock/scheduler.js';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
@@ -31,6 +31,10 @@ import { confirmJobOffer, createJobOffer, runPayrollTick } from '../src/domain/e
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+// Arquivo pesado (vários bancos/mundos e DROP DATABASE com a suíte em paralelo): folga só aqui;
+// o padrão global (30 s / 60 s) segue valendo para o resto da suíte (revisão do #45).
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 300_000 });
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T12:00:00.000Z');
@@ -349,6 +353,39 @@ describe('individualizados', () => {
       [commanded]: 'alive',
     });
     // Nenhuma tarefa aberta ficou com dono morto.
+    const zombie = await db.pool.query(
+      `SELECT 1 FROM tasks t JOIN citizens c ON c.id = t.assignee_citizen_id
+        WHERE c.status = 'dead' AND t.status NOT IN ('completed', 'failed', 'cancelled')`,
+    );
+    expect(zombie.rowCount).toBe(0);
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
+
+  it('corrida: tarefa criada por outra conexão depois da lista de candidatos → reconferido sob a trava, não morre', async () => {
+    const db = await mvpDb('flw_race');
+    const all50 = Object.fromEntries(['0_4', '5_14', '15_24', '25_34', '35_44', '45_54', '55_64', '65_plus'].map((b) => [b, 50]));
+    let victim: string | undefined;
+    const r = await flowsAt(db.pool, TICK0, {
+      seed: 'race',
+      rates: resolvePopulationRates({ mortality: all50 }),
+      dtYears: 1,
+      hooks: {
+        // Depois do SELECT de candidatos e antes do laço: o "turno do agente" (outra conexão,
+        // já confirmada) cria uma tarefa aceita para o primeiro candidato.
+        afterDeathCandidates: async (ids) => {
+          victim = ids[0];
+          await db.pool.query(
+            `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by, deadline_virtual)
+             VALUES ('PICKUP_PLAYER', true, $1, 'accepted', 'test:corrida', '2026-12-31T00:00:00Z')`,
+            [victim],
+          );
+        },
+      },
+    });
+    expect(victim).toBeDefined();
+    expect(r.skippedBusy).toBe(1);
+    expect(r.individualDeaths).toBeGreaterThan(0);
+    expect((await db.pool.query(`SELECT status FROM citizens WHERE id = $1`, [victim])).rows[0].status).toBe('alive');
     const zombie = await db.pool.query(
       `SELECT 1 FROM tasks t JOIN citizens c ON c.id = t.assignee_citizen_id
         WHERE c.status = 'dead' AND t.status NOT IN ('completed', 'failed', 'cancelled')`,

@@ -35,7 +35,8 @@ import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 // Cada teste monta um mundo (migração + seed de 1.000); sob carga do Postgres compartilhado, 30 s não bastam.
-vi.setConfig({ testTimeout: 180_000 });
+// O afterAll apaga vários bancos: hook com folga também (revisão do #45).
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 300_000 });
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T06:45:00.000Z');

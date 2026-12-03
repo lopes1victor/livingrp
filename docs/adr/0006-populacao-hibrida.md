@@ -405,6 +405,10 @@ registry.register('demographic', 'population.reconcile', reconcile);   // INSERT
   - não há bebê de menos de 1 ano na casa.
 
   O outro adulto **não precisa ser parceiro**: um pai, uma avó ou um filho adulto também contam. É uma regra simples e sem LLM, aceita para o MVP. Quando houver relações (cônjuge) no modelo, a regra passa a exigir parceiro, para não gerar nascimentos estranhos (documento §6.2: evitar eventos arbitrários). No máximo um nascimento por domicílio e tick. O bebê é um cidadão `individual` novo, no domicílio, com evento `birth`, e não passa pelo pedido de promoção `family:` do §7.1.
+- **Corrida com o turno do agente:** a lista de candidatos a óbito é lida sem trava. Depois de `FOR UPDATE SKIP LOCKED` no cidadão, as mesmas condições são reconferidas (tarefa não terminal, materializado, `slice_protagonist`, domicílio protegido), como no `lockIfFree` da rotina.
+- **Ordem de travas da população:** tick → cidadãos → advisory de região → células → relógio (no COMMIT).
+  - **Células:** sempre em ordem de `(region_code, age_band, sex, income_band, work_status)` (`lockCellsInOrder`), no gerador, nos fluxos, na promoção e no rebaixamento.
+  - **Advisory de região:** `population:gen:<r>` no gerador e nos fluxos; `lw:promote:region:<r>` só para meta e cota da promoção. Nenhum caminho pega as duas, então as chaves não se invertem.
 - **Erro nunca derruba o tick:** cada efeito roda num savepoint com R2/R3 antecipadas (`SET CONSTRAINTS … IMMEDIATE`); a falha vira `system_alerts` `population.flow_failed`.
 
 ## 10. API e observabilidade

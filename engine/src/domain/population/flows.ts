@@ -46,8 +46,14 @@ import { DEFAULT_POPULATION_RATES, type PopulationRates } from './rates.js';
  * antecipadas (SET CONSTRAINTS … IMMEDIATE), então uma célula ou cidadão divergente falha ali,
  * volta ao savepoint e vira `system_alerts` ('population.flow_failed'); o resto do tick segue.
  *
- * Ordem de locks: tick → cidadãos (individualizados, SKIP LOCKED) → região (advisory do gerador)
- * → células (ordem das dimensões, como o gerador) → relógio (no COMMIT).
+ * Ordem de locks: tick → cidadãos (individualizados, SKIP LOCKED) → região (advisory do gerador,
+ * `population:gen:<região>`) → células → relógio (no COMMIT).
+ * Regra única para células, em todo o domínio (gerador, fluxos, promoção, rebaixamento): travar
+ * em ordem de (region_code, age_band, sex, income_band, work_status) — `lockCellsInOrder` ou
+ * `ORDER BY … FOR UPDATE` nessa ordem. As chaves advisory de região são distintas por papel
+ * (`population:gen:<r>` para gerador e fluxos, que mexem em muitas células; `lw:promote:region:<r>`
+ * só para meta/cota da promoção, que nunca pega `population:gen`), então não há inversão entre
+ * elas; quem trava células sempre o faz depois da advisory que usa.
  */
 
 export interface FlowOptions {
@@ -57,6 +63,8 @@ export interface FlowOptions {
   dtYears?: number;
   /** Exclui o seed do Carlos (cidadãos e domicílios) de óbitos e nascimentos (padrão true). */
   protectSlice?: boolean;
+  /** Só para testes: pontos de injeção (ex.: simular corrida com o turno do agente). */
+  hooks?: { afterDeathCandidates?: (ids: string[]) => Promise<void> };
 }
 
 /** Cidadãos e domicílios fora do fluxo automático de individualizados. */
@@ -72,6 +80,8 @@ export interface FlowReport {
   aged: number;
   clamped: number;
   individualDeaths: number;
+  /** Candidatos a óbito que, reconferidos sob a trava, já estavam ocupados (tarefa, ponte, proteção). */
+  skippedBusy: number;
   familyBirths: number;
   failures: number;
 }
@@ -209,14 +219,18 @@ const probability = (annualRate: number, dt: number) => 1 - Math.exp(-annualRate
 // Individualizados
 // ---------------------------------------------------------------------------
 
-async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, report: FlowReport): Promise<void> {
-  const slice = sliceIds(opts);
-  const { rows } = await ctx.client.query<{ id: string; age: number | null }>(
-    `SELECT c.id, extract(year FROM age($1::timestamptz, c.birth_date::timestamptz))::int AS age
-       FROM citizens c
-      WHERE c.kind = 'npc' AND c.population_tier = 'individual' AND c.status = 'alive'
+/**
+ * Quem pode morrer pelo fluxo (sobre `c` = citizens; $2 = cidadãos e $3 = domicílios protegidos
+ * do slice). Avaliado duas vezes: na lista de candidatos (sem trava) e de novo DEPOIS de travar o
+ * cidadão (como o lockIfFree da rotina), porque entre as duas leituras o turno do agente pode ter
+ * criado uma tarefa ou a ponte materializado o NPC (revisão do #45). Quem cria tarefa trava o
+ * cidadão antes, então com a trava nas mãos a reconferência vale até o COMMIT.
+ */
+const DEATH_ELIGIBLE = `c.kind = 'npc' AND c.population_tier = 'individual' AND c.status = 'alive'
         AND coalesce(c.demotion_locked_reason, '') <> 'slice_protagonist'
         AND NOT (c.id = ANY($2::uuid[]))
+        AND NOT EXISTS (SELECT 1 FROM household_members hm
+                         WHERE hm.citizen_id = c.id AND hm.left_at IS NULL AND hm.household_id = ANY($3::uuid[]))
         AND coalesce(c.logical_position->>'kind', '') <> 'in_transit'
         AND NOT EXISTS (SELECT 1 FROM tasks t
                          WHERE t.assignee_citizen_id = c.id AND t.status NOT IN ('completed', 'failed', 'cancelled'))
@@ -225,10 +239,18 @@ async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, rep
                          WHERE b.status = 'pending' AND b.type LIKE 'npc.%' AND b.payload->>'citizen_id' = c.id::text)
         AND coalesce((SELECT w.payload->>'state' FROM world_events w
                        WHERE w.type = 'npc.entity.state' AND w.payload->>'citizen_id' = c.id::text
-                       ORDER BY w.ingest_seq DESC LIMIT 1), 'dematerialized') = 'dematerialized'
+                       ORDER BY w.ingest_seq DESC LIMIT 1), 'dematerialized') = 'dematerialized'`;
+
+async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, report: FlowReport): Promise<void> {
+  const slice = sliceIds(opts);
+  const { rows } = await ctx.client.query<{ id: string; age: number | null }>(
+    `SELECT c.id, extract(year FROM age($1::timestamptz, c.birth_date::timestamptz))::int AS age
+       FROM citizens c
+      WHERE ${DEATH_ELIGIBLE}
       ORDER BY c.id`,
-    [ctx.virtualTime, slice.citizens],
+    [ctx.virtualTime, slice.citizens, slice.households],
   );
+  await opts.hooks?.afterDeathCandidates?.(rows.map((r) => r.id));
   for (const r of rows) {
     const band = ageBandOf(r.age ?? 40);
     const rnd = prng(`${opts.seed}|${ctx.tickNo}|death|${r.id}`);
@@ -236,6 +258,16 @@ async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, rep
     // Quem está travado por outra transação (tarefa, ponte) fica para outro dia.
     const lock = await ctx.client.query(`SELECT 1 FROM citizens WHERE id = $1 AND status = 'alive' FOR UPDATE SKIP LOCKED`, [r.id]);
     if ((lock.rowCount ?? 0) === 0) continue;
+    // Sob a trava, as mesmas condições de novo (novo retrato do READ COMMITTED).
+    const still = await ctx.client.query(`SELECT 1 FROM citizens c WHERE c.id = $1 AND ${DEATH_ELIGIBLE}`, [
+      r.id,
+      slice.citizens,
+      slice.households,
+    ]);
+    if ((still.rowCount ?? 0) === 0) {
+      report.skippedBusy++;
+      continue;
+    }
     const ok = await guarded(ctx, { flow: 'individual_death', citizen_id: r.id }, async () => {
       await markCitizenDeadTx(ctx.client, { citizenId: r.id, causedBy: ctx.causedBy, virtualTime: ctx.virtualTime });
     });
@@ -415,7 +447,7 @@ async function cohortFlows(ctx: FlowCtx, opts: FlowOptions, dt: number, region: 
 
 /** Todos os fluxos de um tick. Nunca lança por dado de população (vira alerta). */
 export async function runDemographicFlows(ctx: FlowCtx, opts: FlowOptions): Promise<FlowReport> {
-  const report: FlowReport = { deaths: 0, births: 0, aged: 0, clamped: 0, individualDeaths: 0, familyBirths: 0, failures: 0 };
+  const report: FlowReport = { deaths: 0, births: 0, aged: 0, clamped: 0, individualDeaths: 0, skippedBusy: 0, familyBirths: 0, failures: 0 };
   const dt = opts.dtYears ?? (await dtYearsOf(ctx.client));
   const stages: Array<[string, () => Promise<void>]> = [
     ['individual_deaths', () => individualDeaths(ctx, opts, dt, report)],
