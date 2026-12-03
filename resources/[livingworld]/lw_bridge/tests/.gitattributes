@@ -1,0 +1,3 @@
+# Scripts executados dentro do container Linux: sempre LF (core.autocrlf=true no Windows quebraria o sh).
+*.sh text eol=lf
+Dockerfile text eol=lf
