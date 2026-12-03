@@ -13,7 +13,7 @@ import { resolveMigrationRates } from './domain/population/migration-rates.js';
 import { resolvePopulationRates } from './domain/population/rates.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { createPgRoutineGuards } from './domain/routine/guards.js';
-import { reprocessPendingDeaths } from './domain/citizens/deathReprocess.js';
+import { registerDeathReprocessTick, reprocessPendingDeaths } from './domain/citizens/deathReprocess.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
 import { CommandOutbox } from './commands/outbox.js';
@@ -212,9 +212,15 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   await agentWorker.start();
 
   // Óbitos anteriores ao #52: fecha o que ficou aberto (ocupações, vagas, sucessões, domicílio),
-  // com auditoria, antes de o agendador rodar a folha e os fluxos. Idempotente: sem pendência, não
-  // grava nada. Falha num cidadão não impede o boot (fica no log).
+  // com auditoria e a hora virtual do óbito. Idempotente: sem pendência, não grava nada. Falha num
+  // cidadão não impede o boot (fica no log). Teto por boot (DEATH_REPROCESS_MAX_PER_BOOT): o resto
+  // segue no tick lento, registrado abaixo.
+  // Roda antes do agendador DESTA instância, mas não exclui outra instância que esteja líder e rode
+  // a folha e os fluxos ao mesmo tempo. Não precisa: a trava do cidadão vem primeiro (mesma ordem da
+  // folha, NPC → contrato), vaga e sucessão têm chave única, e quem chega em segundo espera o FOR
+  // UPDATE, não muda nada e não grava auditoria.
   await reprocessPendingDeaths(pool, { logger });
+  registerDeathReprocessTick(tickRegistry);
 
   const scheduler = new TickScheduler({
     pool,

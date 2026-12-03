@@ -8,12 +8,16 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { TickContext } from '../src/clock/scheduler.js';
 import { DeferredCommands } from '../src/commands/outbox.js';
 import { withTransaction, type Pool } from '../src/db.js';
+import { loadConfig } from '../src/config.js';
+import { startEngine } from '../src/runtime.js';
 import {
+  DEATH_REPROCESS_TICK_HANDLER,
   DEATH_REPROCESSED_EVENT,
   findDeathsPendingConsequences,
   getCurrentHousehold,
   markCitizenDead,
   reprocessDeathConsequences,
+  reprocessDeathsInTick,
   reprocessPendingDeaths,
 } from '../src/domain/citizens/index.js';
 import { confirmJobOffer, createJobOffer, runPayrollTick } from '../src/domain/employment/index.js';
@@ -281,6 +285,8 @@ describe('reprocessamento', () => {
     await markCitizenDead(db.pool, { citizenId: MARTA, causedBy: 'event:novo', virtualTime: at(2) });
     expect((await findDeathsPendingConsequences(db.pool)).sort()).toEqual([CARLOS, boss].sort());
 
+    // O boot acontece bem depois dos óbitos: as consequências levam a hora do óbito, não a do boot.
+    await db.pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [at(10)]);
     const first = await reprocessPendingDeaths(db.pool, { logger });
     expect(first).toMatchObject({ found: 2, failed: [] });
     expect(first.reprocessed.sort()).toEqual([CARLOS, boss].sort());
@@ -313,6 +319,17 @@ describe('reprocessamento', () => {
       successions_opened: [expect.any(String)],
     });
     expect(JSON.stringify(audit.rows)).not.toMatch(/Carlos|Ramos|Patrão|Antigo/);
+    // Hora: a do evento 'death' (at(1)), nas ocupações, na vaga, nas sucessões e na saída do domicílio.
+    // Só a auditoria leva a hora do boot (at(10)).
+    for (const r of (await db.pool.query(`SELECT valid_to FROM occupations WHERE citizen_id = $1`, [CARLOS])).rows) expect(r.valid_to).toEqual(at(1));
+    expect((await db.pool.query(`SELECT virtual_time FROM job_vacancies`)).rows).toEqual([{ virtual_time: at(1) }]);
+    expect((await db.pool.query(`SELECT virtual_time FROM business_successions`)).rows).toEqual([{ virtual_time: at(1) }, { virtual_time: at(1) }]);
+    expect((await db.pool.query(`SELECT left_virtual_at FROM household_members WHERE citizen_id = $1`, [CARLOS])).rows).toEqual([
+      { left_virtual_at: at(1) },
+    ]);
+    expect((await db.pool.query(`SELECT DISTINCT virtual_time FROM world_events WHERE type = $1`, [DEATH_REPROCESSED_EVENT])).rows).toEqual([
+      { virtual_time: at(10) },
+    ]);
     // O ajudante segue com a ocupação aberta até a herança.
     expect((await db.pool.query(`SELECT valid_to FROM occupations WHERE id = $1`, [helperOcc])).rows[0].valid_to).toBeNull();
 
@@ -327,7 +344,66 @@ describe('reprocessamento', () => {
     await ok(db.pool);
   });
 
-  it('migração 0030: a saída por morte já gravada ganha a hora virtual do óbito; as outras ficam sem', async () => {
+  it('teto por boot: o excedente segue no tick lento, com a causa do tick; depois nada mais', async () => {
+    const db = await world('death_cap');
+    await db.pool.query(`UPDATE citizens SET demotion_locked_reason = NULL`);
+    await oldDeath(db.pool, CARLOS, 'event:antigo', at(1));
+    await oldDeath(db.pool, LUCAS, 'event:antigo2', at(2));
+    await db.pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [at(5)]);
+    const boot = await reprocessPendingDeaths(db.pool, { logger, maxPerBoot: 1 });
+    expect(boot).toMatchObject({ found: 1, reprocessed: [CARLOS], failed: [], capped: true });
+    expect(await findDeathsPendingConsequences(db.pool)).toEqual([LUCAS]);
+
+    const tick = (n: bigint) =>
+      withTransaction(db.pool, (client) =>
+        reprocessDeathsInTick(
+          { client, kind: 'slow', tickNo: n, virtualTime: at(6), causedBy: `tick:slow:${n}`, enqueueCommand: () => undefined, log: logger },
+          20,
+        ),
+      );
+    expect(await tick(1n)).toBe(1);
+    expect(await findDeathsPendingConsequences(db.pool)).toEqual([]);
+    const audit = await db.pool.query(`SELECT payload->>'citizen_id' AS id, caused_by, virtual_time FROM world_events WHERE type = $1 ORDER BY id`, [
+      DEATH_REPROCESSED_EVENT,
+    ]);
+    expect(audit.rows.find((r) => r.id === LUCAS)).toEqual({ id: LUCAS, caused_by: 'tick:slow:1', virtual_time: at(6) });
+    // Hora das consequências: a do óbito de cada um.
+    expect((await db.pool.query(`SELECT left_virtual_at FROM household_members WHERE citizen_id = $1`, [LUCAS])).rows).toEqual([
+      { left_virtual_at: at(2) },
+    ]);
+    const before = await snapshot(db.pool);
+    expect(await tick(2n)).toBe(0);
+    expect(await snapshot(db.pool)).toEqual(before);
+    // Sem pendência, o boot não loga teto.
+    expect(await reprocessPendingDeaths(db.pool, { logger, maxPerBoot: 1 })).toEqual({ found: 0, reprocessed: [], failed: [] });
+  });
+
+  it('startEngine roda o passo antes do agendador e registra o tick lento', async () => {
+    const db = await world('death_engine');
+    await db.pool.query(`UPDATE citizens SET demotion_locked_reason = NULL`);
+    await oldDeath(db.pool, LUCAS, 'event:antigo', at(1));
+    const engine = await startEngine(
+      loadConfig({
+        LW_DATABASE_URL: db.url,
+        LW_REDIS_URL: 'redis://127.0.0.1:1/0',
+        LW_BRIDGE_TOKEN: 'token-de-teste-com-mais-de-32-caracteres-0123456789',
+      }),
+      logger,
+      { listen: false },
+    );
+    try {
+      expect(engine.tickRegistry.handlersFor('slow').map((h) => h.name)).toContain(DEATH_REPROCESS_TICK_HANDLER);
+      const audit = await db.pool.query(`SELECT payload->>'citizen_id' AS id, caused_by FROM world_events WHERE type = $1`, [DEATH_REPROCESSED_EVENT]);
+      expect(audit.rows).toEqual([{ id: LUCAS, caused_by: 'boot:death_reprocess' }]);
+      expect(await membership(db.pool, LUCAS)).toEqual([
+        { household_id: SEED_IDS.household, left: true, left_reason: 'death', left_caused_by: 'event:antigo' },
+      ]);
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('migração 0030: a saída por morte já gravada ganha a hora virtual do óbito; sem evento death e as outras ficam sem', async () => {
     const db = await createTestDatabase('death_mig30');
     dbs.push(db);
     const dir = await mkdtemp(join(tmpdir(), 'lw-mig30-'));
@@ -343,6 +419,20 @@ describe('reprocessamento', () => {
         [LUCAS],
       );
       await db.pool.query(`UPDATE household_members SET left_at = now() WHERE citizen_id = $1`, [MARTA]); // saída sem motivo
+      // Morto fora do livro demográfico (jogador, sem evento 'death'): a saída por morte fica sem hora virtual.
+      const outside = (
+        await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Fora', 'OUT0030') RETURNING id`)
+      ).rows[0]!.id;
+      const hh = (await db.pool.query<{ id: string }>(`INSERT INTO households (address, region) VALUES ('Rua Teste', 'los_santos') RETURNING id`)).rows[0]!.id;
+      await db.pool.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'head')`, [hh, outside]);
+      await withTransaction(db.pool, async (c) => {
+        await c.query(`SELECT lw_set_cause('status_cause', 'event:sem_livro')`);
+        await c.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [outside]);
+      });
+      await db.pool.query(
+        `UPDATE household_members SET left_at = now(), left_reason = 'death', left_caused_by = 'event:sem_livro' WHERE citizen_id = $1`,
+        [outside],
+      );
       expect(await runMigrations(db.pool)).toMatchObject({ applied: expect.arrayContaining(['0030_saida_domicilio_tempo_virtual.sql']) });
       const rows = await db.pool.query(
         `SELECT citizen_id, left_virtual_at FROM household_members WHERE citizen_id = ANY($1::uuid[]) ORDER BY citizen_id`,
@@ -352,6 +442,9 @@ describe('reprocessamento', () => {
       expect(by[LUCAS]).toEqual(VT);
       expect(by[MARTA]).toBeNull();
       expect(by[CARLOS]).toBeNull();
+      expect((await db.pool.query(`SELECT left_virtual_at FROM household_members WHERE citizen_id = $1`, [outside])).rows).toEqual([
+        { left_virtual_at: null },
+      ]);
       await expect(db.pool.query(`UPDATE household_members SET left_virtual_at = now() WHERE citizen_id = $1`, [CARLOS])).rejects.toThrow(/left_virtual_needs_left/);
     } finally {
       await rm(dir, { recursive: true, force: true });

@@ -831,7 +831,26 @@ export async function reprocessDeathConsequences(
   return withTransaction(pool, (client) => reprocessDeathConsequencesTx(client, input));
 }
 
-/** Igual a reprocessDeathConsequences, na transação do chamador (trava o cidadão). */
+/**
+ * Hora virtual do óbito: a do último evento demográfico 'death' do cidadão (a mesma que o backfill
+ * da 0030 usa). Null se não houver (morto fora do livro demográfico: jogador, não contado).
+ */
+export async function lastDeathVirtualTime(db: Pick<PoolClient, 'query'>, citizenId: string): Promise<Date | null> {
+  const { rows } = await db.query<{ virtual_time: Date }>(
+    `SELECT e.virtual_time FROM demographic_events e JOIN demographic_moves m ON m.event_id = e.id
+      WHERE e.type = 'death' AND m.citizen_id = $1
+      ORDER BY e.virtual_time DESC LIMIT 1`,
+    [citizenId],
+  );
+  return rows[0]?.virtual_time ?? null;
+}
+
+/**
+ * Igual a reprocessDeathConsequences, na transação do chamador (trava o cidadão). A hora das
+ * consequências é a do óbito (último evento 'death'); só sem esse evento cai na hora do mundo. Com a
+ * hora do boot, a ocupação de um morto antigo ficaria vigente até o reinício e a folha semanal (#58)
+ * pagaria essas semanas, e o resultado dependeria de quando o motor reiniciou.
+ */
 export async function reprocessDeathConsequencesTx(
   client: PoolClient,
   input: { citizenId: string; causedBy?: string },
@@ -846,7 +865,8 @@ export async function reprocessDeathConsequencesTx(
     if (c.status !== 'dead') throw new CitizenInvariantError('invalid_input', `cidadão ${input.citizenId} não está morto (${c.status})`);
     const causedBy = causedBySchema.safeParse(input.causedBy ?? c.status_caused_by ?? '');
     if (!causedBy.success) throw new CitizenInvariantError('invalid_input', 'caused_by inválido para o reprocessamento');
-    return applyDeathConsequencesTx(client, { citizenId: input.citizenId, causedBy: causedBy.data, virtualTime: await worldVirtualTime(client) });
+    const virtualTime = (await lastDeathVirtualTime(client, input.citizenId)) ?? (await worldVirtualTime(client));
+    return applyDeathConsequencesTx(client, { citizenId: input.citizenId, causedBy: causedBy.data, virtualTime });
   }
 }
 
