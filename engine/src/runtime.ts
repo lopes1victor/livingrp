@@ -174,7 +174,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
-  // Camadas ANTES do agente: na transação do evento, a ordem de travas é camada → cidadão.
+  // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
+  // trava de C → linha de camada (src/activity/store.ts), a mesma do gatilho de posição.
   activity?.register(tickRegistry, eventRegistry);
   // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
   // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que

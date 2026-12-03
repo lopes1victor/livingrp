@@ -2,12 +2,12 @@ import type { Logger } from 'pino';
 import type { PoolClient } from '../db.js';
 import { getCitizen } from '../domain/citizens/repository.js';
 import { minutesOf, type WeeklySchedule } from '../domain/citizens/schemas.js';
-import { pgRoutineGuards } from '../domain/routine/guards.js';
+import { readPresence, type PresenceRow } from '../domain/routine/guards.js';
 import { routineStep } from '../domain/routine/handler.js';
 import { routineTargetAt } from '../domain/routine/plan.js';
 import type { ActivityConfig } from './config.js';
-import { desiredLayer, readSignals, relevanceScore } from './relevance.js';
-import { getActivity, promoteToC, setLayer, touchSignal, type ActivityRow } from './store.js';
+import { desiredLayer, readSignals, relevanceScore, type PassCache } from './relevance.js';
+import { C_LOCK, COLS, getActivity, guardsFor, lockCitizen, promoteToC, setLayer, touchSignal, type ActivityRow } from './store.js';
 
 /**
  * Execução de um job (ADR 0007 §4.4), DENTRO da transação de trabalho aberta pelo worker, que já
@@ -36,6 +36,8 @@ export interface JobContext {
   now: Date;
   cfg: ActivityConfig;
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  /** Cache da passada do worker (posições dos jogadores lidas uma vez por passada). */
+  pass?: PassCache;
 }
 
 const DAY_MS = 86_400_000;
@@ -62,10 +64,52 @@ export function nextScheduleChange(schedule: WeeklySchedule, at: Date): Date | n
   return best === null ? null : new Date(best);
 }
 
+/**
+ * Presença física perdida (follow-up do #46): o último sinal da ponte diz "materializado", mas não
+ * chega `npc.entity.state` há mais que LW_NPC_PRESENCE_TIMEOUT_MIN e o NPC não tem tarefa ativa.
+ * Grava o evento `npc.presence_unknown` (id determinístico pelo último sinal: um por episódio,
+ * mesmo com o job reentregue ou duas instâncias) e, só na primeira vez, o alerta. Devolve true se
+ * a presença é desconhecida. A rotina (guardas com o mesmo timeout) volta a agir sobre o NPC.
+ */
+export async function reportUnknownPresence(
+  ctx: Pick<JobContext, 'client' | 'now' | 'cfg' | 'log'>,
+  citizenId: string,
+  causedBy: string,
+): Promise<boolean> {
+  const p: PresenceRow | undefined = (await readPresence(ctx.client, [citizenId], ctx.cfg.presenceTimeoutMs)).get(citizenId);
+  if (!p || p.presence !== 'unknown' || !p.last_event_id) return false;
+  const timeoutMin = Math.round(ctx.cfg.presenceTimeoutMs / 60_000);
+  const ins = await ctx.client.query<{ id: string }>(
+    `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, caused_by)
+     VALUES (md5('npc.presence_unknown:' || $1)::uuid, 'npc.presence_unknown', $2, now(), $3, $4)
+     ON CONFLICT (id) DO NOTHING
+     RETURNING id::text AS id`,
+    [p.last_event_id, JSON.stringify({ citizen_id: citizenId, last_event_id: p.last_event_id, timeout_min: timeoutMin }), ctx.now, causedBy],
+  );
+  const eventId = ins.rows[0]?.id;
+  if (eventId) {
+    await ctx.client.query(
+      `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('physical.presence_unknown', 'warning', $1, $2)`,
+      [`event:${eventId}`, JSON.stringify({ citizen_id: citizenId, last_event_id: p.last_event_id, timeout_min: timeoutMin })],
+    );
+    ctx.log.warn(
+      { citizen_id: citizenId, last_event_id: p.last_event_id, timeout_min: timeoutMin, alert: 'physical.presence_unknown' },
+      'ALERTA camadas: NPC sem sinal da ponte e sem tarefa; presença desconhecida, a rotina volta a agir',
+    );
+  }
+  return true;
+}
+
 /** layer_a: um passo da rotina (C4) para o cidadão e o próximo ponto de mudança (§4.4). */
 export async function runLayerA(ctx: JobContext): Promise<void> {
   const { client, job, now } = ctx;
-  const stats = await routineStep(client, job.citizen_id, { virtualTime: now, causedBy: `job:${job.id}`, log: ctx.log });
+  await reportUnknownPresence(ctx, job.citizen_id, `job:${job.id}`);
+  const stats = await routineStep(
+    client,
+    job.citizen_id,
+    { virtualTime: now, causedBy: `job:${job.id}`, log: ctx.log },
+    { guards: guardsFor(ctx.cfg) },
+  );
   const citizen = await getCitizen(client, job.citizen_id);
   let next: Date | null = null;
   if (!citizen || citizen.status !== 'alive') {
@@ -92,30 +136,56 @@ export async function runLayerA(ctx: JobContext): Promise<void> {
 
 /**
  * relevance: recalcula o escore e aplica a histerese (§3.4); troca de camada com causa job:<id>.
- * Lê os sinais SEM trava; só quem vai subir para C pega a trava das promoções (e depois a linha,
- * na mesma ordem da promoção por evento). Os demais travam só a própria linha: a relevância não
+ * Lê os sinais SEM trava; só quem vai subir para C trava o cidadão, a trava das promoções e a linha,
+ * na mesma ordem da promoção por evento (cidadão → C → linha). Os demais travam só a própria linha: a relevância não
  * serializa todos os NPCs numa trava global. `activity` chega sem trava (worker).
  */
 export async function runRelevance(ctx: JobContext): Promise<void> {
   const { client, job, now, cfg } = ctx;
-  const signals = await readSignals(client, job.citizen_id, now, cfg);
+  const signals = await readSignals(client, job.citizen_id, now, cfg, ctx.pass);
   const score = relevanceScore(signals, cfg.weights);
   const wantOf = (a: ActivityRow) =>
     desiredLayer({ layer: a.layer, layerSince: a.layer_since, pinned: a.pinned_layer }, score, signals, now, cfg);
   const cause = `job:${job.id}`;
-  if (wantOf(ctx.activity) === 'C') await client.query(`SELECT pg_advisory_xact_lock(hashtext('lw:activity:c'))`);
-  const activity = await getActivity(client, job.citizen_id, true);
+  if (wantOf(ctx.activity) === 'C') {
+    // Subir para C: cidadão → trava das promoções → linha, a mesma ordem da promoção por evento.
+    await lockCitizen(client, job.citizen_id);
+    await client.query(C_LOCK);
+    const activity = await getActivity(client, job.citizen_id, true);
+    if (!activity) return;
+    const want = wantOf(activity);
+    if (want === 'C' && activity.layer !== 'C') {
+      await promoteToC(client, job.citizen_id, cause, now, cfg, score);
+    } else if (want !== activity.layer && want !== 'C') {
+      await setLayer(client, activity, want, score, cause, now);
+    }
+    await client.query(
+      `UPDATE citizen_activity SET relevance = $2, relevance_at = $3, updated_at = now() WHERE citizen_id = $1`,
+      [job.citizen_id, score, now],
+    );
+    return;
+  }
+  // Caminho comum (fica ou desce): grava o escore e trava a linha num comando só; a camada
+  // atual vem do RETURNING, já sob a trava (follow-up do #46: um ida e volta a menos por NPC).
+  const { rows } = await client.query<ActivityRow>(
+    `UPDATE citizen_activity SET relevance = $2, relevance_at = $3, updated_at = now() WHERE citizen_id = $1
+     RETURNING ${COLS}`,
+    [job.citizen_id, score, now],
+  );
+  const activity = rows[0];
   if (!activity) return;
   const want = wantOf(activity);
   if (want === 'C' && activity.layer !== 'C') {
-    await promoteToC(client, job.citizen_id, cause, now, cfg, score);
+    // Corrida rara: a linha mudou entre a leitura sem trava e a trava. Subir para C pede a trava
+    // das promoções ANTES da linha, que já está travada: não sobe aqui; outra relevância já.
+    await client.query(
+      `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
+       VALUES ($1, $2, 'relevance', $3, $4) ON CONFLICT DO NOTHING`,
+      [`r:${job.citizen_id}:retry:${job.id}`, job.citizen_id, now, cause],
+    );
   } else if (want !== activity.layer && want !== 'C') {
     await setLayer(client, activity, want, score, cause, now);
   }
-  await client.query(
-    `UPDATE citizen_activity SET relevance = $2, relevance_at = $3, updated_at = now() WHERE citizen_id = $1`,
-    [job.citizen_id, score, now],
-  );
 }
 
 /**
@@ -125,7 +195,7 @@ export async function runRelevance(ctx: JobContext): Promise<void> {
  */
 export async function runLayerC(ctx: JobContext): Promise<void> {
   const { client, job, now } = ctx;
-  const physical = await pgRoutineGuards.materialized(client, [job.citizen_id]);
+  const physical = await guardsFor(ctx.cfg).materialized(client, [job.citizen_id]);
   const busy = await client.query(
     `SELECT 1 FROM tasks t JOIN citizens r ON r.id = t.requester_citizen_id
       WHERE t.assignee_citizen_id = $1 AND r.kind = 'player'

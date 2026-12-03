@@ -62,6 +62,8 @@ const schema = z.object({
   LW_ACTIVITY_DEAD_RETENTION_D: num(30),
   LW_ACTIVITY_LOG_RETENTION_D: num(180),
   LW_ACTIVITY_POLL_MS: int(500, 10, 60_000),
+  // Sem npc.entity.state há mais que isto (min reais) e sem tarefa ativa: presença "desconhecida".
+  LW_NPC_PRESENCE_TIMEOUT_MIN: int(30, 5, 1440),
   LW_ACTIVITY_WEIGHTS: z
     .string()
     .default('{}')
@@ -102,6 +104,8 @@ export interface ActivityConfig {
   deadRetentionD: number;
   logRetentionD: number;
   pollMs: number;
+  /** LW_NPC_PRESENCE_TIMEOUT_MIN em ms (guards.ts, Presence). */
+  presenceTimeoutMs: number;
   weights: ActivityWeights;
   instanceId: string;
 }
@@ -133,6 +137,7 @@ export function loadActivityConfig(env: NodeJS.ProcessEnv = process.env): Activi
     deadRetentionD: e.LW_ACTIVITY_DEAD_RETENTION_D,
     logRetentionD: e.LW_ACTIVITY_LOG_RETENTION_D,
     pollMs: e.LW_ACTIVITY_POLL_MS,
+    presenceTimeoutMs: e.LW_NPC_PRESENCE_TIMEOUT_MIN * MIN,
     weights: e.LW_ACTIVITY_WEIGHTS,
     instanceId: e.LW_INSTANCE_ID ?? `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`,
   };

@@ -67,7 +67,10 @@ export class ActivityService {
     }
   }
 
-  /** Registra ticks e eventos. Chame ANTES do AgentService (ordem de travas: camada → cidadão). */
+  /**
+   * Registra ticks e eventos. A promoção por evento trava cidadão → trava de C → linha de camada
+   * (ordem das camadas, store.ts), a mesma do gatilho de posição e do motor de tarefas.
+   */
   register(ticks: TickRegistry, events: EventHandlerRegistry): void {
     registerActivityTicks(ticks, this.deps.cfg);
     const cfg = this.deps.cfg;

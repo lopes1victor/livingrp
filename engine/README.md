@@ -506,6 +506,16 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
   `LW_ACTIVITY_B_USE_LLM` (false), `LW_ACTIVITY_C_MAX` (20), dwell de C/B (10/60 min), janelas, lotes,
   timeouts do tick (200/2000 ms), lease/heartbeat/tentativas (60 s/10 s/5), workers por camada,
   retenções, `LW_ACTIVITY_WEIGHTS` (JSON dos pesos) e `LW_INSTANCE_ID`.
+- **Desempenho** (follow-up do #46, ADR 0007 §7c): a relevância lê as posições dos jogadores uma vez
+  por passada (varredura solta no índice da 0009) e faz uma consulta de sinais por NPC; o worker
+  reivindica 8 jobs curtos por vaga. Com 1000 NPCs e um jogador a 1 Hz: ~2,9 ms por NPC na passada
+  (`test/activity-perf.test.ts`, grupo `mundo`).
+- **Presença sem sinal**: NPC "materializado" sem `npc.entity.state` há mais de
+  `LW_NPC_PRESENCE_TIMEOUT_MIN` (30 min reais) e sem tarefa ativa fica `unknown`: a rotina volta a
+  agir, e o `layer_a` grava `npc.presence_unknown` e o alerta `physical.presence_unknown` uma vez
+  por episódio. Com tarefa ativa, nunca.
+- **Ordem de travas**: cidadão → trava de C → linha de `citizen_activity` em todos os caminhos (o
+  gatilho de posição trava o cidadão primeiro).
 
 ## População híbrida (ADR 0006, F3-01/F3-02/F3-05)
 

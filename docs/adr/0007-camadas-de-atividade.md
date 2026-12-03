@@ -394,7 +394,31 @@ O que entrou e onde difere do texto acima:
 - **Sem trava global na relevância**: o job lê os sinais sem trava; só quem vai subir para C pega o advisory `lw:activity:c` (antes da linha); os demais travam só a própria linha. Os passos de C saem em rodízio (quem está há mais tempo sem passo primeiro). Índices parciais em `world_events` cobrem a leitura dos sinais.
 - **Camada B desligada por padrão** (`LW_ACTIVITY_B_ENABLED=false`) enquanto não houver LLM nem worker de turno. A infraestrutura está pronta com o planner por regras (`RulePlanner`, sem rede): desempregado ⇒ `SEEK_JOB`, senão `NOOP`. O Validator do plano é `validatePlan` (`src/activity/plan.ts`), separado do Validator do turno; as intenções aceitas ficam registradas na decisão, e aplicar os efeitos (procurar emprego, pedir demissão) fica para o worker de turno.
 - **Orçamento**: com `LW_ACTIVITY_B_USE_LLM` e um planner LLM injetado, o job reserva no `PgAiBudget` (`purpose = 'plan'`, escopos `global` → `plan:global` → `npc`), reusa a reserva aberta da mesma vaga na retentativa e **libera** a reserva quando o job vira `dead`. O commit do uso real acontece logo depois da T2 (não dentro dela); uma queda entre as duas deixa a reserva para o `expireStale`.
-- **Ordem de travas**: promoção para C e job `relevance` pegam primeiro o advisory `lw:activity:c` e depois a linha de `citizen_activity`; na transação do evento, a camada roda antes do agente (camada → cidadão).
+- **Ordem de travas** (corrigida no follow-up do #46, §7c): **cidadão → `lw:activity:c` → linha de `citizen_activity`**. O gatilho de posição (`lw_activity_position_changed`) trava o cidadão (a linha que muda) e depois a linha de camada; por isso a promoção para C (por evento e pelo job `relevance`), o job `layer_a` e a T2 do plano da camada B travam o cidadão antes da linha. A versão anterior (camada → cidadão) fechava um ciclo com o gatilho.
+
+## 7c. Follow-ups de desempenho e robustez (revisão do #46)
+
+- **Relevância abaixo de 5 ms por NPC.** Meta da revisão: 1000 NPCs e um jogador mandando `player.position` a cada 1 s. Medido em `test/activity-perf.test.ts` (grupo `mundo`), com 24 h de posições (86 400 linhas), Postgres do docker-compose:
+
+  | Medida | Antes (main) | Depois |
+  |---|---|---|
+  | `readSignals` por NPC, sem cache (média / p95) | 4,55 / 5,07 ms | 2,89 / 3,66 ms |
+  | `readSignals` por NPC, com o cache da passada | — | 1,77 / 2,00 ms |
+  | Passada do worker, 1000 jobs `relevance`, 4 vagas de C | 6,57 ms por NPC | 2,91 ms por NPC |
+
+  O que mudou:
+  - **Posições dos jogadores lidas uma vez por passada** (`PassCache` no `JobContext`). A consulta é uma varredura solta no índice da 0009 (`(payload->>'citizenid', ingest_seq DESC) WHERE type = 'player.position'`): pula de jogador em jogador e lê só a última linha de cada um, que conta se estiver na janela. O custo cresce com o número de jogadores, não com o histórico. Antes, cada NPC fazia um `DISTINCT ON` sobre todas as posições da janela.
+  - **Uma consulta de sinais por NPC:** posição lógica e presença física entram na mesma consulta dos sinais (antes eram três).
+  - **Uma ida e volta a menos no caminho comum:** quem fica na camada ou desce grava o escore e trava a linha com um `UPDATE ... RETURNING`. Subir para C continua pela ordem cidadão → trava de C → linha.
+  - **Worker:** os jobs curtos (A, C e relevância) são reivindicados 8 por vaga numa passada e rodam com a mesma concorrência; o reaper confere antes, com uma leitura, se há lease vencido.
+  - **Índice que nunca existiu:** a 0022 tentou criar `world_events_player_position_idx` por `virtual_time`, mas esse nome já era do índice da 0009, e o `IF NOT EXISTS` pulou. A consulta nova não precisa dele, então não há migração.
+- **Presença sem sinal (`LW_NPC_PRESENCE_TIMEOUT_MIN`, padrão 30 min reais).** O NPC cujo último `npc.entity.state` não é `dematerialized`, sem sinal da ponte há mais que o timeout e **sem tarefa não terminal** fica com presença `unknown` (`src/domain/routine/guards.ts`).
+  - A rotina (`layer_a` e o tick médio) e a relevância tratam `unknown` como não materializado: a rotina volta a agir.
+  - O job `layer_a` grava o evento `npc.presence_unknown` (id = md5 do último sinal: um por episódio, mesmo com o job repetido ou duas instâncias) e, só na primeira vez, o alerta `physical.presence_unknown` em `system_alerts`, mais um `warn` no log.
+  - **Nunca** vale para NPC com tarefa ativa: aí ele continua materializado, por mais velho que seja o sinal.
+  - A ponte remove NPC ocioso sem tarefa em `lw_npc_idle_ttl_s` (300 s) e avisa com `dematerialized`; passar de 30 min sem aviso é perda de sinal.
+  - O painel mascara o evento novo por padrão (tipo interno do motor, fora da lista de campos do contrato).
+- **Ordem de travas cidadão → camada.** O teste de concorrência (`test/activity-followups.test.ts`) liga a camada B só no teste e para a T2 do plano entre as duas travas. Com a ordem antiga (camada → cidadão), o gatilho de posição fecha um ciclo com a T2 e o Postgres derruba uma das duas (40P01): o teste de controle mostra o deadlock, e o teste principal falha se a ordem voltar. A ordem foi alinhada para cidadão primeiro em todos os caminhos (§7b, "Ordem de travas").
 
 ## 8. Casos de teste (Given / When / Then)
 

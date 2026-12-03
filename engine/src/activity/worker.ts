@@ -5,7 +5,8 @@ import type { ActivityConfig } from './config.js';
 import { runLayerA, runLayerC, runRelevance, type JobContext, type JobRow } from './jobs.js';
 import { planDueEventId, RulePlanner, type Planner } from './plan.js';
 import { runLayerBPlan, type PlanHooks } from './planJob.js';
-import { getActivity } from './store.js';
+import { PassCache } from './relevance.js';
+import { getActivity, lockCitizen } from './store.js';
 
 /**
  * Worker das camadas (ADR 0007 §4.3). Roda em TODAS as instâncias, com lease por job:
@@ -22,6 +23,28 @@ import { getActivity } from './store.js';
 export type JobKind = JobRow['kind'];
 
 const PRIORITY: Record<JobKind, number> = { layer_c_step: 0, relevance: 1, layer_a: 2, layer_b_plan: 3 };
+
+/**
+ * Jobs curtos (A, C, relevância) reivindicados por vaga de worker numa passada (follow-up do #46).
+ * Com 1 por vaga, cada 4 jobs pagavam um reaper e um claim (idas e voltas ao banco); com 8, o
+ * claim sai uma vez para 32 jobs, que rodam com a mesma concorrência (N vagas). O lease (60 s)
+ * cobre com folga: um job curto leva milissegundos. O plano da camada B (LLM) continua 1 por vaga.
+ */
+const SHORT_JOBS_PER_SLOT = 8;
+
+/** Roda `fn` sobre `items` com no máximo `limit` em paralelo, mantendo a ordem dos resultados. */
+async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const lane = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, lane));
+  return out;
+}
 
 export interface VirtualNow {
   now(): Date;
@@ -112,7 +135,7 @@ export class ActivityWorker {
     return (r.rowCount ?? 0) > 0;
   }
 
-  async execute(job: JobRow): Promise<'done' | 'skipped' | 'failed' | 'dead' | 'lease_lost'> {
+  async execute(job: JobRow, pass?: PassCache): Promise<'done' | 'skipped' | 'failed' | 'dead' | 'lease_lost'> {
     const log = this.deps.logger;
     try {
       if (job.kind === 'layer_b_plan') {
@@ -130,13 +153,15 @@ export class ActivityWorker {
       }
       const result = await withTransaction(this.deps.pool, async (client) => {
         // Relevância trava por conta própria (só pega a trava de C se for subir; ver runRelevance):
-        // aqui a linha é lida sem trava. Os outros tipos travam a linha do cidadão já.
+        // aqui a linha é lida sem trava. Os outros tipos travam a linha do cidadão já. A camada A
+        // move o cidadão: trava o cidadão ANTES da linha (ordem cidadão → camada, store.ts).
+        if (job.kind === 'layer_a') await lockCitizen(client, job.citizen_id);
         const activity = await getActivity(client, job.citizen_id, job.kind !== 'relevance');
         if (!activity) {
           await this.finish(client, job.id, 'skipped'); // rebaixado: sem linha, sem trabalho
           return 'skipped' as const;
         }
-        const ctx: JobContext = { client, job, activity, now: this.deps.clock.now(), cfg: this.deps.cfg, log };
+        const ctx: JobContext = { client, job, activity, now: this.deps.clock.now(), cfg: this.deps.cfg, log, ...(pass ? { pass } : {}) };
         const runner = this.deps.overrideRunners?.[job.kind] ?? RUNNERS[job.kind];
         await runner(ctx);
         await this.finish(client, job.id, 'done');
@@ -245,6 +270,10 @@ export class ActivityWorker {
 
   /** Running com lease vencido volta a pending (ou dead / skipped). Qualquer instância. */
   async reap(limit = 100): Promise<number> {
+    // Caso comum: nenhum lease vencido. Uma leitura pelo índice parcial de running, sem abrir
+    // transação (o reaper roda a cada passada).
+    const any = await this.deps.pool.query(`SELECT 1 FROM activity_jobs WHERE status = 'running' AND locked_until < now() LIMIT 1`);
+    if ((any.rowCount ?? 0) === 0) return 0;
     let n = 0;
     const deadJobs: Pick<JobRow, 'kind' | 'dedupe_key' | 'citizen_id'>[] = [];
     await withTransaction(this.deps.pool, async (client) => {
@@ -295,16 +324,18 @@ export class ActivityWorker {
   async runOnce(): Promise<WorkerStats> {
     const stats: WorkerStats = { done: 0, skipped: 0, failed: 0, dead: 0 };
     await this.reap();
+    // Leituras comuns a todos os jobs da passada (posições dos jogadores) saem uma vez só.
+    const pass = new PassCache();
     const w = this.deps.cfg.workers;
-    const groups: { kinds: JobKind[]; n: number }[] = [
-      { kinds: ['layer_c_step', 'relevance'], n: w.C },
-      { kinds: ['layer_a'], n: w.A },
-      { kinds: ['layer_b_plan'], n: this.deps.cfg.bEnabled ? w.B : 0 },
+    const groups: { kinds: JobKind[]; n: number; perSlot: number }[] = [
+      { kinds: ['layer_c_step', 'relevance'], n: w.C, perSlot: SHORT_JOBS_PER_SLOT },
+      { kinds: ['layer_a'], n: w.A, perSlot: SHORT_JOBS_PER_SLOT },
+      { kinds: ['layer_b_plan'], n: this.deps.cfg.bEnabled ? w.B : 0, perSlot: 1 },
     ];
     for (const g of groups) {
       if (g.n <= 0) continue;
-      const jobs = await this.claim(g.kinds, g.n);
-      const results = await Promise.all(jobs.map((j) => this.execute(j)));
+      const jobs = await this.claim(g.kinds, g.n * g.perSlot);
+      const results = await mapLimited(jobs, g.n, (j) => this.execute(j, pass));
       for (const r of results) {
         if (r === 'done') stats.done++;
         else if (r === 'skipped') stats.skipped++;

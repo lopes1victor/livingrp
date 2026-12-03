@@ -1,5 +1,5 @@
 import type { PoolClient } from '../db.js';
-import { pgRoutineGuards } from '../domain/routine/guards.js';
+import { presenceLateral, type Presence } from '../domain/routine/guards.js';
 import type { ActivityConfig, ActivityWeights } from './config.js';
 
 /**
@@ -72,36 +72,83 @@ export function desiredLayer(
   }
 }
 
-interface Xyz {
+export interface PlayerXy {
   x: number;
   y: number;
-  z: number;
 }
 
-/** Coordenadas lógicas do NPC (at_place → lugar; coords → coords; em trânsito → desconhecida). */
-async function npcXyz(client: PoolClient, citizenId: string): Promise<Xyz | null> {
-  const { rows } = await client.query<{ x: number | null; y: number | null; z: number | null }>(
-    `SELECT CASE c.logical_position ->> 'kind'
-              WHEN 'at_place' THEN p.x WHEN 'coords' THEN (c.logical_position ->> 'x')::float8 END AS x,
-            CASE c.logical_position ->> 'kind'
-              WHEN 'at_place' THEN p.y WHEN 'coords' THEN (c.logical_position ->> 'y')::float8 END AS y,
-            CASE c.logical_position ->> 'kind'
-              WHEN 'at_place' THEN p.z WHEN 'coords' THEN (c.logical_position ->> 'z')::float8 END AS z
-       FROM citizens c
-       LEFT JOIN places p ON c.logical_position ->> 'kind' = 'at_place' AND p.id::text = c.logical_position ->> 'place_id'
-      WHERE c.id = $1`,
-    [citizenId],
+/**
+ * Última posição de cada jogador, lida UMA vez por passada do worker (ADR 0007; follow-up do #46).
+ *
+ * A consulta é uma varredura solta (loose index scan) no índice da 0009
+ * (`world_events_player_position_idx`: `(payload->>'citizenid', ingest_seq DESC) WHERE type =
+ * 'player.position'`): pula de jogador em jogador e lê só a linha mais recente de cada um. O custo
+ * cresce com o número de jogadores, não com o histórico de posições (a 1 Hz, 86 400 linhas por dia).
+ * A posição só conta se for da janela (`virtual_time >= windowStart`).
+ *
+ * Nota: a 0022 tentou criar um índice por `virtual_time` com o MESMO nome do índice da 0009; com
+ * `IF NOT EXISTS`, ele nunca foi criado. Esta consulta não precisa dele.
+ */
+export async function latestPlayerPositions(client: Pick<PoolClient, 'query'>, windowStart: Date): Promise<PlayerXy[]> {
+  const { rows } = await client.query<{ x: number; y: number }>(
+    `WITH RECURSIVE players(cid) AS (
+       (SELECT payload ->> 'citizenid' FROM world_events
+         WHERE type = 'player.position' AND payload ->> 'citizenid' IS NOT NULL
+         ORDER BY payload ->> 'citizenid' LIMIT 1)
+       UNION ALL
+       SELECT (SELECT payload ->> 'citizenid' FROM world_events
+                WHERE type = 'player.position' AND payload ->> 'citizenid' > p.cid
+                ORDER BY payload ->> 'citizenid' LIMIT 1)
+         FROM players p WHERE p.cid IS NOT NULL
+     )
+     SELECT last.x, last.y
+       FROM players p
+       CROSS JOIN LATERAL (
+         SELECT (e.payload -> 'coords' ->> 'x')::float8 AS x, (e.payload -> 'coords' ->> 'y')::float8 AS y, e.virtual_time
+           FROM world_events e
+          WHERE e.type = 'player.position' AND e.payload ->> 'citizenid' = p.cid
+          ORDER BY e.payload ->> 'citizenid', e.ingest_seq DESC LIMIT 1
+       ) last
+      WHERE p.cid IS NOT NULL AND last.virtual_time >= $1`,
+    [windowStart],
   );
-  const r = rows[0];
-  return r && r.x !== null && r.y !== null && r.z !== null ? { x: Number(r.x), y: Number(r.y), z: Number(r.z) } : null;
+  return rows.map((r) => ({ x: Number(r.x), y: Number(r.y) }));
 }
 
-/** Lê os sinais de relevância de um NPC na hora virtual `now` (só SELECT). */
+/**
+ * Cache de uma passada do worker: as posições dos jogadores são as mesmas para os N jobs de
+ * relevância da passada. A chave é o início da janela; uma janela nova (relógio andou) relê.
+ */
+export class PassCache {
+  private players: { key: number; value: Promise<PlayerXy[]> } | undefined;
+  reads = 0;
+
+  playerPositions(client: Pick<PoolClient, 'query'>, windowStart: Date): Promise<PlayerXy[]> {
+    const key = windowStart.getTime();
+    if (!this.players || this.players.key !== key) {
+      this.reads++;
+      const value = latestPlayerPositions(client, windowStart);
+      this.players = { key, value };
+      // Falha não fica em cache: o próximo job tenta de novo.
+      value.catch(() => {
+        if (this.players?.value === value) this.players = undefined;
+      });
+    }
+    return this.players.value;
+  }
+}
+
+/**
+ * Lê os sinais de relevância de um NPC na hora virtual `now` (só SELECT). Uma consulta por NPC:
+ * sinais, posição lógica e presença física (guards.ts) juntos. As posições dos jogadores vêm do cache da
+ * passada (`pass`), ou são lidas aqui sem ele.
+ */
 export async function readSignals(
   client: PoolClient,
   citizenId: string,
   now: Date,
-  cfg: Pick<ActivityConfig, 'chatWindowMs'>,
+  cfg: Pick<ActivityConfig, 'chatWindowMs' | 'presenceTimeoutMs'>,
+  pass?: PassCache,
 ): Promise<RelevanceSignals> {
   const windowStart = new Date(now.getTime() - cfg.chatWindowMs);
   const weekAgo = new Date(now.getTime() - 7 * 86_400_000);
@@ -111,6 +158,9 @@ export async function readSignals(
     player_contract: boolean;
     employed: boolean;
     narrative: boolean;
+    x: number | null;
+    y: number | null;
+    presence: Presence | null;
   }>(
     `SELECT
        EXISTS (SELECT 1 FROM tasks t JOIN citizens r ON r.id = t.requester_citizen_id
@@ -125,27 +175,30 @@ export async function readSignals(
        EXISTS (SELECT 1 FROM occupations o
                 WHERE o.citizen_id = c.id AND (o.valid_to IS NULL OR o.valid_to > $3)) AS employed,
        EXISTS (SELECT 1 FROM memories m
-                WHERE m.citizen_id = c.id AND m.importance >= 8 AND m.virtual_time >= $4) AS narrative
-     FROM citizens c WHERE c.id = $1`,
-    [citizenId, windowStart, now, weekAgo],
+                WHERE m.citizen_id = c.id AND m.importance >= 8 AND m.virtual_time >= $4) AS narrative,
+       CASE c.logical_position ->> 'kind'
+         WHEN 'at_place' THEN p.x WHEN 'coords' THEN (c.logical_position ->> 'x')::float8 END AS x,
+       CASE c.logical_position ->> 'kind'
+         WHEN 'at_place' THEN p.y WHEN 'coords' THEN (c.logical_position ->> 'y')::float8 END AS y,
+       pres.presence
+     FROM citizens c
+     LEFT JOIN places p ON c.logical_position ->> 'kind' = 'at_place' AND p.id::text = c.logical_position ->> 'place_id'
+     ${presenceLateral('c.id::text', 'c.id', '$5')}
+     WHERE c.id = $1`,
+    [citizenId, windowStart, now, weekAgo, cfg.presenceTimeoutMs],
   );
   const r = rows[0];
-  const materialized = (await pgRoutineGuards.materialized(client, [citizenId])).has(citizenId);
+  // Mesma regra dos guardas da rotina: presença "unknown" (sem sinal e sem tarefa) não conta.
+  const materialized = r?.presence === 'materialized';
 
-  // Jogador online mais próximo: última player.position de cada jogador na janela.
+  // Jogador online mais próximo (distância no plano): posição lógica do NPC (lugar ou coords; em
+  // trânsito = desconhecida) contra a última posição de cada jogador na janela.
   let nearestPlayerM: number | null = null;
-  const me = await npcXyz(client, citizenId);
-  if (me) {
-    const players = await client.query<{ x: number; y: number }>(
-      `SELECT DISTINCT ON (payload ->> 'citizenid')
-              (payload -> 'coords' ->> 'x')::float8 AS x, (payload -> 'coords' ->> 'y')::float8 AS y
-         FROM world_events
-        WHERE type = 'player.position' AND virtual_time >= $1
-        ORDER BY payload ->> 'citizenid', ingest_seq DESC`,
-      [windowStart],
-    );
-    for (const p of players.rows) {
-      const d = Math.hypot(Number(p.x) - me.x, Number(p.y) - me.y);
+  if (r && r.x !== null && r.y !== null) {
+    const me = { x: Number(r.x), y: Number(r.y) };
+    const players = pass ? await pass.playerPositions(client, windowStart) : await latestPlayerPositions(client, windowStart);
+    for (const p of players) {
+      const d = Math.hypot(p.x - me.x, p.y - me.y);
       if (nearestPlayerM === null || d < nearestPlayerM) nearestPlayerM = d;
     }
   }

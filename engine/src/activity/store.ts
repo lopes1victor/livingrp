@@ -1,5 +1,5 @@
 import type { PoolClient } from '../db.js';
-import { pgRoutineGuards } from '../domain/routine/guards.js';
+import { createPgRoutineGuards, type RoutineGuards } from '../domain/routine/guards.js';
 import type { ActivityConfig } from './config.js';
 import type { Layer } from './relevance.js';
 
@@ -17,7 +17,18 @@ export interface ActivityRow {
   pinned_layer: Layer | null;
 }
 
-const COLS = `citizen_id, layer, relevance::float8 AS relevance, layer_caused_by, layer_since, signal_at, relevance_at,
+/** Guardas da rotina com o timeout de presença da configuração (uma instância por valor). */
+const guardsByTimeout = new Map<number, RoutineGuards>();
+export function guardsFor(cfg: Pick<ActivityConfig, 'presenceTimeoutMs'>): RoutineGuards {
+  let g = guardsByTimeout.get(cfg.presenceTimeoutMs);
+  if (!g) {
+    g = createPgRoutineGuards({ presenceTimeoutMs: cfg.presenceTimeoutMs });
+    guardsByTimeout.set(cfg.presenceTimeoutMs, g);
+  }
+  return g;
+}
+
+export const COLS = `citizen_id, layer, relevance::float8 AS relevance, layer_caused_by, layer_since, signal_at, relevance_at,
               next_a_at, next_b_at, pinned_layer`;
 
 export async function getActivity(client: Pick<PoolClient, 'query'>, citizenId: string, forUpdate = false): Promise<ActivityRow | null> {
@@ -66,7 +77,17 @@ export async function touchSignal(client: Pick<PoolClient, 'query'>, citizenId: 
 }
 
 // Trava só das promoções para C (curta): duas promoções simultâneas não leem a mesma vaga.
-const C_LOCK = `SELECT pg_advisory_xact_lock(hashtext('lw:activity:c'))`;
+export const C_LOCK = `SELECT pg_advisory_xact_lock(hashtext('lw:activity:c'))`;
+
+/**
+ * Ordem de travas das camadas (follow-up do #46; ADR 0007 §4.3): **cidadão → trava de C →
+ * citizen_activity**. O gatilho de posição (`lw_activity_position_changed`) trava o cidadão (a linha
+ * que muda) e depois a linha de camada dele; o motor de tarefas e o turno do agente travam o
+ * cidadão primeiro. Quem precisa das duas trava o cidadão antes.
+ */
+export async function lockCitizen(client: Pick<PoolClient, 'query'>, citizenId: string): Promise<void> {
+  await client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [citizenId]);
+}
 
 export interface PromoteResult {
   promoted: boolean;
@@ -77,7 +98,7 @@ export interface PromoteResult {
 }
 
 /**
- * Sobe o NPC para C (ADR 0007 §4.2). Com vaga, sobe. Sem vaga, o NPC de menor escore em C
+ * Sobe o NPC para C (ADR 0007 §4.2). Trava o cidadão, depois a trava de C, depois a linha. Com vaga, sobe. Sem vaga, o NPC de menor escore em C
  * SEM entidade materializada desce para B; se todos estão materializados, entra mesmo assim
  * (interação com jogador nunca é negada por limite) e devolve overCap. Sem linha (jogador,
  * rebaixado): nada.
@@ -87,10 +108,11 @@ export async function promoteToC(
   citizenId: string,
   causedBy: string,
   now: Date,
-  cfg: Pick<ActivityConfig, 'cMax'>,
+  cfg: Pick<ActivityConfig, 'cMax' | 'presenceTimeoutMs'>,
   relevance?: number,
 ): Promise<PromoteResult> {
   const none: PromoteResult = { promoted: false, overCap: false, displaced: null };
+  await lockCitizen(client, citizenId); // cidadão → trava de C → linha (ordem das camadas)
   await client.query(C_LOCK);
   const row = await getActivity(client, citizenId, true);
   if (!row) return none;
@@ -106,7 +128,7 @@ export async function promoteToC(
   let overCap = false;
   let displaced: string | null = null;
   if (inC.rows.length >= cfg.cMax) {
-    const physical = await pgRoutineGuards.materialized(client, inC.rows.map((r) => r.citizen_id));
+    const physical = await guardsFor(cfg).materialized(client, inC.rows.map((r) => r.citizen_id));
     const victim = inC.rows.find((r) => !physical.has(r.citizen_id) && r.citizen_id !== citizenId);
     if (victim) {
       const v = await getActivity(client, victim.citizen_id, true);
