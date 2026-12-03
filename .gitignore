@@ -1,0 +1,10 @@
+# segredos / config local (use server.cfg.example como modelo)
+server.cfg
+segredos/
+*.secret.cfg
+# runtime do FXServer
+cache/
+txData/
+*.log
+.vs/
+node_modules/

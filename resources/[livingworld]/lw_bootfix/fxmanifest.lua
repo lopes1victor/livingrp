@@ -1,0 +1,6 @@
+fx_version 'cerulean'
+game 'gta5'
+lua54 'yes'
+name 'lw_bootfix'
+description 'LivingWorld: inicia recursos que precisam do ox_inventory pronto (ex.: qbx_ambulancejob)'
+server_script 'server.lua'
