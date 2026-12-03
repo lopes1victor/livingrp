@@ -248,12 +248,12 @@ ALTER TABLE tasks ADD COLUMN standin_0034 text;
       dbs.push(normal);
       await runMigrations(normal.pool, { dir: await mk(standIns, []) });
       const full = await mk(standIns, []);
-      // A 0035 antes da 0033 e da 0034: as duas chegam depois, fora de ordem.
+      // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no35, no33]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, '0034_standin.sql', no35]);
+      expect(second.applied).toEqual([no33, '0034_standin.sql']);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');

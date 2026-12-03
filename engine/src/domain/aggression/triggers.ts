@@ -100,7 +100,8 @@ export async function maybeEncounter(
 ): Promise<TriggerResult[]> {
   if (!cfg.enabled) return [{ registered: false, reason: 'disabled' }];
   const out: TriggerResult[] = [];
-  const bucket = Math.floor(cfg.realNowMs() / (cfg.encounterCheckS * 1000));
+  // Janela em tempo VIRTUAL: o id não carrega relógio real e o scene_id sai determinista do gatilho.
+  const bucket = Math.floor(input.virtualTime.getTime() / (cfg.encounterCheckS * 1000));
   for (const cid of input.playerCitizenids) {
     const target = await resolveTarget(client, `player:${cid}`);
     if (!target) continue;
@@ -111,8 +112,9 @@ export async function maybeEncounter(
         npcId: input.npcId,
         targetRef: `player:${cid}`,
         kind: 'encounter',
-        // A janela de verificação entra no id: no máximo um gatilho de encontro por par e janela.
-        eventId: `${input.eventId}:enc:${cid}:${bucket}`,
+        // Chave por (NPC, jogador, janela virtual): no máximo um gatilho de encontro por par e janela,
+        // quaisquer que sejam os eventos de origem.
+        eventId: `enc:${cid}:${bucket}`,
         p: 0,
         virtualTime: input.virtualTime,
         causedBy: input.causedBy,
@@ -173,7 +175,8 @@ export function provocationHook(cfg: AggressionConfig, log: { warn: (o: object, 
         npcId: e.npcId,
         targetRef: `player:${e.speakerQboxId}`,
         kind: 'provocation',
-        eventId: e.eventId,
+        // Insulto e ameaça da mesma mensagem não colidem: o job usa o de maior P (§4.2).
+        eventId: `${e.eventId}:${e.act}`,
         p: provocationP(e.act, e.intensity),
         virtualTime: e.at,
         causedBy: e.eventId,

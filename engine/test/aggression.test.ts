@@ -505,7 +505,7 @@ describe('AGR-02: gatilhos ligados ao mundo', () => {
       await hook(c, { npcId: w.npc, speakerId: w.player, speakerQboxId: null, act: 'insult', intensity: 1, eventId: 'msg:prov-2', at: w.clock.t });
     });
     const t = await rows<{ kind: string; p_milli: number; caused_by: string; event_id: string }>(w, `SELECT kind, p_milli, caused_by, event_id FROM aggression_triggers`);
-    expect(t).toEqual([{ kind: 'provocation', p_milli: 16_000, caused_by: 'msg:prov-1', event_id: 'msg:prov-1' }]);
+    expect(t).toEqual([{ kind: 'provocation', p_milli: 16_000, caused_by: 'msg:prov-1', event_id: 'msg:prov-1:threat' }]);
     expect((await rows(w, `SELECT 1 FROM activity_jobs WHERE kind = 'agr_eval' AND status = 'pending'`)).length).toBe(1);
     expect(provocationP('insult', 3)).toBe(15);
     // um gatilho que falha (NPC sem linha de camada) nunca derruba a transação do turno
@@ -514,6 +514,21 @@ describe('AGR-02: gatilhos ligados ao mundo', () => {
       await hook(c, { npcId: ghost, speakerId: w.player, speakerQboxId: w.qbox, act: 'insult', intensity: 1, eventId: 'msg:prov-3', at: w.clock.t });
       await c.query('SELECT 1');
     });
+  });
+
+  it('provocation: insulto e ameaça da mesma mensagem viram dois gatilhos e a avaliação usa o de maior P', async () => {
+    const w = await makeWorld();
+    const hook = provocationHook(w.agr, { warn: () => undefined })!;
+    await withTransaction(w.db.pool, async (c) => {
+      await hook(c, { npcId: w.npc, speakerId: w.player, speakerQboxId: w.qbox, act: 'insult', intensity: 1, eventId: 'msg:both-1', at: w.clock.t });
+      await hook(c, { npcId: w.npc, speakerId: w.player, speakerQboxId: w.qbox, act: 'threat', intensity: 2, eventId: 'msg:both-1', at: w.clock.t });
+    });
+    const t = await rows<{ p_milli: number }>(w, `SELECT p_milli FROM aggression_triggers ORDER BY seq`);
+    expect(t.map((x) => x.p_milli)).toEqual([5000, 16_000]);
+    await w.worker.drain();
+    const ev = await evaluations(w);
+    expect(ev).toHaveLength(1);
+    expect((await rows<{ p: number }>(w, `SELECT (inputs->>'provocation')::float AS p FROM aggression_evaluations`))[0]!.p).toBe(16);
   });
 
   it('encounter: NPC furioso (ou com rancor amargo) perto do jogador gera gatilho P = 0, no máximo um por janela de verificação', async () => {
@@ -533,12 +548,16 @@ describe('AGR-02: gatilhos ligados ao mundo', () => {
     expect((await run(w, 80, 0))[0]).toMatchObject({ registered: true });
     // a mesma janela de verificação (30 s reais) não gera outro
     expect((await run(w, 80, 0))[0]).toMatchObject({ registered: false, reason: 'duplicate' });
-    w.real.t += 31_000;
+    w.clock.t = new Date(w.clock.t.getTime() + 31_000);
     expect((await run(w, 0, 70))[0]).toMatchObject({ registered: true });
     expect((await rows<{ kind: string; p_milli: number }>(w, `SELECT kind, p_milli FROM aggression_triggers ORDER BY seq`))).toEqual([
       { kind: 'encounter', p_milli: 0 },
       { kind: 'encounter', p_milli: 0 },
     ]);
+    // dois eventos de origem diferentes na mesma janela virtual: continua um só por par
+    expect(
+      (await withTransaction(w.db.pool, (c) => maybeEncounter(c, w.agr, { npcId: w.npc, playerCitizenids: [w.qbox], eventId: 'evt-2', virtualTime: w.clock.t, causedBy: 'event:evt-2', axes: async () => ({ anger: 80, grudge: 0 }) })))[0],
+    ).toMatchObject({ registered: false, reason: 'duplicate' });
     // irritado (anger 30) e rancor só ressentido (30): nenhum gatilho
     expect(await run(calm, 30, 30)).toEqual([]);
     expect((await rows(calm, `SELECT 1 FROM aggression_triggers`)).length).toBe(0);
