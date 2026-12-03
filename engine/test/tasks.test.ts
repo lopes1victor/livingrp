@@ -77,8 +77,9 @@ async function newNpc(): Promise<string> {
 
 async function newPlayer(citizenid: string): Promise<string> {
   const { rows } = await db.pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Jogador', $1) RETURNING id`,
-    [citizenid],
+    `INSERT INTO citizens (kind, first_name, qbox_citizenid, phone_number) VALUES ('player', 'Jogador', $1, $2) RETURNING id`,
+    // Contrato v0.2: phone.send_message exige to_number; fora da faixa 5550XXXXXX dos NPCs.
+    [citizenid, `4155${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
   );
   return rows[0]!.id;
 }
@@ -511,5 +512,32 @@ describe('ajustes da revisão do #26', () => {
     const base = { type: 'npc.dematerialize' as const, causedBy: 'test:x', idempotencyKey: key };
     await outbox.enqueue({ ...base, payload: { citizen_id: npc, task_id: randomUUID() } });
     await expect(outbox.enqueue({ ...base, payload: { citizen_id: npc, task_id: randomUUID() } })).rejects.toThrow(/já usada/);
+  });
+});
+
+describe('contrato v0.2', () => {
+  it('materialize leva relevant_citizenid; avisos levam to_number; left_relevance rematerializa com limite de tentativas', async () => {
+    const npc = await newNpc();
+    const [p] = await insertPlan(npc, [pickup()]);
+    expect((await lastCommand(p!, 'npc.materialize')).payload).toMatchObject({ relevant_citizenid: 'ABC123' });
+    await entity(npc, p!, 'materialized');
+    await entity(npc, p!, 'left_relevance');
+    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 1 });
+    expect((await commands(p!)).map((c) => c.type)).toEqual([
+      'npc.materialize',
+      'npc.drive_to',
+      'npc.dematerialize',
+      'npc.materialize',
+      'npc.drive_to',
+    ]);
+    await entity(npc, p!, 'left_relevance');
+    await entity(npc, p!, 'left_relevance');
+    expect(await status(p!)).toMatchObject({ status: 'failed', failure_reason: 'materialize_failed' });
+    // aviso ao solicitante com to_number
+    const npc2 = await newNpc();
+    const [p2] = await insertPlan(npc2, [pickup()]);
+    await entity(npc2, p2!, 'arrived');
+    const msg = await lastCommand(p2!, 'phone.send_message');
+    expect(msg.payload).toMatchObject({ to_citizenid: 'ABC123', to_number: expect.stringMatching(/^4155[0-9]{6}$/) });
   });
 });

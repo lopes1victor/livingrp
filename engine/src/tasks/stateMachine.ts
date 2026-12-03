@@ -199,6 +199,18 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig): Trans
       return fail(t, 'ped_dead', [{ kind: 'fail_other_npc_tasks' }]);
     case 'player_unreachable':
       return requesterGone(t);
+    case 'left_relevance':
+      // Contrato v0.2 / ADR 0002: a entidade saiu do escopo de todos os jogadores. A caminho,
+      // desmaterializa e rematerializa na posição lógica; cada perda conta como tentativa
+      // (sem limite seria um laço). A viagem abstrata até o jogador vem num PR próprio (#30).
+      if (!isMovement(t) || t.status !== 'en_route' || !physicallyPresent(t)) {
+        return { ignored: `left_relevance em ${t.type}/${t.status}` };
+      }
+      if (t.attempts + 1 >= cfg.maxAttempts) return fail(t, 'materialize_failed', [{ kind: 'attempt' }]);
+      return {
+        steps: [],
+        effects: [{ kind: 'attempt' }, { kind: 'dematerialize' }, { kind: 'materialize' }, { kind: 'drive_to', careful: false }],
+      };
   }
 }
 

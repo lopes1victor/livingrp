@@ -484,12 +484,16 @@ export class TaskEngine {
         const npc = await this.npcInfo(u.client, task.assignee_citizen_id);
         const at = npc.coords;
         if (!at) throw new Error(`NPC ${task.assignee_citizen_id} sem posição lógica`); // barrado antes, em process()
+        // Contrato v0.2: relevant_citizenid = jogador cujo escopo a ponte usa (o solicitante).
+        const relevant = await this.qboxId(u.client, task.requester_citizen_id);
+        if (!relevant) throw new Error(`tarefa ${task.id}: solicitante sem citizenid (relevant_citizenid)`);
         u.commands.push({
           type: 'npc.materialize',
           payload: {
             citizen_id: task.assignee_citizen_id,
             task_id: task.id,
             ped_model: npc.ped_model ?? this.cfg.defaultPedModel,
+            relevant_citizenid: relevant,
             ...(npc.vehicle ? { vehicle: npc.vehicle } : {}),
             coords: at,
             heading: 0,
@@ -544,14 +548,16 @@ export class TaskEngine {
         return 'dematerialized';
       case 'notice': {
         const npc = await this.npcInfo(u.client, task.assignee_citizen_id);
-        const to = await this.qboxId(u.client, task.requester_citizen_id);
+        // Contrato v0.2: phone.send_message exige to_number (número npwd do jogador).
+        const to = await this.playerPhone(u.client, task.requester_citizen_id);
         if (!npc.phone_number || !to) return physical;
         const target = this.target(params);
         u.commands.push({
           type: 'phone.send_message',
           payload: {
             from_number: npc.phone_number,
-            to_citizenid: to,
+            to_citizenid: to.citizenid,
+            to_number: to.phone_number,
             text: noticeText(e.notice, {
               requester_label: params.requester_label ?? 'chefe',
               ...(target?.kind === 'place' ? { place_label: target.label } : {}),
@@ -579,7 +585,7 @@ export class TaskEngine {
           if (!npc.phone_number) throw new Error(`NPC ${task.assignee_citizen_id} sem número`);
           u.commands.push({
             type: 'phone.send_message',
-            payload: { from_number: npc.phone_number, to_citizenid: contact.citizenid, text },
+            payload: { from_number: npc.phone_number, to_citizenid: contact.citizenid, to_number: contact.phone_number, text },
             causedBy: `task:${task.id}`,
             idempotencyKey: `task:${task.id}:notify`,
             taskId: task.id,
@@ -671,6 +677,17 @@ export class TaskEngine {
     return Math.max(1, Math.round((p.eta_virtual.getTime() - u.vt.getTime()) / 60_000));
   }
 
+  /** citizenid e número npwd do jogador (contrato v0.2: phone.send_message exige to_number). */
+  private async playerPhone(client: PoolClient, citizenId: string | null): Promise<{ citizenid: string; phone_number: string } | null> {
+    if (!citizenId) return null;
+    const { rows } = await client.query<{ qbox_citizenid: string | null; phone_number: string | null }>(
+      'SELECT qbox_citizenid, phone_number FROM citizens WHERE id = $1',
+      [citizenId],
+    );
+    const r = rows[0];
+    return r?.qbox_citizenid && r.phone_number ? { citizenid: r.qbox_citizenid, phone_number: r.phone_number } : null;
+  }
+
   private async qboxId(client: PoolClient, citizenId: string | null): Promise<string | null> {
     if (!citizenId) return null;
     const { rows } = await client.query<{ qbox_citizenid: string | null }>('SELECT qbox_citizenid FROM citizens WHERE id = $1', [
@@ -710,7 +727,8 @@ export class TaskEngine {
       phone_number: r.phone_number,
       ped_model: r.ped_model,
       coords: r.x !== null && r.y !== null && r.z !== null ? { x: r.x, y: r.y, z: r.z } : null,
-      vehicle: veh ? { model: veh.model, plate: veh.plate, ...(veh.color ? { color: veh.color } : {}) } : null,
+      // Contrato v0.2: color é {primary, secondary} (índices do GTA); a cor textual do motor não vai.
+      vehicle: veh ? { model: veh.model, plate: veh.plate } : null,
     };
   }
 
