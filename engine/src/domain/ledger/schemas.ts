@@ -33,9 +33,10 @@ export const WORLD_ISSUE_CAUSE_PREFIXES = ['seed:', 'tick:', 'admin:'] as const;
 
 /**
  * Famílias de idempotency_key que podem emitir em 'sys:world' com causa 'tick:' (lista fechada,
- * ADR 0008 §2.1; espelha lw_world_tick_issue_key_allowed da 0023). Nova família só por ADR.
+ * ADR 0008 §2.1; espelha lw_world_tick_issue_key_allowed da 0023 e da 0033). Nova família só por
+ * ADR: o ADR 0011 acrescentou a receita das coortes (gov:cohort_tax:).
  */
-export const WORLD_TICK_ISSUE_KEY_RE = /^econ:(wage|endow):\S/;
+export const WORLD_TICK_ISSUE_KEY_RE = /^(?:econ:(?:wage|endow)|gov:cohort_tax):\S/;
 
 /** caused_by no formato '<tipo>:<id>' (ver convenções da 0001). */
 export const causedBySchema = z
@@ -72,7 +73,8 @@ export const postTransactionSchema = z
   });
 export type PostTransactionInput = z.input<typeof postTransactionSchema>;
 
-export const ownerKindSchema = z.enum(['citizen', 'household', 'business']);
+/** 'government': tesouro do estado (ADR 0011 §6.1), dono = jurisdictions.id; pode ficar negativo (dívida pública). */
+export const ownerKindSchema = z.enum(['citizen', 'household', 'business', 'government']);
 export type OwnerKind = z.infer<typeof ownerKindSchema>;
 
 export const accountTypeSchema = z.enum(['checking', 'savings', 'cash']);

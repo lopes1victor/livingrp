@@ -10,7 +10,11 @@ export const AGE_BANDS = ['0_4', '5_14', '15_24', '25_34', '35_44', '45_54', '55
 export const SEXES = ['f', 'm'] as const;
 export const INCOME_BANDS = ['none', 'low', 'mid', 'high'] as const;
 export const WORK_STATUSES = ['child', 'student', 'employed', 'unemployed', 'inactive', 'retired'] as const;
-export const REGIONS = ['los_santos', 'sandy_shores'] as const;
+/**
+ * Regiões conhecidas do motor. `paleto_bay` só existe na tabela `regions` depois do seed do governo
+ * (ADR 0011 §3.1): quem percorre a lista trata região sem coortes como vazia.
+ */
+export const REGIONS = ['los_santos', 'sandy_shores', 'paleto_bay'] as const;
 
 export type AgeBand = (typeof AGE_BANDS)[number];
 export type Sex = (typeof SEXES)[number];

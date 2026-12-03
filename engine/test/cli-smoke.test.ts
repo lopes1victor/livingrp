@@ -25,7 +25,8 @@ let db: TestDatabase;
 async function cli(script: string, args: string[] = []): Promise<{ stdout: string; stderr: string }> {
   return run(process.execPath, [TSX, script, ...args], {
     cwd: ENGINE_DIR,
-    env: { ...process.env, LW_DATABASE_URL: db.url, LW_LOG_LEVEL: 'info' },
+    // LW_GOV_ENABLED fixo em false: o .env/ambiente de quem roda não liga o governo por baixo.
+    env: { ...process.env, LW_DATABASE_URL: db.url, LW_LOG_LEVEL: 'info', LW_GOV_ENABLED: 'false' },
     timeout: 60_000,
   });
 }
@@ -63,7 +64,32 @@ describe('CLIs como processo filho', () => {
     await cli('src/seed/cli.ts');
     expect(await count('SELECT count(*) AS n FROM citizens')).toBe(citizens);
     expect(await count('SELECT count(*) AS n FROM places')).toBe(places);
+    // Sem LW_GOV_ENABLED nem --gov, o governo não é semeado (ADR 0011 §10, emenda): sem Paleto Bay.
+    expect(await count(`SELECT count(*) AS n FROM regions WHERE code = 'paleto_bay'`)).toBe(0);
+    expect(await count('SELECT count(*) AS n FROM mandates')).toBe(0);
   }, 120_000);
+
+  it('seed -- --gov semeia o governo e Paleto Bay (com individualizados), e repetir não muda nada', async () => {
+    const first = await cli('src/seed/cli.ts', ['--gov']);
+    expect(first.stdout).toContain('governo do estado semeado');
+    expect(await count(`SELECT count(*) AS n FROM regions WHERE code = 'paleto_bay'`)).toBe(1);
+    expect(await count(`SELECT count(*) AS n FROM mandates WHERE status = 'active'`)).toBe(24);
+    // O gerador passou por Paleto Bay depois do seed do governo (há residências lá).
+    const pbIndividuals = await count(
+      `SELECT count(*) AS n FROM citizens WHERE kind = 'npc' AND population_tier = 'individual' AND region = 'paleto_bay'`,
+    );
+    expect(pbIndividuals).toBeGreaterThan(4);
+    const snap = async () => [
+      await count('SELECT count(*) AS n FROM citizens'),
+      await count('SELECT count(*) AS n FROM mandates'),
+      await count('SELECT count(*) AS n FROM places'),
+      await count('SELECT count(*) AS n FROM demographic_events'),
+    ];
+    const before = await snap();
+    await cli('src/seed/cli.ts', ['--gov']);
+    expect(await snap()).toEqual(before);
+    await expect(cli('src/seed/cli.ts', ['--outro'])).rejects.toThrow(/argumento desconhecido/);
+  }, 180_000);
 
   it('replay cria e apaga a base descartável e confere as projeções', async () => {
     await db.pool.query(

@@ -15,7 +15,7 @@ import { ensureCell, lockCellsInOrder, moveCell, moveCitizen, openEvent, REGIONS
  * 'conversation:<inbound de jogador>', ou decisão do agente pedida por jogador); tarefa não terminada; conta pessoal com saldo ≠ 0; memória
  * importance ≥ 8 nos últimos 30 dias virtuais ou citado (nome completo) em memória recente de
  * outro individualizado; pedido de promoção aberto, ou promovido nos últimos 30 dias;
- * `demotion_locked_reason`; jogador no domicílio.
+ * `demotion_locked_reason`; mandato `pending`, `active` ou `on_leave` (ADR 0011); jogador no domicílio.
  *
  * Chaves: `demote:<household_id>:tick:<N>` (tick `demographic` N) e
  * `demote:<household_id>:admin:<request_id>` (painel); sem domicílio, `citizen:<id>` no lugar
@@ -49,6 +49,7 @@ export type DemotionLock =
   | 'locked_reason'
   /** Preso, foragido, sendo conduzido ou alvo de operação policial aberta (ADR 0009 etapa 2). */
   | 'in_custody'
+  | 'office_mandate'
   | 'player_in_household'
   | 'household_has_other_members';
 
@@ -123,7 +124,11 @@ export async function demotionLocks(
         CASE WHEN EXISTS (SELECT 1 FROM custody k WHERE k.citizen_id = c.id AND k.status IN ('booking', 'remand', 'serving', 'escaped'))
                OR EXISTS (SELECT 1 FROM custody_arrests a WHERE a.citizen_id = c.id AND a.custody_id IS NULL)
                OR EXISTS (SELECT 1 FROM police_operations o WHERE o.target_citizen_id = c.id AND o.state <> 'closed')
-             THEN 'in_custody' END
+             THEN 'in_custody' END,
+        -- ADR 0011 §3.3: quem tem mandato vivo não é rebaixado, lendo mandates (a trava office: é
+        -- só informação e pode ter sido sobrescrita ou limpa).
+        CASE WHEN EXISTS (SELECT 1 FROM mandates md WHERE md.holder_citizen_id = c.id
+                             AND md.status IN ('pending', 'active', 'on_leave')) THEN 'office_mandate' END
       ], NULL)::text[] AS locks
        FROM citizens c WHERE c.id = ANY($1::uuid[])`,
     [citizenIds, at, recentDays],

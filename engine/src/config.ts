@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { economyPricesOverrideSchema } from './domain/economy/prices.js';
+import { govCohortWageOverrideSchema } from './domain/government/options.js';
 import { migrationRatesOverrideSchema } from './domain/population/migration-rates.js';
 import { populationRatesOverrideSchema } from './domain/population/rates.js';
 
@@ -184,6 +185,33 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('true')
       .transform((v) => v === 'true' || v === '1'),
+    // Governo do estado (ADR 0011). DESLIGADO por padrão, como a economia: liga o job do tesouro
+    // (gov_treasury, que também exige LW_ECON_ENABLED) e o vínculo do jogador ao mandato reservado.
+    // O seed do governo roda do mesmo jeito.
+    LW_GOV_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Se dado, só esse citizenid do Qbox vincula o mandato de governador reservado ao jogador.
+    LW_GOV_PLAYER_CITIZENID: z.preprocess((value) => (value === '' ? undefined : value), z.string().min(1).max(64).optional()),
+    LW_GOV_TERM_DAYS: z.coerce.number().int().min(1).max(3650).default(28),
+    LW_GOV_TURNOUT_BPS: z.coerce.number().int().min(0).max(10_000).default(7000),
+    // Salário semanal por faixa das coortes empregadas (centavos, múltiplos de 100): base de renda
+    // da cohort_tax (ADR 0011 §6.3). JSON parcial sobre {"low":30000,"mid":60000,"high":120000}.
+    LW_GOV_COHORT_WAGE: z
+      .string()
+      .default('{}')
+      .transform((value, ctx) => {
+        try {
+          return govCohortWageOverrideSchema.parse(JSON.parse(value));
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'JSON de LW_GOV_COHORT_WAGE inválido ({"low","mid","high"} em centavos, múltiplos de 100)' });
+          return z.NEVER;
+        }
+      }),
+    // Tetos próprios da cohort_tax, por parte (§6.3): centavos por trabalhador e por pessoa, por semana.
+    LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER: z.coerce.number().int().min(0).max(100_000_000).default(150_000),
+    LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA: z.coerce.number().int().min(0).max(100_000_000).default(100_000),
     LW_LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
   });
 

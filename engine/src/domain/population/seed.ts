@@ -105,7 +105,13 @@ const RESIDENCE_CENTERS: Record<string, Array<{ name: string; x: number; y: numb
     { name: 'El Burro Heights', x: 1300, y: -1700, z: 55 },
   ],
   sandy_shores: [{ name: 'Sandy Shores', x: 1850, y: 3700, z: 33 }],
+  // Paleto Bay (ADR 0011 §3.1): só semeada pelo seed do governo (PALETO_BAY_RESIDENCES).
+  paleto_bay: [
+    { name: 'Paleto Bay', x: -250, y: 6300, z: 31 },
+    { name: 'Procopio Drive', x: -100, y: 6450, z: 31 },
+  ],
 };
+/** Residências padrão do seed da população (sem Paleto Bay, que vem do seed do governo). */
 export const RESIDENCES_PER_REGION: Record<string, number> = { los_santos: 70, sandy_shores: 25 };
 
 /**
@@ -116,6 +122,8 @@ export const RESIDENCES_PER_REGION: Record<string, number> = { los_santos: 70, s
 export const ARRIVAL_POINTS: Record<string, { name: string; x: number; y: number; z: number; heading: number }> = {
   los_santos: { name: 'Praça Legion (centro de Los Santos)', x: 195.2, y: -933.8, z: 30.7, heading: 145 },
   sandy_shores: { name: 'Ponto de ônibus da Alhambra Drive (Sandy Shores)', x: 1951.6, y: 3740.9, z: 32.3, heading: 210 },
+  // Só é gravado quando a região existe (seed do governo): o INSERT abaixo exige a linha em regions.
+  paleto_bay: { name: 'Praça de Paleto Bay (Paleto Boulevard)', x: -150.0, y: 6300.0, z: 31.5, heading: 45 },
 };
 
 export const arrivalPointCode = (region: string) => `arrival:${region}`;

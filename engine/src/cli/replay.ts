@@ -33,7 +33,8 @@ import { runMigrations } from '../migrate.js';
  * `--keep` mantém a base para investigar (apague depois com --cleanup).
  */
 
-const cliConfig = configFields.pick({ LW_DATABASE_URL: true, LW_LOG_LEVEL: true });
+// O governo entra no replay com a mesma configuração do runtime (registerReplayableHandlers).
+const cliConfig = configFields.pick({ LW_DATABASE_URL: true, LW_LOG_LEVEL: true, LW_GOV_ENABLED: true, LW_GOV_PLAYER_CITIZENID: true });
 const isoDate = z.iso.datetime({ offset: true }).transform((v) => new Date(v));
 const seqArg = z.string().regex(/^\d{1,19}$/).transform((v) => BigInt(v));
 const SCRATCH_PREFIX = 'lw_replay_';
@@ -182,7 +183,7 @@ async function main(): Promise<number> {
     await runMigrations(scratch, { logger });
     const registry = new EventHandlerRegistry();
     registerLoggingHandlers(registry, EVENT_TYPES);
-    registerReplayableHandlers(registry);
+    registerReplayableHandlers(registry, { gov: { enabled: cfg.data.LW_GOV_ENABLED, playerCitizenId: cfg.data.LW_GOV_PLAYER_CITIZENID } });
     const report = await replayCheck({ source, scratch, registry, logger, ...window });
     console.log(JSON.stringify({ ...report, scratch_database: values.keep ? scratchName : null }, null, 2));
     return report.ok ? 0 : 1;
