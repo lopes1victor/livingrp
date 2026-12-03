@@ -21,7 +21,9 @@ npm ci
 
 Variáveis (validadas por zod em `src/config.ts`): `LW_DATABASE_URL`, `LW_REDIS_URL`,
 `LW_BRIDGE_TOKEN` (≥ 32 caracteres), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
-`LW_TIME_SCALE` (1), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
+`LW_TIME_SCALE` (1), `LW_TICK_FAST_S`/`LW_TICK_MEDIUM_S`/`LW_TICK_SLOW_S`/`LW_TICK_DEMOGRAPHIC_S`
+(60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
+`LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
 precedência sobre o `.env`.
 
 ## Rodar
@@ -36,7 +38,66 @@ npm run build && npm start
 
 - `GET /v1/health` — público: `{ ok, version, virtual_time }`.
 - `/v1/bridge/*` — exige `Authorization: Bearer $LW_BRIDGE_TOKEN` (401 sem token).
-  `GET /v1/bridge/ping` e `GET /v1/bridge/npc-numbers` (CONTRACT §4).
+  - `GET /v1/bridge/ping` e `GET /v1/bridge/npc-numbers` (CONTRACT §4).
+  - `POST /v1/bridge/events` — ingestão idempotente (contrato §1).
+  - `GET /v1/bridge/commands?after=&wait=` — long-poll (contrato §2).
+  - `POST /v1/bridge/commands/{id}/result` — resultado idempotente (200 / 409; resultado tardio
+    sobre final incerto → 200 `reconciled`).
+
+## Eventos, comandos e relógio (B1)
+
+- **Eventos** (`src/events/`): cada evento é validado (zod, `src/bridge/contract.ts`) e gravado em
+  `world_events` com `ON CONFLICT (id) DO NOTHING`; se for novo, os handlers de domínio
+  registrados em `EventHandlerRegistry` rodam **na mesma transação**. Falha inesperada → 503 e a
+  ponte reenvia (o que já entrou volta como `duplicates`). Handlers com `{ replay: true }`
+  também rodam em `replayEvents`; os demais (efeito externo) nunca são re-executados.
+- **Comandos** (`src/commands/`): `enqueueCommand(client, …)` valida o payload e grava em
+  `bridge_commands` na transação de quem decidiu. O `seq` é alocado sob advisory lock até o
+  COMMIT (ordem de seq = ordem de commit; o long-poll nunca pula comando) e um trigger dispara
+  `NOTIFY lw_bridge_commands`, que acorda o long-poll (LISTEN numa conexão dedicada). Resultado
+  repetido compara só `status`+`data`. **Deadline = prazo para começar**: o long-poll grava a
+  entrega (`delivered_at`, `delivery_count`); só comando nunca entregue expira como
+  `failed`/`deadline` (após deadline + `LW_COMMAND_GRACE_S`). Entregue e sem resultado tem teto
+  de execução (`timeout_s` do payload, senão padrão por tipo / `LW_COMMAND_EXEC_TIMEOUTS`) e
+  termina `failed`/`execution_timeout` com `data.uncertain = true`; um resultado da ponte que
+  chegue depois de um final incerto é gravado em `reconciliation` (200) e chama `onResult` com
+  `reconciliation: true`. Handler de resultado que lança erro roda isolado num SAVEPOINT: o
+  resultado fica gravado, o erro vai para `handler_error` (alerta; `POST /result` responde 200 com
+  `warning`) e a varredura de prazos segue para os próximos comandos; um comando cuja finalização
+  falha `MAX_FINALIZE_FAILURES` vezes vira `failed`/`handler_error` incerto. Resultados `money.*`
+  vão para o ledger (`src/commands/money-results.ts`); `player_offline` é reentregue com a mesma
+  chave após espera de 5 s, 30 s e 120 s (`not_before`). Dinheiro: entregue até a retenção mesmo com deadline vencido; nunca
+  entregue e mais velho que isso → `failed`/`money_retention` incerto.
+  **Enfileire sempre no fim da transação** (o INSERT segura o lock de seq até o COMMIT); em
+  handlers de evento/tick use `ctx.enqueueCommand`, que adia o INSERT para o fim.
+  `withTransaction` refaz a transação em deadlock/serialização (40P01/40001).
+  `classifyResult` dá a leitura de negócio (`uncertain` = conciliar; `retryable` = `player_offline`).
+  `DELETE`/`TRUNCATE` em `bridge_commands` são bloqueados; o banco também exige tipo do contrato
+  e payload objeto.
+- **Relógio** (`src/clock/`): `VirtualClock` (monotônico, escala `LW_TIME_SCALE`) persiste em
+  `world_clock` por checkpoint; ao religar retoma do maior instante já gravado, sem contar o tempo
+  desligado. **Toda gravação de hora virtual usa `clock.stamp(client)`** dentro da própria
+  transação: o carimbo avança `world_clock` junto com o dado, então a retomada nunca fica antes
+  de nada gravado. A migração 0006 repete a regra por trigger (`lw_world_clock_advance`) em
+  `world_events`, `ledger_transactions`, `money_requests`, `memories` e `tasks`; **tabela nova com
+  hora virtual precisa do mesmo trigger**. O health só lê: devolve o maior entre o relógio e o último checkpoint.
+  `TickScheduler` roda os ticks `fast/medium/slow/demographic` exatamente uma vez por
+  número (`world_ticks`, mesma transação dos handlers de `TickRegistry`; linhas semeadas pela
+  migração). Um `pg_try_advisory_lock` numa conexão dedicada (`PgLeaderLock`) elege o agendador
+  **por mundo/banco**; o checkpoint do relógio não depende da eleição.
+- **Redis**: conexão aberta em segundo plano (`src/runtime.ts`), fora do caminho crítico: o motor
+  sobe e mantém relógio, ticks, eventos e comandos com o Redis fora do ar.
+- **Ordem de locks (única em todo o motor): 1) linha de `world_clock` → 2) advisory lock do
+  `seq` de `bridge_commands`.** Quem grava hora virtual carimba com `clock.peek` (sem lock) e,
+  no FIM da transação, persiste o relógio com `clock.stamp(client, t)` **antes** de enfileirar
+  comandos; o tick faz o checkpoint antes dos comandos. O trigger de `seq` (0002) trava a linha
+  do relógio antes do advisory, então até um INSERT de comando "solto" segue a ordem. Os triggers
+  da 0006 são `DEFERRED` (rodam no COMMIT), e a linha do relógio fica travada só no fim da
+  transação. Evento duplicado não toca no relógio. Teste de carga: `test/lock-order.test.ts`
+  (6 emissores + ticks enfileirando comandos, 0 deadlocks).
+- **Snapshot/replay** (`src/events/snapshot.ts`): projeções puras `(estado, evento) → estado`
+  sobre `world_events` em ordem de `ingest_seq`, com snapshots em `world_snapshots`. Exemplo:
+  `presenceProjection` (jogadores online e posição).
 
 ## Testar
 
@@ -49,6 +110,7 @@ npm test          # vitest
 
 Cada arquivo de teste cria um banco `lw_test_*` próprio no Postgres do compose, aplica as
 migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_TEST_DATABASE_URL`.
+O Redis dos testes pode ser trocado com `LW_TEST_REDIS_URL`.
 
 ## Migrações
 
@@ -56,6 +118,10 @@ migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_T
   seu registro em `schema_migrations` (versão, nome, checksum SHA-256).
 - Um advisory lock impede dois processos migrando ao mesmo tempo.
 - **Nunca edite uma migração já aplicada**: o runner recusa checksum diferente. Crie outra.
+- A 0002 pode ser aplicada depois da 0003/0004 (ordem de merge). Ela cria CHECKs em
+  `bridge_commands` (tipo do contrato e payload objeto): num banco de dev com linhas fora do
+  padrão nessa tabela a migração falha — recrie o banco (`DROP/CREATE DATABASE` dentro do
+  container, nunca `docker compose down -v`) ou corrija as linhas antes.
 
 ## Invariantes garantidos pelo banco
 

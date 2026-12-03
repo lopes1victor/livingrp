@@ -26,6 +26,8 @@ const EXPECTED_TABLES = [
   'vehicles',
   'world_clock',
   'world_events',
+  'world_snapshots',
+  'world_ticks',
 ];
 
 describe('runner de migrações', () => {
