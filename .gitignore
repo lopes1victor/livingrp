@@ -7,4 +7,11 @@ cache/
 txData/
 *.log
 .vs/
-node_modules/
+node_modules/# Living World
+.env
+.env.*
+!.env.example
+lw_secrets.cfg
+.replxx_history
+coverage/
+dist-engine/

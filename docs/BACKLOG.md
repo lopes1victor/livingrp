@@ -1,0 +1,55 @@
+# Backlog priorizado
+
+IDs iguais aos da planilha do roadmap. Status aqui é indicativo; a planilha é atualizada pela guardiã a cada merge.
+Ordem = prioridade. "Lote" agrupa o que pode rodar em paralelo.
+
+## Concluído
+- F0-01..F0-04 auditoria; base Qbox escolhida.
+- F1-01, F1-02 servidor FiveM + Qbox + MariaDB no ar.
+- F1-04 repositório (este repo; raiz = server-data).
+
+## Lote A — em paralelo agora
+
+### A1 · engine: esqueleto, Postgres e migrações (F1-05, F1-06)
+- `engine/` Node 24 + TypeScript ESM, Fastify, zod, pino, vitest, `pg`.
+- `docker-compose.yml` na raiz com `postgres:16` e `redis:7` (portas só em 127.0.0.1); `.env.example`.
+- Runner de migrações SQL versionadas (`engine/migrations/NNNN_*.sql`, tabela `schema_migrations`).
+- Migração inicial: `citizens`, `households`, `household_members`, `occupations`, `accounts`, `ledger_transactions`, `ledger_entries`, `tasks`, `memories`, `world_events`, `bridge_commands`, `world_clock`.
+- `GET /v1/health`; autenticação Bearer nas rotas `/v1/bridge/*`.
+- Testes: migração aplica do zero e é reexecutável; health; 401 sem token.
+- **Aceite:** `docker compose up -d && cd engine && npm ci && npm test` verde.
+
+### A2 · lw_bridge: esqueleto e adaptadores de identidade/dinheiro (F1-12, F1-13 parte 1)
+- `resources/[livingworld]/lw_bridge` (fxmanifest, Lua 5.4, ox_lib), convars do contrato, `lw_secrets.cfg.example`.
+- Cliente HTTP do contrato: fila de eventos com retry/backoff, long-poll de comandos, envio de resultados, dedupe por `id`.
+- Adaptadores (só exports públicos): identidade (`qbx_core` → `citizenid`, nome, telefone), dinheiro (`qbx_core` Player money / Renewed-Banking) com idempotência por KVP.
+- Eventos `player.loaded`, `player.dropped`, `player.position` (throttle).
+- Lógica pura em módulos testáveis com busted (rodando em Docker); `docs/lw_bridge-teste-manual.md`.
+- **Aceite:** testes busted verdes; recurso sobe no servidor sem erro mesmo com o motor desligado.
+
+## Lote B — depende de A1 (e A2 para B4)
+
+- **B1** (F1-07, F1-08, F1-09) Ingestão `/v1/bridge/events` idempotente; fila/outbox de comandos com long-poll e resultados; Redis para filas/jobs; relógio virtual persistido (`LW_TIME_SCALE`) com ticks; snapshot/replay básico.
+- **B2** (F1-10, F2-01) Domínio de cidadão (pessoa, residência, família, emprego, agenda, posição lógica, veículo próprio) + seed idempotente do **Carlos** e sua família; `GET /v1/bridge/npc-numbers`.
+- **B3** (F1-11) Ledger de dupla entrada (centavos, soma zero, idempotency_key única, saldo derivado), conta `ext:qbox`; fluxo `money.charge_player`/`pay_player` conciliado com o resultado da ponte.
+- **B4** (F1-13 parte 2, F2-06, F2-08) Ponte: mensagens npwd de/para número de NPC; orquestrador físico `npc.materialize`/`npc.dematerialize` sem teleporte visível (spawn fora da visão do jogador, culling), relatório de estados.
+
+## Lote C — slice do Carlos
+
+- **C1** (F2-03) Memória: fatos com fonte, importância, resumo; contexto do agente limitado ao que o NPC sabe.
+- **C2** (F2-04, F2-12) Agente: `IntentParser` por regras (padrão/testes) + adaptador LLM opcional (Claude via env, orçamento de tokens). Saída = `Intent` zod (`PICKUP_PLAYER`, `DRIVE_TO`, `DECLINE`, `NEGOTIATE`, `SMALL_TALK`, `NOTIFY_CONTACT`).
+- **C3** (F2-05, F2-11) Motor de tarefas: validador (disponibilidade, expediente, contrato vigente, um deslocamento ativo, veículo ok) → `tasks` + comandos; máquina de estados; tarefas encadeadas (avisar outro NPC).
+- **C4** (F2-02) Rotina fora de cena: agenda por tick, deslocamento abstrato com tempo de viagem coerente.
+- **C5** (F2-10) Contratar/demitir pelo celular; salário pago pelo ledger no tick lento.
+- **C6** (F2-09) Ponte: `npc.drive_to`/`npc.wait_for_player`, estacionar, detecção de stuck/carro destruído e recuperação.
+
+## Lote D — fechamento do slice
+
+- **D1** (F2-13) Testes do slice ponta a ponta (simulador de ponte em TS), incluindo reinício do motor, recusa sem tarefa, dinheiro sem duplicação, falhas físicas.
+- **D2** (F1-14) Observabilidade: logs estruturados com `caused_by`, métricas básicas, replay de eventos.
+- **D3** (F1-15) Painel admin mínimo (cidadãos, tarefas, eventos, ledger).
+- **D4** (F1-03) Admin no jogo: documentação do `add_principal` (depende do identificador do usuário).
+- **D5** (F2-07) Voz (STT/TTS) — opcional no MVP, depois de medir custo.
+
+## Depois do slice
+Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), na ordem e dependências da planilha.
