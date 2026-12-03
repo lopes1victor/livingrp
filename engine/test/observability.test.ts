@@ -281,7 +281,50 @@ describe('GET /v1/admin/metrics', () => {
   });
 });
 
+describe('evento recusado não leva valor cru para o log', () => {
+  it('id só se for UUID; tipo desconhecido e payload inválido só pela classe', async () => {
+    const { logger, lines } = captureLogger();
+    const goodId = randomUUID();
+    await ingestEvents({ pool: db.pool, registry: new EventHandlerRegistry(), logger }, [
+      { id: 'ZZID nome do jogador', type: 'player.loaded', occurred_at: new Date().toISOString(), payload: {} },
+      { id: goodId, type: 'ZZTIPO texto livre', occurred_at: new Date().toISOString(), payload: {} },
+      { id: randomUUID(), type: 'player.dropped', occurred_at: new Date().toISOString(), payload: { citizenid: 'ZZPAYLOAD texto', reason: 7 } },
+      'ZZLIXO',
+    ]);
+    const rejected = lines.filter((l) => l.msg === 'evento recusado (payload fora do contrato)');
+    expect(rejected).toHaveLength(4);
+    expect(rejected.map((l) => l.reason)).toEqual(['invalid_envelope', 'unknown_type', 'invalid_payload', 'invalid_envelope']);
+    expect(rejected[0]!.event_id).toBeNull();
+    expect(rejected[1]!.event_id).toBe(goodId);
+    expect(JSON.stringify(lines)).not.toMatch(/ZZ/);
+  });
+});
+
 describe('cache do /metrics', () => {
+  it('LRU limitado: a entrada mais antiga sai quando passa do limite', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { adminMetrics } = await import('../src/http/admin/metrics.js');
+    const app = Fastify();
+    const ext = adminMetrics(undefined, { cacheMs: 60_000, cacheMax: 2 });
+    await app.register(async (scope) => ext(scope, { pool: db.pool }));
+    try {
+      const at = async (w: number) => (await app.inject({ method: 'GET', url: `/metrics?window_s=${w}` })).json().generated_at as string;
+      const tick = () => new Promise((r) => setTimeout(r, 5));
+      const a6 = await at(600);
+      await tick();
+      const a7 = await at(700);
+      await tick();
+      expect(await at(600)).toBe(a6); // do cache, e vira a mais recente
+      await tick();
+      const a8 = await at(800); // passa do limite (2): sai a menos recente, 700
+      await tick();
+      expect(await at(800)).toBe(a8);
+      expect(await at(700)).not.toBe(a7); // recalculada: tinha saído do cache
+    } finally {
+      await app.close();
+    }
+  });
+
   it('responde do cache por alguns segundos (mesmos parâmetros)', async () => {
     const app = await buildApp({
       config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },

@@ -34,6 +34,15 @@ export interface IngestDeps {
   metrics?: Pick<EngineMetrics, 'recordIngest'>;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REJECTION_CLASSES = new Set(['invalid_envelope', 'unknown_type', 'invalid_payload']);
+
+/** Classe do motivo de recusa ('invalid_envelope' | 'unknown_type' | 'invalid_payload'), sem o detalhe. */
+function rejectionClass(reason: string): string {
+  const cls = reason.split(':', 1)[0] ?? '';
+  return REJECTION_CLASSES.has(cls) ? cls : 'invalid';
+}
+
 // Eventos frequentes e sem efeito de negócio: log de aceite em debug (o resto em info).
 const NOISY_EVENTS = new Set<string>(['player.position']);
 
@@ -71,7 +80,12 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
     const v = validateEvent(raw);
     if (!v.ok) {
       result.rejected.push({ id: v.id, reason: v.reason });
-      deps.logger.warn({ event_id: v.id, reason: v.reason }, 'evento recusado (payload fora do contrato)');
+      // id e tipo vêm da ponte e são recusados justamente por não seguirem o contrato: podem ter
+      // texto livre. No log só vai o id se for UUID e a CLASSE do motivo (nunca o valor recusado).
+      deps.logger.warn(
+        { event_id: v.id !== null && UUID_RE.test(v.id) ? v.id : null, reason: rejectionClass(v.reason) },
+        'evento recusado (payload fora do contrato)',
+      );
       continue;
     }
     const event = v.event;

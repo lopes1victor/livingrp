@@ -139,28 +139,44 @@ async function main(): Promise<number> {
 
   const scratchName = `${SCRATCH_PREFIX}${randomBytes(4).toString('hex')}`;
   const scratchUrl = withDatabase(sourceUrl, scratchName);
-  const source = createPool(sourceUrl, 2);
-  await admin(sourceUrl, async (c) => {
-    await c.query(`CREATE DATABASE ${scratchName}`);
-    await c.query(`COMMENT ON DATABASE ${scratchName} IS '${COMMENT_PREFIX}${new Date().toISOString()}'`);
-  });
-  const scratch = createPool(scratchUrl, 2);
 
-  // Ctrl+C / terminal fechado: apaga a base (tem dado de jogador) antes de sair.
-  let cleaning = false;
+  // Interrupção (Ctrl+C, SIGTERM, SIGHUP): registrada ANTES de criar a base. O handler apaga a
+  // base com DROP ... WITH (FORCE) numa conexão administrativa própria (derruba as conexões do
+  // replay em andamento; não depende dos pools) e só então sai. Se a criação ainda estiver em
+  // curso, espera ela terminar para não deixar uma base criada depois do DROP.
+  let creation: Promise<unknown> = Promise.resolve();
   const onSignal = (signal: NodeJS.Signals) => {
-    if (cleaning) return;
-    cleaning = true;
+    if (interruptCleanup) return;
     logger.warn({ signal, database: scratchName }, 'replay interrompido; apagando a base descartável');
-    void scratch
-      .end()
+    interruptCleanup = creation
       .catch(() => undefined)
       .then(() => (values.keep ? undefined : dropScratch(sourceUrl, scratchName)))
-      .catch((err: unknown) => logger.error({ err, database: scratchName }, 'não consegui apagar; rode npm run replay -- --cleanup'))
-      .finally(() => process.exit(130));
+      .then(
+        () => undefined,
+        (err: unknown) => logger.error({ err, database: scratchName }, 'não consegui apagar; rode npm run replay -- --cleanup'),
+      )
+      .then(() => process.exit(130));
   };
   const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   for (const s of signals) process.on(s, onSignal);
+  // Gancho de teste: o teste de interrupção (fork com IPC) pede um SIGINT por mensagem, porque no
+  // Windows não dá para mandar SIGINT a outro processo. Mesmo caminho do sinal de verdade.
+  if (process.send) process.on('message', (m) => m === 'interrupt' && onSignal('SIGINT'));
+
+  creation = admin(sourceUrl, async (c) => {
+    await c.query(`CREATE DATABASE ${scratchName}`);
+    await c.query(`COMMENT ON DATABASE ${scratchName} IS '${COMMENT_PREFIX}${new Date().toISOString()}'`);
+  });
+  await creation;
+  const source = createPool(sourceUrl, 2);
+  const scratch = createPool(scratchUrl, 2);
+  // Conexão ociosa derrubada (ex.: pelo DROP ... WITH (FORCE) da interrupção) não pode virar
+  // exceção não tratada e matar o processo antes da limpeza.
+  for (const pool of [source, scratch]) {
+    pool.on('error', (err) => {
+      if (!interruptCleanup) logger.error({ err }, 'erro em conexão ociosa do replay');
+    });
+  }
 
   try {
     await runMigrations(scratch, { logger });
@@ -171,7 +187,8 @@ async function main(): Promise<number> {
     console.log(JSON.stringify({ ...report, scratch_database: values.keep ? scratchName : null }, null, 2));
     return report.ok ? 0 : 1;
   } finally {
-    if (!cleaning) {
+    // Interrompido: quem apaga é o handler (os pools podem estar quebrados pelo DROP FORCE).
+    if (!interruptCleanup) {
       for (const s of signals) process.off(s, onSignal);
       await scratch.end();
       await source.end();
@@ -181,10 +198,19 @@ async function main(): Promise<number> {
   }
 }
 
+/** Limpeza disparada por sinal; enquanto existir, ninguém sai antes dela (ela mesma sai com 130). */
+let interruptCleanup: Promise<void> | null = null;
+
+async function finish(code: number): Promise<never> {
+  if (interruptCleanup) await interruptCleanup;
+  process.exit(code);
+}
+
 main().then(
-  (code) => process.exit(code),
+  (code) => finish(code),
   (error: unknown) => {
-    console.error(error);
-    process.exit(1);
+    // Erro causado pela interrupção (ex.: DROP FORCE derrubou a cópia): espera a limpeza.
+    if (!interruptCleanup) console.error(error);
+    return finish(1);
   },
 );

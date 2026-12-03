@@ -20,7 +20,8 @@ import type { AdminExtension } from '../routes/admin.js';
  * de NPC. Nada de payload, texto, telefone ou nome.
  *
  * Cache: a resposta fica `cacheMs` (padrão 5 s) em memória por combinação de parâmetros, para
- * várias abas ou um coletor não multiplicarem as ~19 consultas agregadas.
+ * várias abas ou um coletor não multiplicarem as ~19 consultas agregadas. LRU de no máximo
+ * `cacheMax` (padrão 50) entradas; as vencidas saem a cada inserção.
  */
 
 const query = z.strictObject({
@@ -291,10 +292,12 @@ const round3 = (n: number) => Math.round(n * 1000) / 1000;
 const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
 
 /** Extensão do painel: GET /v1/admin/metrics. */
-export function adminMetrics(metrics?: EngineMetrics, opts: { cacheMs?: number } = {}): AdminExtension {
+export function adminMetrics(metrics?: EngineMetrics, opts: { cacheMs?: number; cacheMax?: number } = {}): AdminExtension {
   const cacheMs = opts.cacheMs ?? 5000;
+  // LRU limitado: variar window_s × virtual_days não cresce a memória sem fim.
+  const cacheMax = opts.cacheMax ?? 50;
   const cache = new Map<string, { value: ReturnType<typeof collectMetrics>; expiresAt: number }>();
-  return async (scope, { pool }) => {
+  const ext: AdminExtension = async (scope, { pool }) => {
     scope.get('/metrics', async (request, reply) => {
       const parsed = query.safeParse(request.query ?? {});
       if (!parsed.success) {
@@ -307,16 +310,24 @@ export function adminMetrics(metrics?: EngineMetrics, opts: { cacheMs?: number }
       const key = `${parsed.data.window_s}:${parsed.data.virtual_days}`;
       const now = Date.now();
       const hit = cache.get(key);
-      if (hit && hit.expiresAt > now) return hit.value;
+      if (hit && hit.expiresAt > now) {
+        cache.delete(key);
+        cache.set(key, hit); // mais recente no fim (ordem do Map = LRU)
+        return hit.value;
+      }
       // Guarda a PROMESSA: chamadas simultâneas esperam a mesma consulta.
       const value = collectMetrics(pool, {
         windowS: parsed.data.window_s,
         virtualDays: parsed.data.virtual_days,
         ...(metrics ? { metrics } : {}),
       });
+      cache.delete(key);
       cache.set(key, { value, expiresAt: now + cacheMs });
+      for (const [k, e] of cache) if (e.expiresAt <= now) cache.delete(k);
+      while (cache.size > cacheMax) cache.delete(cache.keys().next().value as string);
       value.catch(() => cache.delete(key));
       return value;
     });
   };
+  return ext;
 }
