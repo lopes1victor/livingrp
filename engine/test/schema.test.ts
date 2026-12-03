@@ -62,7 +62,8 @@ describe('ledger de dupla entrada', () => {
   let c: string;
 
   beforeAll(async () => {
-    a = await newAccount('ext:qbox');
+    // 'ext:qbox' agora é semeada pela 0004 (e o prefixo 'ext:' é reservado a contas externas).
+    a = await newAccount('test:compensacao');
     b = await newAccount();
     c = await newAccount();
   });
@@ -220,11 +221,14 @@ describe('ledger de dupla entrada', () => {
     await expect(pool.query(`UPDATE ledger_transactions SET description = 'x' WHERE id = $1`, [txId])).rejects.toThrow(
       /só aceita inserções/,
     );
-    await expect(pool.query('TRUNCATE ledger_entries, ledger_transactions')).rejects.toThrow(/só aceita inserções/);
+    // CASCADE: desde a 0004, money_requests referencia ledger_transactions.
+    await expect(pool.query('TRUNCATE ledger_entries, ledger_transactions CASCADE')).rejects.toThrow(
+      /só aceita inserções/,
+    );
   });
 
-  it('código de conta é único (ex.: ext:qbox)', async () => {
-    await expect(newAccount('ext:qbox')).rejects.toMatchObject({ code: '23505' });
+  it('código de conta é único', async () => {
+    await expect(newAccount('test:compensacao')).rejects.toMatchObject({ code: '23505' });
   });
 });
 

@@ -15,6 +15,8 @@ const EXPECTED_TABLES = [
   'ledger_entries',
   'ledger_transactions',
   'memories',
+  'money_request_commands',
+  'money_requests',
   'occupations',
   'places',
   'schema_migrations',
