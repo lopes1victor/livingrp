@@ -64,7 +64,7 @@ export async function justiceRulesOf(client: PoolClient, version: number): Promi
 }
 
 /** Evento interno idempotente (id estável pela chave). Payload só com ids e códigos. */
-async function emit(
+export async function emitJusticeEvent(
   client: PoolClient,
   eventKey: string,
   type: string,
@@ -311,7 +311,7 @@ export async function reportPerception(
   const caseId = lc.rows[0]!.id;
   const caseCreated = opened.rows[0] !== undefined;
   if (caseCreated) {
-    await emit(client, `case_opened:${caseId}`, 'justice.case_opened', { case_id: caseId, crime: p.crime, institution: input.institution }, input.at, cause);
+    await emitJusticeEvent(client, `case_opened:${caseId}`, 'justice.case_opened', { case_id: caseId, crime: p.crime, institution: input.institution }, input.at, cause);
   }
   if (lc.rows[0]!.status === 'closed' || lc.rows[0]!.status === 'archived') {
     return { case_id: caseId, case_created: caseCreated, evidence_id: null, evidence_created: false, flagrante_id: null };
@@ -329,7 +329,7 @@ export async function reportPerception(
     (await client.query<{ id: string }>('SELECT id::text FROM case_evidence WHERE case_id = $1 AND perception_id = $2', [caseId, input.perception_id]))
       .rows[0]!.id;
   if (evidenceCreated) {
-    await emit(
+    await emitJusticeEvent(
       client,
       `evidence_added:${evidenceId}`,
       'justice.evidence_added',
@@ -361,7 +361,7 @@ export async function reportPerception(
         f.rows[0]?.id ??
         (await client.query<{ id: string }>('SELECT id FROM flagrante_records WHERE perception_id = $1', [input.perception_id])).rows[0]!.id;
       if (f.rows[0]) {
-        await emit(client, `flagrante_opened:${flagranteId}`, 'justice.flagrante_opened', { case_id: caseId, flagrante_id: flagranteId }, input.at, cause);
+        await emitJusticeEvent(client, `flagrante_opened:${flagranteId}`, 'justice.flagrante_opened', { case_id: caseId, flagrante_id: flagranteId }, input.at, cause);
       }
     }
   }
@@ -518,7 +518,7 @@ export async function requestWarrant(
     return { requested: true, warrant_id: rows[0]!.id, created: false, status: rows[0]!.status };
   }
   const id = ins.rows[0].id;
-  await emit(client, `warrant_requested:${id}`, 'justice.warrant_requested', { warrant_id: id, case_id: input.case_id, institution: input.institution }, input.at, cause);
+  await emitJusticeEvent(client, `warrant_requested:${id}`, 'justice.warrant_requested', { warrant_id: id, case_id: input.case_id, institution: input.institution }, input.at, cause);
   return { requested: true, warrant_id: id, created: true, status: 'requested' };
 }
 
@@ -572,7 +572,7 @@ export async function decideWarrant(
       cause,
     ],
   );
-  await emit(
+  await emitJusticeEvent(
     client,
     `warrant_decided:${input.warrant_id}`,
     'justice.warrant_decided',
@@ -589,9 +589,9 @@ export async function decideWarrant(
 
 /**
  * Avalia a ordem de prisão contra a base legal do alvo e grava o desfecho no evento
- * `justice.arrest_order` (chave idempotente). Nenhuma operação policial nasce aqui: a abertura
- * de `police_operations` com base aceita é da etapa 2. O jogador como alvo é recusado com
- * `target_is_player` (§7).
+ * `justice.arrest_order` (chave idempotente). Nenhuma operação policial nasce aqui: quem abre
+ * `police_operations` na mesma transação é `orderArrest` (operations.ts, etapa 2). O jogador como
+ * alvo é recusado com `target_is_player` (§7).
  */
 export async function evaluateArrestOrder(
   client: PoolClient,
@@ -623,16 +623,18 @@ export async function evaluateArrestOrder(
     `SELECT id, target_citizen_id, status, window_ends_at_virtual FROM flagrante_records WHERE target_citizen_id = $1 AND status = 'open'`,
     [input.target_citizen_id],
   );
+  const escaped = await client.query<{ id: string }>(`SELECT id FROM custody WHERE citizen_id = $1 AND status = 'escaped'`, [input.target_citizen_id]);
   const decision = checkLegalBasis(
     {
       target: { citizen_id: input.target_citizen_id, kind: target.kind, status: target.status },
       warrants: warrants.rows,
       flagrantes: flagrantes.rows,
+      escaped_custody_ids: escaped.rows.map((r) => r.id),
     },
     input.at,
   );
   const ids = { target_citizen_id: input.target_citizen_id, requester_citizen_id: input.requester_citizen_id ?? null };
-  const written = await emit(
+  const written = await emitJusticeEvent(
     client,
     eventKey,
     'justice.arrest_order',

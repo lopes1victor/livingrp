@@ -15,6 +15,7 @@ const EXPECTED_TABLES = [
   'ai_usage',
   'bridge_commands',
   'business_successions',
+  'capture_attempts',
   'case_evidence',
   'citizen_activity',
   'citizen_activity_log',
@@ -25,6 +26,9 @@ const EXPECTED_TABLES = [
   'commitment_events',
   'commitments',
   'contract_pay_periods',
+  'custody',
+  'custody_arrests',
+  'custody_slots',
   'demographic_events',
   'demographic_moves',
   'economy_checks',
@@ -38,6 +42,7 @@ const EXPECTED_TABLES = [
   'incidents',
   'job_offers',
   'job_vacancies',
+  'justice_jobs',
   'justice_rules',
   'karma_entries',
   'ledger_entries',
@@ -50,8 +55,11 @@ const EXPECTED_TABLES = [
   'perceptions',
   'place_aliases',
   'places',
+  'police_operation_members',
+  'police_operations',
   'population_cohorts',
   'population_reconciliations',
+  'prison_visits',
   'promotion_requests',
   'regions',
   'rel_rules_versions',
@@ -62,6 +70,7 @@ const EXPECTED_TABLES = [
   'system_alerts',
   'task_signals',
   'task_transitions',
+  'target_sightings',
   'tasks',
   'vehicle_position_log',
   'vehicles',
@@ -153,18 +162,20 @@ describe('runner de migrações', () => {
   });
 
   it('0026 fora de ordem (regra 3): aplicada depois da 0032 dá o mesmo esquema da ordem normal', async () => {
-    // Banco existente com tudo até a 0032, menos a 0026 (que entra depois, pelo runner).
+    // Banco existente com tudo até a 0032, menos a 0026 (que entra depois, pelo runner). A 0034
+    // depende da 0026 (flagrante_records, justice_rules), então sai junto e entra depois dela.
     const late = await createTestDatabase('migrate_0026');
     const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
     try {
       await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
       await rm(join(dir, '0026_justica_base_legal.sql'));
+      await rm(join(dir, '0034_justica_operacao_custodia.sql'));
       await runMigrations(late.pool, { dir });
       await late.pool.query(
         `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
       );
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0026_justica_base_legal.sql']);
+      expect(second.applied).toEqual(['0026_justica_base_legal.sql', '0034_justica_operacao_custodia.sql']);
       const shape = async (pool: TestDatabase['pool']) =>
         (
           await pool.query<{ t: string }>(
@@ -180,6 +191,43 @@ describe('runner de migrações', () => {
         ).rows[0]!.t;
       expect(await shape(late.pool)).toBe(await shape(db.pool));
       expect(await shape(db.pool)).toMatch(/places_kind_check:CHECK .*'shelter'.*'police_station'.*'prison'/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await late.drop();
+    }
+  });
+
+  it('0034 fora de ordem (regra 3): aplicada por último (por exemplo, depois da 0033) dá o mesmo esquema', async () => {
+    const late = await createTestDatabase('migrate_0034');
+    const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
+    try {
+      await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
+      await rm(join(dir, '0034_justica_operacao_custodia.sql'));
+      await runMigrations(late.pool, { dir });
+      const second = await runMigrations(late.pool);
+      expect(second.applied).toEqual(['0034_justica_operacao_custodia.sql']);
+      const tables = ['places', 'flagrante_records', 'tasks', 'police_operations', 'police_operation_members', 'target_sightings', 'capture_attempts',
+        'custody_slots', 'custody', 'custody_arrests', 'prison_visits', 'justice_jobs'];
+      const shape = async (pool: TestDatabase['pool']) =>
+        (
+          await pool.query<{ t: string }>(
+            `SELECT string_agg(x, E'
+' ORDER BY x) AS t FROM (
+               SELECT r.relname || ':' || c.conname || ':' || pg_get_constraintdef(c.oid) AS x
+                 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid WHERE r.relname = ANY($1)
+               UNION ALL
+               SELECT tablename || ':' || indexname || ':' || indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = ANY($1)
+               UNION ALL
+               SELECT event_object_table || ':' || trigger_name || ':' || action_timing || ' ' || event_manipulation
+                 FROM information_schema.triggers WHERE event_object_table = ANY($1)
+               UNION ALL
+               SELECT table_name || '.' || column_name || ':' || data_type || ':' || is_nullable || ':' || coalesce(column_default, '')
+                 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1)) s`,
+            [tables],
+          )
+        ).rows[0]!.t;
+      expect(await shape(late.pool)).toBe(await shape(db.pool));
+      expect(await shape(db.pool)).toMatch(/tasks_movement_types.*POLICE_ESCORT/);
     } finally {
       await rm(dir, { recursive: true, force: true });
       await late.drop();

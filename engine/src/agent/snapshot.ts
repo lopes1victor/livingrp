@@ -80,6 +80,13 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
     [npcId, now],
   );
 
+  // Preso (ADR 0009 §6.4, etapa 2): R04 recusa deslocamento; a custódia manda na posição.
+  const held = await client.query(
+    `SELECT 1 FROM custody WHERE citizen_id = $1 AND status IN ('booking', 'remand', 'serving')
+     UNION ALL SELECT 1 FROM custody_arrests WHERE citizen_id = $1 AND custody_id IS NULL LIMIT 1`,
+    [npcId],
+  );
+
   const position: Vec3 = c.x !== null && c.y !== null && c.z !== null ? { x: c.x, y: c.y, z: c.z } : { x: 0, y: 0, z: 0 };
   const snapshot: NpcSnapshot = {
     citizen_id: npcId,
@@ -87,6 +94,7 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
     status: c.status,
     // Dormir não é interrompível; demais atividades da agenda são (C4 refina).
     activity: { name: block?.activity ?? 'free', interruptible: block?.activity !== 'sleep' },
+    ...(held.rows.length > 0 ? { incapacitated: true } : {}),
     on_shift: onShift,
     ...(onShift && block ? { shift_ends_at: endOfBlock(now, block.end) } : {}),
     logical_position: position,

@@ -36,8 +36,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0030 | Hora virtual da saída do domicílio: `household_members.left_virtual_at` (óbito e migração interna; backfill das saídas por morte pela hora do evento `death`) | fix/F3-mortes-reprocessar | 0017, 0024 | main |
 | 0031 | Relações, parte 2 (ADR 0010 §6, §7.2; revisão do #68): só índices. `task_transitions_finished_vt_idx` (fila do consumidor em tempo virtual), `commitments_open_kind_idx` e `commitments_open_parties_idx` (verificadores e poda), BRIN em `created_at` de `social_acts`, `relationship_entries` e `commitment_events` (`/metrics` por janela). Único parcial `commitment_events_ledger_once_idx` (um lançamento resolve no máximo um `pay`, revisão do #71). | feat/F4-05-relacoes-p2 | 0010, 0028 | main |
 | 0032 | Hora virtual da entrada no domicílio: `household_members.joined_virtual_at` (gerador, nascimento e seed; backfill pelo evento do livro demográfico com movimento +1 do cidadão gravado até a entrada) | feat/F4-01-entrada-virtual | 0001, 0017, 0030 | main |
+| 0034 | Justiça, etapa 2 do ADR 0009 (operação, captura abstrata e custódia): `police_operations` e `police_operation_members` (uma viva por alvo), `target_sightings` (só acréscimo), `capture_attempts` (uma viva por operação; semente, instante e entradas imutáveis), `custody_slots` (só em `police_station`/`prison`, com staging do mesmo lugar), `custody` (uma ativa por cidadão e por cela), `custody_arrests` (PK `arrest:<operation_id>`), `prison_visits` (só o esquema), `justice_jobs` (fila própria dos jobs da justiça); `flagrante_records` ganha `updated_at`, `used_at_virtual`/`used_by` e a transição só `open` → `used`; `places.max_sight_m`; tipos policiais em `tasks_movement_types` (lista inteira). A 0033 (PR #80, governo) não toca nenhum desses objetos: dá o mesmo resultado aplicada antes ou depois dela (teste "0034 fora de ordem" em `migrate.test.ts`) | feat/F5-16-justica-etapa2 | 0001, 0003, 0010, 0017, 0026 | em revisão |
 
-Próximo livre: 0033.
+Próximo livre: 0035 (a 0033 é do PR #80, governo).
 
 ## Regras
 
