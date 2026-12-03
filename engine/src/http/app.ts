@@ -6,6 +6,7 @@ import { CommandOutbox } from '../commands/outbox.js';
 import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
 import { EventHandlerRegistry } from '../events/registry.js';
+import { adminRoutes } from './routes/admin.js';
 import { bridgeCommandsRoutes } from './routes/bridge-commands.js';
 import { bridgeEventsRoutes } from './routes/bridge-events.js';
 import { bridgeNpcNumbersRoutes } from './routes/bridge-npc-numbers.js';
@@ -13,7 +14,7 @@ import { bridgeRoutes } from './routes/bridge.js';
 import { healthRoutes } from './routes/health.js';
 
 export interface AppDeps {
-  config: Pick<Config, 'LW_BRIDGE_TOKEN'>;
+  config: Pick<Config, 'LW_BRIDGE_TOKEN' | 'LW_ADMIN_TOKEN'>;
   pool: Pool;
   logger: Logger;
   /** Relógio virtual (health e carimbo dos eventos). Sem ele, health lê world_clock. */
@@ -77,6 +78,9 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     ...(clock ? { clock } : {}),
   });
   await app.register(bridgeCommandsRoutes, { prefix: '/v1/bridge', token, outbox });
+  if (deps.config.LW_ADMIN_TOKEN) {
+    await app.register(adminRoutes, { token: deps.config.LW_ADMIN_TOKEN, pool: deps.pool });
+  }
 
   return app;
 }

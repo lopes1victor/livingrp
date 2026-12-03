@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Living World · admin</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+  <header>
+    <h1>Living World · admin</h1>
+    <form id="login" autocomplete="off">
+      <label>Token <input id="token" type="password" required minlength="32" spellcheck="false"></label>
+      <label>Operador <input id="operator" required pattern="[a-z0-9][a-z0-9_.\-]{0,39}" placeholder="ex.: ana"></label>
+      <button type="submit">Entrar</button>
+      <button type="button" id="logout" hidden>Sair</button>
+    </form>
+    <p id="status" role="status"></p>
+  </header>
+
+  <nav id="tabs" hidden>
+    <button data-tab="citizens" class="active">Cidadãos</button>
+    <button data-tab="accounts">Contas</button>
+    <button data-tab="money">Pedidos de dinheiro <span id="uncertain-badge" class="badge" hidden></span></button>
+    <button data-tab="later" title="Entram com o PR #10">Eventos · Tarefas · Comandos</button>
+  </nav>
+
+  <main id="app" hidden>
+    <section id="tab-citizens">
+      <form id="citizen-filter" class="filters">
+        <input name="q" placeholder="nome, telefone ou id">
+        <select name="kind"><option value="">todos</option><option value="npc">NPC</option><option value="player">jogador</option></select>
+        <select name="status"><option value="">qualquer status</option><option>alive</option><option>dead</option><option>missing</option><option>emigrated</option></select>
+        <button type="submit">Filtrar</button>
+      </form>
+      <table>
+        <thead><tr><th>Nome</th><th>Tipo</th><th>Status</th><th>Posição</th><th>Emprego</th><th>Veículos</th><th></th></tr></thead>
+        <tbody id="citizens-body"></tbody>
+      </table>
+      <div id="citizen-detail" class="panel" hidden></div>
+    </section>
+
+    <section id="tab-accounts" hidden>
+      <form id="account-filter" class="filters">
+        <select name="owner_kind">
+          <option value="">todas</option><option>citizen</option><option>household</option><option>business</option>
+          <option>government</option><option>external</option><option>system</option>
+        </select>
+        <button type="submit">Filtrar</button>
+      </form>
+      <table>
+        <thead><tr><th>Dono</th><th>Tipo</th><th>Código</th><th class="num">Saldo</th><th class="num">Disponível</th><th></th></tr></thead>
+        <tbody id="accounts-body"></tbody>
+      </table>
+      <div id="statement" class="panel" hidden></div>
+    </section>
+
+    <section id="tab-money" hidden>
+      <form id="money-filter" class="filters">
+        <select name="status">
+          <option value="uncertain">uncertain</option><option value="">todos</option>
+          <option>requested</option><option>confirmed</option><option>failed</option>
+        </select>
+        <button type="submit">Filtrar</button>
+      </form>
+      <table>
+        <thead><tr><th>Criado</th><th>Tipo</th><th>Jogador</th><th class="num">Valor</th><th>Motivo</th><th>Status</th><th>Ponte</th><th></th></tr></thead>
+        <tbody id="money-body"></tbody>
+      </table>
+    </section>
+
+    <section id="tab-later" hidden>
+      <p>Eventos do mundo, tarefas e comandos da ponte entram quando o PR #10 (F1-07) estiver no main.</p>
+    </section>
+  </main>
+
+  <dialog id="dialog">
+    <form method="dialog" id="dialog-form">
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-body"></div>
+      <label>Nota (obrigatória, vai para o log de auditoria)<textarea id="dialog-note" required maxlength="500"></textarea></label>
+      <p id="dialog-error" class="error"></p>
+      <menu>
+        <button value="cancel" formnovalidate>Cancelar</button>
+        <button value="ok" id="dialog-ok">Confirmar</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <script src="/admin/admin.js"></script>
+</body>
+</html>

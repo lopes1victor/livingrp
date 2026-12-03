@@ -1,0 +1,358 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { pino } from 'pino';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  applyBridgeMoneyResult,
+  ensureCitizenAccount,
+  issueFromWorld,
+  requestChargePlayer,
+} from '../src/domain/ledger/index.js';
+import { buildApp } from '../src/http/app.js';
+import { runMigrations } from '../src/migrate.js';
+import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
+import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+const BRIDGE_TOKEN = 'token-da-ponte-de-teste-com-mais-de-32-caracteres';
+const ADMIN_TOKEN = 'token-do-admin-de-teste-com-mais-de-32-caracteres-xyz';
+const VT = new Date('2026-12-03T12:00:00Z');
+const CARLOS = SEED_IDS.citizens.carlos;
+
+let db: TestDatabase;
+let app: FastifyInstance;
+let carlosAccount: string;
+
+const asAdmin = { authorization: `Bearer ${ADMIN_TOKEN}` };
+
+async function countTransactions(): Promise<number> {
+  const { rows } = await db.pool.query<{ n: string }>('SELECT count(*) AS n FROM ledger_transactions');
+  return Number(rows[0]!.n);
+}
+
+/** Cria um pedido de cobrança e o deixa 'uncertain' (a ponte não soube dizer se cobrou). */
+async function uncertainCharge(): Promise<string> {
+  const { request } = await requestChargePlayer(db.pool, {
+    idempotency_key: `admin-test-${randomUUID()}`,
+    citizenid: 'QBX00001',
+    account: { account_id: carlosAccount },
+    amount_cents: 2500,
+    reason: 'Corrida até o aeroporto',
+    caused_by: `task:${randomUUID()}`,
+    virtual_time: VT,
+  });
+  const result = await applyBridgeMoneyResult(db.pool, {
+    request_id: request.id,
+    status: 'failed',
+    detail: 'adapter_error',
+    data: { charged: false, uncertain: true },
+  });
+  expect(result.outcome).toBe('uncertain');
+  return request.id;
+}
+
+beforeAll(async () => {
+  db = await createTestDatabase('admin');
+  await runMigrations(db.pool);
+  await seedCarlos(db.pool);
+  const account = await ensureCitizenAccount(db.pool, CARLOS);
+  carlosAccount = account.id;
+  await issueFromWorld(db.pool, {
+    idempotency_key: 'admin-test:fund',
+    description: 'patrimônio inicial',
+    caused_by: 'seed:teste',
+    virtual_time: VT,
+    account: { account_id: carlosAccount },
+    amount_cents: 100_000,
+  });
+  await db.pool.query(
+    `INSERT INTO citizens (kind, first_name, phone_number, qbox_citizenid) VALUES ('player', 'Jogador', '4155550000', 'QBX00001')`,
+  );
+  app = await buildApp({
+    config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
+    pool: db.pool,
+    logger: pino({ level: 'silent' }),
+  });
+  await app.ready();
+});
+
+afterAll(async () => {
+  await app?.close();
+  await db?.drop();
+});
+
+describe('autenticação do painel', () => {
+  const routes = [
+    ['GET', '/v1/admin/citizens'],
+    ['GET', `/v1/admin/citizens/${CARLOS}`],
+    ['GET', '/v1/admin/accounts'],
+    ['GET', '/v1/admin/money-requests'],
+    ['POST', `/v1/admin/money-requests/${randomUUID()}/resolve`],
+    ['POST', `/v1/admin/citizens/${CARLOS}/position`],
+  ] as const;
+
+  it('401 sem token em todas as rotas', async () => {
+    for (const [method, url] of routes) {
+      const res = await app.inject({ method, url, ...(method === 'POST' ? { payload: {} } : {}) });
+      expect(res.statusCode, `${method} ${url}`).toBe(401);
+      expect(res.json()).toEqual({ error: 'unauthorized' });
+      expect(res.headers['www-authenticate']).toContain('livingworld-admin');
+    }
+  });
+
+  it('o token da ponte não serve no admin', async () => {
+    for (const [method, url] of routes) {
+      const res = await app.inject({
+        method,
+        url,
+        headers: { authorization: `Bearer ${BRIDGE_TOKEN}` },
+        ...(method === 'POST' ? { payload: {} } : {}),
+      });
+      expect(res.statusCode, `${method} ${url}`).toBe(401);
+    }
+  });
+
+  it('o token do admin não serve na ponte', async () => {
+    const res = await app.inject({ method: 'GET', url: '/v1/bridge/npc-numbers', headers: asAdmin });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('token errado e esquema diferente de Bearer dão 401', async () => {
+    const wrong = await app.inject({ method: 'GET', url: '/v1/admin/citizens', headers: { authorization: `Bearer ${ADMIN_TOKEN}x` } });
+    expect(wrong.statusCode).toBe(401);
+    const basic = await app.inject({ method: 'GET', url: '/v1/admin/citizens', headers: { authorization: `Basic ${ADMIN_TOKEN}` } });
+    expect(basic.statusCode).toBe(401);
+  });
+
+  it('sem LW_ADMIN_TOKEN o painel não existe (404)', async () => {
+    const off = await buildApp({ config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN }, pool: db.pool, logger: pino({ level: 'silent' }) });
+    try {
+      expect((await off.inject({ method: 'GET', url: '/v1/admin/citizens', headers: asAdmin })).statusCode).toBe(404);
+      expect((await off.inject({ method: 'GET', url: '/admin' })).statusCode).toBe(404);
+    } finally {
+      await off.close();
+    }
+  });
+});
+
+describe('UI estática', () => {
+  it('serve /admin com CSP restrita e sem dado nenhum do banco', async () => {
+    const res = await app.inject({ method: 'GET', url: '/admin' });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toContain('text/html');
+    expect(res.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(res.headers['x-frame-options']).toBe('DENY');
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).toContain('/admin/admin.js');
+    expect(res.body).not.toContain('Carlos');
+    const js = await app.inject({ method: 'GET', url: '/admin/admin.js' });
+    expect(js.statusCode).toBe(200);
+    expect(js.headers['content-type']).toContain('javascript');
+    expect(js.body).not.toContain('innerHTML');
+  });
+});
+
+describe('leitura', () => {
+  it('lista cidadãos com posição, emprego e veículo', async () => {
+    const res = await app.inject({ method: 'GET', url: '/v1/admin/citizens?kind=npc', headers: asAdmin });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store');
+    const body = res.json();
+    expect(body.total).toBe(3);
+    const carlos = body.items.find((c: { id: string }) => c.id === CARLOS);
+    expect(carlos).toMatchObject({ display_name: 'Carlos Ramos', kind: 'npc', status: 'alive' });
+    expect(carlos.occupation).toMatchObject({ title: expect.any(String) });
+    expect(carlos.vehicles).toEqual([expect.objectContaining({ id: SEED_IDS.carlosVehicle })]);
+    expect(carlos.logical_position).toMatchObject({ kind: expect.any(String) });
+  });
+
+  it('busca por nome e valida a query', async () => {
+    const res = await app.inject({ method: 'GET', url: '/v1/admin/citizens?q=marta', headers: asAdmin });
+    expect(res.json().items.map((c: { id: string }) => c.id)).toEqual([SEED_IDS.citizens.marta]);
+    const bad = await app.inject({ method: 'GET', url: '/v1/admin/citizens?limit=0', headers: asAdmin });
+    expect(bad.statusCode).toBe(400);
+    expect(bad.json().error).toBe('invalid_input');
+  });
+
+  it('ficha do cidadão com contas e saldo; 404 e 400 nos ids', async () => {
+    const res = await app.inject({ method: 'GET', url: `/v1/admin/citizens/${CARLOS}`, headers: asAdmin });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.citizen.id).toBe(CARLOS);
+    expect(typeof body.occupations[0].salary_cents).toBe('number');
+    expect(body.accounts).toEqual([expect.objectContaining({ id: carlosAccount, balance_cents: expect.any(Number) })]);
+    expect((await app.inject({ method: 'GET', url: `/v1/admin/citizens/${randomUUID()}`, headers: asAdmin })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: '/v1/admin/citizens/nao-e-uuid', headers: asAdmin })).statusCode).toBe(400);
+  });
+
+  it('contas com saldo e extrato', async () => {
+    const list = await app.inject({ method: 'GET', url: '/v1/admin/accounts?owner_kind=citizen', headers: asAdmin });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().items).toEqual([
+      expect.objectContaining({ id: carlosAccount, owner_name: 'Carlos Ramos', balance_cents: 100_000, available_cents: 100_000 }),
+    ]);
+    const st = await app.inject({ method: 'GET', url: `/v1/admin/accounts/${carlosAccount}/statement`, headers: asAdmin });
+    expect(st.statusCode).toBe(200);
+    expect(st.json().balance.balance_cents).toBe(100_000);
+    expect(st.json().lines[0]).toMatchObject({ amount_cents: 100_000, caused_by: 'seed:teste' });
+    const missing = await app.inject({ method: 'GET', url: `/v1/admin/accounts/${randomUUID()}/statement`, headers: asAdmin });
+    expect(missing.statusCode).toBe(404);
+  });
+
+  it("money_requests: 'uncertain' primeiro e contados", async () => {
+    const id = await uncertainCharge();
+    const res = await app.inject({ method: 'GET', url: '/v1/admin/money-requests', headers: asAdmin });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.uncertain_total).toBeGreaterThanOrEqual(1);
+    expect(body.items[0]).toMatchObject({ status: 'uncertain', amount_cents: 2500 });
+    const one = await app.inject({ method: 'GET', url: `/v1/admin/money-requests/${id}`, headers: asAdmin });
+    expect(one.json().request).toMatchObject({ id, status: 'uncertain', bridge_data: { uncertain: true } });
+  });
+});
+
+describe('conciliar money_request uncertain', () => {
+  it('confirma com causa admin:<operador>, uma vez só (idempotente)', async () => {
+    const id = await uncertainCharge();
+    const before = await countTransactions();
+    const url = `/v1/admin/money-requests/${id}/resolve`;
+    const payload = { operator: 'Ana', resolution: 'confirmed', note: 'conferi o banco do jogador no Qbox' };
+
+    const first = await app.inject({ method: 'POST', url, headers: asAdmin, payload });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({
+      changed: true,
+      request: { status: 'confirmed', resolution_caused_by: 'admin:ana' },
+      transaction: { caused_by: 'admin:ana' },
+    });
+    expect(await countTransactions()).toBe(before + 1);
+
+    const again = await app.inject({ method: 'POST', url, headers: asAdmin, payload });
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toMatchObject({ changed: false, request: { status: 'confirmed' } });
+    expect(await countTransactions()).toBe(before + 1);
+
+    const opposite = await app.inject({ method: 'POST', url, headers: asAdmin, payload: { ...payload, resolution: 'failed' } });
+    expect(opposite.statusCode).toBe(409);
+    expect(await countTransactions()).toBe(before + 1);
+  });
+
+  it('falha sem lançar nada e libera a reserva', async () => {
+    const id = await uncertainCharge();
+    const before = await countTransactions();
+    const res = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/money-requests/${id}/resolve`,
+      headers: asAdmin,
+      payload: { operator: 'ana', resolution: 'failed', note: 'o Qbox não mostra a cobrança' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ changed: true, transaction: null, request: { status: 'failed', resolution_caused_by: 'admin:ana' } });
+    expect(await countTransactions()).toBe(before);
+  });
+
+  it('400 sem operador ou sem nota; 404 para pedido inexistente', async () => {
+    const id = await uncertainCharge();
+    const url = `/v1/admin/money-requests/${id}/resolve`;
+    for (const payload of [
+      { resolution: 'confirmed', note: 'x' },
+      { operator: 'ana', resolution: 'confirmed' },
+      { operator: 'Ana Maria', resolution: 'confirmed', note: 'x' },
+      { operator: 'ana', resolution: 'talvez', note: 'x' },
+    ]) {
+      const res = await app.inject({ method: 'POST', url, headers: asAdmin, payload });
+      expect(res.statusCode, JSON.stringify(payload)).toBe(400);
+    }
+    const missing = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/money-requests/${randomUUID()}/resolve`,
+      headers: asAdmin,
+      payload: { operator: 'ana', resolution: 'confirmed', note: 'x' },
+    });
+    expect(missing.statusCode).toBe(404);
+  });
+});
+
+describe('corrigir posição de cidadão', () => {
+  it('salto direto autorizado, com causa admin:<operador> no histórico; repetir não grava de novo', async () => {
+    const detail = (await app.inject({ method: 'GET', url: `/v1/admin/citizens/${CARLOS}`, headers: asAdmin })).json();
+    const from = detail.citizen.logical_position;
+    const to = { kind: 'at_place', place_id: SEED_IDS.places.cityHall };
+    const url = `/v1/admin/citizens/${CARLOS}/position`;
+    const payload = { operator: 'ana', to, expected_from: from, note: 'NPC preso fora do mapa' };
+
+    const first = await app.inject({ method: 'POST', url, headers: asAdmin, payload });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({
+      changed: true,
+      caused_by: 'admin:ana',
+      citizen: { logical_position: to, position_caused_by: 'admin:ana' },
+    });
+
+    const { rows } = await db.pool.query<{ n: string }>(
+      `SELECT count(*) AS n FROM citizen_position_log WHERE citizen_id = $1 AND caused_by = 'admin:ana'`,
+      [CARLOS],
+    );
+    expect(Number(rows[0]!.n)).toBe(1);
+
+    // Mesmo pedido de novo (expected_from agora velho): nada muda, sem erro, sem histórico novo.
+    const again = await app.inject({ method: 'POST', url, headers: asAdmin, payload });
+    expect(again.statusCode).toBe(200);
+    expect(again.json()).toMatchObject({ changed: false });
+    const after = await db.pool.query<{ n: string }>(
+      `SELECT count(*) AS n FROM citizen_position_log WHERE citizen_id = $1 AND caused_by = 'admin:ana'`,
+      [CARLOS],
+    );
+    expect(Number(after.rows[0]!.n)).toBe(1);
+  });
+
+  it('posição mudou desde que o operador olhou: 409', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/citizens/${CARLOS}/position`,
+      headers: asAdmin,
+      payload: {
+        operator: 'ana',
+        to: { kind: 'at_place', place_id: SEED_IDS.places.taxiStand },
+        expected_from: { kind: 'at_place', place_id: SEED_IDS.places.ramosHome },
+        note: 'tela antiga',
+      },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error).toBe('position_conflict');
+  });
+
+  it('recusa jogador, lugar inexistente, posição inválida e cidadão inexistente', async () => {
+    const { rows } = await db.pool.query<{ id: string }>(`SELECT id FROM citizens WHERE kind = 'player' LIMIT 1`);
+    const player = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/citizens/${rows[0]!.id}/position`,
+      headers: asAdmin,
+      payload: { operator: 'ana', to: { kind: 'at_place', place_id: SEED_IDS.places.cityHall }, note: 'x' },
+    });
+    expect(player.statusCode).toBe(400);
+
+    const unknownPlace = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/citizens/${CARLOS}/position`,
+      headers: asAdmin,
+      payload: { operator: 'ana', to: { kind: 'at_place', place_id: randomUUID() }, note: 'x' },
+    });
+    expect(unknownPlace.statusCode).toBe(400);
+
+    const invalid = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/citizens/${CARLOS}/position`,
+      headers: asAdmin,
+      payload: { operator: 'ana', to: { kind: 'teleporte' }, note: 'x' },
+    });
+    expect(invalid.statusCode).toBe(400);
+
+    const missing = await app.inject({
+      method: 'POST',
+      url: `/v1/admin/citizens/${randomUUID()}/position`,
+      headers: asAdmin,
+      payload: { operator: 'ana', to: { kind: 'at_place', place_id: SEED_IDS.places.cityHall }, note: 'x' },
+    });
+    expect(missing.statusCode).toBe(404);
+  });
+});

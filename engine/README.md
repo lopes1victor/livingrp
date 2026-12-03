@@ -20,7 +20,8 @@ npm ci
 ```
 
 Variáveis (validadas por zod em `src/config.ts`): `LW_DATABASE_URL`, `LW_REDIS_URL`,
-`LW_BRIDGE_TOKEN` (≥ 32 caracteres), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
+`LW_BRIDGE_TOKEN` (≥ 32 caracteres), `LW_ADMIN_TOKEN` (opcional; liga o painel; ≥ 32 caracteres e
+diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 `LW_TIME_SCALE` (1), `LW_TICK_FAST_S`/`LW_TICK_MEDIUM_S`/`LW_TICK_SLOW_S`/`LW_TICK_DEMOGRAPHIC_S`
 (60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
 `LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
@@ -43,6 +44,14 @@ npm run build && npm start
   - `GET /v1/bridge/commands?after=&wait=` — long-poll (contrato §2).
   - `POST /v1/bridge/commands/{id}/result` — resultado idempotente (200 / 409; resultado tardio
     sobre final incerto → 200 `reconciled`).
+- `/admin` e `/v1/admin/*` — painel admin (F1-15), só com `LW_ADMIN_TOKEN` definido (senão 404).
+  A página em `/admin` (arquivos em `engine/admin/`) não traz dado nenhum: pede o token e o
+  operador, e toda leitura e ação vai à API com `Authorization: Bearer $LW_ADMIN_TOKEN`.
+  Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos, `money_requests`
+  (os `uncertain` primeiro). Ações, sempre com nota e causa `admin:<operador>`:
+  conciliar um pedido `uncertain` (`POST /v1/admin/money-requests/:id/resolve`) e corrigir a
+  posição de um NPC (`POST /v1/admin/citizens/:id/position`). As duas são idempotentes.
+  Fica em `127.0.0.1` como o resto do motor; não exponha sem um proxy com TLS.
 
 ## Eventos, comandos e relógio (B1)
 
