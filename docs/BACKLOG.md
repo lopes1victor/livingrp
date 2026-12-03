@@ -60,10 +60,17 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
 
 - **Fase 5, política (decisão do usuário, 03/12/2026):** o personagem do usuário começa o jogo **já como governador eleito**, no primeiro mandato. Nas eleições seguintes ele disputa normalmente e **pode perder**. Requisito do F5-01 (estrutura política) e do F5-03 (eleições).
   - **Estado:** governador (e vice). O mandato inicial do jogador é criado pelo seed como resultado de uma eleição fictícia já ocorrida, com histórico e votos, e não como cargo fixo.
-  - **Regiões = municípios** (Los Santos, Sandy Shores, Paleto Bay; documento §5), cada um com **prefeito** e **câmara de vereadores**.
+  - **Regiões = municípios** (Los Santos, Sandy Shores, Paleto Bay; documento §10.1), cada um com **prefeito** e **câmara de vereadores**.
   - **Distritos/bairros** dentro dos municípios (base para zona eleitoral e opinião local).
   - **Assembleia estadual** com **deputados eleitos por região**.
-  - Os titulares de cargo ficam protegidos contra rebaixamento (ver a pendência do PR #44 acima).
+  - O seed grava `demotion_locked_reason = office:<mandate_id>` em todo NPC com mandato (vice, prefeitos, vereadores, deputados) já na criação. Candidatos NPC em campanha não ficam travados.
+  - Critério de aceite do F5-01: os votos da eleição fictícia do seed cabem no eleitorado das células de cada região.
+  - Os titulares de cargo ficam protegidos contra rebaixamento (ver a pendência do PR #44 abaixo).
+- **Fase 4, temperamento, relações e carma (decisão do usuário, 03/12/2026):** requisito do F4-05 (relações) e do F4-06 (reputação), e entra no ADR da Fase 4 que tratar deles.
+  - **Temperamento:** cada NPC individualizado tem traços estáveis (por exemplo calmo, explosivo, rancoroso, leal, generoso), determinísticos a partir do seed e da promoção. Eles mudam a intensidade com que a raiva e o afeto sobem e a velocidade com que esfriam.
+  - **Temperatura de relacionamento:** cada par de pessoas (NPC↔NPC e NPC↔jogador) tem um estado emocional com eixos como afeto/amor, amizade/confiança, raiva e ódio/rancor. Ele sobe ou desce com eventos com fonte (ajuda, favor, traição, dívida paga ou calote, agressão, promessa cumprida ou quebrada) e **esfria com o tempo virtual**, mais devagar em quem é rancoroso.
+  - **Carma:** o acúmulo moral das ações de cada jogador e de cada NPC. Afeta como estranhos tratam a pessoa, preços e favores, votos (Fase 5) e o tratamento pela justiça.
+  - **Regras:** tudo é calculado por regras determinísticas a partir de eventos com fonte, com `caused_by`, idempotência e livro só de acréscimo, e é reconstruível por replay. A IA **só lê** esses valores para dar o tom da conversa e **nunca** os define. O NPC só usa o que ele sabe (privacidade do ADR 0004).
 
 ## Pendências registradas
 
