@@ -201,11 +201,11 @@ describe('migração interna: viagem abstrata até a casa nova', () => {
     expect(r).toMatchObject({ membersLeft: [LUCAS], travelers: [LUCAS], unplaced: [] });
     const arrival = (
       await db.pool.query<{ id: string; kind: string }>(
-        `SELECT id, kind FROM places WHERE region = 'sandy_shores' ORDER BY (kind = 'residence'), code LIMIT 1`,
+        `SELECT id, kind FROM places WHERE code = 'arrival:sandy_shores' AND region = 'sandy_shores'`,
       )
     ).rows[0]!;
-    // Prefere lugar não residencial; o catálogo de Sandy Shores hoje só tem casas, e aí vale a primeira por código.
-    expect(arrival.id).toBeTruthy();
+    // Ponto público de chegada do catálogo (seed da população), nunca uma casa.
+    expect(arrival.kind).toBe('landmark');
     const [lucas] = await positions(db.pool, [LUCAS]);
     expect(lucas!.logical_position).toMatchObject({ kind: 'in_transit', to: arrival.id });
     expect(lucas!.position_caused_by).toBe(`demographic:${r.eventId}`);

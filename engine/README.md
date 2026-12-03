@@ -496,7 +496,7 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
   migra, o domicílio vai junto (região nova e casa livre do catálogo de lá, ou sem casa); se migra
   só parte, quem migra sai do domicílio (`left_at`). Cada membro que migra parte, no mesmo
   COMMIT, numa viagem abstrata (`in_transit`, causa `demographic:<evento>`) até a casa nova (sem casa:
-  ponto de chegada da região, primeiro lugar não residencial por código), com ETA de carro
+  ponto público de chegada da região, `arrival:<região>` do seed da população), com ETA de carro
   (`travelSeconds`) igual para o domicílio; quem tem carro no mesmo lugar leva o carro. A chegada é
   fechada no ETA pela camada A (ADR 0007) ou, sem camadas, por `runRoutineArrivals`. Membro em
   deslocamento recusa a migração; reprocessar a mesma chave não faz nada.

@@ -4,6 +4,7 @@ import type { LogicalPosition } from '../citizens/schemas.js';
 import { usableCarHere } from '../routine/handler.js';
 import { DEFAULT_TRAVEL, travelSeconds, type TravelParams, type Xyz } from '../routine/plan.js';
 import { freeResidence, lockRegion } from './generator.js';
+import { arrivalPointCode } from './seed.js';
 import { moveCitizen, openEvent } from './ledger.js';
 
 /**
@@ -20,7 +21,7 @@ import { moveCitizen, openEvent } from './ledger.js';
  * (`in_transit`) da posição atual até o destino na região nova, com causa
  * `demographic:<id do evento>` (o mesmo formato do log de camadas). Destino: a casa nova do domicílio; sem casa (domicílio sem
  * casa livre, quem sai do domicílio, quem não tem domicílio), o ponto de chegada da região
- * (primeiro lugar não residencial por código). Tempo: distância × fator de rota ÷ velocidade de
+ * (`arrival:<região>`, lugar público do catálogo). Tempo: distância × fator de rota ÷ velocidade de
  * carro (`travelSeconds`, a mesma conta da rotina), igual para todos do domicílio, que chegam
  * juntos; quem tem carro utilizável no mesmo lugar leva o carro. A chegada é fechada no ETA pela
  * camada A (ADR 0007: o trigger de posição agenda o `layer_a`, que chega sem precisar de agenda)
@@ -53,11 +54,14 @@ async function placeXyz(client: PoolClient, id: string): Promise<Xyz | null> {
   return rows[0] ?? null;
 }
 
-/** Ponto de chegada da região para quem chega sem casa: primeiro lugar não residencial por código. */
+/**
+ * Ponto de chegada da região para quem chega sem casa: o lugar público `arrival:<região>` do
+ * catálogo (seed da população); sem ele, o primeiro lugar não residencial por código.
+ */
 async function arrivalPoint(client: PoolClient, region: string): Promise<string | null> {
   const { rows } = await client.query<{ id: string }>(
-    `SELECT id FROM places WHERE region = $1 ORDER BY (kind = 'residence'), code LIMIT 1`,
-    [region],
+    `SELECT id FROM places WHERE region = $1 ORDER BY (code = $2) DESC, (kind = 'residence'), code LIMIT 1`,
+    [region, arrivalPointCode(region)],
   );
   return rows[0]?.id ?? null;
 }
