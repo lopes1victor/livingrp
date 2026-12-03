@@ -256,7 +256,7 @@ describe('reprocessamento', () => {
 
 describe('corrida com a folha do C5', () => {
   it('folha e óbito ao mesmo tempo: sem deadlock, uma vaga só, nenhuma cobrança depois da morte', async () => {
-    for (let round = 0; round < 3; round++) {
+    for (let round = 0; round < 6; round++) {
       const db = await world(`death_payroll_${round}`);
       const player = await newPlayer(db.pool, 3);
       const occ = await hireCarlos(db.pool, player);
