@@ -1,7 +1,8 @@
 // Tetos e preços do orçamento de IA por env (ADR 0004 §10.2, ADR 0005 §4, ADR 0007 §4.5).
 // Sem tabela de preços no código: tudo vem do env.
 import { z } from 'zod';
-import type { PgAiBudgetOptions } from './PgAiBudget.js';
+import type { AiPurpose } from '../agent/budget/AiBudget.js';
+import { hasEffectiveCap, type PgAiBudgetOptions } from './PgAiBudget.js';
 
 const num = (def: number) =>
   z.preprocess((v) => (v === undefined || v === '' ? undefined : v), z.coerce.number().min(0).default(def));
@@ -25,7 +26,7 @@ const schema = z.object({
 
 const micro = (usd: number) => Math.round(usd * 1_000_000);
 
-export function loadAiBudgetEnv(env: NodeJS.ProcessEnv = process.env): Omit<PgAiBudgetOptions, 'now'> {
+export function loadAiBudgetEnv(env: NodeJS.ProcessEnv = process.env): Omit<PgAiBudgetOptions, 'now' | 'logger'> {
   const e = schema.parse(env);
   return {
     tokensPerNpcPerDay: e.LW_AI_TOKENS_PER_NPC_PER_DAY,
@@ -42,4 +43,10 @@ export function loadAiBudgetEnv(env: NodeJS.ProcessEnv = process.env): Omit<PgAi
     },
     voicePrices: { ttsPerKCharUsd: e.LW_TTS_PRICE_PER_KCHAR_USD, sttPerMinUsd: e.LW_STT_PRICE_PER_MIN_USD },
   };
+}
+
+/** Purposes sem teto efetivo com esta configuração (log na subida; a reserva os recusa). */
+export function uncappedPurposes(cfg: Omit<PgAiBudgetOptions, 'now' | 'logger'>): AiPurpose[] {
+  const all: AiPurpose[] = ['intent', 'reply', 'summary', 'plan', 'tts', 'stt'];
+  return all.filter((p) => !hasEffectiveCap(cfg, p));
 }

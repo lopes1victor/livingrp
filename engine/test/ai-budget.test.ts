@@ -6,7 +6,8 @@ import type { AiReservationRequest } from '../src/domain/agent/budget/AiBudget.j
 import { CircuitBreaker } from '../src/domain/agent/parser/llm/CircuitBreaker.js';
 import { LlmIntentParser, type LlmMessagesClient } from '../src/domain/agent/parser/llm/LlmIntentParser.js';
 import { RuleBasedIntentParser } from '../src/domain/agent/parser/rules/RuleBasedIntentParser.js';
-import { loadAiBudgetEnv } from '../src/domain/ai/config.js';
+import { TickRegistry } from '../src/clock/scheduler.js';
+import { loadAiBudgetEnv, uncappedPurposes } from '../src/domain/ai/config.js';
 import { PgAiBudget, type PgAiBudgetOptions } from '../src/domain/ai/PgAiBudget.js';
 import { runMigrations } from '../src/migrate.js';
 import { CARLOS, makeContext } from './agent/fixtures.js';
@@ -21,14 +22,17 @@ function clock(iso: string) {
   return { now: () => t, set: (v: string) => (t = new Date(v)) };
 }
 
+/** Teto "infinito" mas EFETIVO (a reserva recusa purpose sem teto efetivo). */
+const HUGE = 1_000_000_000_000;
+
 function budget(over: Partial<PgAiBudgetOptions> = {}): PgAiBudget {
   return new PgAiBudget(db.pool, {
     tokensPerNpcPerDay: 0,
     monthlyTokens: 0,
-    monthlyMicroUsd: 0,
-    planMonthlyMicroUsd: 0,
+    monthlyMicroUsd: HUGE,
+    planMonthlyMicroUsd: HUGE,
     planMonthlyTokens: 0,
-    voiceMonthlyMicroUsd: 0,
+    voiceMonthlyMicroUsd: HUGE,
     voicePlayerDailyMicroUsd: 0,
     prices: PRICES,
     voicePrices: { ttsPerKCharUsd: 0.03, sttPerMinUsd: 0.006 },
@@ -281,5 +285,87 @@ describe('config por env', () => {
       voicePlayerDailyMicroUsd: 250_000,
       prices: { inputPerMTokUsd: 1 },
     });
+  });
+});
+
+describe('B1: sem teto efetivo a reserva falha fechada (revisão do #27)', () => {
+  const tts = (npc: string) => ({ citizenId: npc, purpose: 'tts' as const, estimatedInput: 0, maxOutput: 0, units: 1_000_000 });
+
+  it('P1: env padrão (preços 0, sem teto em tokens) → intent, plan, TTS e STT recusados', async () => {
+    const npc = await newNpc();
+    const warns: string[] = [];
+    const b = new PgAiBudget(db.pool, { ...loadAiBudgetEnv({}), logger: { warn: (o) => warns.push(String((o as { purpose: string }).purpose)) } });
+    expect(await b.tryReserve(intent(npc, { estimatedInput: 2_000_000 }))).toBeNull();
+    expect(await b.tryReserve(intent(npc, { purpose: 'plan', inboundEventId: randomUUID() }))).toBeNull();
+    expect(await b.tryReserve(tts(npc))).toBeNull();
+    expect(await b.tryReserve({ citizenId: npc, purpose: 'stt', estimatedInput: 0, maxOutput: 0, units: 60_000 })).toBeNull();
+    expect(await b.tryReserve(intent(npc))).toBeNull(); // log só uma vez por purpose
+    expect(warns.sort()).toEqual(['intent', 'plan', 'stt', 'tts']);
+    expect(uncappedPurposes(loadAiBudgetEnv({}))).toEqual(['intent', 'reply', 'summary', 'plan', 'tts', 'stt']);
+    const { rows } = await db.pool.query(`SELECT count(*)::int AS n FROM ai_usage WHERE citizen_id = $1`, [npc]);
+    expect(rows[0].n).toBe(0);
+  });
+
+  it('P2: com preço mas teto global zerado (dinheiro 0 e tokens 0) → recusado para qualquer NPC', async () => {
+    const npcs = await Promise.all(Array.from({ length: 5 }, () => newNpc()));
+    const b = budget({ monthlyMicroUsd: 0, monthlyTokens: 0, tokensPerNpcPerDay: 1_000_000 });
+    const results = await Promise.all(npcs.map((n) => b.tryReserve(intent(n))));
+    expect(results.every((r) => r === null)).toBe(true);
+  });
+
+  it('teto só em tokens vale para LLM mesmo sem preço; plan exige também o subteto plan:global', async () => {
+    const npc = await newNpc();
+    const free = { inputPerMTokUsd: 0, outputPerMTokUsd: 0, cacheReadPerMTokUsd: 0 };
+    const b = budget({ prices: free, monthlyMicroUsd: 0, monthlyTokens: 1_000_000, planMonthlyMicroUsd: 0, planMonthlyTokens: 0 });
+    expect(await b.tryReserve(intent(npc))).not.toBeNull();
+    expect(await b.tryReserve(intent(npc, { purpose: 'plan', inboundEventId: randomUUID() }))).toBeNull();
+    const withPlan = budget({ prices: free, monthlyMicroUsd: 0, monthlyTokens: 1_000_000, planMonthlyTokens: 100_000 });
+    expect(await withPlan.tryReserve(intent(npc, { purpose: 'plan', inboundEventId: randomUUID() }))).not.toBeNull();
+  });
+
+  it('voz exige preço da unidade > 0 e teto mensal de voz > 0', async () => {
+    const npc = await newNpc();
+    expect(await budget({ voicePrices: { ttsPerKCharUsd: 0, sttPerMinUsd: 0.006 } }).tryReserve(tts(npc))).toBeNull();
+    expect(await budget({ voiceMonthlyMicroUsd: 0 }).tryReserve(tts(npc))).toBeNull();
+    expect(await budget().tryReserve({ ...tts(npc), units: 1000 })).not.toBeNull();
+  });
+});
+
+describe('N2: conta da voz em inteiros', () => {
+  it('STT de 90 s a US$ 0,006/min = 9000 µUSD exatos; TTS de 1000 caracteres a US$ 0,03/k = 30000', async () => {
+    const npc = await newNpc();
+    const b = budget();
+    const stt = (await b.tryReserve({ citizenId: npc, purpose: 'stt', estimatedInput: 0, maxOutput: 0, units: 90_000 }))!;
+    expect(await usage(stt.id)).toMatchObject({ est_cost_micro_usd: '9000' });
+    const t = (await b.tryReserve({ citizenId: npc, purpose: 'tts', estimatedInput: 0, maxOutput: 0, units: 1000 }))!;
+    expect(await usage(t.id)).toMatchObject({ est_cost_micro_usd: '30000' });
+  });
+});
+
+describe('N1: reservas órfãs', () => {
+  it('expireStale fecha pelo estimado só as reservadas mais velhas que o TTL; contadores não mudam', async () => {
+    const npc = await newNpc();
+    const b = budget({ tokensPerNpcPerDay: 10_000 });
+    const old = (await b.tryReserve(intent(npc)))!;
+    const fresh = (await b.tryReserve(intent(npc)))!;
+    const done = (await b.tryReserve(intent(npc)))!;
+    await b.commit(done, { input_tokens: 10, output_tokens: 10 });
+    await db.pool.query(`UPDATE ai_usage SET created_at = now() - interval '2 hours' WHERE id = ANY($1::uuid[])`, [[old.id, done.id]]);
+    const day = new Date().toISOString().slice(0, 10);
+    const before = await counter(`npc:${npc}:${day}`);
+    expect(await b.expireStale(60 * 60 * 1000)).toBeGreaterThanOrEqual(1);
+    expect(await usage(old.id)).toMatchObject({ status: 'committed', cost_micro_usd: '3000', resolved_at: expect.any(Date) });
+    expect(await usage(fresh.id)).toMatchObject({ status: 'reserved' });
+    expect(await usage(done.id)).toMatchObject({ status: 'committed', cost_micro_usd: String(10 * 1 + 10 * 5) });
+    expect(await counter(`npc:${npc}:${day}`)).toEqual(before);
+    // idempotente; commit/release depois do fechamento não fazem nada
+    await b.release(old);
+    expect(await usage(old.id)).toMatchObject({ status: 'committed' });
+  });
+
+  it('registerTicks liga a varredura no tick lento', () => {
+    const ticks = new TickRegistry();
+    budget().registerTicks(ticks, 60_000);
+    expect(ticks.handlersFor('slow').map((h) => h.name)).toEqual(['ai_budget:expire_stale']);
   });
 });

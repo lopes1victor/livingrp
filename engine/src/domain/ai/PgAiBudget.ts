@@ -6,6 +6,7 @@
 //   Os três só agem sobre reserva `reserved` (idempotentes) e tocam os escopos na mesma ordem.
 import type { Pool, PoolClient } from '../../db.js';
 import { withTransaction } from '../../db.js';
+import type { TickRegistry } from '../../clock/scheduler.js';
 import {
   estimateMicroUsd,
   type AiBudget,
@@ -45,14 +46,34 @@ export interface PgAiBudgetOptions {
    * vai para ai_usage.virtual_day (métrica por dia virtual, documento §15).
    */
   now?: () => Date;
+  /** Log da recusa por falta de teto efetivo (uma vez por purpose). */
+  logger?: { warn(obj: object, msg: string): void };
 }
 
 const VOICE = new Set(['stt', 'tts']);
+
+/**
+ * Há teto EFETIVO para este purpose? (Revisão do #27: a trava fica no orçamento, que é o ponto
+ * comum a todos os consumidores, e falha fechado.)
+ * - LLM (intent/reply/summary/plan): teto global em tokens, ou preços de entrada E saída > 0
+ *   com teto global em dinheiro > 0 (com preço 0 o teto em USD nunca dispararia);
+ * - plan: além disso, o subteto plan:global efetivo nos mesmos termos;
+ * - voz (tts/stt): preço da unidade > 0 e teto mensal de voz > 0.
+ */
+export function hasEffectiveCap(o: Omit<PgAiBudgetOptions, 'now' | 'logger'>, purpose: AiReservation['purpose']): boolean {
+  const priced = o.prices.inputPerMTokUsd > 0 && o.prices.outputPerMTokUsd > 0;
+  if (purpose === 'tts') return o.voicePrices.ttsPerKCharUsd > 0 && o.voiceMonthlyMicroUsd > 0;
+  if (purpose === 'stt') return o.voicePrices.sttPerMinUsd > 0 && o.voiceMonthlyMicroUsd > 0;
+  const global = o.monthlyTokens > 0 || (priced && o.monthlyMicroUsd > 0);
+  if (purpose !== 'plan') return global;
+  return global && (o.planMonthlyTokens > 0 || (priced && o.planMonthlyMicroUsd > 0));
+}
 
 class BudgetExhausted extends Error {}
 
 export class PgAiBudget implements AiBudget {
   private readonly now: () => Date;
+  private readonly warned = new Set<string>();
 
   constructor(
     private readonly pool: Pool,
@@ -90,11 +111,24 @@ export class PgAiBudget implements AiBudget {
 
   private voiceMicro(unit: string, units: number): number {
     const p = this.opts.voicePrices;
-    // micro-USD: chars × USD/1000 chars × 1e6; ms ÷ 60000 × USD/min × 1e6
-    return unit === 'chars' ? Math.ceil(units * p.ttsPerKCharUsd * 1000) : Math.ceil((units / 60_000) * p.sttPerMinUsd * 1_000_000);
+    // Conta em inteiros (sem erro de ponto flutuante): preço convertido uma vez para micro-USD
+    // por 1000 caracteres / por minuto, depois teto da divisão inteira.
+    if (unit === 'chars') {
+      const microPerKChar = Math.round(p.ttsPerKCharUsd * 1_000_000);
+      return Math.ceil((units * microPerKChar) / 1000);
+    }
+    const microPerMin = Math.round(p.sttPerMinUsd * 1_000_000);
+    return Math.ceil((units * microPerMin) / 60_000);
   }
 
   async tryReserve(req: AiReservationRequest): Promise<AiReservation | null> {
+    if (!hasEffectiveCap(this.opts, req.purpose)) {
+      if (!this.warned.has(req.purpose)) {
+        this.warned.add(req.purpose);
+        this.opts.logger?.warn({ purpose: req.purpose }, 'orçamento de IA sem teto efetivo para este purpose: reserva recusada (falha fechada)');
+      }
+      return null;
+    }
     const at = this.now();
     const scopes = this.scopesFor(req, at);
     const est = this.estimate(req);
@@ -202,6 +236,30 @@ export class PgAiBudget implements AiBudget {
         WHERE id = $1 AND status = 'reserved'`,
       [res.id],
     );
+  }
+
+  /**
+   * Reservas órfãs (o processo morreu entre `tryReserve` e `commit`): as `reserved` mais velhas
+   * que `olderThanMs` (relógio real) ficam `committed` pelo estimado — a mesma postura do
+   * timeout (ADR 0004 §10.2). Os contadores já seguram o estimado, então nada muda neles.
+   * Chamado no tick lento; usa o índice parcial ai_usage_open_idx. Devolve quantas fechou.
+   */
+  async expireStale(olderThanMs: number, db: Pool | PoolClient = this.pool): Promise<number> {
+    const cutoff = new Date(this.now().getTime() - olderThanMs);
+    const { rowCount } = await db.query(
+      `UPDATE ai_usage SET status = 'committed', resolved_at = now(), cost_micro_usd = est_cost_micro_usd
+        WHERE status = 'reserved' AND created_at < $1`,
+      [cutoff],
+    );
+    return rowCount ?? 0;
+  }
+
+  /** Liga a varredura de órfãs no tick lento (a raiz de composição chama ao montar o motor). */
+  registerTicks(ticks: TickRegistry, olderThanMs: number): void {
+    ticks.register('slow', 'ai_budget:expire_stale', async (ctx) => {
+      const n = await this.expireStale(olderThanMs, ctx.client);
+      if (n > 0) ctx.log.info({ expired: n }, 'reservas de IA órfãs fechadas pelo estimado');
+    });
   }
 
   async release(res: AiReservation): Promise<void> {
