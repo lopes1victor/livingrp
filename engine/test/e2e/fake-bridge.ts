@@ -116,18 +116,17 @@ export class FakeWallet {
     const prev = this.applied.get(key);
     if (prev) {
       if (prev.fingerprint !== fingerprint) {
-        return { status: 'rejected', detail: 'idempotency_key já usada com outro payload' };
+        return { status: 'rejected', detail: 'idempotency_key_conflict' };
       }
       return prev.result;
     }
     const field = kind === 'charge' ? 'charged' : 'paid';
     // offline: não consome a chave (o motor pode reenfileirar com a mesma chave). Usa o código do
-    // contrato/motor (`player_offline`, classifyResult → retryable). ATENÇÃO: a money_service.lua do
-    // main responde "jogador offline", que o motor NÃO reconhece como retryable (divergência a corrigir).
+    // contrato/motor (`player_offline`, classifyResult → retryable), igual à money_service.lua (#32).
     if (!this.online.has(cid)) return { status: 'rejected', detail: 'player_offline' };
     const balance = this.balances.get(cid) ?? 0;
     if (kind === 'charge' && balance < cents) {
-      return { status: 'failed', detail: 'saldo insuficiente', data: { [field]: false } };
+      return { status: 'failed', detail: 'insufficient_funds', data: { [field]: false } };
     }
     this.balances.set(cid, balance + (kind === 'charge' ? -cents : cents));
     this.moves.push({ key, citizenid: cid, cents: kind === 'charge' ? -cents : cents });
@@ -331,7 +330,7 @@ export class FakeBridge {
       const flag = cmd.type === 'money.charge_player' ? 'charged' : 'paid';
       return {
         status: 'failed',
-        detail: 'estado incerto após reinício; conciliar manualmente',
+        detail: 'unknown_after_restart',
         data: { [flag]: false, uncertain: true },
       };
     }
@@ -377,7 +376,7 @@ export class FakeBridge {
     const script = this.scripts.get(cmd.type);
     const plan: Plan = script
       ? await script(cmd, this)
-      : { result: { status: 'rejected', detail: 'não implementado' } };
+      : { result: { status: 'rejected', detail: 'not_implemented' } };
     for (const ev of plan.events ?? []) await this.sendEvents([this.event(ev.type, ev.payload)]);
     if (plan.delayMs) await sleep(plan.delayMs);
     if (this.crashed.has(gen)) return; // a ponte caiu no meio: nada é reportado

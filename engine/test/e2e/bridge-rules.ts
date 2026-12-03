@@ -5,6 +5,7 @@
  *  - dinheiro:  modules/validate.lua (M.money_payload) + modules/money.lua
  *  - telefonia: modules/phone/{number,text,service}.lua (validate_send / validate_suggest)
  *  - físico:    modules/physical/payload.lua + modules/physical/geo.lua
+ * Os `detail` são os códigos do docs/CONTRACT.md (inglês, snake_case; #32).
  * Se a ponte mudar uma regra, mude aqui também (o teste E2E prova o motor contra estas regras).
  */
 import type { WireCommand } from './fake-bridge.js';
@@ -23,13 +24,13 @@ export const citizenidOk = (v: unknown) => typeof v === 'string' && /^[A-Za-z0-9
 
 /** Envelope de comando (validate.command). */
 export function checkEnvelope(cmd: unknown): Check {
-  if (!isObj(cmd)) return no('comando não é objeto');
-  if (typeof cmd.id !== 'string' || !UUID.test(cmd.id)) return no('id inválido');
-  if (!Number.isInteger(cmd.seq) || (cmd.seq as number) < 0) return no('seq inválido');
-  if (!shortString(cmd.type, 64) || !/^[A-Za-z0-9_]+\.[A-Za-z0-9_.]+$/.test(cmd.type as string)) return no('type inválido');
-  if (cmd.payload !== undefined && !isObj(cmd.payload)) return no('payload não é objeto');
+  if (!isObj(cmd)) return no('invalid_command');
+  if (typeof cmd.id !== 'string' || !UUID.test(cmd.id)) return no('invalid_command_id');
+  if (!Number.isInteger(cmd.seq) || (cmd.seq as number) < 0) return no('invalid_seq');
+  if (!shortString(cmd.type, 64) || !/^[A-Za-z0-9_]+\.[A-Za-z0-9_.]+$/.test(cmd.type as string)) return no('invalid_type');
+  if (cmd.payload !== undefined && !isObj(cmd.payload)) return no('invalid_payload');
   if (cmd.deadline != null && (typeof cmd.deadline !== 'string' || Number.isNaN(Date.parse(cmd.deadline)))) {
-    return no('deadline inválido');
+    return no('invalid_deadline');
   }
   return ok;
 }
@@ -38,15 +39,15 @@ export function checkEnvelope(cmd: unknown): Check {
 // Dinheiro (validate.money_payload)
 // ---------------------------------------------------------------------------
 export function checkMoney(p: Record<string, unknown>, maxCents = 1_000_000_000): Check {
-  if (!citizenidOk(p.citizenid)) return no('citizenid inválido');
-  if (p.account !== 'bank') return no('account não suportada (apenas "bank")');
+  if (!citizenidOk(p.citizenid)) return no('invalid_citizenid');
+  if (p.account !== 'bank') return no('invalid_account');
   const c = p.amount_cents;
-  if (typeof c !== 'number' || !Number.isInteger(c) || c <= 0) return no('amount_cents inválido');
-  if (c % 100 !== 0) return no('amount_cents deve ser múltiplo de 100');
-  if (c > maxCents) return no('amount_cents acima do limite de segurança');
-  if (!shortString(p.reason, 200)) return no('reason inválido (1..200 caracteres)');
+  if (typeof c !== 'number' || !Number.isInteger(c) || c <= 0) return no('invalid_amount');
+  if (c % 100 !== 0) return no('amount_not_multiple_of_100');
+  if (c > maxCents) return no('amount_over_limit');
+  if (!shortString(p.reason, 200)) return no('invalid_reason');
   if (typeof p.idempotency_key !== 'string' || !/^[A-Za-z0-9\-_:.]{1,128}$/.test(p.idempotency_key)) {
-    return no('idempotency_key inválida');
+    return no('invalid_idempotency_key');
   }
   return ok;
 }
@@ -116,11 +117,11 @@ export const DEFAULT_VEHICLE_MODELS = [
 ];
 
 function coordsErr(v: unknown): string | null {
-  if (!isObj(v)) return 'coords ausente';
-  if (!finite(v.x) || !finite(v.y) || !finite(v.z)) return 'coords inválido';
+  if (!isObj(v)) return 'missing_coords';
+  if (!finite(v.x) || !finite(v.y) || !finite(v.z)) return 'invalid_coords';
   const b = BOUNDS;
   if (v.x < b.minX || v.x > b.maxX || v.y < b.minY || v.y > b.maxY || v.z < b.minZ || v.z > b.maxZ) {
-    return 'coords fora do mapa';
+    return 'coords_out_of_map';
   }
   return null;
 }
@@ -128,8 +129,8 @@ function coordsErr(v: unknown): string | null {
 const num = (v: unknown, lo: number, hi: number) => finite(v) && v >= lo && v <= hi;
 
 function base(p: Record<string, unknown>): string | null {
-  if (typeof p.citizen_id !== 'string' || !UUID.test(p.citizen_id)) return 'citizen_id inválido';
-  if (typeof p.task_id !== 'string' || !/^[A-Za-z0-9\-_:.]{1,64}$/.test(p.task_id)) return 'task_id inválido';
+  if (typeof p.citizen_id !== 'string' || !UUID.test(p.citizen_id)) return 'invalid_citizen_id';
+  if (typeof p.task_id !== 'string' || !/^[A-Za-z0-9\-_:.]{1,64}$/.test(p.task_id)) return 'invalid_task_id';
   return null;
 }
 
@@ -143,49 +144,49 @@ export function checkPhysical(type: string, p: Record<string, unknown>, r: Physi
   const b = base(p);
   if (b) return no(b);
   if (type === 'npc.materialize') {
-    if (typeof p.ped_model !== 'string' || !r.pedModels.includes(p.ped_model.toLowerCase())) return no('ped_model não permitido');
+    if (typeof p.ped_model !== 'string' || !r.pedModels.includes(p.ped_model.toLowerCase())) return no('model_not_allowed');
     const c = coordsErr(p.coords);
     if (c) return no(c);
-    if (p.heading !== undefined && !finite(p.heading)) return no('heading inválido');
-    if (!citizenidOk(p.relevant_citizenid)) return no('relevant_citizenid inválido');
-    if (p.max_snap_m !== undefined && !num(p.max_snap_m, 1, r.maxSnapM)) return no('max_snap_m inválido');
+    if (p.heading !== undefined && !finite(p.heading)) return no('invalid_heading');
+    if (!citizenidOk(p.relevant_citizenid)) return no('invalid_relevant_citizenid');
+    if (p.max_snap_m !== undefined && !num(p.max_snap_m, 1, r.maxSnapM)) return no('invalid_max_snap_m');
     if (p.vehicle !== undefined) {
       const v = p.vehicle;
-      if (!isObj(v)) return no('vehicle inválido');
-      if (typeof v.model !== 'string' || !r.vehicleModels.includes(v.model.toLowerCase())) return no('vehicle.model não permitido');
+      if (!isObj(v)) return no('invalid_vehicle');
+      if (typeof v.model !== 'string' || !r.vehicleModels.includes(v.model.toLowerCase())) return no('model_not_allowed');
       const plate = typeof v.plate === 'string' ? v.plate.toUpperCase() : '';
-      if (!/^[A-Z0-9 ]{1,8}$/.test(plate) || !/[A-Z0-9]/.test(plate)) return no('vehicle.plate inválida');
+      if (!/^[A-Z0-9 ]{1,8}$/.test(plate) || !/[A-Z0-9]/.test(plate)) return no('invalid_plate');
     }
     return ok;
   }
   if (type === 'npc.drive_to') {
     const c = coordsErr(p.destination);
-    if (c) return no(`destination: ${c}`);
-    if (p.arrive_radius_m !== undefined && !num(p.arrive_radius_m, 1, 200)) return no('arrive_radius_m inválido');
-    if (p.driving_style !== undefined && p.driving_style !== 'normal' && p.driving_style !== 'careful') return no('driving_style inválido');
-    if (p.target_citizenid !== undefined && !citizenidOk(p.target_citizenid)) return no('target_citizenid inválido');
-    if (p.passenger_citizenid !== undefined && !citizenidOk(p.passenger_citizenid)) return no('passenger_citizenid inválido');
-    if (p.park !== undefined && typeof p.park !== 'boolean') return no('park inválido');
-    if (p.timeout_s !== undefined && !num(p.timeout_s, 5, 3600)) return no('timeout_s inválido');
+    if (c) return no(`destination_${c}`);
+    if (p.arrive_radius_m !== undefined && !num(p.arrive_radius_m, 1, 200)) return no('invalid_arrive_radius_m');
+    if (p.driving_style !== undefined && p.driving_style !== 'normal' && p.driving_style !== 'careful') return no('invalid_driving_style');
+    if (p.target_citizenid !== undefined && !citizenidOk(p.target_citizenid)) return no('invalid_target_citizenid');
+    if (p.passenger_citizenid !== undefined && !citizenidOk(p.passenger_citizenid)) return no('invalid_passenger_citizenid');
+    if (p.park !== undefined && typeof p.park !== 'boolean') return no('invalid_park');
+    if (p.timeout_s !== undefined && !num(p.timeout_s, 5, 3600)) return no('invalid_timeout_s');
     return ok;
   }
   if (type === 'npc.wait_for_player') {
-    if (!citizenidOk(p.citizenid)) return no('citizenid inválido');
-    if (!num(p.timeout_s, 1, 600)) return no('timeout_s inválido (1..600)');
+    if (!citizenidOk(p.citizenid)) return no('invalid_citizenid');
+    if (!num(p.timeout_s, 1, 600)) return no('invalid_timeout_s');
     if (p.seats !== undefined) {
       const s = p.seats;
       if (!Array.isArray(s) || s.length < 1 || s.length > 7 || !s.every((x) => Number.isInteger(x) && x >= 0 && x <= 6)) {
-        return no('seats inválido');
+        return no('invalid_seats');
       }
     }
     return ok;
   }
   if (type === 'npc.dematerialize') {
-    if (p.mode !== undefined && p.mode !== 'when_hidden' && p.mode !== 'now') return no('mode inválido');
-    if (p.timeout_s !== undefined && !num(p.timeout_s, 1, 3600)) return no('timeout_s inválido');
+    if (p.mode !== undefined && p.mode !== 'when_hidden' && p.mode !== 'now') return no('invalid_mode');
+    if (p.timeout_s !== undefined && !num(p.timeout_s, 1, 3600)) return no('invalid_timeout_s');
     if (p.away_hint !== undefined) {
       const c = coordsErr(p.away_hint);
-      if (c) return no(`away_hint: ${c}`);
+      if (c) return no(`away_hint_${c}`);
     }
     return ok;
   }
