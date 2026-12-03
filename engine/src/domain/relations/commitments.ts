@@ -237,6 +237,8 @@ export async function pendingPayments(client: PoolClient, limit: number): Promis
                           WHERE mr.ledger_transaction_id = lt.id AND mr.kind = 'charge_player' AND mr.status = 'confirmed'
                             AND mr.citizenid = d.qbox_citizenid)
             )
+            -- um lançamento resolve no máximo UM compromisso pay (revisão do #71)
+            AND NOT EXISTS (SELECT 1 FROM commitment_events ce WHERE ce.verified_by = 'ledger:' || lt.id::text)
           ORDER BY lt.virtual_time, lt.id
           LIMIT 1) p
       WHERE c.status = 'open' AND c.object->>'kind' = 'pay'

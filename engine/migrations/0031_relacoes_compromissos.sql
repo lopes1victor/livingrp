@@ -17,6 +17,10 @@ CREATE INDEX IF NOT EXISTS commitments_open_kind_idx
 CREATE INDEX IF NOT EXISTS commitments_open_parties_idx
   ON commitments (creditor_ref, debtor_ref) WHERE status = 'open';
 
+-- Um lançamento do ledger resolve no máximo um compromisso pay (revisão do #71).
+CREATE UNIQUE INDEX IF NOT EXISTS commitment_events_ledger_once_idx
+  ON commitment_events (verified_by) WHERE verified_by LIKE 'ledger:%';
+
 -- /metrics por janela de tempo real (sem count(*) sobre tabelas que só crescem): BRIN nas
 -- colunas de inserção, como a 0018 fez para world_events e bridge_commands.
 CREATE INDEX IF NOT EXISTS social_acts_created_brin ON social_acts USING brin (created_at);

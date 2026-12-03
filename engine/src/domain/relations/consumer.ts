@@ -163,7 +163,13 @@ export class RelationshipEventConsumer {
     let n = 0;
     const { pool, cfg } = this.deps;
     const pays = await withTransaction(pool, (client) => pendingPayments(client, batch));
+    // Na mesma leitura, dois compromissos podem casar com o mesmo lançamento: o primeiro leva, o
+    // outro espera a próxima passada (a consulta já exclui o lançamento usado). O índice único da
+    // 0031 em commitment_events (verified_by 'ledger:%') é a garantia no banco.
+    const usedTx = new Set<string>();
     for (const p of pays) {
+      if (usedTx.has(p.txId)) continue;
+      usedTx.add(p.txId);
       const ok = await withTransaction(pool, (client) =>
         resolveCommitment(client, cfg, {
           commitmentId: p.commitmentId,

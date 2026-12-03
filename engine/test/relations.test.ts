@@ -416,8 +416,18 @@ describe('REL-20: ordem global de travas (cidadãos → pares → compromissos �
         await pause(c);
         await resolveCommitment(c, cfg, { commitmentId: id, outcome: 'broken', verifiedBy: `deadline:${id}`, at: at(i) });
       });
+    // (h) verificador de pagamento disputando o mesmo compromisso com o prazo: credor → pausa → par →
+    // compromisso; quem chegar primeiro decide (kept ou broken), o outro é no-op.
+    const payVerifier = (i: number) =>
+      withTransaction(wide, async (c) => {
+        const id = commitments[i]!;
+        const { rows } = await c.query<{ creditor_ref: string }>('SELECT creditor_ref FROM commitments WHERE id = $1', [id]);
+        await lockCitizens(c, [rows[0]!.creditor_ref.slice(8)]);
+        await pause(c);
+        await resolveCommitment(c, cfg, { commitmentId: id, outcome: 'kept', verifiedBy: `ledger:${randomUUID()}`, at: at(i) });
+      });
     const jobs: Promise<unknown>[] = [];
-    for (let i = 0; i < ROUNDS; i++) jobs.push(turn(i), consumer(i), payroll(i), ledger(i), override(i), prune(i), deadline(i), deadline(i));
+    for (let i = 0; i < ROUNDS; i++) jobs.push(turn(i), consumer(i), payroll(i), ledger(i), override(i), prune(i), deadline(i), payVerifier(i), deadline(i));
     const results = await Promise.allSettled(jobs);
     const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected').map((r) => String(r.reason?.code ?? r.reason));
     expect(failures).toEqual([]);
@@ -519,6 +529,54 @@ describe('compromissos (§6)', () => {
     expect(await withTransaction(db.pool, (c) => verifyVote(c, cfg, { voter: p, billRef: '12', position: 'yes', causedBy: `vote:${randomUUID()}`, at: T0 }))).toBe(0);
   });
 
+  it('um lançamento resolve no máximo um pay: dois compromissos de R$ 500 e um pagamento de R$ 500 → só um kept, carma +2 uma vez', async () => {
+    const n = await npc();
+    const p = await player();
+    const make = (k: string) =>
+      withTransaction(db.pool, (c) =>
+        createCommitment(c, cfg, {
+          creditor: n,
+          debtor: p,
+          object: { kind: 'pay', amount_cents: 50_000, to_ref: 'npc', deadline: 'end_of_week' },
+          idempotencyKey: `once:${k}:${randomUUID()}`,
+          causedBy: `msg:${randomUUID()}`,
+          at: T0,
+          debtorLabel: 'Ele',
+          eventId: randomUUID(),
+        }),
+      );
+    const [a, b] = [await make('a'), await make('b')];
+    const from = (await ensureCitizenAccount(db.pool, p)).id;
+    const to = (await ensureCitizenAccount(db.pool, n)).id;
+    await issueFromWorld(db.pool, { idempotency_key: `once:fund:${p}`, description: 'fundo', caused_by: 'seed:teste', virtual_time: T0.toISOString(), account: { account_id: from }, amount_cents: 100_000 });
+    const tx = await withTransaction(db.pool, (c) =>
+      postTransaction(c, {
+        idempotency_key: `once:pay:${p}`,
+        description: 'pagamento',
+        caused_by: 'test:once',
+        virtual_time: new Date(T0.getTime() + HOUR).toISOString(),
+        entries: [
+          { account_id: from, amount_cents: -50_000 },
+          { account_id: to, amount_cents: 50_000 },
+        ],
+      }),
+    );
+    const consumer = new RelationshipEventConsumer({ pool: db.pool, cfg, now: async () => new Date(T0.getTime() + 2 * HOUR), logger });
+    await consumer.commitments();
+    await consumer.commitments(); // a segunda passada não reaproveita o lançamento
+    const { rows } = await db.pool.query<{ commitment_id: string; status: string; verified_by: string }>(
+      'SELECT commitment_id, status, verified_by FROM commitment_events WHERE commitment_id = ANY($1::uuid[])',
+      [[a, b]],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'kept', verified_by: `ledger:${tx.transaction.id}` });
+    const { rows: k } = await db.pool.query('SELECT weight FROM karma_entries WHERE actor_id = $1', [p]);
+    expect(k).toEqual([{ weight: 2 }]);
+    // o outro continua aberto (vence no prazo, ou com outro pagamento)
+    const { rows: open } = await db.pool.query('SELECT count(*)::int AS n FROM commitments WHERE id = ANY($1::uuid[]) AND status = $2', [[a, b], 'open']);
+    expect(open[0].n).toBe(1);
+  });
+
   it('memória commitment do credor arquivada no desfecho; episódica com moral_weight do desfecho', async () => {
     const n = await npc();
     const p = await player();
@@ -534,10 +592,10 @@ describe('compromissos (§6)', () => {
     ]);
   });
 
-  // Dívida (ADR 0008 §6) ainda não está no main: depende do #50/#58 (migração 0023). Quando entrar, o
-  // consumidor roda o verificador do pay e DEPOIS a quitação com a mesma chave de efeito
-  // (ledger:<tx>:rel:<credor>:<devedor>, já usada pelo pay), e este teste passa a valer.
-  it.skip('REL-30: lançamento que quita uma dívida e cumpre um pay do mesmo devedor → uma entrada no par (commitment_kept), trust +8 uma vez (depende do #50/#58, 0023)', () => {});
+  // A dívida do ADR 0008 está no main (0023), mas é com fornecedor abstrato e ainda não grava no par.
+  // Quando o efeito de dívida no par entrar (follow-up no BACKLOG), o consumidor roda o verificador do
+  // pay e DEPOIS a quitação com a mesma chave de efeito (ledger:<tx>:rel:<credor>:<devedor>).
+  it.skip('REL-30: lançamento que quita uma dívida e cumpre um pay do mesmo devedor → uma entrada no par (commitment_kept), trust +8 uma vez (pendente: efeito de dívida no par, BACKLOG)', () => {});
 });
 
 describe('reputação conhecida (§7.2)', () => {
@@ -556,7 +614,8 @@ describe('reputação conhecida (§7.2)', () => {
     const b = await npc();
     const p = await player();
     const cause = await moralMemory(a, p, -3, `conversation:${randomUUID()}`);
-    await speak(a, p, { anger: 10, trust: -5 }, T0, cause.slice(4));
+    // trust −30: abaixo de qualquer repouso de trust (±20 pelo temperamento), então o par fica negativo
+    await speak(a, p, { anger: 10, trust: -30 }, T0, cause.slice(4));
     await db.pool.query(
       `INSERT INTO karma_entries (idempotency_key, actor_id, kind, weight, caused_by, virtual_time, rules_version)
        VALUES ($1, $2, 'threat', -3, $3, $4, (SELECT max(version) FROM rel_rules_versions))`,
