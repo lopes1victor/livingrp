@@ -8,6 +8,8 @@ import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 const EXPECTED_TABLES = [
   'accounts',
   'agent_decisions',
+  'ai_budget_counters',
+  'ai_usage',
   'bridge_commands',
   'citizen_position_log',
   'citizen_status_log',

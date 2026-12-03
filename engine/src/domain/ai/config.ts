@@ -25,7 +25,7 @@ const schema = z.object({
 
 const micro = (usd: number) => Math.round(usd * 1_000_000);
 
-export function loadAiBudgetEnv(env: NodeJS.ProcessEnv = process.env): Omit<PgAiBudgetOptions, 'now' | 'realNow'> {
+export function loadAiBudgetEnv(env: NodeJS.ProcessEnv = process.env): Omit<PgAiBudgetOptions, 'now'> {
   const e = schema.parse(env);
   return {
     tokensPerNpcPerDay: e.LW_AI_TOKENS_PER_NPC_PER_DAY,

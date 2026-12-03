@@ -1,6 +1,8 @@
 -- 0012 — Orçamento de IA persistente (ADR 0004 §10, F2-12), já com os campos de voz do
 -- ADR 0005 §4 e o purpose/subteto de plano do ADR 0007 §4.5.
 -- Reserva atômica ANTES da chamada; commit com o uso real; release em erro HTTP.
+-- Ordem (docs/MIGRATIONS.md, regra 3): só cria tabelas novas e depende só da 0001 (citizens);
+-- dá o mesmo resultado em qualquer ordem relativa às demais.
 
 -- Uma linha por chamada (reserva → committed | released).
 CREATE TABLE ai_usage (

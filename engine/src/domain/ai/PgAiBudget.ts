@@ -38,12 +38,13 @@ export interface PgAiBudgetOptions {
   prices: AiPrices;
   voicePrices: VoicePrices;
   /**
-   * Instante que define o PERÍODO (dia/mês) quando a reserva não traz `virtualAt`.
-   * Até o relógio do #10, a hora virtual entra por parâmetro (`virtualAt`).
+   * Relógio que define o PERÍODO dos escopos (dia/mês UTC) e a coluna real_day. É o relógio
+   * REAL: custo é real (ADR 0004 §10.2), então o teto por NPC/dia e o mensal não podem virar
+   * mais rápido com LW_TIME_SCALE > 1. Injetado nos testes (virada de dia e de mês).
+   * A hora virtual entra por parâmetro na reserva (`virtualAt`, até o clock.stamp do #10) e só
+   * vai para ai_usage.virtual_day (métrica por dia virtual, documento §15).
    */
   now?: () => Date;
-  /** Relógio real (coluna real_day). */
-  realNow?: () => Date;
 }
 
 const VOICE = new Set(['stt', 'tts']);
@@ -52,14 +53,12 @@ class BudgetExhausted extends Error {}
 
 export class PgAiBudget implements AiBudget {
   private readonly now: () => Date;
-  private readonly realNow: () => Date;
 
   constructor(
     private readonly pool: Pool,
     private readonly opts: PgAiBudgetOptions,
   ) {
     this.now = opts.now ?? (() => new Date());
-    this.realNow = opts.realNow ?? (() => new Date());
   }
 
   /** Escopos e tetos da reserva, na ordem fixa global → plan/voice global → voice:player → npc. */
@@ -96,13 +95,14 @@ export class PgAiBudget implements AiBudget {
   }
 
   async tryReserve(req: AiReservationRequest): Promise<AiReservation | null> {
-    const at = req.virtualAt ? new Date(req.virtualAt) : this.now();
+    const at = this.now();
     const scopes = this.scopesFor(req, at);
     const est = this.estimate(req);
     try {
       return await withTransaction(this.pool, async (client) => {
-        if (req.purpose === 'plan' && req.inboundEventId) {
-          const open = await this.openPlanReservation(client, req.inboundEventId);
+        const planEvent = req.purpose === 'plan' ? uuidOrNull(req.inboundEventId) : null;
+        if (planEvent) {
+          const open = await this.openPlanReservation(client, planEvent);
           if (open !== undefined) return open; // ADR 0007: retentativa reusa; committed ⇒ null
         }
         for (const s of scopes) {
@@ -132,10 +132,10 @@ export class PgAiBudget implements AiBudget {
             req.citizenId,
             req.purpose,
             req.model ?? 'desconhecido',
-            req.inboundEventId ?? null,
-            req.voiceSessionId ?? null,
-            this.realNow().toISOString().slice(0, 10),
-            req.virtualAt ? req.virtualAt.slice(0, 10) : null,
+            uuidOrNull(req.inboundEventId),
+            uuidOrNull(req.voiceSessionId),
+            at.toISOString().slice(0, 10),
+            req.virtualAt ? new Date(req.virtualAt).toISOString().slice(0, 10) : null,
             est.unit,
             est.unit === 'tokens' ? 0 : est.units,
             est.tokens,
@@ -241,6 +241,12 @@ interface UsageRow {
   est_cost_micro_usd: string;
   scopes: string[];
   status: 'reserved' | 'committed' | 'released';
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** ai_usage guarda ids de evento/sessão como uuid; outro formato (ex.: teste) vira NULL. */
+function uuidOrNull(v: string | undefined): string | null {
+  return v && UUID.test(v) ? v : null;
 }
 
 const USAGE_COLS = 'id, citizen_id, purpose, unit, units_reserved, reserved_tokens, est_cost_micro_usd, scopes, status';
