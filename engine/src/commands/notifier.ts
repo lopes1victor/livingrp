@@ -133,6 +133,11 @@ export class PgCommandNotifier {
     };
   }
 
+  /** true depois de close(): long-polls devem responder vazio na hora, sem consultar. */
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
   get waiting(): number {
     return this.waiters.size;
   }

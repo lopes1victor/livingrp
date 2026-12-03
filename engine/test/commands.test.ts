@@ -592,3 +592,26 @@ describe('falha de handler de resultado não trava nada', () => {
     expect(row.handler_error).toMatch(/deadlock simulado/);
   });
 });
+
+describe('encerramento do notifier', () => {
+  it('close() responde o long-poll em curso com [] e poll() depois do close não consulta nem faz laço', async () => {
+    const n = new PgCommandNotifier(db.pool, logger);
+    await n.start();
+    const o = new CommandOutbox({ pool: db.pool, notifier: n, logger });
+    let calls = 0;
+    const original = o.pending.bind(o);
+    o.pending = async (after: bigint) => {
+      calls++;
+      return original(after);
+    };
+    const started = Date.now();
+    const inFlight = o.poll(BigInt(await maxSeq()), 20_000);
+    await new Promise((r) => setTimeout(r, 200));
+    await n.close();
+    expect(await inFlight).toEqual([]);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(calls).toBe(1); // a consulta inicial; nenhuma depois do close
+    expect(await o.poll(0n, 20_000)).toEqual([]);
+    expect(calls).toBe(1);
+  });
+});

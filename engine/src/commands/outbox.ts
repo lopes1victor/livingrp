@@ -298,6 +298,9 @@ export class CommandOutbox {
   async poll(after: bigint, waitMs: number, signal?: AbortSignal): Promise<WireCommand[]> {
     const until = Date.now() + waitMs;
     for (;;) {
+      // Notifier fechado (encerrando o motor): responde vazio na hora. Sem isso o waiter
+      // resolveria sempre de imediato e o laço viraria busy loop de consultas.
+      if (this.deps.notifier.isClosed) return [];
       const waiter = this.deps.notifier.waiter(after);
       if (signal?.aborted) {
         waiter.cancel();
@@ -310,7 +313,7 @@ export class CommandOutbox {
         return commands;
       }
       await waiter.wait(remaining, signal);
-      if (signal?.aborted) return [];
+      if (signal?.aborted || this.deps.notifier.isClosed) return [];
     }
   }
 
