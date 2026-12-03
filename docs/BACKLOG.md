@@ -56,6 +56,32 @@ Ordem = prioridade. "Lote" agrupa o que pode rodar em paralelo.
 ## Depois do slice
 Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), na ordem e dependências da planilha.
 
+## Decisões de produto registradas
+
+- **Fase 5, política (decisão do usuário, 03/12/2026):** o personagem do usuário começa o jogo **já como governador eleito**, no primeiro mandato. Nas eleições seguintes ele disputa normalmente e **pode perder**. Requisito do F5-01 (estrutura política) e do F5-03 (eleições).
+  - **Estado:** governador (e vice). O mandato inicial do jogador é criado pelo seed como resultado de uma eleição fictícia já ocorrida, com histórico e votos, e não como cargo fixo.
+  - **Regiões = municípios** (Los Santos, Sandy Shores, Paleto Bay; documento §10.1), cada um com **prefeito** e **câmara de vereadores**.
+  - **Distritos/bairros** dentro dos municípios (base para zona eleitoral e opinião local).
+  - **Assembleia estadual** com **deputados eleitos por região**.
+  - O seed grava `demotion_locked_reason = office:<mandate_id>` em todo NPC com mandato (vice, prefeitos, vereadores, deputados) já na criação. Candidatos NPC em campanha não ficam travados.
+  - Critério de aceite do F5-01: os votos da eleição fictícia do seed cabem no eleitorado das células de cada região.
+  - Os titulares de cargo ficam protegidos contra rebaixamento (ver a pendência do PR #44 abaixo).
+- **Fase 4, temperamento, relações e carma (decisão do usuário, 03/12/2026):** requisito do F4-05 (relações) e do F4-06 (reputação), e entra no ADR da Fase 4 que tratar deles.
+  - **Temperamento:** cada NPC individualizado tem traços estáveis (por exemplo calmo, explosivo, rancoroso, leal, generoso), determinísticos a partir do seed e da promoção. Eles mudam a intensidade com que a raiva e o afeto sobem e a velocidade com que esfriam.
+  - **Temperatura de relacionamento:** cada par de pessoas (NPC↔NPC e NPC↔jogador) tem um estado emocional com eixos como afeto/amor, amizade/confiança, raiva e ódio/rancor. Ele sobe ou desce com eventos com fonte (ajuda, favor, traição, dívida paga ou calote, agressão, promessa cumprida ou quebrada) e **esfria com o tempo virtual**, mais devagar em quem é rancoroso.
+  - **Carma:** o acúmulo moral das ações de cada jogador e de cada NPC. Afeta como estranhos tratam a pessoa, preços e favores, votos (Fase 5) e o tratamento pela justiça.
+  - **Fala do jogador mexe no relacionamento:** quando o jogador xinga, elogia, ameaça, pede desculpa ou agradece a um NPC na conversa, a IA (ou o parser por regras, quando a IA está desligada) só **classifica** a mensagem num ato social tipado com intensidade (`insult`, `praise`, `threat`, `apology`, `thanks`...). Esse ato vira um evento com fonte (`caused_by` = a mensagem). O motor de regras aplica a variação na temperatura conforme o temperamento do NPC e o histórico do par. A IA nunca escreve o valor.
+  - **Regras:** tudo é calculado por regras determinísticas a partir de eventos com fonte, com `caused_by`, idempotência e livro só de acréscimo, e é reconstruível por replay. A IA **só lê** esses valores para dar o tom da conversa e **nunca** os define. O NPC só usa o que ele sabe (privacidade do ADR 0004).
+- **Referência de design da simulação política e econômica (decisão do usuário, 03/12/2026):** o motor das Fases 4–5 se inspira no *estilo* de simuladores geopolíticos de governo. Só as mecânicas genéricas servem de referência; nenhum nome, texto, dado ou arte de jogo existente entra no repo. Requisito dos ADRs da Fase 5 e do F4 no que tocar a economia.
+  - **Indicadores macro** do estado e de cada município: PIB, desemprego, inflação, dívida pública, criminalidade, saúde e educação. São derivados por regras da população (coortes e individualizados) e do ledger.
+  - **Aprovação do governante** segmentada por grupo social e por coorte (faixa, renda, região, ocupação). Alimenta as eleições (F5-03).
+  - **Orçamento por pasta** (secretarias), com impostos e alíquotas ajustáveis. Toda receita e despesa passa pelo ledger de dupla entrada.
+  - **Leis e decretos com efeito defasado** nos indicadores, com a curva de efeito definida por regras e versionada.
+  - **Atores coletivos:** partidos, sindicatos e grupos de pressão, cada um com interesses e reação a medidas.
+  - **Secretarias** com titulares NPC nomeados (com a trava `office:` contra rebaixamento).
+  - **Crises e eventos aleatórios** determinísticos por semente (PRNG com carry, como no F3-03).
+  - **Painel/app de governo** no jogo, pelo qual o governador (o usuário) opera orçamento, impostos, leis e nomeações. Toda ação vira um comando validado pelo motor, e a IA só propõe ou explica.
+
 ## Pendências registradas
 
 - **Consequências da morte de NPC (F3-03, revisão do #45; documento §6.2):** hoje a morte só muda o status e o livro demográfico, encerra os contratos (`death`) e cancela as cobranças ainda não entregues. Ficam pendentes:
