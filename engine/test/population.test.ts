@@ -496,7 +496,7 @@ describe('gerador (GEN)', () => {
     for (const band of AGE_BANDS) {
       expect(Math.abs(share(before, band) - share(gen, band)), band).toBeLessThan(0.05);
     }
-  }, 300_000);
+  }, 120_000);
 
   it('GEN-05: sem casa livre, nada é gravado (nem o evento)', async () => {
     const db = await freshDb('gen05');

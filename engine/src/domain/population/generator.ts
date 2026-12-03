@@ -157,16 +157,24 @@ export async function lockRegion(client: Pick<PoolClient, 'query'>, region: stri
   await client.query(`SELECT pg_advisory_xact_lock(hashtext('population:gen:' || $1))`, [region]);
 }
 
-/** Próxima residência livre da região, travada; confere de novo depois do FOR UPDATE. */
+/**
+ * Próxima residência livre da região (a de menor código), travada; confere de novo depois do FOR UPDATE.
+ *
+ * O conjunto das casas ocupadas é montado UMA vez por consulta (subplano em hash) e as residências
+ * são lidas em ordem de código até a primeira fora dele. Com `NOT EXISTS` + `ORDER BY ... LIMIT 1`, o
+ * planejador escolhia um nested loop anti join que refiltrava a lista inteira de domicílios ocupados
+ * para cada casa já ocupada: quadrático por chamada, e a consulta que dominava o GEN-04. O predicado,
+ * a ordem e a trava são os mesmos de antes, então a casa escolhida também é a mesma.
+ */
 export async function freeResidence(client: PoolClient, region: string): Promise<{ id: string; name: string } | null> {
   const skip: string[] = [];
   for (;;) {
     const house = await client.query<{ id: string; name: string }>(
       `SELECT p.id, p.name FROM places p
         WHERE p.kind = 'residence' AND p.region = $1 AND NOT (p.id = ANY($2::uuid[]))
-          AND NOT EXISTS (
-            SELECT 1 FROM households h JOIN household_members m ON m.household_id = h.id AND m.left_at IS NULL
-             WHERE h.place_id = p.id)
+          AND p.id NOT IN (
+            SELECT h.place_id FROM households h JOIN household_members m ON m.household_id = h.id AND m.left_at IS NULL
+             WHERE h.place_id IS NOT NULL)
         ORDER BY p.code LIMIT 1
           FOR UPDATE OF p`,
       [region, skip],
