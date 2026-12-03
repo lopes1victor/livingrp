@@ -199,6 +199,11 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig): Trans
       return fail(t, 'ped_dead', [{ kind: 'fail_other_npc_tasks' }]);
     case 'player_unreachable':
       return requesterGone(t);
+    case 'left_relevance':
+      // Contrato v0.2: a entidade saiu do escopo de todos os jogadores e fica CONGELADA na
+      // ponte; volta a andar quando um jogador se aproxima. O motor só registra (ignored →
+      // task.signal_ignored). Rematerializar/voltar à viagem abstrata fica para o #30.
+      return { ignored: `left_relevance (entidade congelada) em ${t.type}/${t.status}` };
   }
 }
 

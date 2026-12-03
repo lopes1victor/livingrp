@@ -77,8 +77,9 @@ async function newNpc(): Promise<string> {
 
 async function newPlayer(citizenid: string): Promise<string> {
   const { rows } = await db.pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Jogador', $1) RETURNING id`,
-    [citizenid],
+    `INSERT INTO citizens (kind, first_name, qbox_citizenid, phone_number) VALUES ('player', 'Jogador', $1, $2) RETURNING id`,
+    // Contrato v0.2: phone.send_message exige to_number; fora da faixa 5550XXXXXX dos NPCs.
+    [citizenid, `4155${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
   );
   return rows[0]!.id;
 }
@@ -511,5 +512,36 @@ describe('ajustes da revisão do #26', () => {
     const base = { type: 'npc.dematerialize' as const, causedBy: 'test:x', idempotencyKey: key };
     await outbox.enqueue({ ...base, payload: { citizen_id: npc, task_id: randomUUID() } });
     await expect(outbox.enqueue({ ...base, payload: { citizen_id: npc, task_id: randomUUID() } })).rejects.toThrow(/já usada/);
+  });
+});
+
+describe('contrato v0.2', () => {
+  it('materialize leva relevant_citizenid; avisos levam to_number; left_relevance é ignorado (entidade congelada)', async () => {
+    const npc = await newNpc();
+    const [p] = await insertPlan(npc, [pickup()]);
+    expect((await lastCommand(p!, 'npc.materialize')).payload).toMatchObject({ relevant_citizenid: 'ABC123' });
+    await entity(npc, p!, 'materialized');
+    const ev = await entity(npc, p!, 'left_relevance');
+    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 0 });
+    expect((await commands(p!)).map((c) => c.type)).toEqual(['npc.materialize', 'npc.drive_to']);
+    const ig = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'task.signal_ignored' AND caused_by = $1`, [`event:${ev}`]);
+    expect(ig.rowCount).toBe(1);
+    // aviso ao solicitante com to_number
+    const npc2 = await newNpc();
+    const [p2] = await insertPlan(npc2, [pickup()]);
+    await entity(npc2, p2!, 'arrived');
+    const msg = await lastCommand(p2!, 'phone.send_message');
+    expect(msg.payload).toMatchObject({ to_citizenid: 'ABC123', to_number: expect.stringMatching(/^4155[0-9]{6}$/) });
+  });
+
+  it('NOTIFY para contato jogador sem número: não envia, registra e não lança', async () => {
+    const npc = await newNpc();
+    const plan = notify(1, 'player');
+    (plan.params as { contact: { phone_number: string | null } }).contact.phone_number = null;
+    const [, n] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null, eta_minutes: 3 }), plan]);
+    await withTransaction(db.pool, (c) => engine.evaluateStartConditions(c, clock.now(), 'tick:fast:sem_numero'));
+    expect(await commands(n!)).toEqual([]);
+    const ev = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'task.notify_not_sent' AND payload->>'task_id' = $1`, [n]);
+    expect(ev.rows[0].payload).toMatchObject({ reason: 'contact_without_number' });
   });
 });
