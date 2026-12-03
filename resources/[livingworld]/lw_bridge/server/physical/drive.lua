@@ -1,0 +1,280 @@
+-- Direção do NPC (ADR 0002 §3.3/§3.4; F2-09): npc.drive_to (com estacionar e CARRYING),
+-- npc.wait_for_player e a escada de recuperação de stuck (rev++, ré, salto sem testemunha).
+-- Recebe do orquestrador (server/physical/main.lua) um contexto C com os ajudantes:
+--   C.set_drive, C.apply_event, C.finish, C.stale, C.emit_state, C.deadline_passed,
+--   C.player_coords, C.client_call, C.nobody_near, C.visible_to_someone, C.get_source,
+--   C.position_interval_ms, C.log
+-- A ponte só executa e reporta; o motor decide o que fazer com cada resultado.
+local Style = require 'modules.physical.style'
+local Park = require 'modules.physical.park'
+local Recovery = require 'modules.physical.recovery'
+local Fsm = require 'modules.physical.fsm'
+local geo = require 'modules.physical.geo'
+local Spawn = require 'server.physical.spawn'
+
+local M = {}
+
+local OWNER_TIMEOUT_MS = 2000
+
+local function round3(c)
+    return { x = geo.round(c.x), y = geo.round(c.y), z = geo.round(c.z) }
+end
+
+---Fonte (server id) do cliente dono do veículo/ped, ou nil.
+local function owner_src(entry)
+    local e = entry.veh or entry.ped
+    if not Spawn.exists(e) then return nil end
+    local o = NetworkGetEntityOwner(e)
+    if not o or o == -1 then return nil end
+    return o
+end
+
+---Publica a tarefa de direção (e guarda para reaplicar na escada de stuck).
+local function publish(C, entry, dest, st, arrive_radius_m)
+    entry.drive_intent = {
+        op = 'longrange', x = dest.x, y = dest.y, z = dest.z,
+        speed = st.speed, flags = st.flags, stop_range = Style.stop_range(arrive_radius_m, st.name),
+        ability = st.ability, aggressiveness = st.aggressiveness,
+    }
+    C.set_drive(entry, entry.drive_intent)
+end
+
+---Reaplica a última intenção de direção com rev nova (degrau 1 da escada).
+local function republish(C, entry)
+    if not entry.drive_intent then return end
+    local copy = {}
+    for k, v in pairs(entry.drive_intent) do copy[k] = v end
+    C.set_drive(entry, copy)
+end
+
+---------------------------------------------------------------------------
+-- Estacionar
+---------------------------------------------------------------------------
+---Fase de estacionar: pede ao dono o nó mais próximo do destino, encosta 3 m à direita e
+---espera parar. Devolve 'parked' | 'timeout' | nil (job encerrado de fora).
+local function park(C, entry, job, dest)
+    local target
+    local src = owner_src(entry)
+    if src then
+        local node = C.client_call('lw_bridge:physical:park_node', src, OWNER_TIMEOUT_MS, dest)
+        target = Park.curb_point(node)
+        if target and geo.dist2d(target, dest) > 60.0 then target = nil end -- nó longe demais
+    end
+    if C.stale(job) then return nil end
+    if not target then return 'timeout' end -- sem nó: para onde está (double_parked)
+    C.set_drive(entry, { op = 'park', x = target.x, y = target.y, z = target.z, heading = target.heading,
+        speed = 5.0, stop_range = 3.0 })
+    local tracker = Park.new(GetGameTimer())
+    while not C.stale(job) do
+        if C.deadline_passed(job) then
+            C.apply_event(entry, 'deadline')
+            return nil
+        end
+        local snap = Spawn.snapshot(entry.ped, entry.veh)
+        if snap then
+            local r = tracker:observe(GetGameTimer(), snap.speed, geo.dist2d(snap.coords, target))
+            if r then return r end
+        end
+        Wait(500)
+    end
+    return nil
+end
+
+---------------------------------------------------------------------------
+-- npc.drive_to
+---------------------------------------------------------------------------
+function M.run_drive(C, entry, job, p)
+    local st = Style.resolve(p.driving_style)
+    local dest = p.destination
+    local do_park = p.park
+    if do_park == nil then do_park = p.target_citizenid ~= nil end
+
+    entry.recovery = entry.recovery or Recovery.new()
+    entry.recovery:reset_ladder()
+    publish(C, entry, dest, st, p.arrive_radius_m)
+    entry.health:start_drive(GetGameTimer(), st.stuck_window_ms)
+    entry.stuck_window_ms = st.stuck_window_ms
+    entry.drive_dest = dest
+    entry.target_src = p.target_citizenid and C.get_source(p.target_citizenid) or nil
+    entry.passenger_src = p.passenger_citizenid and C.get_source(p.passenger_citizenid) or nil
+    if (p.target_citizenid and not entry.target_src) or (p.passenger_citizenid and not entry.passenger_src) then
+        return C.apply_event(entry, 'player_dropped')
+    end
+    local timeout_at = p.timeout_s and (GetGameTimer() + p.timeout_s * 1000) or nil
+    local last_emit, last_follow = -math.huge, GetGameTimer()
+
+    while not C.stale(job) do
+        local now = GetGameTimer()
+        if C.deadline_passed(job) or (timeout_at and now >= timeout_at) then
+            return C.apply_event(entry, 'deadline')
+        end
+        -- seguir o jogador-alvo: destino atualizado a cada 5 s se ele andou > 30 m
+        if entry.target_src and now - last_follow >= 5000 then
+            last_follow = now
+            local c = C.player_coords(entry.target_src)
+            if c and geo.dist(c, dest) > 30.0 then
+                dest = c
+                entry.drive_dest = dest
+                publish(C, entry, dest, st, p.arrive_radius_m)
+            end
+        end
+        local snap = Spawn.snapshot(entry.ped, entry.veh)
+        if snap and not entry.recovering then
+            local remaining = geo.dist(snap.coords, dest)
+            if remaining <= p.arrive_radius_m then
+                entry.health:stop_drive()
+                local parked, detail = false, nil
+                if do_park then
+                    C.apply_event(entry, 'near_destination')
+                    local r = park(C, entry, job, dest)
+                    if r == nil then return end -- encerrado de fora (supersede/falha/prazo)
+                    parked = r == 'parked'
+                    detail = parked and nil or 'double_parked'
+                    snap = Spawn.snapshot(entry.ped, entry.veh) or snap
+                    remaining = geo.dist(snap.coords, dest)
+                end
+                C.set_drive(entry, { op = 'stop' }) -- para e liga o pisca-alerta
+                C.apply_event(entry, 'arrived', detail, { distance_remaining_m = geo.round(remaining, 1) })
+                entry.recovery:reset_ladder()
+                return C.finish(entry, job, 'ok', detail, {
+                    coords = round3(snap.coords),
+                    heading = geo.round(snap.heading, 1),
+                    parked = parked,
+                    distance_m = geo.round(remaining, 1),
+                })
+            end
+            if now - last_emit >= C.position_interval_ms then
+                last_emit = now
+                C.emit_state(entry, 'en_route', nil, { distance_remaining_m = geo.round(remaining, 1) })
+            end
+        end
+        Wait(1000)
+    end
+end
+
+---------------------------------------------------------------------------
+-- npc.wait_for_player
+---------------------------------------------------------------------------
+---Destranca, marca o carro para a opção do ox_target e espera o jogador sentar num banco
+---de passageiro. Timeout -> ok {entered:false} (não é falha física; o motor decide).
+function M.run_wait(C, entry, job, p, has_seat)
+    local src = C.get_source(p.citizenid)
+    if not src then return C.apply_event(entry, 'player_dropped') end
+    entry.wait_src = src
+    C.set_drive(entry, { op = 'stop' })
+    Spawn.set_locked(entry.veh, false)
+    if Spawn.exists(entry.veh) then
+        Entity(entry.veh).state:set('lw:waiting', { citizenid = p.citizenid, seats = p.seats }, true)
+    end
+    local function done_waiting(relock)
+        if Spawn.exists(entry.veh) then Entity(entry.veh).state:set('lw:waiting', nil, true) end
+        if relock then Spawn.set_locked(entry.veh, true) end
+        entry.wait_src = nil
+    end
+    local deadline_at = GetGameTimer() + p.timeout_s * 1000
+    while not C.stale(job) do
+        if C.deadline_passed(job) then
+            done_waiting(true)
+            return C.apply_event(entry, 'deadline')
+        end
+        local seat = has_seat(entry, src)
+        if seat and seat ~= -1 then
+            done_waiting(false) -- fica destrancado durante a viagem
+            C.apply_event(entry, 'player_entered')
+            return C.finish(entry, job, 'ok', nil, { entered = true, seat = seat })
+        end
+        if GetGameTimer() >= deadline_at then
+            done_waiting(true)
+            C.apply_event(entry, 'wait_timeout')
+            return C.finish(entry, job, 'ok', nil, { entered = false })
+        end
+        Wait(500)
+    end
+    done_waiting(false)
+end
+
+---------------------------------------------------------------------------
+-- Escada de recuperação de stuck (chamada pelo monitor numa thread própria)
+---------------------------------------------------------------------------
+---Tenta o salto sem testemunha. Devolve { from, to, distance_m } ou nil.
+local function try_jump(C, entry)
+    local snap = Spawn.snapshot(entry.ped, entry.veh)
+    if not snap or not entry.drive_dest then return nil end
+    -- ninguém perto nem vendo a posição atual
+    if not C.nobody_near(entry, snap.coords) or C.visible_to_someone(entry, snap.coords) then return nil end
+    local src = owner_src(entry)
+    if not src then return nil end
+    local proposal = C.client_call('lw_bridge:physical:jump_node', src, OWNER_TIMEOUT_MS,
+        { from = snap.coords, dest = entry.drive_dest, min_m = 40.0, max_m = 80.0 })
+    local to = entry.recovery:validate_jump(snap.coords, proposal, entry.drive_dest)
+    if not to then return nil end
+    -- ninguém perto nem vendo o ponto de chegada
+    if not C.nobody_near(entry, to) or C.visible_to_someone(entry, to) then return nil end
+    -- SetEntityCoords é context RPC: só roda com dono -> confirmar em 2 s
+    local main = entry.veh or entry.ped
+    SetEntityCoords(main, to.x, to.y, to.z + 0.5, false, false, false, false)
+    SetEntityHeading(main, to.heading)
+    local t0 = GetGameTimer()
+    while GetGameTimer() - t0 < 2000 do
+        Wait(200)
+        local c = GetEntityCoords(main)
+        if geo.dist2d({ x = c.x, y = c.y }, to) < 5.0 then
+            return { from = round3(snap.coords), to = round3(to), distance_m = geo.round(geo.dist(snap.coords, to), 1) }
+        end
+    end
+    return nil
+end
+
+---Veredito `stuck` do monitor: sobe um degrau da escada.
+function M.on_stuck(C, entry)
+    if entry.recovering or not Fsm.is_moving(entry.state) or entry.state == Fsm.S.PARKING then return end
+    local snap = Spawn.snapshot(entry.ped, entry.veh)
+    if not snap then return end
+    entry.recovery = entry.recovery or Recovery.new()
+    local action, step = entry.recovery:on_stuck(GetGameTimer(), snap.coords)
+    if action == 'route_blocked' then return C.apply_event(entry, 'route_blocked') end
+    if action == 'give_up' then return C.apply_event(entry, 'stuck') end
+    entry.recovering = true
+    CreateThread(function()
+        local ok, err = pcall(function()
+            local detail = 'recover:' .. step
+            if action == 'reapply' then
+                C.emit_state(entry, 'stuck', detail)
+                republish(C, entry)
+            elseif action == 'reverse' then
+                C.emit_state(entry, 'stuck', detail)
+                C.set_drive(entry, { op = 'reverse', ms = 2000 })
+                Wait(2500)
+                if Fsm.is_moving(entry.state) then republish(C, entry) end
+            elseif action == 'jump' then
+                local jump = try_jump(C, entry)
+                if jump then
+                    C.emit_state(entry, 'stuck', detail, { jump = jump })
+                    entry.recovery:reset_ladder() -- outra posição: próxima parada é escada nova
+                else
+                    -- com testemunha (ou salto não confirmado): o degrau falhou; o próximo é desistir
+                    C.emit_state(entry, 'stuck', detail .. ':skipped')
+                end
+                if Fsm.is_moving(entry.state) then republish(C, entry) end
+            end
+            if Fsm.is_moving(entry.state) and entry.health then
+                entry.health:start_drive(GetGameTimer(), entry.stuck_window_ms) -- rearma o detector
+            end
+        end)
+        entry.recovering = false
+        if not ok then C.log('error', 'recuperação de stuck falhou: ' .. tostring(err)) end
+    end)
+end
+
+---Sonda de rota do dono (CalculateTravelDistanceBetweenPoints); já validada (source = dono).
+function M.on_route_probe(C, entry, ok)
+    if not Fsm.is_moving(entry.state) then return end
+    entry.recovery = entry.recovery or Recovery.new()
+    if entry.recovery:on_route_probe(ok) == 'route_blocked' then
+        C.apply_event(entry, 'route_blocked')
+    end
+end
+
+M.owner_src = owner_src
+
+return M

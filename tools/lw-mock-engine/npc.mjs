@@ -4,7 +4,8 @@
 // Sem dependências. Exemplos (troque CID pelo citizenid do seu personagem):
 //   node tools/lw-mock-engine/npc.mjs materialize --player CID --at -540.5,-210.3,37.6
 //   node tools/lw-mock-engine/npc.mjs drive --follow CID            (ir até o jogador)
-//   node tools/lw-mock-engine/npc.mjs drive --to 215.8,-810.1,30.7 --style careful
+//   node tools/lw-mock-engine/npc.mjs drive --to 215.8,-810.1,30.7 --style careful [--park] [--passenger CID]
+//   node tools/lw-mock-engine/npc.mjs wait --player CID [--timeout 60] [--seats 1,2,0]
 //   node tools/lw-mock-engine/npc.mjs dematerialize [--now] [--timeout 60]
 //   node tools/lw-mock-engine/npc.mjs raw '{"type":"npc.drive_to","payload":{...}}'
 //   node tools/lw-mock-engine/npc.mjs state                         (eventos npc.* e resultados)
@@ -58,7 +59,11 @@ try {
       ped_model: args.ped || 'a_m_m_business_01',
       coords: xyz(args.at), heading: Number(args.heading || 0),
       ...(args['no-vehicle'] ? {} : {
-        vehicle: { model: args.model || 'asea', plate: args.plate || 'LW 001', condition: { fuel_pct: 60 } },
+        vehicle: { model: args.model || 'asea', plate: args.plate || 'LW 001', condition: {
+          fuel_pct: 60,
+          engine_health: args.engine ? Number(args.engine) : undefined,
+          body_health: args.body ? Number(args.body) : undefined,
+        } },
       }),
     }, deadline);
   } else if (op === 'drive') {
@@ -70,6 +75,15 @@ try {
       arrive_radius_m: Number(args.radius || 25),
       driving_style: args.style || 'normal',
       timeout_s: args.timeout ? Number(args.timeout) : undefined,
+      park: args.park ? true : undefined,
+      passenger_citizenid: args.passenger || undefined,
+    }, deadline);
+  } else if (op === 'wait') {
+    if (!args.player) throw new Error('use --player CID');
+    await enqueue('npc.wait_for_player', {
+      citizen_id: CID, task_id, citizenid: args.player,
+      timeout_s: Number(args.timeout || 60),
+      seats: args.seats ? String(args.seats).split(',').map(Number) : undefined,
     }, deadline);
   } else if (op === 'dematerialize') {
     await enqueue('npc.dematerialize', {
@@ -85,14 +99,15 @@ try {
     for (const ev of s.events.filter((e) => e.type === 'npc.entity.state')) {
       const p = ev.payload;
       console.log(`[${p.state_seq}] ${p.state}${p.detail ? ` (${p.detail})` : ''} @ ${p.coords.x},${p.coords.y},${p.coords.z}`
-        + (p.distance_remaining_m != null ? ` faltam ${p.distance_remaining_m}m` : ''));
+        + (p.distance_remaining_m != null ? ` faltam ${p.distance_remaining_m}m` : '')
+        + (p.jump ? ` salto ${p.jump.distance_m}m` : ''));
     }
     for (const c of s.commands.filter((x) => x.type.startsWith('npc.'))) {
       const r = s.results[c.id];
       console.log(`${c.seq} ${c.type} -> ${r ? `${r.status}${r.detail ? ` (${r.detail})` : ''} ${JSON.stringify(r.data ?? {})}` : 'pendente'}`);
     }
   } else {
-    console.log('uso: npc.mjs materialize|drive|dematerialize|raw|state (veja o cabeçalho do arquivo)');
+    console.log('uso: npc.mjs materialize|drive|wait|dematerialize|raw|state (veja o cabeçalho do arquivo)');
     process.exitCode = 1;
   }
 } catch (e) {

@@ -114,6 +114,32 @@ function M.drive_to(p)
     return out
 end
 
+M.DEFAULT_SEATS = { 1, 2, 0 } -- traseiro esq., traseiro dir., carona (ADR 0002 §6.3)
+
+---npc.wait_for_player { citizen_id, task_id, citizenid, timeout_s, seats? }
+---@return table? normalized, string? err
+function M.wait_for_player(p)
+    local out, err = base(p)
+    if not out then return nil, err end
+    if not citizenid(p.citizenid) then return nil, 'citizenid inválido' end
+    out.citizenid = p.citizenid
+    if not num(p.timeout_s, 1, 600) then return nil, 'timeout_s inválido (1..600)' end
+    out.timeout_s = p.timeout_s + 0.0
+    if p.seats ~= nil then
+        if type(p.seats) ~= 'table' or #p.seats < 1 or #p.seats > 7 then return nil, 'seats inválido' end
+        local seats = {}
+        for i, s in ipairs(p.seats) do
+            -- banco do motorista (-1) nunca: o NPC dirige
+            if math.type(s) ~= 'integer' or s < 0 or s > 6 then return nil, 'seats inválido' end
+            seats[i] = s
+        end
+        out.seats = seats
+    else
+        out.seats = { table.unpack(M.DEFAULT_SEATS) }
+    end
+    return out
+end
+
 ---@return table? normalized, string? err
 function M.dematerialize(p, cfg)
     local out, err = base(p)

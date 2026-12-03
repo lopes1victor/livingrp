@@ -85,10 +85,12 @@ describe('fsm física: eventos', function()
         assert.are.equal('player_unreachable', Fsm.on_event(S.SPAWNING, 'player_dropped').fail)
     end)
 
-    it('DESPAWNING reage a destruição (apaga direto, sem falhar o dematerialize) e a prazo', function()
+    it('DESPAWNING reage a destruição (marca quebrado; continua esperando ficar escondido) e a prazo', function()
         local r = Fsm.on_event(S.DESPAWNING, 'vehicle_destroyed')
         assert.are.equal(S.DESPAWNING, r.next)
-        assert.is_true(r.delete_now)
+        assert.is_true(r.broken)
+        assert.is_true(r.terminal)
+        assert.is_nil(r.delete_now) -- F2-09: carro quebrado não some à vista
         assert.is_nil(r.fail)
         assert.are.equal('vehicle_destroyed', r.emit)
         local d = Fsm.on_event(S.DESPAWNING, 'deadline')
@@ -119,9 +121,11 @@ describe('fsm física: invariante "exatamente um resultado por comando"', functi
     -- Simula o orquestrador: comandos aleatórios + eventos aleatórios; conta resultados por id.
     local CMDS = { 'npc.materialize', 'npc.drive_to', 'npc.dematerialize', 'npc.wait_for_player' }
     local EVENTS = { 'spawned', 'spawn_failed', 'arrived', 'deleted', 'ped_dead', 'vehicle_destroyed',
-        'stuck', 'player_dropped', 'left_relevance', 'safety_ttl', 'deadline' }
+        'stuck', 'player_dropped', 'left_relevance', 'safety_ttl', 'deadline',
+        'near_destination', 'player_entered', 'wait_timeout', 'route_blocked', 'vehicle_disabled' }
     -- evento que conclui com ok o comando ativo de cada tipo
-    local OK_ON = { spawned = 'npc.materialize', arrived = 'npc.drive_to', deleted = 'npc.dematerialize' }
+    local OK_ON = { spawned = 'npc.materialize', arrived = 'npc.drive_to', deleted = 'npc.dematerialize',
+        player_entered = 'npc.wait_for_player', wait_timeout = 'npc.wait_for_player' }
 
     it('vale para 300 sequências aleatórias', function()
         math.randomseed(42)

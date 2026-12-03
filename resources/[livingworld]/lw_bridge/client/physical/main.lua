@@ -93,6 +93,22 @@ local function entity_from_net(net)
     return NetworkGetEntityFromNetworkId(net)
 end
 
+
+---Motor/lataria pedidos pelo motor (state bag 'lw:condition'): aplica min(atual, alvo).
+---Idempotente e nunca conserta dano, então pode rodar a cada nova posse.
+local function apply_condition(veh)
+    local c = Entity(veh).state['lw:condition']
+    if type(c) ~= 'table' then return end
+    local e, b = tonumber(c.engine), tonumber(c.body)
+    if e then SetVehicleEngineHealth(veh, math.min(GetVehicleEngineHealth(veh), e + 0.0)) end
+    if b then SetVehicleBodyHealth(veh, math.min(GetVehicleBodyHealth(veh), b + 0.0)) end
+end
+
+local function hazard(veh, on)
+    SetVehicleIndicatorLights(veh, 0, on)
+    SetVehicleIndicatorLights(veh, 1, on)
+end
+
 local function apply(ped, st)
     local veh = entity_from_net(st.veh)
     if veh == 0 then veh = GetVehiclePedIsIn(ped, false) end
@@ -105,18 +121,25 @@ local function apply(ped, st)
     if veh == 0 or not DoesEntityExist(veh) then return end
     local fuel = tonumber(Entity(veh).state.fuel)
     if fuel then SetVehicleFuelLevel(veh, fuel + 0.0) end -- combustível nativo segue o state bag (ox_fuel)
+    apply_condition(veh)
     if st.op == 'longrange' then
         SetVehicleEngineOn(veh, true, true, false)
-        SetVehicleIndicatorLights(veh, 0, false)
-        SetVehicleIndicatorLights(veh, 1, false)
+        hazard(veh, false)
         TaskVehicleDriveToCoordLongrange(ped, veh, st.x + 0.0, st.y + 0.0, st.z + 0.0, st.speed + 0.0, st.flags, st.stop_range + 0.0)
+    elseif st.op == 'park' then
+        -- encostar no acostamento: trecho curto e devagar até o ponto (stopRange 3 m)
+        SetVehicleEngineOn(veh, true, true, false)
+        TaskVehicleDriveToCoord(ped, veh, st.x + 0.0, st.y + 0.0, st.z + 0.0, (st.speed or 5.0) + 0.0, 0,
+            GetEntityModel(veh), 786603, (st.stop_range or 3.0) + 0.0, -1.0)
+    elseif st.op == 'reverse' then
+        TaskVehicleTempAction(ped, veh, 3, tonumber(st.ms) or 2000) -- freia e dá ré (degrau 2 da escada de stuck)
     elseif st.op == 'wander' then
         SetVehicleEngineOn(veh, true, true, false)
+        hazard(veh, false)
         TaskVehicleDriveWander(ped, veh, st.speed + 0.0, st.flags)
     elseif st.op == 'stop' then
         TaskVehicleTempAction(ped, veh, 27, 10000) -- frear até parar
-        SetVehicleIndicatorLights(veh, 0, true)     -- pisca-alerta
-        SetVehicleIndicatorLights(veh, 1, true)
+        hazard(veh, true)                          -- pisca-alerta
     end
     -- 'hold': só o perfil do ped (recém-materializado, parado)
 end
@@ -143,6 +166,27 @@ AddStateBagChangeHandler('lw:seat', nil, function(bag, _, value)
     end
 end)
 
+---------------------------------------------------------------------------
+-- Sondas do dono (o servidor só aceita se este cliente for o dono atual do ped)
+---------------------------------------------------------------------------
+local reported_dead = {} -- net -> true (avisa uma vez)
+local last_route = {}    -- net -> GetGameTimer da última sonda de rota
+
+local function owner_probes(net, ped, st)
+    if not reported_dead[net] and IsPedDeadOrDying(ped, true) then
+        reported_dead[net] = true
+        TriggerServerEvent('lw_bridge:physical:ped_dead', net)
+    end
+    -- rota: GenerateDirectionsToCoord parte da posição do JOGADOR local, então usamos
+    -- CalculateTravelDistanceBetweenPoints (origem = carro do NPC); 100000.0 = sem rota.
+    if type(st) == 'table' and st.op == 'longrange' and GetGameTimer() - (last_route[net] or 0) >= 10000 then
+        last_route[net] = GetGameTimer()
+        local c = GetEntityCoords(ped)
+        local d = CalculateTravelDistanceBetweenPoints(c.x, c.y, c.z, st.x + 0.0, st.y + 0.0, st.z + 0.0)
+        TriggerServerEvent('lw_bridge:physical:route', net, d < 100000.0)
+    end
+end
+
 CreateThread(function()
     local last_scan = 0
     while true do
@@ -161,15 +205,78 @@ CreateThread(function()
             local ped = entity_from_net(net)
             if ped == 0 or not DoesEntityExist(ped) then
                 applied[net] = nil
+                reported_dead[net], last_route[net] = nil, nil
             elseif NetworkGetEntityOwner(ped) == PlayerId() then
                 local st = Entity(ped).state['lw:drive']
                 if type(st) == 'table' and applied[net] ~= st.rev then
                     applied[net] = st.rev
                     apply(ped, st)
                 end
+                owner_probes(net, ped, st)
             else
                 applied[net] = nil -- perdeu a posse: reaplica quando voltar
             end
         end
     end
+end)
+
+---------------------------------------------------------------------------
+-- Nós de estrada pedidos pelo servidor (estacionar e salto anti-stuck); o servidor valida
+---------------------------------------------------------------------------
+-- Nó mais próximo do destino (com heading), para encostar.
+lib.callback.register('lw_bridge:physical:park_node', function(dest)
+    if type(dest) ~= 'table' then return nil end
+    local found, pos, heading = GetClosestVehicleNodeWithHeading(dest.x + 0.0, dest.y + 0.0, dest.z + 0.0, NODE_FLAGS, 3.0, 0)
+    if not found or not pos then return nil end
+    return { x = pos.x, y = pos.y, z = pos.z, heading = heading }
+end)
+
+-- Nó de estrada 40–80 m à frente (na direção do destino), para o salto sem testemunha.
+lib.callback.register('lw_bridge:physical:jump_node', function(req)
+    if type(req) ~= 'table' or type(req.from) ~= 'table' or type(req.dest) ~= 'table' then return nil end
+    local f, d = req.from, req.dest
+    local dx, dy = d.x - f.x, d.y - f.y
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 1.0 then return nil end
+    local ahead = math.min(math.max(tonumber(req.min_m) or 40.0, 60.0), tonumber(req.max_m) or 80.0)
+    local px, py = f.x + dx / len * ahead, f.y + dy / len * ahead
+    local found, pos, heading = GetClosestVehicleNodeWithHeading(px, py, f.z + 0.0, NODE_FLAGS, 3.0, 0)
+    if not found or not pos then return nil end
+    return { x = pos.x, y = pos.y, z = pos.z, heading = heading }
+end)
+
+---------------------------------------------------------------------------
+-- Espera (npc.wait_for_player): opção "Entrar como passageiro" no ox_target
+---------------------------------------------------------------------------
+local function my_citizenid()
+    local ok, pd = pcall(function() return exports.qbx_core:GetPlayerData() end)
+    return ok and type(pd) == 'table' and pd.citizenid or nil
+end
+
+local function free_seat(veh, seats)
+    for _, s in ipairs(type(seats) == 'table' and seats or { 1, 2, 0 }) do
+        if IsVehicleSeatFree(veh, s) then return s end
+    end
+    return nil
+end
+
+CreateThread(function()
+    if GetResourceState('ox_target') ~= 'started' then return end
+    exports.ox_target:addGlobalVehicle({
+        {
+            name = 'lw_bridge:enter_as_passenger',
+            icon = 'fa-solid fa-car-side',
+            label = 'Entrar como passageiro',
+            distance = 3.0,
+            canInteract = function(entity)
+                local w = Entity(entity).state['lw:waiting']
+                return type(w) == 'table' and w.citizenid == my_citizenid() and free_seat(entity, w.seats) ~= nil
+            end,
+            onSelect = function(data)
+                local w = Entity(data.entity).state['lw:waiting']
+                local seat = type(w) == 'table' and free_seat(data.entity, w.seats)
+                if seat then TaskEnterVehicle(cache.ped, data.entity, 10000, seat, 1.0, 1, 0) end
+            end,
+        },
+    })
 end)

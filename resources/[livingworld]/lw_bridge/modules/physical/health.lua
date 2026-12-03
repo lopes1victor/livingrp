@@ -1,8 +1,8 @@
 -- Monitor de saúde de uma entidade física (ADR 0002 §3.4). Lógica pura.
 -- O servidor amostra a cada 1 s (getters funcionam com qualquer dono) e chama :observe(amostra).
 -- Devolve vereditos NOVOS (cada um uma vez; os de escopo/TTL rearmam quando a condição some).
--- A recuperação de stuck em degraus (rev++, ré, salto sem testemunha) fica para a F2-09:
--- aqui o stuck é só detectado e reportado.
+-- A escada de recuperação de stuck (rev++, ré, salto sem testemunha) fica em recovery.lua:
+-- aqui o stuck é só detectado; depois de cada degrau o orquestrador chama start_drive (rearma).
 local M = {}
 M.__index = M
 
@@ -14,6 +14,9 @@ M.DEFAULTS = {
     stuck_progress_m = 5.0,
     stuck_speed_mps = 1.0,
     destroyed_engine = -3500.0, -- GetVehicleEngineHealth <= isso: pegando fogo/explodido
+    disabled_engine = 100.0,    -- motor abaixo disso (ou >= 2 pneus estourados) = inutilizado
+    disabled_tyres = 2,
+    disabled_window_ms = 30000, -- inutilizado e sem progresso por isso -> vehicle_disabled
 }
 
 ---@param opts? table sobrescreve M.DEFAULTS
@@ -64,6 +67,8 @@ end
 ---@field active boolean há comando físico ativo
 ---@field dist_to_dest number? só com direção ativa
 ---@field speed number? m/s
+---@field tyres_burst integer? pneus estourados
+---@field owner_reports_dead boolean? sonda IsPedDeadOrDying do cliente dono (validada no servidor)
 
 ---@param s HealthSample
 ---@return { state: string, detail?: string }[]
@@ -78,7 +83,7 @@ function M:observe(s)
     -- Perda/destruição: terminal (não rearma).
     if not s.ped_exists then
         fire('ped', 'ped_dead', 'entity_lost')
-    elseif s.ped_health ~= nil and s.ped_health <= 0 then
+    elseif (s.ped_health ~= nil and s.ped_health <= 0) or s.owner_reports_dead then
         fire('ped', 'ped_dead')
     end
     if s.has_vehicle then
@@ -116,11 +121,18 @@ function M:observe(s)
         fire('ttl', 'safety_ttl')
     end
 
-    -- Stuck (detecção básica).
+    -- Stuck / veículo inutilizado (só com direção ativa).
     local d = self.drive
     if d and s.dist_to_dest then
+        local disabled = (s.engine_health ~= nil and s.engine_health < o.disabled_engine)
+            or (s.tyres_burst or 0) >= o.disabled_tyres
         if d.mark_dist == nil or d.mark_dist - s.dist_to_dest >= o.stuck_progress_m then
             d.mark_dist, d.mark_at = s.dist_to_dest, s.now_ms
+        elseif disabled then
+            -- segue devagar; sem progresso por disabled_window_ms -> desiste (não é stuck comum)
+            if s.now_ms - d.mark_at >= o.disabled_window_ms then
+                fire('disabled', 'vehicle_disabled')
+            end
         elseif s.now_ms - d.mark_at >= d.window_ms and (s.speed or 0) < o.stuck_speed_mps then
             fire('stuck', 'stuck')
         end
