@@ -3,7 +3,11 @@ import type { TickRegistry } from '../clock/scheduler.js';
 import type { Pool, PoolClient } from '../db.js';
 import type { AiBudget } from '../domain/agent/budget/AiBudget.js';
 import type { EventHandlerRegistry, StoredEvent } from '../events/registry.js';
+import { maybeEncounter, guarded } from '../domain/aggression/triggers.js';
+import { playersNear } from '../domain/aggression/context.js';
+import { readPair } from '../domain/relations/repository.js';
 import type { ActivityConfig } from './config.js';
+import type { AgrRuntime } from './jobs.js';
 import type { Planner } from './plan.js';
 import { promoteToC, touchSignal, type PromoteResult } from './store.js';
 import { registerActivityTicks } from './ticks.js';
@@ -36,6 +40,8 @@ export interface ActivityDeps {
   logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
   budget?: AiBudget;
   llmPlanner?: Planner;
+  /** Ligações da agressão (ADR 0013): motor de tarefas e emissor do `npc.confront` (AGR-03). */
+  agr?: AgrRuntime;
 }
 
 async function npcByNumber(client: PoolClient, number: string): Promise<string | null> {
@@ -57,6 +63,7 @@ export class ActivityService {
       logger: deps.logger,
       ...(deps.budget ? { budget: deps.budget } : {}),
       ...(deps.llmPlanner ? { llmPlanner: deps.llmPlanner } : {}),
+      ...(deps.agr ? { agr: deps.agr } : {}),
     });
   }
 
@@ -93,6 +100,8 @@ export class ActivityService {
       if (p.state === 'materialized') {
         const cause = `event:${e.id}`;
         this.record(await promoteToC(ctx.client, p.citizen_id, cause, vt, cfg), p.citizen_id, cause);
+        // Gatilho `encounter` da agressão (ADR 0013 §4.2): o NPC chega perto de quem ele odeia.
+        if (cfg.agr.enabled) await this.encounter(ctx.client, e.id, p.citizen_id, p.coords, vt);
       } else if (p.state === 'dematerialized') {
         // Não rebaixa na hora: a relevância (com histerese) decide (§4.2).
         await ctx.client.query(
@@ -106,6 +115,26 @@ export class ActivityService {
       } else {
         await touchSignal(ctx.client, p.citizen_id, vt);
       }
+    });
+  }
+
+  /** NPC materializado com raiva furiosa ou rancor amargo de um jogador a até o raio de gatilho. */
+  private async encounter(client: PoolClient, eventId: string, npcId: string, coords: { x: number; y: number; z: number }, vt: Date): Promise<void> {
+    const agr = this.deps.cfg.agr;
+    await guarded(client, this.deps.logger, async () => {
+      const players = await playersNear(client, coords, agr.triggerRadiusM, this.deps.cfg.presence.timeoutMs);
+      if (players.length === 0) return;
+      await maybeEncounter(client, agr, {
+        npcId,
+        playerCitizenids: players,
+        eventId,
+        virtualTime: vt,
+        causedBy: `event:${eventId}`,
+        axes: async (playerId) => {
+          const pair = await readPair(client, agr.rel, npcId, playerId, vt);
+          return { anger: pair.axes.anger / 1000, grudge: pair.axes.grudge / 1000 };
+        },
+      });
     });
   }
 

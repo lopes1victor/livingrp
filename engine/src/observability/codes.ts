@@ -26,6 +26,7 @@ const TASK_FAILURES: Record<FailureReason, true> = {
   contract_ended: true,
   bridge_restart: true,
   no_logical_position: true,
+  interrupted_by_confront: true,
 };
 
 /** Códigos base aceitos nas métricas (detail da ponte/motor + motivos de falha de tarefa). */
