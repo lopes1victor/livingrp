@@ -490,17 +490,21 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   // Filiação de W pelo histórico: o morto pertence às semanas em que viveu (inclusive a da morte).
   const members = candidates.filter((m) => memberOf(m, w));
   // Ninguém pertence a W: só sobram vínculos fechados por morte, com a morte antes de W ou sem evento
-  // `death` no livro (ex.: backfill da 0024 de quem morreu antes da 0017). Sem marcador, a unidade
-  // voltaria a cada passada para sempre (revisão do #58); então W congela, pelo histórico desses
-  // membros, sem pagar nada (ninguém estava contado em W). Depois do marcador, units() não a lista mais.
+  // `death` no livro (morto que entrou no livro, mas morreu por ajuste ou fora dele). Sem marcador, a
+  // unidade voltaria a cada passada para sempre (revisão do #58); então W congela, pelo histórico
+  // desses membros, sem pagar nada (ninguém estava contado em W), e a casa é liberada (todos estão
+  // mortos). Depois do marcador, economyUnits() não a lista mais. O morto sem nenhum movimento no livro
+  // (morreu antes da 0017, backfill da 0024) nem chega aqui: não tem semana de entrada, e
+  // economyUnits() não lista esse domicílio.
   const noneBelongs = members.length === 0;
-  const ids = (noneBelongs ? candidates : members).map((m) => m.id);
+  const scope = noneBelongs ? candidates : members;
+  const ids = scope.map((m) => m.id);
   const cause = causeOf(w);
   const vt = weekInstant(w);
   const version = optionsVersion(o);
   const p = o.prices;
   const summary = emptySummary(version);
-  const isProtected = o.protectSlice && (noneBelongs ? candidates : members).some((m) => m.demotion_locked_reason === 'slice_protagonist');
+  const isProtected = o.protectSlice && scope.some((m) => m.demotion_locked_reason === 'slice_protagonist');
   summary.protected = isProtected;
 
   const counted = noneBelongs ? new Map<string, string>() : await countedAt(client, ids, w.end);
@@ -519,6 +523,11 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
     if (extinct && !isProtected) {
       summary.debts_paid = 0;
       await writeOffOpen(client, unit, cause, 'domicílio extinto');
+      if (await releasePlace(client, unit)) summary.eviction = 'done';
+    } else if (noneBelongs && !isProtected) {
+      // Todos os candidatos estão mortos (vínculos fechados por morte), mesmo com o motivo 'demoted' ou
+      // 'empty' pelo livro: a casa é liberada, para não ficar com dois domicílios na mesma casa (o
+      // freeResidence já a trata como livre). Dívida não há: nenhuma semana foi fechada antes.
       if (await releasePlace(client, unit)) summary.eviction = 'done';
     }
     await insertMarker(client, unit, w, due.seq, 'frozen', summary);

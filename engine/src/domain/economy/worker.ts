@@ -31,6 +31,9 @@ export async function economyUnits(pool: Pool): Promise<EconomyUnit[]> {
   // da próxima semana deles: a semana da morte ainda é deles (salário do período anterior à morte;
   // congelar e extinguir quando o último membro morre). Mesma filiação de close.ts (MEMBER_SINCE_SQL).
   // nx.start: início da semana seguinte à última fechada do domicílio (rótulo ISO 'IYYY-"W"IW').
+  // Sem semana fechada, só conta quem tem entrada no livro demográfico (movimento +1): é dela que sai
+  // a primeira semana (dueWeek). O domicílio só de mortos sem nenhum movimento (morreram antes da
+  // 0017, backfill da 0024) não tem semana a fechar e fica de fora, em vez de voltar a cada passada.
   const since = MEMBER_SINCE_SQL.replaceAll('$2::timestamptz', 'nx.start');
   const hh = await pool.query<{ id: string }>(
     `SELECT DISTINCT m.household_id AS id
@@ -40,6 +43,7 @@ export async function economyUnits(pool: Pool): Promise<EconomyUnit[]> {
            FROM economy_household_weeks k WHERE k.household_id = m.household_id ORDER BY k.seq DESC LIMIT 1
        ) nx ON true
       WHERE c.kind = 'npc' AND ${since}
+        AND (nx.start IS NOT NULL OR EXISTS (SELECT 1 FROM demographic_moves dm WHERE dm.citizen_id = m.citizen_id AND dm.delta = 1))
       ORDER BY 1`,
   );
   const solo = await pool.query<{ id: string }>(
