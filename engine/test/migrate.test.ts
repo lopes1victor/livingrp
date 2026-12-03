@@ -7,6 +7,7 @@ import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 const EXPECTED_TABLES = [
   'accounts',
+  'agent_decisions',
   'bridge_commands',
   'citizen_position_log',
   'citizen_status_log',
@@ -19,8 +20,11 @@ const EXPECTED_TABLES = [
   'money_request_commands',
   'money_requests',
   'occupations',
+  'place_aliases',
   'places',
   'schema_migrations',
+  'task_signals',
+  'task_transitions',
   'tasks',
   'vehicle_position_log',
   'vehicles',

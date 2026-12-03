@@ -28,11 +28,20 @@ export interface EnqueueInput<T extends CommandType = CommandType> {
   deadline?: Date | null;
   /** Não entregar antes deste instante real (ex.: reentrega com backoff). */
   notBefore?: Date | null;
+  /**
+   * Chave determinística do emissor (migração 0010; ex.: 'task:<id>:<status>:<step>:<tipo>').
+   * Com ela o enqueue é idempotente: a mesma chave devolve o comando já existente.
+   */
+  idempotencyKey?: string;
+  /** Tarefa a que o comando pertence (bridge_commands.task_id, migração 0010). */
+  taskId?: string;
 }
 
 export interface EnqueuedCommand {
   seq: bigint;
   id: string;
+  /** false quando a idempotencyKey já existia (nada foi inserido). */
+  created?: boolean;
 }
 
 function validateInput<T extends CommandType>(input: EnqueueInput<T>): unknown {
@@ -61,13 +70,43 @@ export async function enqueueCommand<T extends CommandType>(
   input: EnqueueInput<T>,
 ): Promise<EnqueuedCommand> {
   const payload = validateInput(input);
+  if (input.idempotencyKey === undefined && input.taskId === undefined) {
+    const { rows } = await db.query<{ seq: string; id: string }>(
+      `INSERT INTO bridge_commands (type, payload, caused_by, deadline, not_before)
+       VALUES ($1, $2, $3, $4, $5) RETURNING seq, id`,
+      [input.type, JSON.stringify(payload), input.causedBy, input.deadline ?? null, input.notBefore ?? null],
+    );
+    const row = rows[0]!;
+    return { seq: BigInt(row.seq), id: row.id, created: true };
+  }
   const { rows } = await db.query<{ seq: string; id: string }>(
-    `INSERT INTO bridge_commands (type, payload, caused_by, deadline, not_before)
-     VALUES ($1, $2, $3, $4, $5) RETURNING seq, id`,
-    [input.type, JSON.stringify(payload), input.causedBy, input.deadline ?? null, input.notBefore ?? null],
+    `INSERT INTO bridge_commands (type, payload, caused_by, deadline, not_before, idempotency_key, task_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+     RETURNING seq, id`,
+    [
+      input.type,
+      JSON.stringify(payload),
+      input.causedBy,
+      input.deadline ?? null,
+      input.notBefore ?? null,
+      input.idempotencyKey ?? null,
+      input.taskId ?? null,
+    ],
   );
-  const row = rows[0]!;
-  return { seq: BigInt(row.seq), id: row.id };
+  if (rows[0]) return { seq: BigInt(rows[0].seq), id: rows[0].id, created: true };
+  // Mesma chave com conteúdo diferente é bug do emissor: erro, nunca "devolve o existente".
+  const existing = await db.query<{ seq: string; id: string; same: boolean }>(
+    `SELECT seq, id,
+            (type = $2 AND payload = $3::jsonb AND task_id IS NOT DISTINCT FROM $4::uuid) AS same
+       FROM bridge_commands WHERE idempotency_key = $1`,
+    [input.idempotencyKey, input.type, JSON.stringify(payload), input.taskId ?? null],
+  );
+  const row = existing.rows[0]!;
+  if (!row.same) {
+    throw new InvalidCommandError(`idempotency_key ${input.idempotencyKey} já usada com outro tipo/payload/tarefa`);
+  }
+  return { seq: BigInt(row.seq), id: row.id, created: false };
 }
 
 /**

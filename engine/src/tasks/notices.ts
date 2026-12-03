@@ -1,0 +1,21 @@
+// Mensagens de andamento das tarefas (ADR 0004 §6): geradas a partir do ESTADO REAL da
+// tarefa (chegou, não apareceu...), nunca por previsão. Só template; sem números inventados.
+import type { NoticeKind } from './stateMachine.js';
+
+export interface NoticeVars {
+  requester_label: string;
+  place_label?: string;
+}
+
+const TEXTS: Record<NoticeKind, (v: NoticeVars) => string> = {
+  pickup_arrived: (v) =>
+    v.place_label ? `Cheguei, ${v.requester_label}. Tô te esperando em ${v.place_label}.` : `Cheguei, ${v.requester_label}. Tô te esperando.`,
+  destination_arrived: (v) => (v.place_label ? `Chegamos em ${v.place_label}, ${v.requester_label}.` : `Chegamos, ${v.requester_label}.`),
+  no_show: (v) => `Esperei, ${v.requester_label}, mas você não apareceu. Tô indo embora.`,
+  stuck_failed: (v) => `Fiquei preso no trânsito, ${v.requester_label}. Não vou conseguir chegar, foi mal.`,
+  delayed: (v) => `Peguei um trânsito aqui, ${v.requester_label}. Vou atrasar um pouco.`,
+};
+
+export function noticeText(kind: NoticeKind, vars: NoticeVars): string {
+  return TEXTS[kind](vars);
+}
