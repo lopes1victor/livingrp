@@ -42,6 +42,8 @@ interface Candidate {
 }
 
 const DAY_MS = 86_400_000;
+/** Mesmo limite do CHECK memories_content_len (0011). */
+const MAX_MEMORY_CHARS = 500;
 
 export class ContextAssembler {
   constructor(
@@ -108,12 +110,17 @@ export class ContextAssembler {
       now_virtual: input.now_virtual,
       self_state: {
         activity: self.activity,
-        logical_place_label: self.logical_place_label,
+        logical_place_label: neutralize(self.logical_place_label),
         on_shift: self.on_shift,
         ...(self.shift_ends_at ? { shift_ends_at: self.shift_ends_at } : {}),
         vehicle_ok: self.vehicle_ok,
       },
-      active_tasks: input.active_tasks ?? [],
+      // Rótulos de tarefa podem trazer texto do jogador (como o NPC chama o contato, lugar).
+      active_tasks: (input.active_tasks ?? []).map((t) => ({
+        ...t,
+        ...(t.requester_label !== undefined ? { requester_label: neutralize(t.requester_label) } : {}),
+        ...(t.place_label !== undefined ? { place_label: neutralize(t.place_label) } : {}),
+      })),
       requester: { known_as: knownAs, ...(relationship ? { relationship } : {}) },
       memories: [],
       recent_dialogue: dialogue.map((t) => ({ ...t, text: neutralize(t.text) })),
@@ -151,7 +158,8 @@ function snippet(c: Candidate, requesterRef: string): MemorySnippet {
   const d = new Date(c.rec.virtual_time);
   const date = `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
   const uncertain = c.rec.confidence < 1 ? ', incerto' : '';
-  const body = neutralize(c.short && c.rec.summary ? c.rec.summary : c.rec.content);
+  // Linha legada (anterior ao CHECK NOT VALID da 0011) pode passar de 500 caracteres: trunca.
+  const body = neutralize(c.short && c.rec.summary ? c.rec.summary : c.rec.content).slice(0, MAX_MEMORY_CHARS);
   return { text: `[${sourceLabel(c.rec.source, requesterRef)}${uncertain}, ${date}] ${body}`, importance: c.rec.importance };
 }
 
