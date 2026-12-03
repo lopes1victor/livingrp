@@ -200,17 +200,10 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig): Trans
     case 'player_unreachable':
       return requesterGone(t);
     case 'left_relevance':
-      // Contrato v0.2 / ADR 0002: a entidade saiu do escopo de todos os jogadores. A caminho,
-      // desmaterializa e rematerializa na posição lógica; cada perda conta como tentativa
-      // (sem limite seria um laço). A viagem abstrata até o jogador vem num PR próprio (#30).
-      if (!isMovement(t) || t.status !== 'en_route' || !physicallyPresent(t)) {
-        return { ignored: `left_relevance em ${t.type}/${t.status}` };
-      }
-      if (t.attempts + 1 >= cfg.maxAttempts) return fail(t, 'materialize_failed', [{ kind: 'attempt' }]);
-      return {
-        steps: [],
-        effects: [{ kind: 'attempt' }, { kind: 'dematerialize' }, { kind: 'materialize' }, { kind: 'drive_to', careful: false }],
-      };
+      // Contrato v0.2: a entidade saiu do escopo de todos os jogadores e fica CONGELADA na
+      // ponte; volta a andar quando um jogador se aproxima. O motor só registra (ignored →
+      // task.signal_ignored). Rematerializar/voltar à viagem abstrata fica para o #30.
+      return { ignored: `left_relevance (entidade congelada) em ${t.type}/${t.status}` };
   }
 }
 

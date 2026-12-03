@@ -582,7 +582,15 @@ export class TaskEngine {
           ...(eta !== undefined ? { eta_minutes: eta } : {}),
         });
         if (e.kind === 'notify_player' && contact.kind === 'player') {
-          if (!npc.phone_number) throw new Error(`NPC ${task.assignee_citizen_id} sem número`);
+          // Contrato v0.2: phone.send_message exige to_number. Sem número de um dos lados, não
+          // envia e registra (a tarefa termina pelo watchdog), sem lançar.
+          if (!npc.phone_number || !contact.phone_number) {
+            await this.recordEvent(u.client, u.vt, 'task.notify_not_sent', causedBy, {
+              task_id: task.id,
+              reason: npc.phone_number ? 'contact_without_number' : 'npc_without_number',
+            });
+            return physical;
+          }
           u.commands.push({
             type: 'phone.send_message',
             payload: { from_number: npc.phone_number, to_citizenid: contact.citizenid, to_number: contact.phone_number, text },
