@@ -7,6 +7,8 @@
 --      garantida no próprio banco (vale para qualquer caminho de escrita);
 --   4. pedidos de cobrança/pagamento ao jogador (money_requests), cuja confirmação
 --      pela ponte é o ÚNICO caminho que lança entre 'ext:qbox' e a conta do NPC.
+--   5. contas restritas no banco: 'ext:qbox' só pela liquidação de pedido confirmado,
+--      chave 'money_request:' reservada, emissão em 'sys:world' só com causa permitida.
 --
 -- Moeda: mantém a da 0001 ('USD', dólar do mundo do GTA). Todas as contas do motor
 -- usam a mesma moeda; o trigger da 0001 já impede transação com moedas misturadas.
@@ -65,64 +67,96 @@ $$;
 -- 4. Pedidos de cobrança/pagamento ao jogador
 -- ---------------------------------------------------------------------------
 
+-- Estados (alinhados à classificação de resultado da outbox, CONTRACT.md §2):
+--   requested  pedido aberto; reserva de pay_player ativa. Um 'rejected' com
+--              player_offline mantém o pedido aqui (a chave não foi consumida na
+--              ponte) e desliga o comando, para reenfileirar com a MESMA chave.
+--   uncertain  'failed' com data.uncertain = true: o dinheiro pode ter se movido.
+--              NÃO é final; a reserva continua; só sai por conciliação manual
+--              (resolution_caused_by 'admin:...').
+--   confirmed  final; liquidação lançada (ledger_transaction_id).
+--   failed     final; nada lançado. Nova tentativa exige NOVA idempotency_key.
 CREATE TABLE money_requests (
   id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   kind                  text NOT NULL CHECK (kind IN ('charge_player', 'pay_player')),
   -- Mesma chave enviada à ponte no payload do comando (a ponte deduplica por ela).
-  idempotency_key       text NOT NULL UNIQUE CHECK (length(idempotency_key) > 0),
+  -- Formato do CONTRACT.md: 1 a 128 caracteres em [A-Za-z0-9-_:.].
+  idempotency_key       text NOT NULL UNIQUE CHECK (idempotency_key ~ '^[A-Za-z0-9_:.-]{1,128}$'),
   citizenid             text NOT NULL CHECK (length(citizenid) > 0),
   qbox_account          text NOT NULL DEFAULT 'bank' CHECK (qbox_account IN ('bank')),
   -- Conta do NPC (ou empresa) que recebe a cobrança ou paga o jogador.
   account_id            uuid NOT NULL REFERENCES accounts (id),
-  amount_cents          bigint NOT NULL CHECK (amount_cents > 0),
-  reason                text NOT NULL CHECK (length(btrim(reason)) > 0),
+  -- O Qbox guarda unidades inteiras: múltiplo de 100 centavos (CONTRACT.md).
+  amount_cents          bigint NOT NULL CHECK (amount_cents > 0 AND amount_cents % 100 = 0),
+  reason                text NOT NULL CHECK (length(btrim(reason)) BETWEEN 1 AND 200),
   status                text NOT NULL DEFAULT 'requested'
-                          CHECK (status IN ('requested', 'confirmed', 'failed')),
-  -- Comando da outbox (B1) que levou o pedido à ponte; opcional até o B1 plugar.
+                          CHECK (status IN ('requested', 'uncertain', 'confirmed', 'failed')),
+  -- Comando da outbox (B1) que levou o pedido à ponte na tentativa atual.
   command_id            uuid UNIQUE REFERENCES bridge_commands (id),
+  -- Quantas vezes a ponte devolveu 'retryable' (rejected player_offline).
+  retry_count           integer NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+  -- Resultado da ponte que finalizou/marcou o pedido (comparação status+data → 409).
+  bridge_status         text CHECK (bridge_status IN ('ok', 'failed', 'rejected')),
+  bridge_data           jsonb,
   ledger_transaction_id uuid UNIQUE REFERENCES ledger_transactions (id),
   failure_reason        text,
+  uncertain_at          timestamptz,
+  -- Quem resolveu fora do fluxo normal (conciliação manual, cancelamento).
+  resolution_caused_by  text CHECK (resolution_caused_by ~ '^[a-z][a-z0-9_]*:\S'),
   caused_by             text NOT NULL CHECK (length(caused_by) > 0),
   virtual_time          timestamptz NOT NULL,
   created_at            timestamptz NOT NULL DEFAULT now(),
   resolved_at           timestamptz,
   CHECK ((status = 'confirmed') = (ledger_transaction_id IS NOT NULL)),
-  CHECK ((status = 'requested') = (resolved_at IS NULL)),
-  CHECK ((status = 'failed') = (failure_reason IS NOT NULL))
+  CHECK ((status IN ('confirmed', 'failed')) = (resolved_at IS NOT NULL)),
+  CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK (status <> 'uncertain' OR (uncertain_at IS NOT NULL AND bridge_status = 'failed')),
+  CHECK ((bridge_status IS NULL) = (bridge_data IS NULL))
 );
 
 CREATE INDEX money_requests_account_status_idx ON money_requests (account_id, status);
 
--- Máquina de estados: requested -> confirmed | failed; estados finais são imutáveis
--- e os dados financeiros do pedido nunca mudam.
+-- Máquina de estados; dados financeiros imutáveis; DELETE proibido.
 CREATE FUNCTION lw_money_request_transition() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'DELETE' THEN
     RAISE EXCEPTION 'money_requests: DELETE não é permitido' USING ERRCODE = 'restrict_violation';
   END IF;
-  IF NEW.kind IS DISTINCT FROM OLD.kind
-     OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
-     OR NEW.citizenid IS DISTINCT FROM OLD.citizenid
-     OR NEW.qbox_account IS DISTINCT FROM OLD.qbox_account
-     OR NEW.account_id IS DISTINCT FROM OLD.account_id
-     OR NEW.amount_cents IS DISTINCT FROM OLD.amount_cents
-     OR NEW.reason IS DISTINCT FROM OLD.reason
-     OR NEW.caused_by IS DISTINCT FROM OLD.caused_by
-     OR NEW.virtual_time IS DISTINCT FROM OLD.virtual_time
-     OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+  IF (NEW.kind, NEW.idempotency_key, NEW.citizenid, NEW.qbox_account, NEW.account_id, NEW.amount_cents,
+      NEW.reason, NEW.caused_by, NEW.virtual_time, NEW.created_at)
+     IS DISTINCT FROM
+     (OLD.kind, OLD.idempotency_key, OLD.citizenid, OLD.qbox_account, OLD.account_id, OLD.amount_cents,
+      OLD.reason, OLD.caused_by, OLD.virtual_time, OLD.created_at) THEN
     RAISE EXCEPTION 'money_requests: dados do pedido % são imutáveis', OLD.id
       USING ERRCODE = 'restrict_violation';
   END IF;
-  IF OLD.command_id IS NOT NULL AND NEW.command_id IS DISTINCT FROM OLD.command_id THEN
-    RAISE EXCEPTION 'money_requests: pedido % já está ligado a outro comando', OLD.id
-      USING ERRCODE = 'restrict_violation';
+
+  IF OLD.status IN ('confirmed', 'failed') THEN
+    IF ROW(NEW.*) IS DISTINCT FROM ROW(OLD.*) THEN
+      RAISE EXCEPTION 'money_requests: pedido % já finalizado (%)', OLD.id, OLD.status
+        USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
   END IF;
-  IF OLD.status <> 'requested' AND (NEW.status IS DISTINCT FROM OLD.status
-       OR NEW.ledger_transaction_id IS DISTINCT FROM OLD.ledger_transaction_id
-       OR NEW.failure_reason IS DISTINCT FROM OLD.failure_reason
-       OR NEW.resolved_at IS DISTINCT FROM OLD.resolved_at) THEN
-    RAISE EXCEPTION 'money_requests: pedido % já finalizado (%)', OLD.id, OLD.status
+
+  IF OLD.status = 'uncertain' THEN
+    -- Só a conciliação manual tira um pedido de 'uncertain', e o resultado da
+    -- ponte que o marcou não é reescrito.
+    IF NEW.status = 'requested'
+       OR (NEW.bridge_status, NEW.bridge_data, NEW.uncertain_at, NEW.command_id, NEW.retry_count)
+          IS DISTINCT FROM (OLD.bridge_status, OLD.bridge_data, OLD.uncertain_at, OLD.command_id, OLD.retry_count)
+       OR (NEW.status <> 'uncertain' AND coalesce(NEW.resolution_caused_by, '') NOT LIKE 'admin:%') THEN
+      RAISE EXCEPTION 'money_requests: pedido % incerto só sai por conciliação manual (admin:...)', OLD.id
+        USING ERRCODE = 'restrict_violation';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- OLD.status = 'requested': o comando só pode ser trocado passando por NULL
+  -- (desligar após retryable, depois ligar o novo).
+  IF OLD.command_id IS NOT NULL AND NEW.command_id IS NOT NULL AND NEW.command_id <> OLD.command_id THEN
+    RAISE EXCEPTION 'money_requests: pedido % já está ligado a outro comando', OLD.id
       USING ERRCODE = 'restrict_violation';
   END IF;
   RETURN NEW;
@@ -134,13 +168,14 @@ CREATE TRIGGER money_requests_transition
   FOR EACH ROW EXECUTE FUNCTION lw_money_request_transition();
 
 -- Saldo disponível = saldo derivado dos lançamentos - pagamentos a jogador ainda
--- pendentes (reserva). A reserva garante que um pay_player confirmado pela ponte
--- (o jogador já recebeu no Qbox) sempre consiga ser lançado.
+-- não finalizados (reserva: 'requested' e 'uncertain'). A reserva garante que um
+-- pay_player confirmado (o jogador já recebeu no Qbox) sempre consiga ser lançado.
 CREATE FUNCTION lw_account_available_cents(p_account_id uuid) RETURNS numeric
 LANGUAGE sql STABLE AS $$
   SELECT coalesce((SELECT sum(amount_cents) FROM ledger_entries WHERE account_id = p_account_id), 0)
        - coalesce((SELECT sum(amount_cents) FROM money_requests
-                    WHERE account_id = p_account_id AND kind = 'pay_player' AND status = 'requested'), 0);
+                    WHERE account_id = p_account_id AND kind = 'pay_player'
+                      AND status IN ('requested', 'uncertain')), 0);
 $$;
 
 -- Verificação no COMMIT (constraint trigger adiado) para débitos em contas sujeitas
@@ -158,7 +193,7 @@ BEGIN
       RETURN NULL; -- crédito nunca reduz saldo
     END IF;
   ELSE
-    IF NEW.kind <> 'pay_player' OR NEW.status <> 'requested' THEN
+    IF NEW.kind <> 'pay_player' THEN
       RETURN NULL; -- só reserva de pay_player reduz o disponível
     END IF;
   END IF;
@@ -194,3 +229,69 @@ CREATE CONSTRAINT TRIGGER money_requests_non_negative
   AFTER INSERT ON money_requests
   DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_ledger_check_non_negative();
+
+-- ---------------------------------------------------------------------------
+-- 5. Contas restritas: 'ext:qbox', 'sys:world' e chaves 'money_request:'
+-- ---------------------------------------------------------------------------
+
+-- Prefixos de caused_by que podem EMITIR dinheiro (débito em 'sys:world').
+-- seed: patrimônio inicial; tick: regras econômicas periódicas (ex.: salário de
+-- empregador ainda não modelado); admin: ajuste manual auditável.
+CREATE FUNCTION lw_world_issue_allowed(p_caused_by text) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT p_caused_by ~ '^(seed|tick|admin):\S';
+$$;
+
+-- No COMMIT (adiado, para enxergar o UPDATE do pedido na mesma transação):
+--  * lançamento em 'ext:qbox' só numa transação que é a liquidação de um
+--    money_request confirmado — a confirmação da ponte (ou a conciliação manual)
+--    é o ÚNICO caminho para dinheiro de jogador;
+--  * chave 'money_request:<id>' é reservada à liquidação daquele pedido;
+--  * débito em 'sys:world' (emissão) só com caused_by de prefixo permitido.
+CREATE FUNCTION lw_ledger_check_restricted() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_code      text;
+  v_key       text;
+  v_caused_by text;
+BEGIN
+  IF TG_TABLE_NAME = 'ledger_transactions' THEN
+    IF NEW.idempotency_key LIKE 'money_request:%' AND NOT EXISTS (
+         SELECT 1 FROM money_requests
+          WHERE ledger_transaction_id = NEW.id
+            AND status = 'confirmed'
+            AND NEW.idempotency_key = 'money_request:' || id::text) THEN
+      RAISE EXCEPTION 'ledger: a chave % é reservada à liquidação do pedido de dinheiro', NEW.idempotency_key
+        USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NULL;
+  END IF;
+
+  SELECT code INTO v_code FROM accounts WHERE id = NEW.account_id;
+  IF v_code = 'ext:qbox' THEN
+    IF NOT EXISTS (SELECT 1 FROM money_requests
+                    WHERE ledger_transaction_id = NEW.transaction_id AND status = 'confirmed') THEN
+      RAISE EXCEPTION 'ledger: lançamento em ext:qbox só pela liquidação de um pedido de dinheiro confirmado'
+        USING ERRCODE = 'check_violation';
+    END IF;
+  ELSIF v_code = 'sys:world' AND NEW.amount_cents < 0 THEN
+    SELECT idempotency_key, caused_by INTO v_key, v_caused_by
+      FROM ledger_transactions WHERE id = NEW.transaction_id;
+    IF NOT lw_world_issue_allowed(v_caused_by) THEN
+      RAISE EXCEPTION 'ledger: emissão em sys:world exige caused_by seed:/tick:/admin: (recebido %)', v_caused_by
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER ledger_transactions_restricted
+  AFTER INSERT ON ledger_transactions
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION lw_ledger_check_restricted();
+
+CREATE CONSTRAINT TRIGGER ledger_entries_restricted
+  AFTER INSERT ON ledger_entries
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION lw_ledger_check_restricted();

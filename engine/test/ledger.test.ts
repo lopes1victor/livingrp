@@ -10,6 +10,8 @@ import {
   getSystemAccount,
   IdempotencyConflictError,
   InsufficientFundsError,
+  issueFromWorld,
+  sinkToWorld,
   LedgerValidationError,
   listOwnerAccounts,
   postTransaction,
@@ -48,15 +50,13 @@ async function newNpcAccount(name = 'Npc'): Promise<Account> {
 
 /** Emite dinheiro do mundo para a conta (única fonte fora do Qbox). */
 async function fund(accountId: string, cents: number): Promise<void> {
-  await postTransaction(pool, {
+  await issueFromWorld(pool, {
     idempotency_key: `fund:${randomUUID()}`,
     description: 'patrimônio inicial',
     caused_by: 'seed:teste',
     virtual_time: VT,
-    entries: [
-      { account_code: SYSTEM_ACCOUNTS.WORLD, amount_cents: -cents },
-      { account_id: accountId, amount_cents: cents },
-    ],
+    account: { account_id: accountId },
+    amount_cents: cents,
   });
 }
 
@@ -352,15 +352,13 @@ describe('lock de moeda/titular', () => {
     const c2 = await wide.connect();
     try {
       await c1.query('BEGIN');
-      await postTransaction(c1, {
+      await issueFromWorld(c1, {
         idempotency_key: `moeda-${randomUUID()}`,
         description: 'emissão',
-        caused_by: 'test:moeda',
+        caused_by: 'admin:teste-moeda',
         virtual_time: VT,
-        entries: [
-          { account_code: SYSTEM_ACCOUNTS.WORLD, amount_cents: -100 },
-          { account_id: npc.id, amount_cents: 100 },
-        ],
+        account: { account_id: npc.id },
+        amount_cents: 100,
       });
       // Conta ainda sem lançamentos confirmados: sem o lock, a troca passaria.
       await c2.query(`SET statement_timeout = '300ms'`);
@@ -380,5 +378,99 @@ describe('lock de moeda/titular', () => {
       c1.release();
       c2.release();
     }
+  });
+});
+
+describe('contas restritas', () => {
+  const base = { description: 'x', virtual_time: VT };
+
+  it('postTransaction público recusa ext:qbox, sys:world e chave money_request:', async () => {
+    const npc = await newNpcAccount();
+    await fund(npc.id, 1_000);
+    const before = await countEntries();
+    await expect(
+      postTransaction(pool, {
+        ...base,
+        caused_by: 'test:ataque',
+        idempotency_key: randomUUID(),
+        entries: [
+          { account_code: SYSTEM_ACCOUNTS.QBOX, amount_cents: -999_999 },
+          { account_id: npc.id, amount_cents: 999_999 },
+        ],
+      }),
+    ).rejects.toThrow(/ext:qbox/);
+    await expect(
+      postTransaction(pool, {
+        ...base,
+        caused_by: 'seed:x',
+        idempotency_key: randomUUID(),
+        entries: [
+          { account_code: SYSTEM_ACCOUNTS.WORLD, amount_cents: -100 },
+          { account_id: npc.id, amount_cents: 100 },
+        ],
+      }),
+    ).rejects.toThrow(/sys:world/);
+    const other = await newNpcAccount();
+    await expect(
+      postTransaction(pool, {
+        ...base,
+        caused_by: 'test:x',
+        idempotency_key: `money_request:${randomUUID()}`,
+        entries: [
+          { account_id: npc.id, amount_cents: -100 },
+          { account_id: other.id, amount_cents: 100 },
+        ],
+      }),
+    ).rejects.toThrow(/reservado/);
+    expect(await countEntries()).toBe(before);
+  });
+
+  it('emissão só com caused_by seed:/tick:/admin:; sumidouro com qualquer causa', async () => {
+    const npc = await newNpcAccount();
+    await expect(
+      issueFromWorld(pool, { ...base, caused_by: 'task:1', idempotency_key: randomUUID(), account: { account_id: npc.id }, amount_cents: 100 }),
+    ).rejects.toBeInstanceOf(LedgerValidationError);
+    await issueFromWorld(pool, { ...base, caused_by: 'tick:salario', idempotency_key: randomUUID(), account: { account_id: npc.id }, amount_cents: 500 });
+    await sinkToWorld(pool, { ...base, caused_by: 'task:compra', idempotency_key: randomUUID(), account: { account_id: npc.id }, amount_cents: 200 });
+    expect((await getBalance(pool, { account_id: npc.id })).balance_cents).toBe(300);
+    await expect(
+      sinkToWorld(pool, { ...base, caused_by: 'task:compra', idempotency_key: randomUUID(), account: { account_id: npc.id }, amount_cents: 301 }),
+    ).rejects.toBeInstanceOf(InsufficientFundsError);
+  });
+
+  it('no banco: SQL direto contra ext:qbox, emissão com causa proibida e chave money_request: são recusados', async () => {
+    const npc = await newNpcAccount();
+    const qbox = await getSystemAccount(pool, SYSTEM_ACCOUNTS.QBOX);
+    const world = await getSystemAccount(pool, SYSTEM_ACCOUNTS.WORLD);
+    const other = await newNpcAccount();
+    await fund(npc.id, 1_000);
+    async function raw(key: string, causedBy: string, from: string, to: string): Promise<void> {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const { rows } = await client.query<{ id: string }>(
+          `INSERT INTO ledger_transactions (idempotency_key, description, caused_by, virtual_time)
+           VALUES ($1, 'raw', $2, now()) RETURNING id`,
+          [key, causedBy],
+        );
+        await client.query(
+          `INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, -100), ($1, $3, 100)`,
+          [rows[0]!.id, from, to],
+        );
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+    await expect(raw(randomUUID(), 'test:raw', qbox.id, npc.id)).rejects.toThrow(/ext:qbox/);
+    await expect(raw(randomUUID(), 'task:raw', world.id, npc.id)).rejects.toThrow(/sys:world/);
+    await expect(raw(`money_request:${randomUUID()}`, 'test:raw', npc.id, other.id)).rejects.toThrow(/reservada/);
+    await raw(randomUUID(), 'seed:raw', world.id, npc.id); // emissão permitida também por SQL
+    await raw(randomUUID(), 'test:raw', npc.id, world.id); // sumidouro livre
+    expect((await getBalance(pool, { account_id: npc.id })).balance_cents).toBe(1_000);
+    expect(await getGlobalSum(pool)).toBe(0);
   });
 });

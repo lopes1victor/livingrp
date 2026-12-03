@@ -1,3 +1,4 @@
+import type { PoolClient } from '../../db.js';
 import { getAccount, getSystemAccount, parseInput } from './accounts.js';
 import { inTransaction, toCents, type Db } from './db.js';
 import {
@@ -8,26 +9,33 @@ import {
   MoneyRequestNotFoundError,
   MoneyResultConflictError,
 } from './errors.js';
-import { getTransaction, postTransactionWithReservations, type LedgerTransaction } from './ledger.js';
+import { getTransaction, postTransactionInternal, type LedgerTransaction } from './ledger.js';
 import {
   buildMoneyCommand,
+  classifyMoneyResult,
   decideMoneyResult,
-  normalizeBridgeOutcome,
+  describeBridgeResult,
   settlementEntries,
   settlementIdempotencyKey,
   type MoneyCommand,
   type MoneyRequest,
+  type MoneyResultClass,
 } from './reconciliation.js';
 import {
   bridgeMoneyResultSchema,
+  cancelMoneyRequestSchema,
+  manualResolutionSchema,
   moneyRequestInputSchema,
   SYSTEM_ACCOUNTS,
   type BridgeMoneyResultInput,
+  type CancelMoneyRequestInput,
+  type ManualResolutionInput,
   type MoneyRequestInput,
 } from './schemas.js';
 
 const REQUEST_COLUMNS = `id, kind, idempotency_key, citizenid, qbox_account, account_id, amount_cents, reason, status,
-  command_id, ledger_transaction_id, failure_reason, caused_by, virtual_time, created_at, resolved_at`;
+  command_id, retry_count, bridge_status, bridge_data, ledger_transaction_id, failure_reason, uncertain_at,
+  resolution_caused_by, caused_by, virtual_time, created_at, resolved_at`;
 
 type MoneyRequestRow = Omit<MoneyRequest, 'amount_cents'> & { amount_cents: string };
 
@@ -47,6 +55,17 @@ export async function getMoneyRequest(
   return rows[0] ? toRequest(rows[0]) : null;
 }
 
+async function lockRequest(client: PoolClient, ref: { request_id: string } | { idempotency_key: string }) {
+  const byId = 'request_id' in ref;
+  const value = byId ? ref.request_id : ref.idempotency_key;
+  const { rows } = await client.query<MoneyRequestRow>(
+    `SELECT ${REQUEST_COLUMNS} FROM money_requests WHERE ${byId ? 'id' : 'idempotency_key'} = $1 FOR UPDATE`,
+    [value],
+  );
+  if (!rows[0]) throw new MoneyRequestNotFoundError(value);
+  return toRequest(rows[0]);
+}
+
 export interface MoneyRequestResult {
   request: MoneyRequest;
   /** false quando a chave já existia com o mesmo conteúdo. */
@@ -63,7 +82,12 @@ export interface MoneyRequestResult {
  * pay_player reserva o valor na conta do NPC (saldo disponível cai na hora), para
  * que a confirmação — o jogador já recebeu no Qbox — sempre possa ser lançada.
  *
+ * Validação do CONTRACT.md: amount_cents múltiplo de 100; idempotency_key com 1 a
+ * 128 caracteres em [A-Za-z0-9-_:.]; reason com 1 a 200 caracteres.
+ *
  * Idempotente por idempotency_key (mesma chave + mesmo conteúdo → pedido existente).
+ * Um pedido 'failed' é final: nova tentativa exige NOVA idempotency_key (o retry com a
+ * mesma chave só existe para 'retryable', dentro do próprio pedido).
  */
 export async function requestPlayerMoney(db: Db, input: MoneyRequestInput): Promise<MoneyRequestResult> {
   const req = parseInput(moneyRequestInputSchema, input);
@@ -131,55 +155,86 @@ export function requestPayPlayer(db: Db, input: Omit<MoneyRequestInput, 'kind'>)
 }
 
 /**
- * Liga o pedido ao comando da outbox que o levou à ponte (idempotente). Chamar na
- * mesma transação em que o B1 enfileira o comando.
+ * Liga o pedido ao comando da outbox que o leva à ponte (idempotente). Chamar na
+ * mesma transação em que o B1 enfileira o comando. Após um 'retryable' o comando
+ * anterior é desligado e um novo pode ser ligado (mesma idempotency_key).
  */
 export async function linkMoneyRequestCommand(db: Db, requestId: string, commandId: string): Promise<MoneyRequest> {
   const { rows } = await db.query<MoneyRequestRow>(
     `UPDATE money_requests SET command_id = $2
-      WHERE id = $1 AND (command_id IS NULL OR command_id = $2)
+      WHERE id = $1 AND status = 'requested' AND (command_id IS NULL OR command_id = $2)
       RETURNING ${REQUEST_COLUMNS}`,
     [requestId, commandId],
   );
   if (rows[0]) return toRequest(rows[0]);
   const existing = await getMoneyRequest(db, { request_id: requestId });
   if (!existing) throw new MoneyRequestNotFoundError(requestId);
-  throw new LedgerValidationError(`ledger: pedido ${requestId} já está ligado ao comando ${existing.command_id}`);
+  if (existing.command_id === commandId) return existing;
+  throw new LedgerValidationError(
+    `ledger: pedido ${requestId} (${existing.status}) não pode ser ligado ao comando ${commandId}` +
+      (existing.command_id ? ` (já ligado a ${existing.command_id})` : ''),
+  );
 }
+
+export type ApplyMoneyOutcome = 'confirmed' | 'failed' | 'uncertain' | 'retryable' | 'duplicate';
 
 export interface ApplyMoneyResult {
   request: MoneyRequest;
-  /** confirmed/failed: este resultado mudou o pedido; duplicate: já estava assim. */
-  outcome: 'confirmed' | 'failed' | 'duplicate';
+  /**
+   * confirmed/failed/uncertain: este resultado mudou o estado do pedido;
+   * retryable: pedido continua 'requested' com o comando desligado — reenfileire um
+   *   novo comando com o MESMO payload (mesma idempotency_key) e ligue-o;
+   * duplicate: mesmo status+data já aplicado, nada mudou.
+   */
+  outcome: ApplyMoneyOutcome;
+  resultClass: MoneyResultClass;
   /** Lançamento de liquidação (presente quando o pedido está confirmado). */
   transaction: LedgerTransaction | null;
 }
 
+async function settle(
+  client: PoolClient,
+  request: MoneyRequest,
+  causedBy: string,
+  virtualTime: Date,
+): Promise<LedgerTransaction> {
+  const qbox = await getSystemAccount(client, SYSTEM_ACCOUNTS.QBOX);
+  const reserved =
+    request.kind === 'pay_player' ? new Map([[request.account_id, request.amount_cents]]) : new Map<string, number>();
+  const posted = await postTransactionInternal(
+    client,
+    {
+      idempotency_key: settlementIdempotencyKey(request.id),
+      description: `${request.kind} ${request.citizenid}: ${request.reason}`,
+      caused_by: causedBy,
+      virtual_time: virtualTime,
+      entries: settlementEntries(request, qbox.id),
+    },
+    { scope: 'settlement', reserved },
+  );
+  return posted.transaction;
+}
+
 /**
- * Aplica o resultado de money.charge_player / money.pay_player vindo da ponte.
+ * Aplica o resultado de money.charge_player / money.pay_player vindo da ponte
+ * (no B1: handler `onResult` dos tipos money.*, na transação que grava o resultado).
  *
- * É o ÚNICO caminho que lança entre 'ext:qbox' e a conta do NPC:
- * - ok (requested)      → lança a liquidação e marca 'confirmed';
- * - failed/rejected     → marca 'failed', nada é lançado (e libera a reserva);
- * - mesmo resultado de novo (inclusive concorrente) → 'duplicate', nada muda;
- * - resultado diferente para pedido já finalizado   → MoneyResultConflictError (409).
- *
- * O pedido é travado (FOR UPDATE) durante a decisão, e a liquidação tem chave de
- * idempotência própria (money_request:<id>), então confirmações duplicadas nunca
- * duplicam dinheiro.
+ * Junto com resolveUncertainMoneyRequest, é o ÚNICO caminho que lança em 'ext:qbox':
+ * - ok                      → lança a liquidação e marca 'confirmed';
+ * - failed / rejected       → 'failed', nada lançado, reserva liberada (chave consumida);
+ * - failed + data.uncertain → 'uncertain': NÃO final, reserva mantida, conciliação manual;
+ * - rejected player_offline → 'retryable': continua 'requested', comando desligado;
+ * - mesmo status+data já gravado → 'duplicate'; outro resultado → MoneyResultConflictError (409).
  */
 export async function applyBridgeMoneyResult(db: Db, input: BridgeMoneyResultInput): Promise<ApplyMoneyResult> {
   const result = parseInput(bridgeMoneyResultSchema, input);
+  const data = result.data ?? {};
 
   return inTransaction(db, async (client) => {
-    const byId = result.request_id !== undefined;
-    const ref = byId ? result.request_id! : result.idempotency_key!;
-    const { rows } = await client.query<MoneyRequestRow>(
-      `SELECT ${REQUEST_COLUMNS} FROM money_requests WHERE ${byId ? 'id' : 'idempotency_key'} = $1 FOR UPDATE`,
-      [ref],
+    const request = await lockRequest(
+      client,
+      result.request_id !== undefined ? { request_id: result.request_id } : { idempotency_key: result.idempotency_key! },
     );
-    if (!rows[0]) throw new MoneyRequestNotFoundError(ref);
-    const request = toRequest(rows[0]);
 
     if (result.command_id && request.command_id && result.command_id !== request.command_id) {
       throw new LedgerValidationError(
@@ -187,50 +242,126 @@ export async function applyBridgeMoneyResult(db: Db, input: BridgeMoneyResultInp
       );
     }
     const commandId = request.command_id ?? result.command_id ?? null;
-
-    const outcome = normalizeBridgeOutcome(request.kind, result);
-    const decision = decideMoneyResult(request.status, outcome);
-
-    const loadSettlement = (): Promise<LedgerTransaction | null> =>
-      request.ledger_transaction_id ? getTransaction(client, request.ledger_transaction_id) : Promise.resolve(null);
+    const cls = classifyMoneyResult(request.kind, result);
+    const decision = decideMoneyResult(request, result, cls);
+    const loadSettlement = (r: MoneyRequest): Promise<LedgerTransaction | null> =>
+      r.ledger_transaction_id ? getTransaction(client, r.ledger_transaction_id) : Promise.resolve(null);
 
     switch (decision) {
       case 'conflict':
-        throw new MoneyResultConflictError(request.id, request.status, outcome.ok ? 'ok' : 'falha');
+        throw new MoneyResultConflictError(request.id, request.status, `${result.status} ${JSON.stringify(data)}`);
       case 'duplicate':
-        return { request, outcome: 'duplicate', transaction: await loadSettlement() };
-      case 'fail': {
-        const reason = outcome.ok ? 'desconhecido' : outcome.reason;
+        return { request, outcome: 'duplicate', resultClass: cls, transaction: await loadSettlement(request) };
+      case 'retry': {
         const updated = await client.query<MoneyRequestRow>(
-          `UPDATE money_requests SET status = 'failed', failure_reason = $2, resolved_at = now(), command_id = $3
+          `UPDATE money_requests SET command_id = NULL, retry_count = retry_count + 1
             WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
-          [request.id, reason, commandId],
+          [request.id],
         );
-        return { request: toRequest(updated.rows[0]!), outcome: 'failed', transaction: null };
+        return { request: toRequest(updated.rows[0]!), outcome: 'retryable', resultClass: cls, transaction: null };
+      }
+      case 'mark_uncertain': {
+        const updated = await client.query<MoneyRequestRow>(
+          `UPDATE money_requests
+              SET status = 'uncertain', uncertain_at = now(), bridge_status = $2, bridge_data = $3, command_id = $4
+            WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
+          [request.id, result.status, JSON.stringify(data), commandId],
+        );
+        return { request: toRequest(updated.rows[0]!), outcome: 'uncertain', resultClass: cls, transaction: null };
+      }
+      case 'fail': {
+        const updated = await client.query<MoneyRequestRow>(
+          `UPDATE money_requests
+              SET status = 'failed', failure_reason = $2, resolved_at = now(), command_id = $3,
+                  bridge_status = $4, bridge_data = $5
+            WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
+          [request.id, describeBridgeResult(result), commandId, result.status, JSON.stringify(data)],
+        );
+        return { request: toRequest(updated.rows[0]!), outcome: 'failed', resultClass: cls, transaction: null };
       }
       case 'confirm': {
-        const qbox = await getSystemAccount(client, SYSTEM_ACCOUNTS.QBOX);
-        const reserved =
-          request.kind === 'pay_player' ? new Map([[request.account_id, request.amount_cents]]) : new Map<string, number>();
-        const posted = await postTransactionWithReservations(
+        const transaction = await settle(
           client,
-          {
-            idempotency_key: settlementIdempotencyKey(request.id),
-            description: `${request.kind} ${request.citizenid}: ${request.reason}`,
-            caused_by: commandId ? `command:${commandId}` : `money_request:${request.id}`,
-            virtual_time: result.virtual_time ?? request.virtual_time,
-            entries: settlementEntries(request, qbox.id),
-          },
-          reserved,
+          request,
+          commandId ? `command:${commandId}` : `money_request:${request.id}`,
+          result.virtual_time ?? request.virtual_time,
         );
         const updated = await client.query<MoneyRequestRow>(
           `UPDATE money_requests
-              SET status = 'confirmed', ledger_transaction_id = $2, resolved_at = now(), command_id = $3
+              SET status = 'confirmed', ledger_transaction_id = $2, resolved_at = now(), command_id = $3,
+                  bridge_status = $4, bridge_data = $5
             WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
-          [request.id, posted.transaction.id, commandId],
+          [request.id, transaction.id, commandId, result.status, JSON.stringify(data)],
         );
-        return { request: toRequest(updated.rows[0]!), outcome: 'confirmed', transaction: posted.transaction };
+        return { request: toRequest(updated.rows[0]!), outcome: 'confirmed', resultClass: cls, transaction };
       }
     }
+  });
+}
+
+/**
+ * Conciliação manual de um pedido 'uncertain' (alguém conferiu o banco do Qbox).
+ * - confirmed: lança a liquidação com caused_by 'admin:...' (o dinheiro se moveu);
+ * - failed: encerra sem lançar e libera a reserva (o dinheiro não se moveu).
+ * Auditável: resolution_caused_by e failure_reason/nota ficam no pedido, e o
+ * lançamento carrega a causa. Idempotente para a mesma resolução.
+ */
+export async function resolveUncertainMoneyRequest(
+  db: Db,
+  input: ManualResolutionInput,
+): Promise<{ request: MoneyRequest; transaction: LedgerTransaction | null; changed: boolean }> {
+  const r = parseInput(manualResolutionSchema, input);
+  return inTransaction(db, async (client) => {
+    const request = await lockRequest(client, { request_id: r.request_id });
+    if (request.status === r.resolution && request.uncertain_at !== null && request.resolution_caused_by !== null) {
+      const transaction = request.ledger_transaction_id ? await getTransaction(client, request.ledger_transaction_id) : null;
+      return { request, transaction, changed: false };
+    }
+    if (request.status !== 'uncertain') {
+      throw new MoneyResultConflictError(request.id, request.status, `conciliação manual ${r.resolution}`);
+    }
+    if (r.resolution === 'failed') {
+      const updated = await client.query<MoneyRequestRow>(
+        `UPDATE money_requests
+            SET status = 'failed', failure_reason = $2, resolved_at = now(), resolution_caused_by = $3
+          WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
+        [request.id, `manual: ${r.note}`, r.caused_by],
+      );
+      return { request: toRequest(updated.rows[0]!), transaction: null, changed: true };
+    }
+    const transaction = await settle(client, request, r.caused_by, r.virtual_time);
+    const updated = await client.query<MoneyRequestRow>(
+      `UPDATE money_requests
+          SET status = 'confirmed', ledger_transaction_id = $2, resolved_at = now(), resolution_caused_by = $3
+        WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
+      [request.id, transaction.id, r.caused_by],
+    );
+    return { request: toRequest(updated.rows[0]!), transaction, changed: true };
+  });
+}
+
+/**
+ * Cancela um pedido que comprovadamente NÃO chegou à ponte: estado 'requested' e
+ * sem comando ligado (nunca enfileirado, ou desligado após 'retryable' e não
+ * reenfileirado). Libera a reserva sem lançar nada. Pedido com comando na outbox
+ * não é cancelável aqui — a outbox o finaliza (resultado da ponte ou retenção →
+ * 'uncertain'), porque a ponte pode tê-lo aplicado.
+ */
+export async function cancelMoneyRequest(db: Db, input: CancelMoneyRequestInput): Promise<MoneyRequest> {
+  const c = parseInput(cancelMoneyRequestSchema, input);
+  return inTransaction(db, async (client) => {
+    const request = await lockRequest(client, { request_id: c.request_id });
+    if (request.status !== 'requested' || request.command_id !== null) {
+      throw new LedgerValidationError(
+        `ledger: pedido ${request.id} não pode ser cancelado (${request.status}${request.command_id ? `, comando ${request.command_id}` : ''})`,
+      );
+    }
+    const updated = await client.query<MoneyRequestRow>(
+      `UPDATE money_requests
+          SET status = 'failed', failure_reason = $2, resolved_at = now(), resolution_caused_by = $3
+        WHERE id = $1 RETURNING ${REQUEST_COLUMNS}`,
+      [request.id, `cancelled: ${c.note}`, c.caused_by],
+    );
+    return toRequest(updated.rows[0]!);
   });
 }

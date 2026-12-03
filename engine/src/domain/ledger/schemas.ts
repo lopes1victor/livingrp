@@ -20,6 +20,17 @@ export const positiveCentsSchema = centsSchema.refine((n) => n > 0, 'valor deve 
 
 export const idempotencyKeySchema = z.string().min(1).max(200);
 
+/** Chave de comando de dinheiro (CONTRACT.md §2): 1 a 128 caracteres em [A-Za-z0-9-_:.]. */
+export const moneyIdempotencyKeySchema = z
+  .string()
+  .regex(/^[A-Za-z0-9_:.-]{1,128}$/, 'idempotency_key deve ter 1 a 128 caracteres em [A-Za-z0-9-_:.]');
+
+/** Prefixo reservado às chaves de liquidação de pedidos de dinheiro. */
+export const SETTLEMENT_KEY_PREFIX = 'money_request:';
+
+/** Prefixos de caused_by que podem emitir dinheiro em 'sys:world' (espelha lw_world_issue_allowed). */
+export const WORLD_ISSUE_CAUSE_PREFIXES = ['seed:', 'tick:', 'admin:'] as const;
+
 /** caused_by no formato '<tipo>:<id>' (ver convenções da 0001). */
 export const causedBySchema = z
   .string()
@@ -66,10 +77,11 @@ export type MoneyRequestKind = z.infer<typeof moneyRequestKindSchema>;
 
 export const moneyRequestInputSchema = z.object({
   kind: moneyRequestKindSchema,
-  idempotency_key: idempotencyKeySchema,
+  idempotency_key: moneyIdempotencyKeySchema,
   citizenid: z.string().min(1).max(64),
   account: accountRefSchema,
-  amount_cents: positiveCentsSchema,
+  // O Qbox guarda unidades inteiras: a ponte recusa valor que não seja múltiplo de 100.
+  amount_cents: positiveCentsSchema.refine((n) => n % 100 === 0, 'amount_cents deve ser múltiplo de 100'),
   reason: z.string().trim().min(1).max(200),
   caused_by: causedBySchema,
   virtual_time: virtualTimeSchema,
@@ -80,7 +92,7 @@ export type MoneyRequestInput = z.input<typeof moneyRequestInputSchema>;
 export const bridgeMoneyResultSchema = z
   .object({
     request_id: z.uuid().optional(),
-    idempotency_key: idempotencyKeySchema.optional(),
+    idempotency_key: moneyIdempotencyKeySchema.optional(),
     command_id: z.uuid().optional(),
     status: z.enum(['ok', 'failed', 'rejected']),
     detail: z.string().max(500).optional(),
@@ -91,3 +103,32 @@ export const bridgeMoneyResultSchema = z
     message: 'informe request_id ou idempotency_key',
   });
 export type BridgeMoneyResultInput = z.input<typeof bridgeMoneyResultSchema>;
+
+/** Emissão/sumidouro do mundo (única forma pública de movimentar 'sys:world'). */
+export const worldMovementSchema = z.object({
+  idempotency_key: idempotencyKeySchema,
+  description: z.string().trim().min(1).max(500),
+  caused_by: causedBySchema,
+  virtual_time: virtualTimeSchema,
+  account: accountRefSchema,
+  amount_cents: positiveCentsSchema,
+});
+export type WorldMovementInput = z.input<typeof worldMovementSchema>;
+
+/** Conciliação manual de pedido 'uncertain' (sempre por um humano: caused_by 'admin:...'). */
+export const manualResolutionSchema = z.object({
+  request_id: z.uuid(),
+  resolution: z.enum(['confirmed', 'failed']),
+  caused_by: causedBySchema.refine((c) => c.startsWith('admin:'), "conciliação manual exige caused_by 'admin:...'"),
+  note: z.string().trim().min(1).max(500),
+  virtual_time: virtualTimeSchema,
+});
+export type ManualResolutionInput = z.input<typeof manualResolutionSchema>;
+
+/** Cancelamento de pedido que comprovadamente não chegou à ponte. */
+export const cancelMoneyRequestSchema = z.object({
+  request_id: z.uuid(),
+  caused_by: causedBySchema,
+  note: z.string().trim().min(1).max(500),
+});
+export type CancelMoneyRequestInput = z.input<typeof cancelMoneyRequestSchema>;

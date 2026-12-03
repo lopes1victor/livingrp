@@ -2,7 +2,16 @@ import type { PoolClient } from '../../db.js';
 import { getAccount, parseInput, resolveAccounts, type Account } from './accounts.js';
 import { inTransaction, toCents, type Db } from './db.js';
 import { IdempotencyConflictError, InsufficientFundsError, LedgerValidationError } from './errors.js';
-import { postTransactionSchema, type AccountRef, type PostTransactionInput } from './schemas.js';
+import {
+  postTransactionSchema,
+  SETTLEMENT_KEY_PREFIX,
+  SYSTEM_ACCOUNTS,
+  WORLD_ISSUE_CAUSE_PREFIXES,
+  worldMovementSchema,
+  type AccountRef,
+  type PostTransactionInput,
+  type WorldMovementInput,
+} from './schemas.js';
 
 export interface LedgerEntry {
   account_id: string;
@@ -150,25 +159,52 @@ async function lockAccountsAndCheck(
  * - Mesma chave + conteúdo diferente → IdempotencyConflictError.
  * - Débito que deixaria conta de cidadão/residência/empresa negativa (considerando
  *   reservas de pay_player pendentes) → InsufficientFundsError.
+ * - Contas restritas são recusadas: 'ext:qbox' só via applyBridgeMoneyResult /
+ *   resolveUncertainMoneyRequest; 'sys:world' só via issueFromWorld / sinkToWorld;
+ *   chaves 'money_request:' são reservadas. O banco (0004) impõe o mesmo no COMMIT.
  */
 export function postTransaction(db: Db, input: PostTransactionInput): Promise<PostTransactionResult> {
-  return postTransactionWithReservations(db, input, new Map());
+  return postTransactionInternal(db, input, { scope: 'public' });
 }
 
 /**
- * Uso interno da conciliação: igual a postTransaction, mas considera disponível o
- * valor reservado (pay_player pendente) que está sendo liquidado na mesma transação.
- * @internal
+ * Escopo de quem está lançando:
+ * - public: qualquer movimento entre contas do mundo (sem contas restritas);
+ * - world: emissão/sumidouro em 'sys:world' (issueFromWorld/sinkToWorld);
+ * - settlement: liquidação de money_request (único caminho para 'ext:qbox').
  */
-export async function postTransactionWithReservations(
+export type PostScope = 'public' | 'world' | 'settlement';
+
+/**
+ * @internal Uso do próprio módulo. `reserved` devolve ao disponível o valor reservado
+ * (pay_player pendente) que está sendo liquidado na mesma transação.
+ */
+export async function postTransactionInternal(
   db: Db,
   input: PostTransactionInput,
-  reserved: ReadonlyMap<string, number>,
+  options: { scope: PostScope; reserved?: ReadonlyMap<string, number> },
 ): Promise<PostTransactionResult> {
   const tx = parseInput(postTransactionSchema, input);
+  const reserved = options.reserved ?? new Map<string, number>();
+  const isSettlementKey = tx.idempotency_key.startsWith(SETTLEMENT_KEY_PREFIX);
+  if (isSettlementKey !== (options.scope === 'settlement')) {
+    throw new LedgerValidationError(
+      `ledger: o prefixo '${SETTLEMENT_KEY_PREFIX}' é reservado à liquidação de pedidos de dinheiro`,
+    );
+  }
 
   return inTransaction(db, async (client) => {
     const accounts = await resolveAccounts(client, tx.entries);
+    for (const account of accounts) {
+      if (account.code === SYSTEM_ACCOUNTS.QBOX && options.scope !== 'settlement') {
+        throw new LedgerValidationError(
+          'ledger: ext:qbox só é movimentada pela confirmação de um pedido de dinheiro (applyBridgeMoneyResult)',
+        );
+      }
+      if (account.code === SYSTEM_ACCOUNTS.WORLD && options.scope !== 'world') {
+        throw new LedgerValidationError('ledger: sys:world só é movimentada por issueFromWorld/sinkToWorld');
+      }
+    }
     const entries: LedgerEntry[] = tx.entries.map((e, i) => ({ account_id: accounts[i]!.id, amount_cents: e.amount_cents }));
 
     if (new Set(entries.map((e) => e.account_id)).size !== entries.length) {
@@ -217,6 +253,53 @@ export async function postTransactionWithReservations(
     );
     return { transaction: { ...header, entries: sortEntries(entries) }, created: true };
   });
+}
+
+/**
+ * Emite dinheiro do mundo para uma conta ('sys:world' → conta). Única forma de criar
+ * dinheiro de NPC que não vem de jogador; caused_by precisa ter prefixo permitido
+ * (seed:, tick:, admin:), conferido também no banco.
+ */
+export async function issueFromWorld(db: Db, input: WorldMovementInput): Promise<PostTransactionResult> {
+  const m = parseInput(worldMovementSchema, input);
+  if (!WORLD_ISSUE_CAUSE_PREFIXES.some((p) => m.caused_by.startsWith(p))) {
+    throw new LedgerValidationError(
+      `ledger: emissão exige caused_by com prefixo ${WORLD_ISSUE_CAUSE_PREFIXES.join(', ')} (recebido '${m.caused_by}')`,
+    );
+  }
+  return postTransactionInternal(
+    db,
+    {
+      idempotency_key: m.idempotency_key,
+      description: m.description,
+      caused_by: m.caused_by,
+      virtual_time: m.virtual_time,
+      entries: [
+        { account_code: SYSTEM_ACCOUNTS.WORLD, amount_cents: -m.amount_cents },
+        { ...m.account, amount_cents: m.amount_cents },
+      ],
+    },
+    { scope: 'world' },
+  );
+}
+
+/** Destrói dinheiro de uma conta (conta → 'sys:world'), ex.: consumo abstrato, impostos. */
+export async function sinkToWorld(db: Db, input: WorldMovementInput): Promise<PostTransactionResult> {
+  const m = parseInput(worldMovementSchema, input);
+  return postTransactionInternal(
+    db,
+    {
+      idempotency_key: m.idempotency_key,
+      description: m.description,
+      caused_by: m.caused_by,
+      virtual_time: m.virtual_time,
+      entries: [
+        { ...m.account, amount_cents: -m.amount_cents },
+        { account_code: SYSTEM_ACCOUNTS.WORLD, amount_cents: m.amount_cents },
+      ],
+    },
+    { scope: 'world' },
+  );
 }
 
 export interface Balance {

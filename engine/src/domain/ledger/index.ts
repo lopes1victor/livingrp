@@ -9,7 +9,17 @@
  * - contas de cidadão/residência/empresa nunca ficam negativas (considerando
  *   reservas de pay_player pendentes); só 'ext:qbox', 'sys:world' (e governo)
  *   podem ser negativas — são as únicas fontes de dinheiro, explícitas e auditáveis;
- * - saldo é sempre derivado dos lançamentos (não há coluna de saldo).
+ * - saldo é sempre derivado dos lançamentos (não há coluna de saldo);
+ * - contas restritas: postTransaction recusa 'ext:qbox', 'sys:world' e chaves
+ *   'money_request:'. 'ext:qbox' só via applyBridgeMoneyResult (ponte) ou
+ *   resolveUncertainMoneyRequest (admin); 'sys:world' só via issueFromWorld
+ *   (caused_by seed:/tick:/admin:) e sinkToWorld. O banco repete as regras no COMMIT.
+ *
+ * Estados de money_requests (alinhados a classifyResult da outbox do B1):
+ *   ok → confirmed · failed/rejected → failed (final; retry só com NOVA chave)
+ *   failed+uncertain → uncertain (reserva mantida; resolveUncertainMoneyRequest)
+ *   rejected player_offline → retryable (continua requested; reenfileirar com a MESMA chave)
+ *   pedido sem comando ligado → cancelMoneyRequest libera a reserva.
  *
  * Como plugar (B1 — outbox de comandos / C5 — salário e contratação):
  *
@@ -27,9 +37,12 @@
  *     idempotency_key: cmd.payload.idempotency_key, command_id: cmd.id,
  *     status, detail, data, virtual_time,
  *   });
- *   //    MoneyResultConflictError → responder 409 (resultado diferente para comando final).
+ *   //    MoneyResultConflictError → 409. outcome 'retryable' → enfileirar de novo o mesmo
+ *   //    `command` (mesma idempotency_key) e linkMoneyRequestCommand com o novo id.
+ *   //    outcome 'uncertain' → alertar admin; resolveUncertainMoneyRequest(..., caused_by 'admin:<quem>').
  *
- *   // Movimentos internos do motor (ex.: salário NPC→NPC, emissão inicial do seed):
+ *   // Emissão (seed do Carlos): issueFromWorld(pool, { caused_by: 'seed:carlos', account, amount_cents, ... })
+ *   // Movimentos internos do motor (ex.: salário NPC→NPC):
  *   await postTransaction(pool, { idempotency_key: `salary:${occupationId}:${period}`, ...,
  *     entries: [{ account_id: employer, amount_cents: -s }, { account_id: worker, amount_cents: s }] });
  *
@@ -41,6 +54,8 @@ export { inTransaction, toCents, type Db } from './db.js';
 export * from './errors.js';
 export {
   getBalance,
+  issueFromWorld,
+  sinkToWorld,
   getGlobalSum,
   getStatement,
   getTransaction,

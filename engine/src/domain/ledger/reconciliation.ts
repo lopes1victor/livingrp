@@ -3,9 +3,16 @@
  * reutilizáveis pelo B1 (outbox) e pelo C5 (salário/contratação).
  */
 import type { LedgerEntry } from './ledger.js';
-import type { MoneyRequestKind } from './schemas.js';
+import { SETTLEMENT_KEY_PREFIX, type MoneyRequestKind } from './schemas.js';
 
-export type MoneyRequestStatus = 'requested' | 'confirmed' | 'failed';
+/**
+ * requested → (ok) confirmed | (failed/rejected) failed | (uncertain) uncertain
+ *           | (retryable) requested, com o comando desligado para reenfileirar.
+ * uncertain → confirmed | failed  só por conciliação manual (admin:...).
+ */
+export type MoneyRequestStatus = 'requested' | 'uncertain' | 'confirmed' | 'failed';
+
+export type BridgeStatus = 'ok' | 'failed' | 'rejected';
 
 export interface MoneyRequest {
   id: string;
@@ -18,8 +25,13 @@ export interface MoneyRequest {
   reason: string;
   status: MoneyRequestStatus;
   command_id: string | null;
+  retry_count: number;
+  bridge_status: BridgeStatus | null;
+  bridge_data: Record<string, unknown> | null;
   ledger_transaction_id: string | null;
   failure_reason: string | null;
+  uncertain_at: Date | null;
+  resolution_caused_by: string | null;
   caused_by: string;
   virtual_time: Date;
   created_at: Date;
@@ -40,7 +52,9 @@ export interface MoneyCommand {
 }
 
 /** Comando do contrato (CONTRACT.md §2) que leva o pedido à ponte. O B1 o enfileira. */
-export function buildMoneyCommand(request: Pick<MoneyRequest, 'kind' | 'citizenid' | 'qbox_account' | 'amount_cents' | 'reason' | 'idempotency_key'>): MoneyCommand {
+export function buildMoneyCommand(
+  request: Pick<MoneyRequest, 'kind' | 'citizenid' | 'qbox_account' | 'amount_cents' | 'reason' | 'idempotency_key'>,
+): MoneyCommand {
   return {
     type: request.kind === 'charge_player' ? 'money.charge_player' : 'money.pay_player',
     payload: {
@@ -69,42 +83,90 @@ export function settlementEntries(
   ];
 }
 
-/** Chave de idempotência do lançamento de liquidação (uma por pedido). */
+/** Chave de idempotência do lançamento de liquidação (uma por pedido; reservada). */
 export function settlementIdempotencyKey(requestId: string): string {
-  return `money_request:${requestId}`;
+  return `${SETTLEMENT_KEY_PREFIX}${requestId}`;
 }
 
-export type NormalizedOutcome = { ok: true } | { ok: false; reason: string };
-
 /**
- * Normaliza o resultado da ponte. `ok` só conta como efetivado se a ponte não
- * disser explicitamente o contrário em data.charged/data.paid (CONTRACT.md §2).
+ * Mesmas classes de `classifyResult` da outbox (B1, PR #10), com um endurecimento:
+ * `ok` cujo data diz explicitamente charged/paid=false conta como `failed`.
  */
-export function normalizeBridgeOutcome(
-  kind: MoneyRequestKind,
-  result: { status: 'ok' | 'failed' | 'rejected'; detail?: string | undefined; data?: Record<string, unknown> | undefined },
-): NormalizedOutcome {
-  if (result.status !== 'ok') {
-    return { ok: false, reason: `${result.status}: ${result.detail?.trim() || 'sem detalhe'}` };
-  }
-  const flag = kind === 'charge_player' ? result.data?.charged : result.data?.paid;
-  if (flag === false) {
-    return { ok: false, reason: `ok sem efeito: ${kind === 'charge_player' ? 'charged' : 'paid'}=false` };
-  }
-  return { ok: true };
+export type MoneyResultClass = 'ok' | 'failed' | 'uncertain' | 'retryable' | 'rejected';
+
+export interface BridgeResult {
+  status: BridgeStatus;
+  detail?: string | undefined;
+  data?: Record<string, unknown> | undefined;
 }
 
-export type MoneyResultDecision = 'confirm' | 'fail' | 'duplicate' | 'conflict';
+export function classifyMoneyResult(kind: MoneyRequestKind, result: BridgeResult): MoneyResultClass {
+  if (result.status === 'ok') {
+    const flag = kind === 'charge_player' ? result.data?.charged : result.data?.paid;
+    return flag === false ? 'failed' : 'ok';
+  }
+  if (result.status === 'failed') return result.data?.uncertain === true ? 'uncertain' : 'failed';
+  return result.detail === 'player_offline' ? 'retryable' : 'rejected';
+}
+
+/** Texto curto gravado em failure_reason. */
+export function describeBridgeResult(result: BridgeResult): string {
+  return `${result.status}: ${result.detail?.trim() || 'sem detalhe'}`;
+}
+
+/** JSON canônico (chaves ordenadas) para comparar `data` sem depender da ordem. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    return `{${Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** CONTRACT.md §2: "mesmo resultado" compara só status e data (detail fica de fora). */
+export function sameBridgeResult(
+  stored: { bridge_status: BridgeStatus | null; bridge_data: Record<string, unknown> | null },
+  incoming: BridgeResult,
+): boolean {
+  return (
+    stored.bridge_status === incoming.status &&
+    canonicalJson(stored.bridge_data ?? {}) === canonicalJson(incoming.data ?? {})
+  );
+}
+
+export type MoneyResultDecision = 'confirm' | 'fail' | 'mark_uncertain' | 'retry' | 'duplicate' | 'conflict';
 
 /**
- * Máquina de estados do pedido:
- *   requested + ok    → confirm (único caminho que lança no ledger)
- *   requested + falha → fail (nada é lançado)
- *   final + mesmo resultado → duplicate (no-op)
- *   final + resultado diferente → conflict (409 no contrato)
+ * Decisão sobre um resultado da ponte:
+ *   requested + ok              → confirm (lança a liquidação)
+ *   requested + failed/rejected → fail (nada lançado; a chave fica consumida no motor)
+ *   requested + uncertain       → mark_uncertain (mantém reserva; conciliação manual)
+ *   requested + retryable       → retry (rejected player_offline: reenfileirar com a MESMA chave)
+ *   uncertain/confirmed/failed + mesmo status+data já gravado → duplicate
+ *   uncertain/confirmed/failed + outro resultado              → conflict (409)
  */
-export function decideMoneyResult(current: MoneyRequestStatus, outcome: NormalizedOutcome): MoneyResultDecision {
-  if (current === 'requested') return outcome.ok ? 'confirm' : 'fail';
-  if (current === 'confirmed') return outcome.ok ? 'duplicate' : 'conflict';
-  return outcome.ok ? 'conflict' : 'duplicate';
+export function decideMoneyResult(
+  current: Pick<MoneyRequest, 'status' | 'bridge_status' | 'bridge_data'>,
+  incoming: BridgeResult,
+  cls: MoneyResultClass,
+): MoneyResultDecision {
+  if (current.status === 'requested') {
+    switch (cls) {
+      case 'ok':
+        return 'confirm';
+      case 'uncertain':
+        return 'mark_uncertain';
+      case 'retryable':
+        return 'retry';
+      default:
+        return 'fail';
+    }
+  }
+  if (current.bridge_status !== null && sameBridgeResult(current, incoming)) return 'duplicate';
+  return 'conflict';
 }
