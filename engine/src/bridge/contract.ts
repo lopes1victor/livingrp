@@ -1,8 +1,18 @@
 import { z } from 'zod';
+import { npcPhoneSchema } from '../domain/citizens/phone.js';
 
 /**
- * Esquemas zod do contrato motor ↔ ponte (docs/CONTRACT.md v0, §1 e §2).
+ * Esquemas zod do contrato motor ↔ ponte (docs/CONTRACT.md v0.2, §1 e §2).
  * Mudança aqui = mudança de contrato: altere o CONTRACT.md e a ponte no mesmo PR.
+ *
+ * Compatibilidade:
+ *  - EVENTOS (ponte → motor): payload v0 de uma ponte antiga continua aceito quando é
+ *    compatível (ex.: `npc.entity.state` sem `state_seq`, `phone.message.inbound` com
+ *    `npwd_message_id` e sem `has_embed`). Campos desconhecidos são descartados (não quebram).
+ *  - COMANDOS (motor → ponte): o motor só emite v0.2, porque a ponte v0.2 recusa o que
+ *    faltar (ex.: `npc.materialize` sem `relevant_citizenid`, `phone.send_message` sem
+ *    `to_number`). Os limites numéricos acompanham os da ponte, para o motor nunca enfileirar
+ *    algo que ela vai recusar por formato.
  */
 
 const finite = z.number().refine(Number.isFinite, 'número finito');
@@ -10,6 +20,7 @@ export const coordsSchema = z.object({ x: finite, y: finite, z: finite });
 const heading = finite;
 const citizenid = z.string().min(1).max(64);
 const shortText = z.string().max(500);
+const seat = z.number().int().min(-1).max(6);
 
 // ---------------------------------------------------------------------------
 // §1 Eventos (ponte → motor)
@@ -26,7 +37,52 @@ export const NPC_ENTITY_STATES = [
   'vehicle_destroyed',
   'ped_dead',
   'player_unreachable',
+  'left_relevance', // v0.2
 ] as const;
+export type NpcEntityState = (typeof NPC_ENTITY_STATES)[number];
+
+/**
+ * Códigos de `detail` padronizados de `npc.entity.state` (CONTRACT §1, notas v0.2). O campo
+ * continua texto livre (a ponte pode acrescentar códigos sem quebrar o motor); use
+ * `classifyNpcStateDetail` para ler. `recover:N` e `recover:N:skipped` são padrões.
+ */
+export const NPC_STATE_DETAILS = [
+  'entity_lost',
+  'ped_left_vehicle',
+  'dropped',
+  'bridge_restart',
+  'safety_ttl',
+  'forced',
+  'now',
+  'double_parked',
+  'route_blocked',
+  'vehicle_disabled',
+] as const;
+export type NpcStateDetail = (typeof NPC_STATE_DETAILS)[number];
+
+export type NpcDetailClass =
+  | { kind: 'known'; code: NpcStateDetail }
+  | { kind: 'recover'; step: number; skipped: boolean }
+  | { kind: 'unknown'; text: string }
+  | { kind: 'none' };
+
+export function classifyNpcStateDetail(detail: unknown): NpcDetailClass {
+  if (typeof detail !== 'string' || detail === '') return { kind: 'none' };
+  if ((NPC_STATE_DETAILS as readonly string[]).includes(detail)) return { kind: 'known', code: detail as NpcStateDetail };
+  const m = /^recover:(\d+)(:skipped)?$/.exec(detail);
+  if (m) return { kind: 'recover', step: Number(m[1]), skipped: m[2] !== undefined };
+  return { kind: 'unknown', text: detail };
+}
+
+/** Salto anti-stuck sem testemunha (v0.2): o motor contabiliza `distance_m` no deslocamento. */
+export const npcJumpSchema = z.object({
+  from: coordsSchema,
+  to: coordsSchema,
+  distance_m: z.number().nonnegative().max(1000),
+});
+
+/** Telefonema para número de NPC (CONTRACT §1; `voice_requested` vem do ADR 0005). */
+export const PHONE_CALL_OUTCOMES = ['auto_declined', 'voice_requested'] as const;
 
 export const eventPayloadSchemas = {
   // Contrato §1 (notas): phone_number sempre presente, "" = sem número → normalizado para
@@ -49,12 +105,24 @@ export const eventPayloadSchemas = {
     heading,
     in_vehicle_net_id: z.number().int().optional(),
   }),
-  'phone.message.inbound': z.object({
+  // v0.1: npwd_conversation_id e has_embed (texto vazio só com anexo). v0: npwd_message_id.
+  'phone.message.inbound': z
+    .object({
+      from_citizenid: citizenid,
+      from_number: z.string().min(1).max(32),
+      to_number: z.string().min(1).max(32),
+      text: z.string().max(2000),
+      has_embed: z.boolean().default(false),
+      npwd_conversation_id: z.union([z.string().max(64), z.number().int()]).optional(),
+      npwd_message_id: z.union([z.string().max(64), z.number().int()]).optional(),
+    })
+    .refine((p) => p.text.length > 0 || p.has_embed, { message: 'text vazio só com has_embed', path: ['text'] }),
+  // v0.1 / ADR 0005: jogador ligou para um número de NPC.
+  'phone.call.inbound': z.object({
     from_citizenid: citizenid,
     from_number: z.string().min(1).max(32),
     to_number: z.string().min(1).max(32),
-    text: z.string().min(1).max(2000),
-    npwd_message_id: z.union([z.string().max(64), z.number().int()]).optional(),
+    outcome: z.enum(PHONE_CALL_OUTCOMES),
   }),
   'npc.entity.state': z.object({
     citizen_id: z.uuid(),
@@ -64,6 +132,13 @@ export const eventPayloadSchemas = {
     coords: coordsSchema,
     heading,
     detail: z.union([shortText, z.record(z.string(), z.unknown())]).optional(),
+    // v0.2 (opcional para aceitar a ponte v0): ordem por citizen_id; o motor ignora menor que o último.
+    state_seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+    speed_mps: z.number().nonnegative().max(200).optional(),
+    distance_remaining_m: z.number().nonnegative().max(100_000).optional(),
+    citizenid: citizenid.optional(),
+    seat: seat.optional(),
+    jump: npcJumpSchema.optional(),
   }),
 } as const;
 
@@ -108,36 +183,86 @@ const money = z.object({
 
 export const MONEY_COMMAND_TYPES = ['money.charge_player', 'money.pay_player'] as const;
 
+// Limites de formato da ponte (resources/[livingworld]/lw_bridge/modules/physical/payload.lua).
+const npcModel = z.string().regex(/^[A-Za-z0-9_]{1,32}$/, 'modelo: 1-32 de [A-Za-z0-9_]');
+const plate = z
+  .string()
+  .regex(/^[A-Za-z0-9 ]{1,8}$/, 'placa: 1-8 de [A-Z0-9 ]')
+  .refine((v) => /[A-Za-z0-9]/.test(v), 'placa precisa de letra ou dígito');
+const color = z.number().int().min(0).max(160);
+
+export const vehicleConditionSchema = z.object({
+  fuel_pct: z.number().min(0).max(100).optional(),
+  engine_health: z.number().min(0).max(1000).optional(),
+  body_health: z.number().min(0).max(1000).optional(),
+});
+
 export const commandPayloadSchemas = {
   'npc.materialize': z.object({
     citizen_id: z.uuid(),
     task_id: z.uuid(),
-    ped_model: z.string().min(1).max(64),
-    vehicle: z
-      .object({ model: z.string().min(1).max(64), plate: z.string().min(1).max(8), color: z.unknown().optional() })
-      .optional(),
+    ped_model: npcModel,
+    // v0.2: jogador cujo escopo/bucket a ponte usa (obrigatório na ponte v0.2).
+    relevant_citizenid: citizenid,
+    // v0.2: coords/heading = âncora lógica (posição na rota abstrata).
     coords: coordsSchema,
     heading,
+    max_snap_m: z.number().positive().max(1000).optional(),
+    vehicle: z
+      .object({
+        model: npcModel,
+        plate,
+        color: z.object({ primary: color, secondary: color.optional() }).optional(),
+        condition: vehicleConditionSchema.optional(),
+      })
+      .optional(),
   }),
   'npc.drive_to': z.object({
     citizen_id: z.uuid(),
     task_id: z.uuid(),
     destination: coordsSchema,
-    arrive_radius_m: z.number().positive().max(1000),
-    driving_style: z.enum(['normal', 'careful']),
+    arrive_radius_m: z.number().min(1).max(200).optional(),
+    driving_style: z.enum(['normal', 'careful']).optional(),
     target_citizenid: citizenid.optional(),
+    passenger_citizenid: citizenid.optional(),
+    park: z.boolean().optional(),
+    timeout_s: z.number().min(5).max(3600).optional(),
   }),
   'npc.wait_for_player': z.object({
     citizen_id: z.uuid(),
     task_id: z.uuid(),
     citizenid,
-    timeout_s: z.number().int().positive().max(3600),
+    timeout_s: z.number().int().min(1).max(600),
+    // banco do motorista (-1) nunca: o NPC dirige
+    seats: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
   }),
-  'npc.dematerialize': z.object({ citizen_id: z.uuid(), task_id: z.uuid() }),
+  'npc.dematerialize': z.object({
+    citizen_id: z.uuid(),
+    task_id: z.uuid(),
+    mode: z.enum(['when_hidden', 'now']).optional(),
+    timeout_s: z.number().min(1).max(3600).optional(),
+    away_hint: coordsSchema.optional(),
+  }),
+  // v0.1: from_number da lista §4, to_number obrigatório (o npwd endereça pelo número), texto 1..500.
   'phone.send_message': z.object({
-    from_number: z.string().min(1).max(32),
+    from_number: npcPhoneSchema,
     to_citizenid: citizenid,
-    text: z.string().min(1).max(2000),
+    to_number: z.string().min(1).max(32),
+    text: z.string().min(1).max(500),
+  }),
+  // v0.1: sugere o contato do NPC no celular (o jogador confirma no app Contatos).
+  'phone.suggest_contact': z.object({
+    to_citizenid: citizenid,
+    number: npcPhoneSchema,
+    display_name: z
+      .string()
+      .min(1)
+      .max(64)
+      .refine((v) => !/[\r\n]/.test(v), 'display_name em uma linha'),
+    avatar_url: z
+      .url()
+      .refine((v) => v.startsWith('https://'), 'avatar_url só https://')
+      .optional(),
   }),
   'money.charge_player': money,
   'money.pay_player': money,
@@ -158,6 +283,47 @@ export const commandResultSchema = z.object({
   reported_at: z.iso.datetime({ offset: true }).optional(),
 });
 export type CommandResultBody = z.infer<typeof commandResultSchema>;
+
+/**
+ * `data` esperado no resultado `ok` de cada tipo (CONTRACT §2, coluna "data no resultado").
+ * Leitura tolerante (campos extras passam). O motor NUNCA recusa um resultado por causa do
+ * `data` — o efeito já aconteceu no jogo; divergência só é logada (`checkResultData`).
+ * `failed`/`rejected` podem trazer `data` parcial (ex.: `uncertain`, `charged:false`).
+ */
+const uncertainFlag = { uncertain: z.boolean().optional() };
+export const commandResultDataSchemas = {
+  'npc.materialize': z.looseObject({
+    ped_net_id: z.number().int(),
+    vehicle_net_id: z.number().int().optional(),
+    coords: coordsSchema.optional(),
+    heading: heading.optional(),
+    snapped_m: z.number().nonnegative().optional(),
+  }),
+  'npc.drive_to': z.looseObject({
+    coords: coordsSchema,
+    heading: heading.optional(),
+    parked: z.boolean().optional(),
+    distance_m: z.number().nonnegative().optional(),
+  }),
+  'npc.wait_for_player': z.looseObject({ entered: z.boolean(), seat: seat.optional() }),
+  'npc.dematerialize': z.looseObject({
+    coords: coordsSchema.optional(),
+    heading: heading.optional(),
+    hidden: z.boolean().optional(),
+    vehicle_condition: vehicleConditionSchema.optional(),
+  }),
+  'phone.send_message': z.looseObject({ delivered: z.boolean(), online: z.boolean().optional(), ...uncertainFlag }),
+  'phone.suggest_contact': z.looseObject({ shown: z.boolean() }),
+  'money.charge_player': z.looseObject({ charged: z.boolean(), ...uncertainFlag }),
+  'money.pay_player': z.looseObject({ paid: z.boolean(), ...uncertainFlag }),
+} as const satisfies Record<CommandType, z.ZodType>;
+
+/** Confere o `data` de um resultado `ok` (só para log). Devolve a descrição do problema ou null. */
+export function checkResultData(type: CommandType, status: CommandResultStatus, data: unknown): string | null {
+  if (status !== 'ok') return null;
+  const r = commandResultDataSchemas[type].safeParse(data ?? {});
+  return r.success ? null : describeZodError(r.error);
+}
 
 /** Resumo curto de um erro zod para o campo `reason`/`detail` (sem ecoar valores). */
 export function describeZodError(error: z.ZodError): string {

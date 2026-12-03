@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Logger } from 'pino';
 import {
+  checkResultData,
   commandPayloadSchemas,
   describeZodError,
   MONEY_COMMAND_TYPES,
@@ -188,6 +189,7 @@ export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
   'npc.wait_for_player': 600, // normalmente vem timeout_s no payload
   'npc.dematerialize': 120,
   'phone.send_message': 60,
+  'phone.suggest_contact': 30, // a ponte desiste do cliente em lw_phone_contact_timeout_ms (10 s)
   'money.charge_player': 300,
   'money.pay_player': 300,
 };
@@ -345,6 +347,11 @@ export class CommandOutbox {
       const row = rows[0];
       if (!row) return { outcome: 'not_found' } as const;
       if (row.status === 'pending') {
+        // data fora do contrato v0.2 não impede gravar (o efeito já aconteceu no jogo): só loga.
+        const dataIssue = checkResultData(row.type as CommandType, result.status, result.data);
+        if (dataIssue) {
+          this.deps.logger.warn({ command_id: row.id, command_type: row.type, issue: dataIssue }, 'data do resultado fora do contrato');
+        }
         const handlerError = await this.finalize(client, row, result);
         return { outcome: 'recorded', status: result.status, ...(handlerError ? { handlerError } : {}) } as const;
       }
