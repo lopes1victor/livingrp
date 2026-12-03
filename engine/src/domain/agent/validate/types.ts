@@ -1,0 +1,257 @@
+// Tipos do Validator (ADR 0004 §3.3 e §4.4). Tudo dado: o snapshot é lido pelo chamador
+// (na mesma transação do commit, com FOR UPDATE) e entregue pronto às funções puras.
+import type { ClarifyField, Intent, IntentKind } from '../intent.js';
+import { DEFAULT_WAGE_RULES, type WageRules } from './wage.js';
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export type ResolvedLocation =
+  | { kind: 'place'; place_id: string; code: string; label: string; coords: Vec3; heading: number }
+  | { kind: 'live_position'; citizenid: string; coords: Vec3; observed_at: string };
+
+export type ResolvedContact =
+  | { kind: 'player'; citizenid: string; phone_number: string; label: string }
+  | { kind: 'npc'; citizen_id: string; phone_number: string; label: string };
+
+/**
+ * Intenção após o IntentResolver. Para os campos de lugar/contato:
+ * `undefined` = não se aplica; `null` = não resolvido (vira R07/R10 → clarify).
+ */
+export interface ResolvedIntent {
+  intent: Intent;
+  location?: ResolvedLocation | null;
+  then_location?: ResolvedLocation | null;
+  contact?: ResolvedContact | null;
+}
+
+export type TaskStatus = 'pending' | 'accepted' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
+export const ACTIVE_STATUSES: readonly TaskStatus[] = ['accepted', 'en_route', 'arrived', 'in_progress'];
+export const OPEN_STATUSES: readonly TaskStatus[] = ['pending', ...ACTIVE_STATUSES];
+
+export interface ActiveTaskSnapshot {
+  task_id: string;
+  type: string;
+  status: TaskStatus;
+  is_movement: boolean;
+  requester_citizen_id: string | null;
+  chain_id: string | null;
+  /** ETA virtual restante, se conhecido (para STATUS_QUERY). */
+  eta_minutes?: number;
+  place_label?: string;
+}
+
+export interface NpcSnapshot {
+  citizen_id: string;
+  display_name: string;
+  /** citizens.status da 0001. */
+  status: 'alive' | 'dead' | 'missing' | 'emigrated';
+  /** Atividade corrente da agenda (C4). `interruptible=false` → R04. */
+  activity: { name: string; interruptible: boolean };
+  /** Estados vitais/legais fora do slice (dormindo, hospitalizado, preso…). */
+  incapacitated?: boolean;
+  on_shift: boolean;
+  /** Fim do expediente (ISO virtual) se em expediente; último fim se fora. */
+  shift_ends_at?: string;
+  logical_position: Vec3;
+  /** Nome do lugar lógico atual, se público/conhecido (resposta a "onde você está?"). */
+  logical_place_label?: string;
+  vehicle: { vehicle_id: string; state: 'ok' | 'damaged' | 'destroyed' | 'impounded' } | null;
+  tasks: ActiveTaskSnapshot[];
+  employer_citizen_id: string | null;
+  /** Salário de reserva (C5): abaixo disso o NPC não aceita emprego. */
+  reservation_wage_cents_per_day: number;
+  /** Ofertas pendentes registradas pelo motor (PendingOfferStore), para CONFIRM_OFFER. */
+  pending_offers?: PendingOffer[];
+}
+
+/**
+ * Oferta que o NPC pôs na mesa e espera o "sim" do jogador (toda decisão `negotiate` gera uma).
+ * Valor, unidade e expiração são gravados pelo motor; a confirmação usa SEMPRE estes dados,
+ * nunca a mensagem seguinte. Só vale a oferta MAIS RECENTE do NPC com aquele jogador: o motor
+ * marca as anteriores como `superseded` ao gravar a nova (PendingOfferStore.save).
+ */
+export interface PendingOffer {
+  id: string;
+  /**
+   * job_wage: emprego (ACCEPT_JOB); overtime_fee: hora extra; delay: atraso além do turno;
+   * raise: aumento pedido por quem já emprega; pickup_place: outro ponto de embarque.
+   */
+  kind: 'job_wage' | 'overtime_fee' | 'delay' | 'raise' | 'pickup_place';
+  npc_citizen_id: string;
+  requester_citizen_id: string;
+  amount_cents?: number;
+  /** Unidade do valor (salário é sempre por dia; hora extra é por pedido). */
+  unit?: 'day' | 'request';
+  delay_minutes?: number;
+  /**
+   * Pedido que a oferta destrava (hora extra/atraso): ao "sim", é revalidado com a condição
+   * aprovada. Fica gravado com a oferta; nada da mensagem de confirmação entra aqui.
+   */
+  replay?: ResolvedIntent[];
+  created_at: string;
+  expires_at: string;
+}
+
+export interface RequesterSnapshot {
+  citizen_id: string;
+  /** Como o NPC chama o contato (nome salvo, nunca o nome Qbox). */
+  label: string;
+  /** O número está nos contatos do NPC. */
+  known_contact: boolean;
+  /** Contrato vigente requester ↔ NPC. */
+  has_active_contract: boolean;
+  /** player.loaded ativo. */
+  online: boolean;
+  /** Turnos do mesmo contato no último minuto, incluindo este. */
+  turns_last_minute: number;
+}
+
+export interface VirtualClock {
+  /** Instante virtual ISO-8601 (UTC). */
+  now: string;
+}
+
+export interface ValidatorConfig {
+  /** LW_AGENT_MAX_TURNS_PER_MIN */
+  maxTurnsPerMinute: number;
+  /** LW_ALLOW_OVERTIME_NEGOTIATION */
+  allowOvertimeNegotiation: boolean;
+  /** Valor fixo de hora extra (regra de C5; nunca vem do LLM). */
+  overtimeFeeCents: number;
+  /** LW_TASK_MAX_ETA_MIN */
+  maxEtaMinutes: number;
+  /** Tolerância após o fim do expediente. */
+  shiftToleranceMinutes: number;
+  /** LW_ROUTE_FACTOR (1.35) */
+  routeFactor: number;
+  /** LW_AVG_SPEED_KMH */
+  avgSpeedKmh: number;
+  /** Tempo até o veículo. */
+  walkToVehicleMinutes: number;
+  /** Folga somada ao ETA para `deadline_virtual` (watchdog anti-zumbi). */
+  deadlineSlackMinutes: number;
+  /** Veículo `damaged` ainda serve (regra de C6). */
+  allowDamagedVehicle: boolean;
+  /** Teto de salário diário (regra de C5): acima disso, contraproposta pelo salário de reserva. */
+  maxWageCentsPerDay: number;
+  /** Validade (minutos virtuais) de uma oferta pendente. */
+  offerTtlMinutes: number;
+  /** Conversão de hora/semana/mês para diária. */
+  wageRules: WageRules;
+}
+
+export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
+  maxTurnsPerMinute: 6,
+  allowOvertimeNegotiation: false,
+  overtimeFeeCents: 15_000,
+  maxEtaMinutes: 45,
+  shiftToleranceMinutes: 30,
+  routeFactor: 1.35,
+  avgSpeedKmh: 60,
+  walkToVehicleMinutes: 2,
+  deadlineSlackMinutes: 120,
+  allowDamagedVehicle: true,
+  maxWageCentsPerDay: 200_000,
+  offerTtlMinutes: 30,
+  wageRules: DEFAULT_WAGE_RULES,
+};
+
+export type Outcome = 'accept' | 'decline' | 'negotiate' | 'clarify' | 'reply_only';
+
+export type ReasonCode =
+  | 'R01_UNKNOWN_REQUESTER'
+  | 'R02_NO_ACTIVE_CONTRACT'
+  | 'R03_OFF_SHIFT'
+  | 'R04_NPC_UNAVAILABLE'
+  | 'R05_MOVEMENT_TASK_ACTIVE'
+  | 'R06_NO_VEHICLE'
+  | 'R07_LOCATION_UNRESOLVED'
+  | 'R08_TOO_FAR_OR_LATE'
+  | 'R09_REQUESTER_OFFLINE'
+  | 'R10_CONTACT_UNKNOWN'
+  | 'R11_RATE_LIMITED'
+  | 'R12_PERSONA_DECLINE'
+  | 'R13_NOT_EMPLOYER'
+  | 'R14_JOB_RULES'
+  | 'R15_NOTIFY_CONTENT';
+
+/** Categoria fechada de aviso a terceiros (§7.4). O `gist` nunca sai daqui. */
+export type NotifyTopic = 'arriving_home' | 'on_the_way' | 'running_late' | 'arrived' | 'generic_heads_up';
+
+export type StartCondition =
+  | { type: 'after_task'; seq: number; state: 'en_route' | 'arrived' | 'completed' }
+  | { type: 'after_existing_task'; task_id: string; state: 'completed' }
+  | { type: 'eta_below'; seq: number; minutes: number }
+  | { type: 'at_virtual_time'; at: string };
+
+export type PlannedTask =
+  | PlannedBase<'PICKUP_PLAYER', { pickup: ResolvedLocation; requester_citizen_id: string }>
+  | PlannedBase<'DRIVE_TO', { destination: ResolvedLocation; requester_citizen_id: string }>
+  | PlannedBase<'NOTIFY_CONTACT', { contact: ResolvedContact; topic: NotifyTopic; requester_citizen_id: string }>;
+
+interface PlannedBase<T extends string, P> {
+  /** Ordem na cadeia (chain_seq), 0-based. */
+  seq: number;
+  /** Índice da intenção de origem no ParsedTurn. */
+  intent_index: number;
+  type: T;
+  is_movement: boolean;
+  initial_status: 'accepted' | 'pending';
+  /** `null` = começa já (accepted). */
+  start_condition: StartCondition | null;
+  params: P;
+  /** ETA estimado em minutos virtuais desta perna (deslocamentos). */
+  eta_minutes?: number;
+  deadline_virtual: string;
+}
+
+export interface CounterOffer {
+  /** `salary_confirm`: o valor do jogador, normalizado por dia, volta para confirmação. */
+  topic: 'overtime_fee' | 'salary' | 'salary_confirm' | 'delay' | 'pickup_place';
+  amount_cents?: number;
+  /** Unidade do valor; salário é sempre por dia. */
+  unit?: 'day';
+  delay_minutes?: number;
+  place_label?: string;
+}
+
+export interface ReplyFacts {
+  eta_minutes?: number;
+  place_label?: string;
+  contact_label?: string;
+  shift_ends_at?: string;
+  status_text?: string;
+}
+
+export type JobAction =
+  | { kind: 'accept_job'; wage_cents_per_day: number; offer_id: string }
+  | { kind: 'end_contract'; initiated_by: 'self' | 'employer' };
+
+export interface Decision {
+  outcome: Outcome;
+  reasons: ReasonCode[];
+  /** Vazio se outcome ≠ accept. */
+  plan: PlannedTask[];
+  counter_offer?: CounterOffer;
+  clarify?: ClarifyField[];
+  /** Fatos que a resposta PODE citar (whitelist do ReplyGuard). */
+  reply_facts: ReplyFacts;
+  /** Intenção que define o template da resposta. */
+  primary_intent: IntentKind;
+  /** Cancelamento validado (CANCEL_TASK): tarefas abertas do solicitante. */
+  cancel?: { scope: 'current' | 'chain'; task_ids: string[] };
+  /** Ação de contrato para C5 (F2-10) executar; nenhum dinheiro se move aqui. */
+  job_action?: JobAction;
+  /** O aviso a terceiro foi recusado pelo GistGuard, mas o resto seguiu. */
+  notify_refused?: boolean;
+  /** Oferta que o motor deve REGISTRAR (toda decisão `negotiate`); substitui as anteriores. */
+  pending_offer?: PendingOffer;
+  /** Oferta pendente respondida neste turno (o motor a encerra). */
+  offer_resolution?: { offer_id: string; answer: 'yes' | 'no' };
+  /** "Sim" a uma oferta: o que foi aceito, pelo TIPO da oferta (C3/C5 aplicam). */
+  offer_acceptance?: { offer_id: string; kind: PendingOffer['kind']; amount_cents?: number; delay_minutes?: number };
+}

@@ -1,0 +1,379 @@
+// RuleBasedIntentParser (ADR 0004 §5.1): parser padrão, determinístico e sem rede.
+// Nunca propõe DECLINE (recusar é papel do Validator) e nunca produz coordenadas.
+import { ParsedTurn, type ContactMention, type Intent, type PlaceMention, type Trigger, type Urgency } from '../../intent.js';
+import { extractWageOffer } from '../../validate/wage.js';
+import type { IntentParser, ParseInput } from '../IntentParser.js';
+import { capitalizedWords, normalizeText, splitClauses, stripAccents, type Clause } from './normalize.js';
+
+export interface RuleParserOptions {
+  /** LW_NOTIFY_ETA_MIN: minutos de ETA para "avisa que estou chegando". Padrão 5. */
+  notifyEtaMinutes?: number;
+}
+
+type Relation = Extract<ContactMention, { kind: 'relation_of_requester' }>['relation'];
+
+const RELATIONS: Record<string, Relation> = {
+  esposa: 'spouse',
+  mulher: 'spouse',
+  marido: 'spouse',
+  namorada: 'partner',
+  namorado: 'partner',
+  mae: 'mother',
+  pai: 'father',
+  chefe: 'boss',
+  patrao: 'boss',
+  filha: 'child',
+  filho: 'child',
+  amiga: 'friend',
+  amigo: 'friend',
+};
+
+const NOTIFY_VERB = String.raw`(?:avisa|avise|avisar|fala|fale|diz|diga|manda (?:uma )?mensagem|manda um recado)`;
+const NOTIFY_RELATION_RE = new RegExp(
+  String.raw`\b${NOTIFY_VERB}\s+(?:(?:para|a|o|com)\s+)?(?:(?:minha|meu|a|o)\s+){0,2}(${Object.keys(RELATIONS).join('|')})\b(?:\s+que)?\s*(.*)$`,
+);
+const NOTIFY_NUMBER_RE = new RegExp(
+  String.raw`\b${NOTIFY_VERB}\s+(?:(?:para|a|o)\s+)?(?:o\s+)?(?:numero\s+)?(\+?\d[\d\- ]{1,17}\d)\b(?:\s+que)?\s*(.*)$`,
+);
+const NOTIFY_NAME_RE = new RegExp(
+  String.raw`\b${NOTIFY_VERB}\s+(?:(?:para|a|o|com)\s+)?(?:(?:a|o|dona|seu)\s+)?([a-z]{2,20})\b(?:\s+que)?\s*(.*)$`,
+);
+const NAME_STOPWORDS = new Set([
+  'que', 'ele', 'ela', 'eles', 'elas', 'minha', 'meu', 'todo', 'todos', 'geral', 'pessoal', 'aqui', 'la',
+  'isso', 'serio', 'ai', 'mensagem', 'para', 'com', 'voce', 'mim', 'nada', 'oi', 'ola',
+]);
+
+const CANCEL_RE = /\b(?:cancela|cancele|cancelar|cancelou|deixa para la|nao precisa mais|(?<!nao )esquece)\b/;
+const QUIT_EMPLOYER_RE =
+  /\b(?:(?:voce )?esta demitido|voce foi demitido|vou te demitir|te demito|nao preciso mais (?:de voce|dos seus servicos))\b/;
+const ACCEPT_JOB_RE = /\b(?:(?:quer|aceita) trabalhar (?:para|comigo)|te contrato|vaga de motorista|quer ser meu motorista)\b/;
+const PICKUP_RES = [
+  /\b(?:vem|venha|vir|passa|pode vir|passar)\b.*?\b(?:buscar|pegar|busca|pega)\b/,
+  /\bme (?:busca|pega|buscar|pegar|buscam)\b/,
+  /\bpreciso de (?:uma )?carona\b/,
+];
+const DRIVE_RE = /\b(?:vamos|vambora|me leva|leva|me levar|segue|toca|bora|partiu|volta|voltar)\b.*?\b(?:para|ate)\s+(.+)$/;
+const STATUS_LOCATION_RE = /\b(?:onde (?:voce )?esta|(?:voce )?esta onde|cade)\b/;
+const STATUS_ETA_RE = /\b(?:vai demorar|quanto tempo|ja chegou|falta muito)\b/;
+const STATUS_ETA_QUESTION_RE = /\bchegando\b/;
+const NEGOTIATE_RE = /\b(?:quanto (?:voce )?cobra|hora extra|aumento|desconto)\b/;
+const CONFIRM_YES_RE =
+  /^(?:sim|fechado|esta fechado|combinado|pode ser|aceito|topo|negocio fechado|ok|okay|feito|beleza|claro|pode fechar|fechou)(?: (?:chefe|carlos|entao|sim|fechado))*$/;
+const CONFIRM_NO_RE = /^(?:nao|nao quero|nao topo|negativo|nem pensar|deixa quieto|nao obrigado)(?: (?:chefe|carlos))*$/;
+const SMALL_TALK:ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_TALK' }>['topic']]> = [
+  [/\b(?:valeu|obrigad[oa]|agradeco)\b/, 'thanks'],
+  [/\b(?:parabens|mandou bem|otimo trabalho)\b/, 'compliment'],
+  [/\b(?:que demora|demorou demais|pessimo)\b/, 'complaint'],
+  [/\b(?:oi|ola|opa|bom dia|boa tarde|boa noite|e ai)\b|^fala\b/, 'greeting'],
+  [/\b(?:tudo bem|beleza|como vai)\b/, 'smalltalk'],
+];
+
+/** Palavras que encerram um texto de lugar ("na prefeitura agora", "no bar as 22h"). */
+const PLACE_STOP_RE =
+  /,|\s(?:as \d|daqui|agora|urgente|por favor|rapido|logo|ja|que|quando|porque|pois|para|e|sem pressa|assim que)\b/;
+const PLACE_PREP_RE = /\b(?:na|no|em|ao|a|pela|pelo|nas|nos)\s+(.{2,80})$/;
+
+interface Built {
+  intent: Intent;
+  /** Algum slot obrigatório veio de padrão default (ex.: lugar implícito). */
+  defaulted: boolean;
+}
+
+export class RuleBasedIntentParser implements IntentParser {
+  readonly name = 'rules' as const;
+  private readonly notifyEtaMinutes: number;
+
+  constructor(opts: RuleParserOptions = {}) {
+    this.notifyEtaMinutes = opts.notifyEtaMinutes ?? 5;
+  }
+
+  async parse(input: ParseInput): Promise<ParsedTurn> {
+    return this.parseText(input.context.message.text, {
+      now: input.context.now_virtual,
+      npcName: input.context.npc.display_name,
+    });
+  }
+
+  /** Versão síncrona, usada também pelo fallback e pelos testes de corpus. */
+  parseText(text: string, opts: { now: string; npcName?: string }): ParsedTurn {
+    const original = text.slice(0, 500);
+    const normalized = normalizeText(original);
+    const names = capitalizedWords(original);
+    for (const w of normalizeText(opts.npcName ?? '').split(' ')) names.delete(w);
+    const urgency = detectUrgency(normalized);
+
+    const built: Built[] = [];
+    for (const clause of splitClauses(normalized)) {
+      if (built.length >= 3) break;
+      const b = this.parseClause(clause, { built, names, now: opts.now, urgency, full: normalized });
+      if (!b) continue;
+      // "vem me buscar na prefeitura e me leva pra casa" → PICKUP.then_to
+      const last = built.at(-1);
+      if (
+        b.intent.kind === 'DRIVE_TO' &&
+        b.intent.when.type === 'now' &&
+        last?.intent.kind === 'PICKUP_PLAYER' &&
+        last.intent.then_to === undefined
+      ) {
+        last.intent.then_to = b.intent.destination;
+        continue;
+      }
+      built.push(b);
+    }
+
+    if (built.length === 0) {
+      return ParsedTurn.parse({
+        intents: [{ kind: 'ASK_CLARIFICATION', missing: ['intent'], urgency, when: { type: 'now' }, evidence: clip(normalized) }],
+        parser: 'rules',
+        confidence: 0.3,
+      });
+    }
+    const confidence = built.some((b) => b.defaulted) ? 0.6 : 0.9;
+    return ParsedTurn.parse({ intents: built.map((b) => b.intent), parser: 'rules', confidence });
+  }
+
+  private parseClause(
+    clause: Clause,
+    ctx: { built: Built[]; names: Set<string>; now: string; urgency: Urgency; full: string },
+  ): Built | null {
+    const c = clause.text;
+    const evidence = clip(c);
+    const common = { urgency: ctx.urgency, evidence };
+    const when = timeTrigger(c, ctx.now) ?? { type: 'now' as const };
+
+    if (CANCEL_RE.test(c)) {
+      return { intent: { kind: 'CANCEL_TASK', scope: 'chain', when: { type: 'now' }, ...common }, defaulted: false };
+    }
+    if (QUIT_EMPLOYER_RE.test(c)) {
+      return { intent: { kind: 'QUIT_JOB', initiated_by: 'employer', when: { type: 'now' }, ...common }, defaulted: false };
+    }
+    if (ACCEPT_JOB_RE.test(c)) {
+      // Salário por regra (unidade convertida para dia; ambíguo = sem valor). Mesmo assim é só
+      // proposta: o Validator sempre devolve para confirmação do jogador.
+      const offer = extractWageOffer(ctx.full);
+      const wage = offer.status === 'ok' && offer.cents_per_day <= 10_000_000 ? offer.cents_per_day : undefined;
+      return {
+        intent: {
+          kind: 'ACCEPT_JOB',
+          role: 'driver',
+          when: { type: 'now' },
+          ...(wage !== undefined ? { offered_wage_cents_per_day: wage } : {}),
+          ...common,
+        },
+        defaulted: false,
+      };
+    }
+
+    const notify = this.matchNotify(c, ctx.names);
+    if (notify) {
+      return {
+        intent: {
+          kind: 'NOTIFY_CONTACT',
+          contact: notify.contact,
+          gist: notify.gist,
+          when: this.notifyTrigger(c, ctx.built) ?? when,
+          ...common,
+        },
+        defaulted: false,
+      };
+    }
+
+    for (const re of PICKUP_RES) {
+      const m = re.exec(c);
+      if (!m) continue;
+      const tail = c.slice(m.index + m[0].length);
+      const place = extractPickupPlace(tail) ?? extractPickupPlace(c);
+      return {
+        intent: {
+          kind: 'PICKUP_PLAYER',
+          pickup: place ?? { kind: 'requester_position' },
+          when,
+          ...common,
+        },
+        defaulted: place === null,
+      };
+    }
+
+    const drive = DRIVE_RE.exec(c);
+    if (drive) {
+      const text = cleanPlaceText(drive[1] ?? '');
+      if (text) {
+        return { intent: { kind: 'DRIVE_TO', destination: mapPlace(text), when, ...common }, defaulted: false };
+      }
+    }
+
+    if (STATUS_LOCATION_RE.test(c)) {
+      return { intent: { kind: 'STATUS_QUERY', about: 'location', when: { type: 'now' }, ...common }, defaulted: false };
+    }
+    if (STATUS_ETA_RE.test(c) || (clause.question && STATUS_ETA_QUESTION_RE.test(c))) {
+      return { intent: { kind: 'STATUS_QUERY', about: 'eta', when: { type: 'now' }, ...common }, defaulted: false };
+    }
+
+    const neg = NEGOTIATE_RE.exec(c);
+    if (neg) {
+      const topic = /\baumento\b/.test(c) ? 'salary' : 'overtime_fee';
+      const amount = parseMoneyCents(c);
+      return {
+        intent: {
+          kind: 'NEGOTIATE',
+          topic,
+          when: { type: 'now' },
+          ...(amount !== undefined && amount <= 10_000_000 ? { proposed_amount_cents: amount } : {}),
+          ...common,
+        },
+        defaulted: false,
+      };
+    }
+
+    // Resposta curta a uma oferta pendente ("fechado", "não"). Só a cláusula inteira conta.
+    const bare = c.replace(/[,]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (CONFIRM_YES_RE.test(bare) || CONFIRM_NO_RE.test(bare)) {
+      const answer = CONFIRM_YES_RE.test(bare) ? 'yes' : 'no';
+      return { intent: { kind: 'CONFIRM_OFFER', answer, when: { type: 'now' }, ...common }, defaulted: false };
+    }
+
+    for (const [re, topic] of SMALL_TALK) {
+      if (re.test(c)) {
+        return { intent: { kind: 'SMALL_TALK', topic, when: { type: 'now' }, ...common }, defaulted: false };
+      }
+    }
+    return null;
+  }
+
+  private matchNotify(c: string, names: Set<string>): { contact: ContactMention; gist: string } | null {
+    const rel = NOTIFY_RELATION_RE.exec(c);
+    if (rel) {
+      const relation = RELATIONS[rel[1] ?? ''];
+      if (relation) return { contact: { kind: 'relation_of_requester', relation }, gist: toThirdPerson(rel[2] ?? '') };
+    }
+    const num = NOTIFY_NUMBER_RE.exec(c);
+    if (num?.[1] && /^[0-9+\-\s]{3,20}$/.test(num[1])) {
+      return { contact: { kind: 'phone_number', number: num[1] }, gist: toThirdPerson(num[2] ?? '') };
+    }
+    const named = NOTIFY_NAME_RE.exec(c);
+    if (named?.[1] && names.has(named[1]) && !NAME_STOPWORDS.has(named[1]) && !(named[1] in RELATIONS)) {
+      return { contact: { kind: 'named', text: named[1] }, gist: toThirdPerson(named[2] ?? '') };
+    }
+    return null;
+  }
+
+  /** Gatilhos de aviso encadeado; exigem um deslocamento anterior no mesmo turno. */
+  private notifyTrigger(c: string, built: Built[]): Trigger | null {
+    let ref = -1;
+    built.forEach((b, i) => {
+      if (b.intent.kind === 'PICKUP_PLAYER' || b.intent.kind === 'DRIVE_TO') ref = i;
+    });
+    if (ref < 0) return null;
+    if (/\bquando (?:voce |a gente |nos )?(?:sair|partir|sairmos)\b/.test(c)) {
+      return { type: 'on_intent_state', ref, state: 'en_route' };
+    }
+    if (/\bquando (?:voce |a gente |nos |eu )?(?:chegar|chegarmos)\b/.test(c)) {
+      return { type: 'on_intent_state', ref, state: 'arrived' };
+    }
+    if (/\bchegando\b/.test(c)) return { type: 'eta_below', ref, minutes: this.notifyEtaMinutes };
+    return null;
+  }
+}
+
+function clip(text: string): string {
+  return text.slice(0, 200);
+}
+
+function detectUrgency(c: string): Urgency {
+  if (/\b(?:socorro|emergencia)\b/.test(c)) return 'emergency';
+  if (/\b(?:urgente|urgencia|rapido|correndo)\b/.test(c)) return 'high';
+  if (/\b(?:sem pressa|quando puder)\b/.test(c)) return 'low';
+  return 'normal';
+}
+
+/** "as 22h", "as 7:30", "daqui a 20 min", "daqui a 2 horas". Horário virtual em UTC. */
+export function timeTrigger(c: string, nowIso: string): Trigger | null {
+  const at = /\bas (\d{1,2})(?:\s?h(?:oras?)?(\d{2})?|:(\d{2}))(?!\d)/.exec(c);
+  if (at) {
+    const hour = Number(at[1]);
+    const minute = Number(at[2] ?? at[3] ?? 0);
+    if (hour <= 23 && minute <= 59) {
+      const now = new Date(nowIso);
+      const target = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hour, minute));
+      if (target.getTime() <= now.getTime()) target.setUTCDate(target.getUTCDate() + 1);
+      return { type: 'at_virtual_time', at: target.toISOString() };
+    }
+  }
+  if (/\bdaqui a meia hora\b/.test(c)) return { type: 'after_minutes', minutes: 30 };
+  if (/\bdaqui a uma hora\b/.test(c)) return { type: 'after_minutes', minutes: 60 };
+  const rel = /\bdaqui a (\d{1,4}) ?(min(?:uto)?s?|h(?:ora)?s?)\b/.exec(c);
+  if (rel) {
+    const n = Number(rel[1]) * (rel[2]?.startsWith('h') ? 60 : 1);
+    if (n >= 1 && n <= 24 * 60) return { type: 'after_minutes', minutes: n };
+  }
+  return null;
+}
+
+function cleanPlaceText(raw: string): string | null {
+  let t = raw;
+  const stop = PLACE_STOP_RE.exec(t);
+  if (stop) t = t.slice(0, stop.index);
+  t = t
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^(?:o|a|os|as)\s+/, '')
+    .trim();
+  if (t.length < 2) return null;
+  return t.slice(0, 40).trim();
+}
+
+const TIME_EXPR_RE = /\bdaqui a (?:\d+ ?\w+|meia hora|uma hora)|\bas \d{1,2}(?:\s?h(?:oras?)?\d{0,2}|:\d{2})?/g;
+
+function extractPickupPlace(raw: string): PlaceMention | null {
+  // Tira expressões de horário antes ("daqui a 20 min no trabalho" → "no trabalho").
+  const segment = raw.replace(TIME_EXPR_RE, ' ');
+  if (/\b(?:aqui|onde (?:eu )?estou|onde eu to)\b/.test(segment)) return { kind: 'requester_position' };
+  const m = PLACE_PREP_RE.exec(segment);
+  if (!m?.[1]) return null;
+  const text = cleanPlaceText(m[1]);
+  if (!text) return null;
+  return mapPlace(text);
+}
+
+/** Texto de lugar → menção simbólica. Só referências; nada de coordenadas. */
+export function mapPlace(text: string): PlaceMention {
+  if (/^(?:(?:a )?minha )?casa(?: minha)?$|^la em casa$/.test(text)) return { kind: 'requester_home' };
+  if (/^(?:a )?(?:sua|tua) casa$/.test(text)) return { kind: 'npc_place', which: 'home' };
+  if (/^(?:o )?(?:seu|teu) trabalho$/.test(text)) return { kind: 'npc_place', which: 'workplace' };
+  if (/\bgaragem\b/.test(text)) return { kind: 'npc_place', which: 'garage' };
+  if (/\bonde (?:voce )?me (?:pegou|buscou)\b/.test(text)) return { kind: 'previous', which: 'pickup' };
+  return { kind: 'named', text };
+}
+
+/** "estou chegando" → "ele esta chegando" (3ª pessoa, sem promessa de horário). */
+export function toThirdPerson(raw: string): string {
+  let g = raw
+    .replace(/\b(?:eu )?estou\b/g, 'ele esta')
+    .replace(/\b(?:eu )?vou\b/g, 'ele vai')
+    .replace(/\b(?:eu )?cheguei\b/g, 'ele chegou')
+    .replace(/\bme atrasei\b/g, 'ele se atrasou')
+    .replace(/\beu\b/g, 'ele')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (g.length === 0) g = 'ele mandou um recado';
+  return g.slice(0, 200);
+}
+
+/** "1.500,00" / "150,50" / "300" → centavos. */
+function toCents(numeral: string): number | undefined {
+  let raw = numeral.replace(/[.,]$/, '');
+  if (raw.includes(',')) raw = raw.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(?:\.\d{3})+$/.test(raw)) raw = raw.replace(/\./g, '');
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0) return undefined;
+  return Math.round(value * 100);
+}
+
+/** "R$ 150", "r$1.500,00", "200 reais" → centavos (primeiro valor do texto normalizado). */
+export function parseMoneyCents(c: string): number | undefined {
+  const m = /r\$\s?(\d[\d.,]*)/.exec(c) ?? /(\d[\d.,]*)\s?reais\b/.exec(c);
+  return m?.[1] ? toCents(m[1]) : undefined;
+}
+
+export { stripAccents };
