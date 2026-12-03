@@ -1,5 +1,6 @@
 import type { PoolClient } from '../../db.js';
 import { inTransaction, toCents, type Db } from '../ledger/db.js';
+import { chargeContextFor, chargeDuePeriods, directEnqueue, type Enqueue } from './charges.js';
 import { EmploymentError, endContractSchema, type Contract, type EndContractInput, type EndReason, type PayPeriod } from './types.js';
 
 export interface NpcEmploymentState {
@@ -89,15 +90,20 @@ export async function listOpenContracts(db: Db): Promise<Contract[]> {
 export interface EndContractResult {
   changed: boolean;
   contract: Contract;
+  /** Cobranças criadas no encerramento (períodos vencidos + parcial pró-rata). */
+  charged: number;
 }
 
 /**
  * Encerra o contrato (demissão pelo empregador, pedido do NPC, falta de pagamento ou
- * admin). O NPC perde a renda (a folha só cobra contrato aberto) e volta a
- * available_for_hire na ocupação autônoma (criada se não existir). Idempotente: encerrar
- * de novo devolve changed = false. Ordem de travas: NPC → ocupação.
+ * admin). Antes de fechar, na mesma transação e sob a trava do NPC, cobra os períodos
+ * completos vencidos até a saída e o período parcial pró-rata por dia completo (regra em
+ * charges.ts). Depois o NPC perde a renda (a folha só cobra contrato aberto) e volta a
+ * available_for_hire na ocupação autônoma (criada se não existir). Idempotente: encerrar de
+ * novo devolve changed = false. Ordem de travas: NPC → ocupação.
+ * `enqueue`: no tick, o ctx.enqueueCommand adiado; fora dele (padrão), enfileira direto.
  */
-export async function endContract(db: Db, input: EndContractInput): Promise<EndContractResult> {
+export async function endContract(db: Db, input: EndContractInput, opts: { enqueue?: Enqueue } = {}): Promise<EndContractResult> {
   const r = endContractSchema.safeParse(input);
   if (!r.success) throw new EmploymentError('invalid_input', r.error.message);
   const req = r.data;
@@ -107,10 +113,12 @@ export async function endContract(db: Db, input: EndContractInput): Promise<EndC
     const npc = await lockNpcForEmployment(client, peek.npc_citizen_id);
     const locked = await client.query<ContractRow>(`${CONTRACT_SELECT} WHERE id = $1 FOR UPDATE`, [req.occupation_id]);
     const current = toContract(locked.rows[0]!);
-    if (current.valid_to !== null) return { changed: false, contract: current };
+    if (current.valid_to !== null) return { changed: false, contract: current, charged: 0 };
 
     // valid_to > valid_from (CHECK da 0001): demissão no mesmo instante da contratação vira +1 ms.
     const end = new Date(Math.max(req.virtual_time.getTime(), current.valid_from.getTime() + 1));
+    const cx = await chargeContextFor(client, current, req.caused_by, opts.enqueue ?? directEnqueue(client));
+    const charged = await chargeDuePeriods(client, current, end, cx, { includePartial: true });
     await client.query(
       `UPDATE occupations SET valid_to = $2, ended_reason = $3, ended_caused_by = $4 WHERE id = $1`,
       [current.occupation_id, end, req.reason satisfies EndReason, req.caused_by],
@@ -127,6 +135,6 @@ export async function endContract(db: Db, input: EndContractInput): Promise<EndC
       );
     }
     const after = await contractByOccupation(client, current.occupation_id);
-    return { changed: true, contract: after! };
+    return { changed: true, contract: after!, charged };
   });
 }

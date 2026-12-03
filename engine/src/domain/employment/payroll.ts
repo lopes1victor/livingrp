@@ -1,21 +1,31 @@
 import type { TickContext, TickHandler, TickRegistry } from '../../clock/scheduler.js';
-import { enqueueCommand } from '../../commands/outbox.js';
 import type { PoolClient } from '../../db.js';
-import { ensureCitizenAccount, linkMoneyRequestCommand, requestChargePlayer } from '../ledger/index.js';
+import {
+  chargeContextFor,
+  chargeDuePeriods,
+  DEFAULT_CHARGE_MAINTENANCE,
+  maintainOpenCharges,
+  type ChargeMaintenanceOptions,
+  type Enqueue,
+} from './charges.js';
 import { endContract, listOpenContracts, lockNpcForEmployment } from './contracts.js';
 import { expireJobOffers } from './offers.js';
-import { PAY_PERIOD_MS, type Contract } from './types.js';
+import type { Contract } from './types.js';
 
 /**
- * Folha de pagamento (C5 / F2-10) no tick LENTO. Para cada contrato aberto, numa savepoint:
- *  1. sincroniza os períodos com o pedido de dinheiro no ledger (confirmed → paid,
- *     failed → failed, uncertain → uncertain);
- *  2. período que falhou e ainda não teve aviso → mensagem do NPC ao empregador;
- *  3. `maxMissedInARow` períodos seguidos com falha → demissão por regra ('nonpayment'),
- *     com mensagem; o NPC volta a available_for_hire e para de cobrar;
- *  4. cada período vencido ainda não cobrado → requestChargePlayer (chave
- *     salary:<ocupação>:<n>, hora virtual = fim do período) + comando money.charge_player
- *     ligado ao pedido + linha em contract_pay_periods.
+ * Folha de pagamento (C5 / F2-10) no tick LENTO:
+ *  1. sincroniza os períodos (de contratos abertos e encerrados) com o ledger (confirmed →
+ *     paid, failed → failed, uncertain → uncertain);
+ *  2. mantém as cobranças pendentes (charges.ts): liga o comando enfileirado no tick anterior,
+ *     reenvia após jogador offline (até 3 envios, 1 por tick lento) e, sem resposta 3 dias
+ *     virtuais após o vencimento, cancela o pedido e conta como falha;
+ *  e, para cada contrato aberto, numa savepoint:
+ *  3. `maxMissedInARow` períodos seguidos com falha → demissão por regra ('nonpayment'), com
+ *     a cobrança do devido até a saída feita ANTES de encerrar, e mensagem;
+ *  4. período que falhou e ainda não teve aviso → mensagem do NPC ao empregador;
+ *  5. cada período completo vencido ainda não cobrado → requestChargePlayer (chave
+ *     salary:<ocupação>:<n>, hora virtual = fim do período) + money.charge_player pelo
+ *     ctx.enqueueCommand adiado (gravado no fim do tick) + linha em contract_pay_periods.
  * O dinheiro só entra na conta do NPC quando a ponte confirma (handler money.* do B1/B3).
  * Idempotência: período tem PK (ocupação, n) e o pedido tem idempotency_key única.
  * Erro num contrato é isolado e vira alerta; o tick segue.
@@ -28,7 +38,11 @@ export interface PayrollOptions {
   maxMissedInARow?: number;
   /** Teto de cobranças novas por contrato por tick (recuperação após motor parado; padrão 3). */
   maxNewChargesPerTick?: number;
+  /** Reenvio de cobrança (jogador offline) e prazo para contar como falha. */
+  charges?: Partial<ChargeMaintenanceOptions>;
 }
+
+type ResolvedPayrollOptions = { maxMissedInARow: number; maxNewChargesPerTick: number; charges: ChargeMaintenanceOptions };
 
 export interface PayrollStats {
   contracts: number;
@@ -36,66 +50,61 @@ export interface PayrollStats {
   warned: number;
   fired: number;
   expiredOffers: number;
+  /** Cobranças reenviadas (jogador offline) e cobranças que viraram falha por prazo. */
+  retried: number;
+  timedOut: number;
   failed: number;
 }
 
-const brl = (cents: number) => `R$ ${(cents / 100).toFixed(2).replace('.', ',')}`;
+const usd = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 
-/** Textos do NPC (determinísticos; o ReplyComposer do C3 pode substituí-los). */
+/** Textos do NPC (determinísticos; o ReplyComposer do C3 pode substituí-los). O mundo usa USD. */
 export const PAYROLL_TEXTS = {
   warning: (amount: number, periods: number) =>
     periods > 1
-      ? `Chefe, ${periods} pagamentos meus não caíram (${brl(amount)} cada). Se não acertar, vou ter que parar.`
-      : `Chefe, o pagamento de ${brl(amount)} não caiu. Consegue acertar?`,
+      ? `Chefe, ${periods} pagamentos meus não caíram (${usd(amount)} cada). Se não acertar, vou ter que parar.`
+      : `Chefe, o pagamento de ${usd(amount)} não caiu. Consegue acertar?`,
   fired: () => 'Chefe, sem pagamento não dá para continuar. Estou encerrando nosso acordo.',
 };
 
-async function playerCitizenid(client: PoolClient, citizenId: string): Promise<string> {
-  const { rows } = await client.query<{ qbox_citizenid: string | null }>(
-    'SELECT qbox_citizenid FROM citizens WHERE id = $1',
+async function employerContact(client: PoolClient, citizenId: string): Promise<{ citizenid: string; phone: string | null }> {
+  const { rows } = await client.query<{ qbox_citizenid: string | null; phone_number: string | null }>(
+    'SELECT qbox_citizenid, phone_number FROM citizens WHERE id = $1',
     [citizenId],
   );
   const id = rows[0]?.qbox_citizenid;
   if (!id) throw new Error(`empregador ${citizenId} sem citizenid do Qbox`);
-  return id;
+  return { citizenid: id, phone: rows[0]!.phone_number };
 }
 
-async function processContract(ctx: TickContext, contract: Contract, opts: Required<PayrollOptions>, stats: PayrollStats) {
+async function processContract(ctx: TickContext, contract: Contract, opts: ResolvedPayrollOptions, stats: PayrollStats) {
   const client = ctx.client;
   const now = ctx.virtualTime;
   const npc = await lockNpcForEmployment(client, contract.npc_citizen_id);
-  const employerCid = await playerCitizenid(client, contract.employer_citizen_id);
+  const employer = await employerContact(client, contract.employer_citizen_id);
+  const enqueue: Enqueue = (input) => ctx.enqueueCommand(input);
   const say = (text: string) => {
-    if (!npc.phone_number) return;
+    // Contrato v0.2: phone.send_message exige o número npwd do jogador (to_number).
+    if (!npc.phone_number || !employer.phone) return;
     ctx.enqueueCommand({
       type: 'phone.send_message',
-      payload: { from_number: npc.phone_number, to_citizenid: employerCid, text },
+      payload: { from_number: npc.phone_number, to_citizenid: employer.citizenid, to_number: employer.phone, text },
       causedBy: ctx.causedBy,
     });
   };
 
-  // 1. Estado dos pagamentos a partir do ledger.
-  await client.query(
-    `UPDATE contract_pay_periods p
-        SET status = CASE mr.status WHEN 'confirmed' THEN 'paid' WHEN 'failed' THEN 'failed'
-                                    WHEN 'uncertain' THEN 'uncertain' ELSE p.status END
-       FROM money_requests mr
-      WHERE mr.id = p.money_request_id AND p.occupation_id = $1 AND p.status IN ('requested', 'uncertain')`,
-    [contract.occupation_id],
-  );
-
-  // 3. Demissão por regra: os últimos N períodos falharam.
+  // Demissão por regra: os últimos N períodos falharam. Cobra o devido até a saída ANTES de
+  // encerrar (endContract cobra períodos completos e o parcial pró-rata).
   const last = await client.query<{ status: string }>(
     `SELECT status FROM contract_pay_periods WHERE occupation_id = $1 ORDER BY period_no DESC LIMIT $2`,
     [contract.occupation_id, opts.maxMissedInARow],
   );
   if (last.rows.length === opts.maxMissedInARow && last.rows.every((r) => r.status === 'failed')) {
-    const ended = await endContract(client, {
-      occupation_id: contract.occupation_id,
-      reason: 'nonpayment',
-      caused_by: ctx.causedBy,
-      virtual_time: now,
-    });
+    const ended = await endContract(
+      client,
+      { occupation_id: contract.occupation_id, reason: 'nonpayment', caused_by: ctx.causedBy, virtual_time: now },
+      { enqueue },
+    );
     if (ended.changed) {
       await client.query(
         `UPDATE contract_pay_periods SET warned_virtual = $2 WHERE occupation_id = $1 AND status = 'failed' AND warned_virtual IS NULL`,
@@ -103,11 +112,12 @@ async function processContract(ctx: TickContext, contract: Contract, opts: Requi
       );
       say(PAYROLL_TEXTS.fired());
       stats.fired++;
+      stats.charged += ended.charged;
     }
     return;
   }
 
-  // 2. Aviso de falha (uma vez por período).
+  // Aviso de falha (uma vez por período).
   const unwarned = await client.query<{ period_no: number }>(
     `UPDATE contract_pay_periods SET warned_virtual = $2
       WHERE occupation_id = $1 AND status = 'failed' AND warned_virtual IS NULL
@@ -123,56 +133,53 @@ async function processContract(ctx: TickContext, contract: Contract, opts: Requi
     stats.warned++;
   }
 
-  // 4. Cobrança dos períodos vencidos (salário pago no fim de cada período).
-  const periodMs = PAY_PERIOD_MS[contract.pay_period];
-  const completed = Math.floor((now.getTime() - contract.valid_from.getTime()) / periodMs);
-  const maxRow = await client.query<{ n: number | null }>(
-    'SELECT max(period_no) AS n FROM contract_pay_periods WHERE occupation_id = $1',
-    [contract.occupation_id],
+  // Cobrança dos períodos completos vencidos (salário pago no fim de cada período).
+  const cx = await chargeContextFor(client, contract, ctx.causedBy, enqueue);
+  stats.charged += await chargeDuePeriods(client, contract, now, cx, { includePartial: false, maxNew: opts.maxNewChargesPerTick });
+}
+
+/** Status dos períodos (de contratos abertos OU encerrados) a partir do ledger. */
+async function syncPeriodsWithLedger(client: PoolClient): Promise<void> {
+  await client.query(
+    `UPDATE contract_pay_periods p
+        SET status = CASE mr.status WHEN 'confirmed' THEN 'paid' WHEN 'failed' THEN 'failed'
+                                    WHEN 'uncertain' THEN 'uncertain' ELSE p.status END
+       FROM money_requests mr
+      WHERE mr.id = p.money_request_id AND p.status IN ('requested', 'uncertain')
+        AND mr.status <> 'requested'`,
   );
-  const next = (maxRow.rows[0]?.n ?? -1) + 1;
-  const account = await ensureCitizenAccount(client, contract.npc_citizen_id);
-  for (let k = next; k < completed && k < next + opts.maxNewChargesPerTick; k++) {
-    const due = new Date(contract.valid_from.getTime() + (k + 1) * periodMs);
-    const { request, command } = await requestChargePlayer(client, {
-      idempotency_key: `salary:${contract.occupation_id}:${k}`,
-      citizenid: employerCid,
-      account: { account_id: account.id },
-      amount_cents: contract.wage_cents,
-      reason: `Salário de ${npc.display_name} (${contract.pay_period === 'daily' ? 'dia' : 'semana'} ${k + 1})`,
-      caused_by: ctx.causedBy,
-      virtual_time: due,
-    });
-    if (request.command_id === null && request.status === 'requested') {
-      const cmd = await enqueueCommand(client, {
-        type: command.type,
-        payload: command.payload,
-        causedBy: `money_request:${request.id}`,
-      });
-      await linkMoneyRequestCommand(client, request.id, cmd.id);
-    }
-    await client.query(
-      `INSERT INTO contract_pay_periods (occupation_id, period_no, due_virtual, amount_cents, money_request_id, caused_by)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (occupation_id, period_no) DO NOTHING`,
-      [contract.occupation_id, k, due, contract.wage_cents, request.id, ctx.causedBy],
-    );
-    stats.charged++;
-  }
 }
 
 export async function runPayrollTick(ctx: TickContext, options: PayrollOptions = {}): Promise<PayrollStats> {
-  const opts: Required<PayrollOptions> = {
+  const opts: ResolvedPayrollOptions = {
     maxMissedInARow: options.maxMissedInARow ?? 2,
     maxNewChargesPerTick: options.maxNewChargesPerTick ?? 3,
+    charges: { ...DEFAULT_CHARGE_MAINTENANCE, ...options.charges },
   };
-  const stats: PayrollStats = { contracts: 0, charged: 0, warned: 0, fired: 0, expiredOffers: 0, failed: 0 };
+  const stats: PayrollStats = {
+    contracts: 0,
+    charged: 0,
+    warned: 0,
+    fired: 0,
+    expiredOffers: 0,
+    retried: 0,
+    timedOut: 0,
+    failed: 0,
+  };
   const client = ctx.client;
 
   let contracts: Contract[];
   await client.query('SAVEPOINT lw_payroll_scan');
   try {
     stats.expiredOffers = await expireJobOffers(client, ctx.virtualTime, ctx.causedBy);
+    // 1. Ledger → períodos (inclusive de contratos já encerrados).
+    await syncPeriodsWithLedger(client);
+    // 2. Cobranças pendentes: liga o comando do tick anterior, reenvia após jogador offline
+    //    (com limite) e, sem resposta por tempo demais, conta como falha.
+    const m = await maintainOpenCharges(client, ctx.virtualTime, ctx.causedBy, (input) => ctx.enqueueCommand(input), opts.charges);
+    stats.retried = m.retried;
+    stats.timedOut = m.timedOut;
+    if (m.timedOut > 0) await syncPeriodsWithLedger(client);
     contracts = await listOpenContracts(client);
     await client.query('RELEASE SAVEPOINT lw_payroll_scan');
   } catch (err) {

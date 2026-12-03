@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { TickRegistry, type TickContext } from '../src/clock/scheduler.js';
-import type { EnqueueInput } from '../src/commands/outbox.js';
+import { DeferredCommands, type EnqueueInput } from '../src/commands/outbox.js';
 import { withTransaction, type Pool } from '../src/db.js';
 import { getCurrentOccupations } from '../src/domain/citizens/index.js';
 import {
@@ -43,7 +43,7 @@ beforeAll(async () => {
   await runMigrations(pool);
   await seedCarlos(pool);
   const p = await pool.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name, last_name, qbox_citizenid) VALUES ('player', 'Joana', 'Silva', 'QBX00001') RETURNING id`,
+    `INSERT INTO citizens (kind, first_name, last_name, qbox_citizenid, phone_number) VALUES ('player', 'Joana', 'Silva', 'QBX00001', '4155550001') RETURNING id`,
   );
   player = p.rows[0]!.id;
   const o = await pool.query<{ id: string }>(
@@ -142,19 +142,27 @@ describe('contratação', () => {
 
 describe('folha no tick lento', () => {
   const sent: EnqueueInput[] = [];
+  const messages = () => sent.filter((c) => c.type === 'phone.send_message');
+  /** Como o agendador: comandos adiados gravados no fim da transação do tick. */
   const tickAt = async (at: Date): Promise<PayrollStats> =>
-    withTransaction(pool, (client) => {
+    withTransaction(pool, async (client) => {
       const tickNo = BigInt(Math.floor(at.getTime() / 3_600_000));
+      const deferred = new DeferredCommands();
       const ctx: TickContext = {
         client,
         kind: 'slow',
         tickNo,
         virtualTime: at,
         causedBy: `tick:slow:${tickNo}`,
-        enqueueCommand: (input) => sent.push(input as unknown as EnqueueInput),
+        enqueueCommand: (input) => {
+          sent.push(input as unknown as EnqueueInput);
+          deferred.add(input);
+        },
         log: logger,
       };
-      return runPayrollTick(ctx);
+      const r = await runPayrollTick(ctx);
+      await deferred.flush(client);
+      return r;
     });
   const periods = async () =>
     (
@@ -172,13 +180,15 @@ describe('folha no tick lento', () => {
     expect(registry.handlersFor('slow').map((h) => h.name)).toEqual(['payroll']);
   });
 
-  it('cobra cada dia vencido uma vez, com comando money.charge_player ligado ao pedido', async () => {
+  it('cobra cada dia vencido uma vez; o comando adiado é ligado ao pedido no tick seguinte', async () => {
     expect((await tickAt(minutes(11 + DAY_MIN - 1))).charged).toBe(0); // dia ainda não fechou
     expect((await tickAt(minutes(11 + DAY_MIN + 60))).charged).toBe(1);
+    const cmd0 = await pool.query(`SELECT id FROM bridge_commands WHERE idempotency_key = $1`, [`salary:${contractId}:0:a1`]);
+    expect(cmd0.rowCount).toBe(1);
     expect((await tickAt(minutes(11 + DAY_MIN + 60))).charged).toBe(0); // mesmo tick de novo
     const p = await periods();
     expect(p).toMatchObject([{ period_no: 0, status: 'requested', idempotency_key: `salary:${contractId}:0` }]);
-    expect(p[0]!.command_id).not.toBeNull();
+    expect(p[0]!.command_id).toBe(cmd0.rows[0].id);
     const cmd = await pool.query(`SELECT type, payload FROM bridge_commands WHERE id = $1`, [p[0]!.command_id]);
     expect(cmd.rows[0]).toMatchObject({ type: 'money.charge_player', payload: { citizenid: 'QBX00001', amount_cents: 30_000 } });
   });
@@ -200,11 +210,13 @@ describe('folha no tick lento', () => {
     sent.length = 0;
     const warned = await tickAt(minutes(11 + 3 * DAY_MIN + 120));
     expect(warned).toMatchObject({ warned: 1, fired: 0 });
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({
+    expect(messages()).toHaveLength(1);
+    expect(messages()[0]).toMatchObject({
       type: 'phone.send_message',
-      payload: { from_number: SEED_PHONES.carlos, to_citizenid: 'QBX00001' },
+      payload: { from_number: SEED_PHONES.carlos, to_citizenid: 'QBX00001', to_number: '4155550001' },
     });
+    // O mundo usa USD.
+    expect(String((messages()[0]!.payload as { text: string }).text)).toContain('$300.00');
     // O mesmo aviso não se repete.
     expect((await tickAt(minutes(11 + 3 * DAY_MIN + 180))).warned).toBe(0);
 
@@ -212,7 +224,7 @@ describe('folha no tick lento', () => {
     sent.length = 0;
     const fired = await tickAt(minutes(11 + 3 * DAY_MIN + 240));
     expect(fired).toMatchObject({ fired: 1 });
-    expect(sent.map((s) => (s.payload as { text: string }).text)).toEqual([expect.stringContaining('encerrando')]);
+    expect(messages().map((s) => (s.payload as { text: string }).text)).toEqual([expect.stringContaining('encerrando')]);
     expect(await getOpenContract(pool, CARLOS)).toBeNull();
     const ended = await pool.query(`SELECT ended_reason, ended_caused_by FROM occupations WHERE id = $1`, [contractId]);
     expect(ended.rows[0]).toMatchObject({ ended_reason: 'nonpayment', ended_caused_by: expect.stringMatching(/^tick:slow:/) });
@@ -253,5 +265,97 @@ describe('demissão pelo empregador', () => {
       virtual_time: minutes(8 * DAY_MIN + 3),
     });
     expect(again.changed).toBe(false);
+  });
+});
+
+describe('revisão do #22: cobrança no encerramento, reenvio e sincronização', () => {
+  const H = 20 * DAY_MIN; // longe dos testes anteriores
+  const run = (at: Date) =>
+    withTransaction(pool, async (client) => {
+      const tickNo = BigInt(Math.floor(at.getTime() / 3_600_000));
+      const deferred = new DeferredCommands();
+      const ctx: TickContext = {
+        client,
+        kind: 'slow',
+        tickNo,
+        virtualTime: at,
+        causedBy: `tick:slow:${tickNo}`,
+        enqueueCommand: (input) => deferred.add(input),
+        log: logger,
+      };
+      const r = await runPayrollTick(ctx);
+      await deferred.flush(client);
+      return r;
+    });
+  const periodsOf = async (occ: string) =>
+    (
+      await pool.query<{ period_no: number; status: string; amount_cents: string; partial: boolean; charge_attempts: number; idempotency_key: string }>(
+        `SELECT p.period_no, p.status, p.amount_cents, p.partial, p.charge_attempts, mr.idempotency_key
+           FROM contract_pay_periods p JOIN money_requests mr ON mr.id = p.money_request_id
+          WHERE p.occupation_id = $1 ORDER BY p.period_no`,
+        [occ],
+      )
+    ).rows;
+  async function hire(key: string, at: Date, extra: Partial<Parameters<typeof createJobOffer>[1]> = {}): Promise<string> {
+    const { offer: o } = await offer(key, at, extra);
+    const r = await confirmJobOffer(pool, { offer_id: o.id, employer_citizen_id: player, caused_by: `event:${key}`, virtual_time: at }, acceptAll);
+    if (r.outcome !== 'hired') throw new Error(r.outcome);
+    return r.contract.occupation_id;
+  }
+  let weekly: string;
+
+  it('demissão no meio da 2ª semana cobra a semana fechada e o parcial pró-rata por dia completo', async () => {
+    weekly = await hire('d-semanal', minutes(H), { wage_cents: 90_000, pay_period: 'weekly' });
+    // Nenhum tick lento rodou desde a contratação; sai 10 dias e 5 h depois.
+    const r = await endContract(pool, {
+      occupation_id: weekly,
+      reason: 'employer',
+      caused_by: 'event:demite',
+      virtual_time: minutes(H + 10 * DAY_MIN + 300),
+    });
+    expect(r).toMatchObject({ changed: true, charged: 2 });
+    // 90000 × 3/7 = 38571,4 → arredonda para baixo em dólares: 38500.
+    expect(await periodsOf(weekly)).toMatchObject([
+      { period_no: 0, amount_cents: '90000', partial: false, status: 'requested' },
+      { period_no: 1, amount_cents: '38500', partial: true, status: 'requested' },
+    ]);
+    const cmds = await pool.query(`SELECT count(*)::int AS n FROM bridge_commands WHERE idempotency_key LIKE $1`, [`salary:${weekly}:%`]);
+    expect(cmds.rows[0].n).toBe(2);
+    expect(await selfJobAvailable()).toBe(true);
+  });
+
+  it('período de contrato encerrado continua acompanhando o ledger', async () => {
+    const [p0] = await periodsOf(weekly);
+    await applyBridgeMoneyResult(pool, { idempotency_key: p0!.idempotency_key, status: 'ok', data: { charged: true } });
+    await run(minutes(H + 11 * DAY_MIN));
+    expect((await periodsOf(weekly))[0]!.status).toBe('paid');
+  });
+
+  it('cobrança presa por jogador offline: reenvia até 3 vezes e, após 3 dias sem resposta, conta como falha', async () => {
+    const t0 = H + 12 * DAY_MIN;
+    const occ = await hire('d-offline', minutes(t0));
+    const due = t0 + DAY_MIN;
+    expect((await run(minutes(due + 60))).charged).toBe(1);
+    const giveUp = async (attempt: number) => {
+      // Simula o B3 depois das reentregas: comando final sem confirmar e pedido sem comando ligado.
+      await pool.query(
+        `UPDATE bridge_commands SET status = 'rejected', result = '{"detail":"player_offline"}'::jsonb, completed_at = now()
+          WHERE idempotency_key = $1`,
+        [`salary:${occ}:0:a${attempt}`],
+      );
+    };
+    await giveUp(1);
+    expect((await run(minutes(due + 120))).retried).toBe(1);
+    expect((await periodsOf(occ))[0]).toMatchObject({ status: 'requested', charge_attempts: 2 });
+    await giveUp(2);
+    expect((await run(minutes(due + 180))).retried).toBe(1);
+    await giveUp(3);
+    const capped = await run(minutes(due + 240));
+    expect(capped).toMatchObject({ retried: 0, timedOut: 0 });
+    expect((await periodsOf(occ))[0]).toMatchObject({ status: 'requested', charge_attempts: 3 });
+    const late = await run(minutes(due + 3 * DAY_MIN));
+    expect(late.timedOut).toBe(1);
+    expect((await periodsOf(occ))[0]!.status).toBe('failed');
+    await endContract(pool, { occupation_id: occ, reason: 'admin', caused_by: 'admin:limpa', virtual_time: minutes(due + 3 * DAY_MIN + 1) });
   });
 });

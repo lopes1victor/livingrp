@@ -10,6 +10,8 @@
 --   3. Tick lento: cada período vencido do contrato vira uma cobrança (money_request
 --      'charge_player', chave salary:<occupation>:<n>) registrada em contract_pay_periods.
 --      Falha de pagamento → aviso; N falhas seguidas → demissão por regra.
+--   4. Encerramento: cobra, na mesma transação, os períodos completos vencidos até a saída
+--      e o período parcial pró-rata por dia completo (arredondado para baixo em dólares).
 --
 -- Esta migração roda inteira dentro de uma transação aberta pelo runner.
 
@@ -47,8 +49,10 @@ CREATE UNIQUE INDEX job_offers_one_pending_per_pair
   ON job_offers (npc_citizen_id, employer_citizen_id) WHERE status = 'pending';
 CREATE INDEX job_offers_pending_expiry_idx ON job_offers (expires_at_virtual) WHERE status = 'pending';
 
-CREATE TRIGGER job_offers_advance_clock
+-- Como na 0006: roda no COMMIT (não trava world_clock no meio da transação da decisão).
+CREATE CONSTRAINT TRIGGER job_offers_advance_clock
   AFTER INSERT ON job_offers
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_world_clock_advance('created_virtual');
 
 -- ---------------------------------------------------------------------------
@@ -81,6 +85,11 @@ CREATE TABLE contract_pay_periods (
   money_request_id uuid NOT NULL UNIQUE REFERENCES money_requests (id),
   status           text NOT NULL DEFAULT 'requested'
                      CHECK (status IN ('requested', 'paid', 'failed', 'uncertain')),
+  -- Período parcial (encerramento no meio): valor pró-rata por dia completo trabalhado.
+  partial          boolean NOT NULL DEFAULT false,
+  -- Envios do money.charge_player (1 = o primeiro); reenvio após jogador offline.
+  charge_attempts  smallint NOT NULL DEFAULT 1 CHECK (charge_attempts >= 1),
+  last_charge_virtual timestamptz,
   warned_virtual   timestamptz,
   caused_by        text NOT NULL CHECK (length(btrim(caused_by)) > 0),
   created_at       timestamptz NOT NULL DEFAULT now(),
@@ -89,6 +98,7 @@ CREATE TABLE contract_pay_periods (
 
 CREATE INDEX contract_pay_periods_open_idx ON contract_pay_periods (occupation_id) WHERE status IN ('requested', 'uncertain');
 
-CREATE TRIGGER contract_pay_periods_advance_clock
+CREATE CONSTRAINT TRIGGER contract_pay_periods_advance_clock
   AFTER INSERT ON contract_pay_periods
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_world_clock_advance('due_virtual');
