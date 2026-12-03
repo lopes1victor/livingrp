@@ -1,0 +1,44 @@
+-- 0011 — Memória do cidadão (ADR 0004 §9.1, F2-03): delta sobre a `memories` da 0001.
+-- Não recria a tabela. Acrescenta tipo, sujeito/predicado (fatos), confiança, arquivamento
+-- e substituição, fixa o vocabulário de `source` e a idempotência por `caused_by`.
+
+ALTER TABLE memories
+  ADD COLUMN kind          text NOT NULL DEFAULT 'episodic'
+                             CHECK (kind IN ('episodic', 'fact', 'commitment', 'summary')),
+  -- 'citizen:<uuid>' (jogador ou NPC), 'place:<places.code>' ou 'contact:<rótulo>'
+  ADD COLUMN subject_ref   text CHECK (subject_ref IS NULL OR subject_ref ~ '^(citizen|place|contact):\S'),
+  -- fatos: 'home_place', 'contact_phone', 'relation', 'contact_name', 'shared_location'…
+  ADD COLUMN predicate     text CHECK (predicate IS NULL OR predicate ~ '^[a-z][a-z0-9_]*$'),
+  ADD COLUMN confidence    real NOT NULL DEFAULT 1.0 CHECK (confidence BETWEEN 0 AND 1),
+  -- Arquivar nunca apaga (auditabilidade): resumos arquivam as originais.
+  ADD COLUMN archived      boolean NOT NULL DEFAULT false,
+  ADD COLUMN superseded_by uuid REFERENCES memories (id),
+  ADD CONSTRAINT memories_not_self_superseded CHECK (superseded_by IS DISTINCT FROM id),
+  -- Fato sempre diz sobre o quê: sujeito + predicado.
+  ADD CONSTRAINT memories_fact_shape CHECK (kind <> 'fact' OR (subject_ref IS NOT NULL AND predicate IS NOT NULL)),
+  -- NOT VALID: vale para toda linha nova sem varrer linhas antigas de um banco já usado.
+  -- O leitor (MemoryRetriever) também filtra pelo vocabulário, então linha legada fora dele
+  -- nunca entra no contexto do agente.
+  ADD CONSTRAINT memories_content_len CHECK (length(content) <= 500) NOT VALID,
+  -- Vocabulário de `source` ('<tipo>[:<ref>]'), compatível com os exemplos da 0001:
+  --   conversation:<event>  experiência direta numa conversa
+  --   witnessed[:<event>]   viu acontecer
+  --   told_by:<citizen>     alguém contou (confidence pode ser < 1)
+  --   rumor:<citizen>       boato (confidence < 1)
+  --   public[:<ref>]        informação pública (notícia, lugar público)
+  --   self_summary          resumo produzido pelo próprio NPC
+  ADD CONSTRAINT memories_source_vocab
+    CHECK (source ~ '^(conversation|witnessed|told_by|rumor|public)(:\S.*)?$' OR source = 'self_summary') NOT VALID,
+  ADD CONSTRAINT memories_caused_by_shape CHECK (caused_by IS NULL OR caused_by ~ '^[a-z_]+:\S') NOT VALID;
+
+-- Idempotência: reprocessar o mesmo evento/decisão não duplica memória.
+-- O sujeito entra na chave (observação da revisão do ADR): dois fatos com o mesmo predicado
+-- no mesmo turno ("o número da minha esposa é X e o da minha mãe é Y") têm sujeitos
+-- diferentes e não colidem; o mesmo fato sobre o mesmo sujeito no mesmo turno é duplicata.
+CREATE UNIQUE INDEX memories_idem
+  ON memories (citizen_id, caused_by, kind, (coalesce(predicate, '')), (coalesce(subject_ref, '')))
+  WHERE caused_by IS NOT NULL;
+
+CREATE INDEX memories_subject_idx ON memories (citizen_id, subject_ref) WHERE NOT archived;
+CREATE INDEX memories_active_idx ON memories (citizen_id, virtual_time DESC)
+  WHERE NOT archived AND superseded_by IS NULL;
