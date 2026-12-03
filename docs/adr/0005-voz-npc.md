@@ -138,19 +138,27 @@ Com `LW_VOICE_TTS_ENABLED=false` (padrão), a sessão mínima reserva **só STT*
 
 **O que abre:** o jogador aperta a tecla de PTT da `lw_bridge` (tecla própria, diferente da do pma-voice; §5 item 6) sem sessão aberta. A ponte emite `voice.proximity.request`:
 - `citizenid`, a posição e o heading do jogador são derivados **no servidor da ponte** a partir do `source` (`GetPlayerPed(source)`), nunca da NUI;
+- `nearby_npcs: [{ citizen_id, coords:{x,y,z}, heading }]`: as entidades do Living World num raio de `2 × LW_VOICE_PROX_RADIUS_M` em volta do jogador, lidas pelo **servidor da ponte** no **registro de entidades** (`handles[citizen_id]`, o mesmo registro do ADR 0002 §3.1) com `GetEntityCoords`/`GetEntityHeading` **no instante do PTT**. Nunca vêm de state bag nem da NUI. É o mesmo nível de confiança de `player_coords`;
 - `suggested_citizen_id` é opcional: a ponte pode sugerir o NPC mais próximo, porque isso é consulta física. **A sugestão não decide nada** (ADR 0002: Lua não decide negócio).
+
+**Pedido atrasado:** o motor descarta o pedido recebido mais de `LW_VOICE_PROX_REQUEST_MAX_AGE_S` (padrão 3 s) depois do `occurred_at` (`agent.inbound_ignored`, motivo `stale_request`), como o `LW_VOICE_ANSWER_MAX_AGE_S` do telefone. Assim, um pedido que ficou na fila com o motor lento não abre sessão com o jogador já longe.
 
 **Alvo, por regra determinística no motor** (função pura, testada, sem LLM):
 
 ```
-candidatos = NPCs com
-    último npc.entity.state ∉ {dematerialized, left_relevance, ped_dead}  (está materializado)
-  ∧ esse estado recebido há ≤ LW_VOICE_PROX_POS_MAX_AGE_S (padrão 5 s)
-  ∧ camada C do ADR 0007 (materializado) e status vivo
-  ∧ distância(posição do jogador, última posição registrada do NPC) ≤ LW_VOICE_PROX_RADIUS_M (padrão 4 m)
+candidatos = entradas de nearby_npcs cujo citizen_id, no estado do PRÓPRIO motor,
+    é NPC com entidade materializada (último npc.entity.state ∉ {dematerialized, left_relevance, ped_dead})
+  ∧ é o dono dessa entidade (a entidade é deste citizen_id no registro do motor; o mesmo citizen_id
+    não aparece duas vezes)
+  ∧ status vivo
+  ∧ distância(player_coords, coords da entrada) ≤ LW_VOICE_PROX_RADIUS_M (padrão 4 m)
   ∧ ângulo entre o heading do jogador e a direção ao NPC ≤ LW_VOICE_PROX_CONE_DEG / 2 (cone padrão de 60°)
 alvo = o candidato de menor distância (empate: menor citizen_id)
 ```
+
+- As posições são as do instante do PTT, lidas pelo servidor da ponte. Por isso não há exigência de idade do último `npc.entity.state`: um NPC parado há minutos ao lado do jogador (o `arrived` de quem chegou, quem espera com o carro estacionado, quem está a pé) é candidato. O `npc.entity.state` só diz se a entidade está materializada, não onde ela está agora.
+- O critério é **materializado e vivo**, não a camada C do ADR 0007. Com a camada C cheia, um NPC físico ao lado do jogador ainda pode estar em B e continua sendo alvo válido. Abrir a sessão é sinal de conversa (`voice.*`) e o leva para C quando houver vaga.
+- Entrada de `nearby_npcs` que o motor não reconhece como materializada, viva e dona da entidade é descartada e conta só em métrica.
 
 - **Nenhum candidato:** a fala é **ignorada** (`agent.inbound_ignored`, motivo `no_proximity_target`). Não abre sessão, não capta áudio, não há resposta.
 - **Mais de um candidato:** vale o mais próximo. Se a sugestão da ponte for outro NPC, ela é descartada e o motor registra a divergência só em métrica.
@@ -159,7 +167,7 @@ alvo = o candidato de menor distância (empate: menor citizen_id)
 
 - Abre ⇒ grava `voice_sessions` (`mode = 'proximity'`, `citizen_id` = alvo) e emite `voice.session.open` com `capture: "ptt"` (ou `"none"`).
 - A captação só começa **depois** de `voice.session.open` chegar. O áudio do primeiro aperto anterior a isso não é enviado.
-- **Fecha** (`voice.session.close`) quando: o alvo sai do raio por mais de `2 × LW_VOICE_PROX_RADIUS_M`; chega `npc.entity.state` `dematerialized`, `left_relevance` ou `ped_dead`; passam `LW_VOICE_PROX_IDLE_S` (padrão 30 s) sem fala; ou vale qualquer regra de fim do §2.4 passo 7.
+- **Fecha** (`voice.session.close`) quando: a distância entre o jogador e o NPC alvo, **ambos medidos pelo servidor da ponte** (ped do `source` e `handles[citizen_id]`, a cada 1 s), fica **maior que `2 × LW_VOICE_PROX_RADIUS_M`** por mais de `LW_VOICE_PROX_LEAVE_S` (padrão 3 s). Os dois valores vão no `voice.session.open`, e a ponte só mede e avisa com `voice.session.state` `out_of_range`. Quem fecha é o motor. Também fecha quando chega `npc.entity.state` `dematerialized`, `left_relevance` ou `ped_dead`; passam `LW_VOICE_PROX_IDLE_S` (padrão 30 s) sem fala; ou vale qualquer regra de fim do §2.4 passo 7.
 - Cada fala dentro da sessão segue o §2.2 (roteamento por `session_id`). O alvo não é recalculado no meio da sessão.
 
 ### 2.4 Fluxo de um turno (V1)
@@ -189,7 +197,7 @@ V2 troca o passo 3: a NUI manda o áudio PTT ao gateway (`wss://.../stt`, com o 
 | on | on | V1/V2 |
 
 - **TTS:** `LW_VOICE_TTS_ENABLED` (env do motor, padrão `false`). Desligado ⇒ o motor nunca chama `/tts`, o `voice.play` sai sem `audio_url` e o `voice-gateway` pode subir sem `TtsProvider`. Ligar o TTS não muda nenhuma outra regra deste ADR.
-- **`session_token`:** JWT curto assinado pelo motor (`LW_VOICE_TOKEN_SECRET`, compartilhado só com o gateway), com `session_id`, `citizenid`, `utterance_seq_max`, `exp` = abertura + `LW_VOICE_MAX_SESSION_S` (padrão 180 s). Como `voice.session.open` fica persistido em `bridge_commands.payload`, o token **expira antes de qualquer reentrega útil**: o comando tem `deadline` = abertura + 10 s, e após reinício a ponte recebe `failed deadline` em vez de abrir uma sessão velha. Reabrir exige nova ligação.
+- **`session_token`:** JWT curto assinado pelo motor (`LW_VOICE_TOKEN_SECRET`, compartilhado só com o gateway), com `session_id`, `citizenid`, `utterance_seq_max`, `exp` = abertura + `LW_VOICE_MAX_SESSION_S` (padrão 180 s). Como `voice.session.open` fica persistido em `bridge_commands.payload`, o token **expira antes de qualquer reentrega útil**: o comando tem `deadline` = abertura + 10 s, e após reinício a ponte recebe `failed deadline` em vez de abrir uma sessão velha. Reabrir exige nova ligação (celular) ou um novo `voice.proximity.request` (cara a cara).
 - **Logs:** nem a ponte, nem o motor, nem o gateway logam `session_token`, `audio_url` assinada, texto de fala ou áudio. Logs têm `session_id`, `utterance_id`, durações, caracteres e custo. O payload persistido em `bridge_commands` é a única cópia do token e já expirou quando alguém o lê.
 
 ### 2.6 Fallback (sempre por texto)
@@ -201,7 +209,7 @@ V2 troca o passo 3: a NUI manda o áudio PTT ao gateway (`wss://.../stt`, com o 
 | TTS desligado (`LW_VOICE_TTS_ENABLED=false`, padrão) | comportamento normal, não é falha: `voice.play` só com texto, sem chamar `/tts` |
 | TTS ligado, mas falha ou passa de `LW_VOICE_TTS_TIMEOUT_MS` (4000) | `voice.play` sem `audio_url` (só legenda) |
 | STT falha, vazia ou `confidence` < `LW_VOICE_STT_MIN_CONFIDENCE` (V2) | "Não entendi, pode repetir ou escrever?" (template) |
-| Orçamento de voz esgotado | não abre sessão; abertas são fechadas no próximo turno com legenda "a ligação caiu" e o resto segue por SMS |
+| Orçamento de voz esgotado | não abre sessão de captação. No **celular**, as abertas são fechadas no próximo turno com a legenda "a ligação caiu" e o resto segue por SMS. No **cara a cara**, a sessão aberta é fechada no próximo turno e o jogador pode seguir pela caixa de texto da `lw_bridge` (sessão `capture: "none"`, sem custo de STT) |
 | Sem consentimento ou sem declaração de maioridade | **texto, sem TTS**: no celular, escrever na tela de ligação e receber legenda (sessão com `capture: "none"`) ou o V0 no npwd; **cara a cara**, uma caixa de texto da `lw_bridge` (`voice.utterance`, `channel: "voice_text"`, alvo pela regra do §2.3b) ou o V0 no npwd |
 | Microfone indisponível | o mesmo fallback de texto acima, com aviso uma vez |
 | Gateway fora | sessão com captação não abre (a reserva da sessão mínima inclui um `GET /health` do gateway); o fallback de texto acima continua disponível |
@@ -282,7 +290,8 @@ Padrões **conservadores** (o voz cabe dentro do teto de IA existente, não o mu
 | `LW_VOICE_TTS_ENABLED` | `false` | TTS opcional (Emenda 1); desligado ⇒ reserva só de STT e o turno pula o `/tts` |
 | `LW_VOICE_PROX_RADIUS_M` | `4` | raio do alvo cara a cara (§2.3b) |
 | `LW_VOICE_PROX_CONE_DEG` | `60` | cone à frente do jogador (§2.3b) |
-| `LW_VOICE_PROX_POS_MAX_AGE_S` | `5` | idade máxima da posição registrada do NPC (§2.3b) |
+| `LW_VOICE_PROX_REQUEST_MAX_AGE_S` | `3` | `voice.proximity.request` mais velho que isso é descartado (`stale_request`; §2.3b) |
+| `LW_VOICE_PROX_LEAVE_S` | `3` | distância > 2 × raio por mais que isso fecha a sessão cara a cara (§2.3b) |
 | `LW_VOICE_PROX_IDLE_S` | `30` | sessão cara a cara fecha sem fala (§2.3b) |
 | `LW_VOICE_MONTHLY_BUDGET_USD` | `3` | teto mensal de voz (escopo `voice:global`) |
 | `LW_AI_MONTHLY_BUDGET_USD` | `10` (ADR 0004) | teto total; voz consome dele também |
@@ -323,15 +332,15 @@ Versão sugerida: v0.2, quando o V1 for implementado.
 
 | type | payload |
 |---|---|
-| `voice.session.state` | `{ session_id, citizenid, state, detail? }` — `state` ∈ `opened`, `closed_by_player`, `ui_error`, `mic_unavailable`, `consent_given`, `consent_denied`. `citizenid` derivado pela ponte do `source`. |
-| `voice.proximity.request` | `{ citizenid, player_coords:{x,y,z}, player_heading, suggested_citizen_id? }` — Emenda 1, §2.3b. `citizenid`, posição e heading derivados pela ponte do `source` no servidor; `suggested_citizen_id` é só dica. O motor decide o alvo e responde com `voice.session.open` (`mode: "proximity"`) ou ignora. |
+| `voice.session.state` | `{ session_id, citizenid, state, detail? }` — `state` ∈ `opened`, `closed_by_player`, `ui_error`, `mic_unavailable`, `consent_given`, `consent_denied`, `out_of_range` (cara a cara, §2.3b). `citizenid` derivado pela ponte do `source`. |
+| `voice.proximity.request` | `{ citizenid, player_coords:{x,y,z}, player_heading, nearby_npcs:[{ citizen_id, coords:{x,y,z}, heading }], suggested_citizen_id? }` — Emenda 1, §2.3b. `citizenid`, posição e heading derivados pela ponte do `source` no servidor; `nearby_npcs` lido do registro de entidades do servidor da ponte no instante do PTT; `suggested_citizen_id` é só dica. Mais velho que `LW_VOICE_PROX_REQUEST_MAX_AGE_S` ⇒ `stale_request`. O motor decide o alvo e responde com `voice.session.open` (`mode: "proximity"`) ou ignora. |
 | `voice.utterance` | `{ session_id, utterance_id, citizenid, text, channel: "voice_text" }` — V1 e caixa de texto do fallback (§2.6), inclusive cara a cara. `citizenid` derivado pela ponte; `utterance_id` = sequência por sessão (1, 2, ...). Texto 1 a 500 caracteres. Idempotente pelo `id` do evento. |
 
 **Comandos (motor → ponte)**
 
 | type | payload | data no resultado |
 |---|---|---|
-| `voice.session.open` | `{ session_id, citizen_id, citizenid, mode: "phone" \| "proximity", display_name, gateway_url, session_token, expires_at, capture: "none" \| "ptt" }` — `deadline` obrigatório (abertura + 10 s) | `{ opened: bool }`; `rejected` `player_offline`, `invalid_gateway_url`; `failed` `deadline` |
+| `voice.session.open` | `{ session_id, citizen_id, citizenid, mode: "phone" \| "proximity", display_name, gateway_url, session_token, expires_at, capture: "none" | "ptt", leave_radius_m?, leave_after_s? }` (os dois últimos só em `proximity`: `2 × LW_VOICE_PROX_RADIUS_M` e `LW_VOICE_PROX_LEAVE_S`)\| "ptt" }` — `deadline` obrigatório (abertura + 10 s) | `{ opened: bool }`; `rejected` `player_offline`, `invalid_gateway_url`; `failed` `deadline` |
 | `voice.play` | `{ session_id, utterance_id, text, audio_url?, duration_ms? }` — sem `audio_url` = só legenda | `{ shown: bool }` |
 | `voice.session.close` | `{ session_id, reason }` | `{ closed: bool }` |
 
@@ -385,13 +394,13 @@ Pré-requisitos: servidor de teste com `npwd`, `pma-voice`, `lw_bridge`; motor e
 4. **Motor parado com voz ligada na ponte:** parar o motor e ligar. A ponte detecta o health falho e manda o SMS fixo (`auto_declined`); nada de tela.
 5. **Turno V1:** escrever "me busca no hospital". O NPC fala (áudio + legenda) com mediana ≤ 2,5 s em 10 turnos; decisão e tarefa seguem o ADR 0004 (recusa não cria tarefa); um texto do LLM que contradiga a decisão é trocado pelo template **antes** de virar áudio.
 6. **Fallback TTS:** derrubar o gateway no meio. O próximo turno chega só como legenda; nada trava.
-7. **Orçamento:** esgotar `LW_VOICE_PLAYER_DAILY_USD`. A ligação seguinte vira V0.
+7. **Orçamento:** esgotar `LW_VOICE_PLAYER_DAILY_USD`. A ligação seguinte vira V0; no cara a cara, o PTT seguinte não abre captação e a caixa de texto continua disponível.
 8. **Identidade:** forjar no cliente um `voice.utterance` com `session_id` de outro jogador. O motor ignora (`agent.inbound_ignored`).
 9. **Reinício:** reiniciar o motor e a ponte durante uma sessão. A sessão fecha com motivo; o `voice.session.open` pendente volta `failed deadline`; nenhuma sessão velha reabre.
-10. **(V2) Consentimento, maioridade e PTT:** sem declaração de maioridade ⇒ texto (§2.6); primeira ligação mostra o aviso; recusar ⇒ texto; aceitar ⇒ PTT só com a tecla da `lw_bridge` e só com sessão aberta (tela de ligação ou cara a cara); outro jogador falando ao lado não aparece na transcrição.
+10. **(V2) Consentimento, maioridade e PTT:** sem declaração de maioridade ⇒ texto (§2.6); primeira sessão de voz (ligação ou cara a cara) mostra o aviso; recusar ⇒ texto; aceitar ⇒ PTT só com a tecla da `lw_bridge` e só com sessão aberta (tela de ligação ou cara a cara); outro jogador falando ao lado não aparece na transcrição.
 11. **(V2) Sem armazenamento:** o gateway não grava arquivos; logs sem áudio, texto, token ou URL.
 12. **pma-voice intacto:** dois jogadores conversando por proximidade e por chamada npwd durante uma sessão de voz de um deles: nada muda para eles.
-13. **(V2-texto) Cara a cara, alvo:** com dois NPCs materializados no cone, a 2 m e a 3 m, o PTT abre a sessão com o de 2 m. Com um NPC a 3 m, mas fora do cone (atrás do jogador), ou a 5 m, a fala é ignorada (`no_proximity_target`) e nada é captado. A sugestão da ponte apontando outro NPC não muda o alvo.
+13. **(V2-texto) Cara a cara, alvo:** com dois NPCs materializados no cone, a 2 m e a 3 m, o PTT abre a sessão com o de 2 m. Com um NPC a 3 m, mas fora do cone (atrás do jogador), ou a 5 m, a fala é ignorada (`no_proximity_target`) e nada é captado. A sugestão da ponte apontando outro NPC não muda o alvo. **NPC parado há 60 s ao lado do jogador** (sem nenhum `npc.entity.state` novo desde o `arrived`) vira alvo. Pedido entregue 10 s depois do PTT é descartado (`stale_request`). Afastar-se a mais de 8 m por mais de 3 s fecha a sessão.
 14. **(V2-texto) Cara a cara, resposta e memória:** a fala vira memória só do NPC alvo, e o NPC ao lado não a recebe. A resposta aparece como legenda, sem `/tts` (contador de TTS zerado). Sem consentimento, abre a caixa de texto da `lw_bridge`. A tecla de PTT do pma-voice não abre sessão.
 
 ## 11. Consequências
