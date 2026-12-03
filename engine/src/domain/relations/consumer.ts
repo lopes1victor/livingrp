@@ -162,25 +162,23 @@ export class RelationshipEventConsumer {
   async commitments(batch = 100): Promise<number> {
     let n = 0;
     const { pool, cfg } = this.deps;
-    const pays = await withTransaction(pool, (client) => pendingPayments(client, batch));
     // Na mesma leitura, dois compromissos podem casar com o mesmo lançamento: o primeiro leva, o
-    // outro espera a próxima passada (a consulta já exclui o lançamento usado). O índice único da
-    // 0031 em commitment_events (verified_by 'ledger:%') é a garantia no banco.
-    const usedTx = new Set<string>();
-    for (const p of pays) {
-      if (usedTx.has(p.txId)) continue;
-      usedTx.add(p.txId);
-      const ok = await withTransaction(pool, (client) =>
-        resolveCommitment(client, cfg, {
-          commitmentId: p.commitmentId,
-          outcome: 'kept',
-          verifiedBy: `ledger:${p.txId}`,
-          at: p.at,
-          // Um pagamento, um efeito (§4.4): a mesma chave que a quitação de dívida usará.
-          effectKey: (cr, de) => `ledger:${p.txId}:rel:${cr}:${de}`,
-        }),
-      );
-      if (ok) n++;
+    // outro fica para a rodada seguinte, em que a consulta já exclui o lançamento usado e entrega o
+    // próximo. Repete até não haver progresso, ANTES do prazo: um pagamento válido anterior ao prazo
+    // nunca perde para o job de prazo (revisão do #71). O índice único da 0031 em
+    // commitment_events (verified_by 'ledger:%') é a garantia no banco.
+    for (let round = 0; round < batch; round++) {
+      const pays = await withTransaction(pool, (client) => pendingPayments(client, batch));
+      const usedTx = new Set<string>();
+      let progress = 0;
+      for (const p of pays) {
+        if (usedTx.has(p.txId)) continue;
+        usedTx.add(p.txId);
+        const ok = await this.resolvePayment(p.commitmentId, p.txId, p.at);
+        if (ok) progress++;
+      }
+      n += progress;
+      if (progress === 0 || pays.length === 0) break;
     }
     const tasks = await withTransaction(pool, (client) => pendingTaskOutcomes(client, batch));
     for (const t of tasks) {
@@ -202,6 +200,31 @@ export class RelationshipEventConsumer {
       if (ok) n++;
     }
     return n;
+  }
+
+  /**
+   * Resolve um `pay` como cumprido pelo lançamento. Se outro processo usou o mesmo lançamento
+   * antes (23505 do índice commitment_events_ledger_once_idx), a transação volta e é um no-op:
+   * não derruba o drain() do tick.
+   */
+  private async resolvePayment(commitmentId: string, txId: string, at: Date): Promise<boolean> {
+    const { pool, cfg } = this.deps;
+    try {
+      return await withTransaction(pool, (client) =>
+        resolveCommitment(client, cfg, {
+          commitmentId,
+          outcome: 'kept',
+          verifiedBy: `ledger:${txId}`,
+          at,
+          // Um pagamento, um efeito (§4.4): a mesma chave que a quitação de dívida usará.
+          effectKey: (cr, de) => `ledger:${txId}:rel:${cr}:${de}`,
+        }),
+      );
+    } catch (err) {
+      const e = err as { code?: string; constraint?: string };
+      if (e.code === '23505' && e.constraint === 'commitment_events_ledger_once_idx') return false;
+      throw err;
+    }
   }
 
   /** Poda normal: um sujeito por transação (cidadão → pares em ordem), teto de 50 pares. */

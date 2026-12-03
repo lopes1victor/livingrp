@@ -577,6 +577,63 @@ describe('compromissos (§6)', () => {
     expect(open[0].n).toBe(1);
   });
 
+  it('dois pay e dois lançamentos válidos antes do prazo → os dois kept, mesmo com o prazo já vencido no passe (regressão da revisão do #71)', async () => {
+    const n = await npc();
+    const p = await player();
+    const make = (k: string) =>
+      withTransaction(db.pool, (c) =>
+        createCommitment(c, cfg, {
+          creditor: n,
+          debtor: p,
+          object: { kind: 'pay', amount_cents: 50_000, to_ref: 'npc', deadline: 'end_of_week' },
+          idempotencyKey: `two:${k}:${randomUUID()}`,
+          causedBy: `msg:${randomUUID()}`,
+          at: T0,
+          debtorLabel: 'Ele',
+          eventId: randomUUID(),
+        }),
+      );
+    const [a, b] = [await make('a'), await make('b')];
+    const from = (await ensureCitizenAccount(db.pool, p)).id;
+    const to = (await ensureCitizenAccount(db.pool, n)).id;
+    await issueFromWorld(db.pool, { idempotency_key: `two:fund:${p}`, description: 'fundo', caused_by: 'seed:teste', virtual_time: T0.toISOString(), account: { account_id: from }, amount_cents: 100_000 });
+    const pay = (h: number) =>
+      withTransaction(db.pool, (c) =>
+        postTransaction(c, {
+          idempotency_key: `two:pay:${h}:${p}`,
+          description: 'pagamento',
+          caused_by: 'test:two',
+          virtual_time: new Date(T0.getTime() + h * HOUR).toISOString(),
+          entries: [
+            { account_id: from, amount_cents: -50_000 },
+            { account_id: to, amount_cents: 50_000 },
+          ],
+        }),
+      );
+    const tx1 = await pay(1);
+    const tx2 = await pay(2);
+    // now = T0 + 10 d: os dois prazos (fim da semana) já venceram quando o consumidor roda
+    const consumer = new RelationshipEventConsumer({ pool: db.pool, cfg, now: async () => new Date(T0.getTime() + 240 * HOUR), logger });
+    await consumer.commitments();
+    const { rows } = await db.pool.query<{ status: string; verified_by: string }>(
+      'SELECT status, verified_by FROM commitment_events WHERE commitment_id = ANY($1::uuid[]) ORDER BY verified_by',
+      [[a, b]],
+    );
+    expect(rows.map((r) => r.status)).toEqual(['kept', 'kept']);
+    expect(rows.map((r) => r.verified_by).sort()).toEqual([`ledger:${tx1.transaction.id}`, `ledger:${tx2.transaction.id}`].sort());
+    const { rows: k } = await db.pool.query('SELECT weight FROM karma_entries WHERE actor_id = $1', [p]);
+    expect(k).toEqual([{ weight: 2 }, { weight: 2 }]);
+    // corrida com outro processo: um terceiro pay resolvido com tx1 já usado → 23505 do
+    // commitment_events_ledger_once_idx vira no-op, sem derrubar o passe nem gravar efeito
+    const c3 = await make('c');
+    const resolvePayment = (consumer as unknown as { resolvePayment(id: string, tx: string, at: Date): Promise<boolean> }).resolvePayment.bind(consumer);
+    await expect(resolvePayment(c3!, tx1.transaction.id, new Date(T0.getTime() + HOUR))).resolves.toBe(false);
+    const { rows: st } = await db.pool.query('SELECT status FROM commitments WHERE id = $1', [c3]);
+    expect(st[0].status).toBe('open');
+    const { rows: k2 } = await db.pool.query('SELECT count(*)::int AS n FROM karma_entries WHERE actor_id = $1', [p]);
+    expect(k2[0].n).toBe(2);
+  });
+
   it('memória commitment do credor arquivada no desfecho; episódica com moral_weight do desfecho', async () => {
     const n = await npc();
     const p = await player();

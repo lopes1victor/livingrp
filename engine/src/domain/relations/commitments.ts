@@ -218,6 +218,9 @@ export interface PayFact {
  * `pay` cumprido: lançamento no ledger do devedor para o credor, com valor ≥ o prometido, entre
  * a promessa e o prazo. O devedor jogador paga pelo Qbox: vale a cobrança `charge_player`
  * confirmada com o citizenid dele creditada na conta do credor.
+ *
+ * Cada compromisso recebe só o lançamento elegível mais antigo ainda não usado. Dois compromissos
+ * podem receber o mesmo; o consumidor repete a consulta até não haver progresso (revisão do #71).
  */
 export async function pendingPayments(client: PoolClient, limit: number): Promise<PayFact[]> {
   const { rows } = await client.query<{ id: string; tx: string; vt: Date }>(
@@ -238,11 +241,14 @@ export async function pendingPayments(client: PoolClient, limit: number): Promis
                             AND mr.citizenid = d.qbox_citizenid)
             )
             -- um lançamento resolve no máximo UM compromisso pay (revisão do #71)
-            AND NOT EXISTS (SELECT 1 FROM commitment_events ce WHERE ce.verified_by = 'ledger:' || lt.id::text)
+            -- (o LIKE deixa o planejador usar o índice parcial commitment_events_ledger_once_idx)
+            AND NOT EXISTS (SELECT 1 FROM commitment_events ce
+                             WHERE ce.verified_by LIKE 'ledger:%' AND ce.verified_by = 'ledger:' || lt.id::text)
           ORDER BY lt.virtual_time, lt.id
           LIMIT 1) p
       WHERE c.status = 'open' AND c.object->>'kind' = 'pay'
-      ORDER BY c.created_virtual, c.id
+      -- escolha gulosa: o compromisso de prazo mais curto leva o lançamento mais antigo
+      ORDER BY c.deadline_virtual, c.created_virtual, c.id
       LIMIT $1`,
     [limit],
   );
