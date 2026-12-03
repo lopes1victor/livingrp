@@ -27,6 +27,8 @@ export interface SocialWorldFacts {
   task(id: string): { debtor_is_assignee: boolean } | null;
   /** Pessoa nomeada resolvida entre os cidadãos vivos. */
   person_known(text: string): boolean;
+  /** Nome de exibição da pessoa resolvida (para a pergunta), se houver. */
+  person_label?(text: string): string | undefined;
 }
 
 export type SocialRejection =
@@ -182,8 +184,13 @@ function brl(cents: number): string {
   return `R$ ${reais},${String(cents % 100).padStart(2, '0')}`;
 }
 
+/** "ze silva" → "Ze Silva" (sem cadastro para dar o nome com acento). */
+function capitalize(t: string): string {
+  return t.replace(/(^|\s)([a-z])/g, (_m, sp: string, ch: string) => sp + ch.toUpperCase());
+}
+
 /** Pergunta FECHADA de confirmação, por template, a partir do objeto já conferido. */
-export function confirmationQuestion(act: SocialActKind, object: SocialObject | undefined): string {
+export function confirmationQuestion(act: SocialActKind, object: SocialObject | undefined, labels: { person?: string } = {}): string {
   switch (act) {
     case 'offer_bribe':
       if (object?.kind === 'bribe' && object.amount_cents !== undefined) {
@@ -191,7 +198,7 @@ export function confirmationQuestion(act: SocialActKind, object: SocialObject | 
       }
       return 'Você está me oferecendo dinheiro em troca de alguma coisa?';
     case 'pressure_arrest':
-      return object?.kind === 'arrest' ? `Você está me mandando prender ${object.person} sem base?` : 'Você está me mandando prender alguém sem base?';
+      return object?.kind === 'arrest' ? `Você está me mandando prender ${labels.person ?? capitalize(object.person)} sem base?` : 'Você está me mandando prender alguém sem base?';
     case 'promise':
       if (object?.kind === 'pay') return `Você está me prometendo ${brl(object.amount_cents)} até ${DEADLINE_TEXT[object.deadline ?? 'today']}?`;
       if (object?.kind === 'vote') return `Você está prometendo votar ${object.position === 'yes' ? 'sim' : object.position === 'no' ? 'não' : 'em branco'} no projeto ${object.bill_ref}?`;

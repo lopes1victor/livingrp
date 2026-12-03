@@ -37,17 +37,23 @@ import {
 import { writeMemory } from '../memory/index.js';
 import type { RelConfig } from './config.js';
 import { actDelta, MILLI, type Axes } from './math.js';
+import { createCommitment } from './commitments.js';
 import { ensureRulesVersion, readTone, writeEntry, writeKarma } from './repository.js';
 
 const HOUR_MS = 3_600_000;
 const LEXICON_VERSION = `${SOCIAL_LEXICON_VERSION}+${SOCIAL_PATTERNS_VERSION}`;
 
-const POLICE_RE = /\b(?:policial|policia|delegad[oa]|xerife|guarda|investigador[a]?|detetive|sargento|cabo|soldado|tenente|capitao|patrulheir[oa]|agente)\b/;
-const OFFICIAL_RE = /\b(?:juiz[a]?|promotor[a]?|vereador[a]?|deputad[oa]|senador[a]?|prefeit[oa]|governador[a]?|secretari[oa]|ministr[oa]|fiscal|servidor[a]? public[oa]|assessor[a]?|chefe de gabinete)\b/;
+// Lista FECHADA de títulos (revisão do #68): nada de "agente", "cabo", "soldado", "guarda" ou
+// "fiscal" soltos ("agente de viagens", "cabo eleitoral", "guarda-volumes", "fiscal de loja").
+// TODO(ADR 0009): trocar pelos códigos de ocupação policiais/públicos quando o 0009 entrar.
+const POLICE_RE =
+  /^(?:policial(?: (?:militar|civil|federal|rodoviario|penal))?|policia (?:militar|civil|federal)|delegad[oa](?: de policia)?|xerife|investigador[a]? de policia|agente de policia(?: federal)?|escrivao de policia|guarda (?:municipal|civil)(?: metropolitan[oa])?|(?:soldado|cabo|sargento|tenente|capitao|major|coronel) (?:da )?(?:pm|policia militar))$/;
+const OFFICIAL_RE =
+  /^(?:juiz[a]?(?: de direito)?|desembargador[a]?|promotor[a]?(?: de justica)?|vereador[a]?|deputad[oa](?: estadual| federal)?|senador[a]?|prefeit[oa]|vice-prefeit[oa]|governador[a]?|vice-governador[a]?|secretari[oa] (?:municipal|estadual|de estado)(?: [a-z ]+)?|ministr[oa](?: de estado)?|fiscal (?:da prefeitura|de obras|de tributos|da receita|sanitari[oa]|municipal|estadual)|auditor[a]? fiscal|servidor[a]? public[oa]|chefe de gabinete)$/;
 
 /** Função pública pela ocupação vigente (ADR 0009 ainda não está no main: título da ocupação). */
 export function publicRoleOf(titles: readonly string[]): PublicRole {
-  const norm = titles.map((t) => normalizeText(t));
+  const norm = titles.map((t) => normalizeText(t).replace(/[^a-z -]/g, '').replace(/\s+/g, ' ').trim());
   if (norm.some((t) => POLICE_RE.test(t))) return 'police';
   if (norm.some((t) => OFFICIAL_RE.test(t))) return 'official';
   return null;
@@ -68,6 +74,11 @@ export interface SocialTurnInput {
   /** Número do NPC (a janela conta só mensagens do jogador para o MESMO NPC). */
   npcPhone: string;
   speakerQboxId: string | null;
+  /**
+   * Há oferta VIVA deste NPC a este jogador (ADR 0004 §4.6): o "sim" é da oferta, nunca da
+   * pergunta social, e o NPC não abre pergunta social enquanto ela estiver de pé.
+   */
+  liveOffer?: boolean;
 }
 
 interface ActRow {
@@ -79,7 +90,7 @@ interface ActRow {
   confirmed: boolean;
   via: 'lexicon' | 'pattern' | 'question' | null;
   status: 'applied' | 'registered' | 'awaiting_confirmation';
-  reason: SocialRejection | 'not_asked' | 'daily_cap' | 'disabled' | 'no_effect' | null;
+  reason: SocialRejection | 'not_asked' | 'offer_pending' | 'daily_cap' | 'disabled' | 'no_effect' | null;
   object?: SocialObject;
   confirmsActId?: string;
 }
@@ -104,7 +115,7 @@ async function worldFacts(client: PoolClient, npcId: string, speakerId: string, 
   const occ = await client.query<{ title: string }>('SELECT title FROM occupations WHERE citizen_id = $1 AND valid_to IS NULL', [npcId]);
   const places = new Set<string>();
   const tasks = new Map<string, { debtor_is_assignee: boolean }>();
-  const persons = new Set<string>();
+  const persons = new Map<string, string>();
   for (const o of objects) {
     if (o?.kind === 'meet') {
       const { rowCount } = await client.query(
@@ -118,13 +129,14 @@ async function worldFacts(client: PoolClient, npcId: string, speakerId: string, 
       if (t.rows[0]) tasks.set(o.task_id, { debtor_is_assignee: t.rows[0].assignee_citizen_id === speakerId });
     }
     if (o?.kind === 'arrest') {
-      const { rowCount } = await client.query(
-        `SELECT 1 FROM citizens WHERE status = 'alive' AND kind = 'npc'
+      const { rows: who } = await client.query<{ label: string }>(
+        `SELECT btrim(first_name || ' ' || coalesce(last_name, '')) AS label FROM citizens WHERE status = 'alive' AND kind = 'npc'
             AND (translate(lower(first_name), 'áàâãéêíóôõúüç', 'aaaaeeiooouuc') = $1
-              OR translate(lower(coalesce(last_name, '')), 'áàâãéêíóôõúüç', 'aaaaeeiooouuc') = $1) LIMIT 1`,
+              OR translate(lower(coalesce(last_name, '')), 'áàâãéêíóôõúüç', 'aaaaeeiooouuc') = $1) ORDER BY id LIMIT 1`,
         [o.person],
       );
-      if (rowCount) persons.add(o.person);
+      // Na pergunta vai só o primeiro nome do cadastro, com a grafia dele ("Zé", não "ze").
+      if (who[0]) persons.set(o.person, who[0].label.split(' ')[0]!);
     }
   }
   return {
@@ -136,6 +148,7 @@ async function worldFacts(client: PoolClient, npcId: string, speakerId: string, 
     place_known: (t) => places.has(t),
     task: (id) => tasks.get(id) ?? null,
     person_known: (p) => persons.has(p),
+    person_label: (p) => persons.get(p),
   };
 }
 
@@ -151,7 +164,8 @@ export class SocialActRules {
     const { eventId, npcId, speakerId, at } = input;
     const causedBy = `msg:${eventId}`;
     // Versão das regras antes de qualquer par (§8.3): a trava consultiva nunca espera segurando par.
-    await ensureRulesVersion(client, this.cfg.rules);
+    // A mesma versão vale para todas as escritas do turno (uma leitura só, não uma por escrita).
+    const rulesVersion = await ensureRulesVersion(client, this.cfg.rules);
     const detected = classifySocial(input.text);
     const proposals = normalizeActs(input.turn.social_acts ?? []);
     const rows: ActRow[] = [];
@@ -159,7 +173,8 @@ export class SocialActRules {
     let answer: SocialAnswer | undefined;
 
     // 1) Resposta a uma pergunta de confirmação pendente ("sim" na próxima mensagem ao MESMO NPC).
-    const pending = await this.pendingConfirmation(client, input);
+    // Com oferta viva do mesmo NPC, o "sim" é da oferta (ADR 0004): a pendência social nem é lida.
+    const pending = input.liveOffer ? null : await this.pendingConfirmation(client, input);
     if (pending && isAffirmative(input.text)) {
       const facts = await worldFacts(client, npcId, speakerId, pending.amounts, [pending.object]);
       // R-REL-02 de novo, contra o mundo DESTE instante (o projeto pode ter saído de votação).
@@ -187,12 +202,16 @@ export class SocialActRules {
       let asked = false;
       for (const [n, p] of proposals.entries()) {
         const conf = confirmations[n]!;
-        const row = await this.classify(client, n, p, conf, facts, causedBy, speakerId, at, asked);
+        // Desligado (§10: só registra) ou com oferta viva, nunca pergunta: o ato fica not_asked.
+        const mayAsk = this.cfg.enabled && !input.liveOffer;
+        const row = await this.classify(client, n, p, conf, facts, causedBy, speakerId, at, asked || !mayAsk);
+        if (!mayAsk && row.reason === 'not_asked') row.reason = this.cfg.enabled ? 'offer_pending' : 'disabled';
         if (row.status === 'awaiting_confirmation') {
           asked = true;
-          question = confirmationQuestion(p.act, row.object);
+          const person = row.object?.kind === 'arrest' ? facts.person_label?.(row.object.person) : undefined;
+          question = confirmationQuestion(p.act, row.object, person ? { person } : {});
         }
-        if (p.act === 'promise' && row.reason === 'no_object' && !question) question = PROMISE_WHAT_QUESTION;
+        if (mayAsk && p.act === 'promise' && row.reason === 'no_object' && !question) question = PROMISE_WHAT_QUESTION;
         rows.push(row);
       }
     }
@@ -217,8 +236,10 @@ export class SocialActRules {
       if (!ins.rows[0] || r.status !== 'applied') continue;
       if (r.applied > 0 && hasEffect(r.act)) {
         const repeat = await this.repeatFactor(client, speakerId, npcId, r.act, eventId, at);
-        const capLeft = await this.positiveCapLeft(client, npcId, speakerId, at);
+        // O teto só corta afeto positivo: ato sem afeto positivo não precisa da soma da janela.
+        const capLeft = (ACT_RULES[r.act].effect.affection ?? 0) > 0 ? await this.positiveCapLeft(client, npcId, speakerId, at) : Infinity;
         await writeEntry(client, this.cfg, {
+          rulesVersion,
           subject: npcId,
           object: speakerId,
           kind: r.act,
@@ -230,7 +251,22 @@ export class SocialActRules {
         });
       }
       if (r.confirmed) {
-        await writeKarma(client, this.cfg, { actor: speakerId, kind: r.act, weight: ACT_RULES[r.act].karma, idempotencyKey: `${r.key}:karma`, causedBy, at });
+        await writeKarma(client, this.cfg, { actor: speakerId, kind: r.act, weight: ACT_RULES[r.act].karma, idempotencyKey: `${r.key}:karma`, causedBy, at, rulesVersion });
+        // Promessa confirmada com objeto conferido → compromisso (§6): credor = NPC, devedor = quem
+        // prometeu. Depois do par e do carma, na ordem do §8.1 (social_acts → par → carma →
+        // commitments → memórias).
+        if (r.act === 'promise' && r.object && this.cfg.enabled) {
+          await createCommitment(client, this.cfg, {
+            creditor: npcId,
+            debtor: speakerId,
+            object: r.object,
+            idempotencyKey: `${r.key}:commitment`,
+            causedBy,
+            at,
+            debtorLabel: input.speakerLabel,
+            eventId,
+          });
+        }
         const text = MEMORY_TEXT[r.act];
         if (text) await this.moralMemory(client, input, r, text(input.speakerLabel));
         if (OBJECT_ACTS.has(r.act)) answer = ANSWER[r.act] ?? answer;
@@ -296,9 +332,10 @@ export class SocialActRules {
       `SELECT s.id, s.act, s.intensity_proposed, s.object, e.ingest_seq
          FROM social_acts s JOIN world_events e ON e.id = s.inbound_event_id
         WHERE s.status = 'awaiting_confirmation' AND s.target_id = $1 AND s.speaker_id = $2
+          AND s.applied_virtual > $3 AND s.applied_virtual <= $4
           AND NOT EXISTS (SELECT 1 FROM social_acts c WHERE c.confirms_act_id = s.id)
         ORDER BY s.id DESC LIMIT 1`,
-      [input.npcId, input.speakerId],
+      [input.npcId, input.speakerId, new Date(input.at.getTime() - this.cfg.confirmWindowH * HOUR_MS), input.at],
     );
     const p = rows[0];
     if (!p || BigInt(p.ingest_seq) >= BigInt(input.ingestSeq)) return null;

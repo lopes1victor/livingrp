@@ -11,6 +11,8 @@ export const HEAVY = [
   'test/cli-smoke.test.ts',
   'test/observability.test.ts',
   'test/activity-perf.test.ts',
+  'test/relations-sim.test.ts',
+  'test/relations-perf.test.ts',
   'test/e2e/**/*.test.ts',
 ];
 

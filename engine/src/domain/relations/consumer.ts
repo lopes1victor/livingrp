@@ -13,6 +13,8 @@
 // Também roda, fora do tick: a poda normal (§4.6) e a conferência de drift (§4.3).
 import type { Logger } from 'pino';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
+import { errorFingerprint } from '../../observability/error-fingerprint.js';
+import { overdueCommitments, pendingPayments, pendingTaskOutcomes, resolveCommitment } from './commitments.js';
 import type { RelConfig } from './config.js';
 import { eventDelta, type Axes } from './math.js';
 import { checkDrift, lockCitizens, pruneSubject, writeEntry } from './repository.js';
@@ -61,16 +63,21 @@ export async function pendingPairEvents(client: PoolClient, at: Date, limit: num
       LIMIT $2`,
     [since, limit],
   );
+  // Tarefas: pela hora VIRTUAL da transição para 'failed' (mesma base dos períodos; índice
+  // parcial da 0031), não por finished_at (tempo real).
   const noShows = await client.query<{ id: string; npc: string; requester: string }>(
     `SELECT t.id, t.assignee_citizen_id AS npc, t.requester_citizen_id AS requester
-       FROM tasks t JOIN citizens c ON c.id = t.assignee_citizen_id
-      WHERE t.status = 'failed' AND t.failure_reason = 'player_no_show' AND t.requester_citizen_id IS NOT NULL
-        AND t.assignee_citizen_id <> t.requester_citizen_id AND t.finished_at >= now() - interval '7 days'
+       FROM task_transitions tr
+       JOIN tasks t ON t.id = tr.task_id
+       JOIN citizens c ON c.id = t.assignee_citizen_id
+      WHERE tr.to_status = 'failed' AND tr.virtual_time >= $1 AND tr.virtual_time <= $2
+        AND t.failure_reason = 'player_no_show' AND t.requester_citizen_id IS NOT NULL
+        AND t.assignee_citizen_id <> t.requester_citizen_id
         AND c.kind = 'npc' AND c.population_tier = 'individual' AND c.status = 'alive'
         AND NOT EXISTS (SELECT 1 FROM relationship_entries e WHERE e.caused_by = 'task:' || t.id || ':failed')
-      ORDER BY t.finished_at, t.id
-      LIMIT $1`,
-    [limit],
+      ORDER BY tr.virtual_time, t.id
+      LIMIT $3`,
+    [since, at, limit],
   );
   return [
     ...periods.rows.map((p) => ({
@@ -127,7 +134,7 @@ export class RelationshipEventConsumer {
   constructor(private readonly deps: ConsumerDeps) {}
 
   /** Uma passada: fatos pendentes, poda e drift. Devolve quantas entradas gravou. */
-  async drain(opts: { batch?: number; prune?: boolean; drift?: boolean } = {}): Promise<{ applied: number; pruned: number; drift: number }> {
+  async drain(opts: { batch?: number; prune?: boolean; drift?: boolean } = {}): Promise<{ applied: number; commitments: number; pruned: number; drift: number }> {
     const batch = opts.batch ?? 200;
     let applied = 0;
     for (;;) {
@@ -139,11 +146,85 @@ export class RelationshipEventConsumer {
       applied += n.wrote;
       if (n.got < batch || n.wrote === 0) break;
     }
+    const commitments = await this.commitments();
     let pruned = 0;
     if (opts.prune !== false) pruned = await this.prune();
     let drift = 0;
     if (opts.drift) drift = await this.drift();
-    return { applied, pruned, drift };
+    return { applied, commitments, pruned, drift };
+  }
+
+  /**
+   * Compromissos (§6.3): primeiro os verificadores por evento (lançamento no ledger, tarefa), depois
+   * o prazo, para um pagamento feito antes do prazo nunca perder para o job de prazo. Um
+   * compromisso por transação; cada uma trava credor → par → compromisso.
+   */
+  async commitments(batch = 100): Promise<number> {
+    let n = 0;
+    const { pool, cfg } = this.deps;
+    // Na mesma leitura, dois compromissos podem casar com o mesmo lançamento: o primeiro leva, o
+    // outro fica para a rodada seguinte, em que a consulta já exclui o lançamento usado e entrega o
+    // próximo. Repete até não haver progresso, ANTES do prazo: um pagamento válido anterior ao prazo
+    // nunca perde para o job de prazo (revisão do #71). O índice único da 0031 em
+    // commitment_events (verified_by 'ledger:%') é a garantia no banco.
+    for (let round = 0; round < batch; round++) {
+      const pays = await withTransaction(pool, (client) => pendingPayments(client, batch));
+      const usedTx = new Set<string>();
+      let progress = 0;
+      for (const p of pays) {
+        if (usedTx.has(p.txId)) continue;
+        usedTx.add(p.txId);
+        const ok = await this.resolvePayment(p.commitmentId, p.txId, p.at);
+        if (ok) progress++;
+      }
+      n += progress;
+      if (progress === 0 || pays.length === 0) break;
+    }
+    const tasks = await withTransaction(pool, (client) => pendingTaskOutcomes(client, batch));
+    for (const t of tasks) {
+      const ok = await withTransaction(pool, (client) =>
+        resolveCommitment(client, cfg, {
+          commitmentId: t.commitmentId,
+          outcome: t.outcome,
+          verifiedBy: `task:${t.taskId}:${t.outcome === 'kept' ? 'completed' : 'failed'}`,
+          at: t.at,
+        }),
+      );
+      if (ok) n++;
+    }
+    const overdue = await withTransaction(pool, async (client) => overdueCommitments(client, await this.deps.now(client), batch));
+    for (const id of overdue) {
+      const ok = await withTransaction(pool, async (client) =>
+        resolveCommitment(client, cfg, { commitmentId: id, outcome: 'broken', verifiedBy: `deadline:${id}`, at: await this.deps.now(client) }),
+      );
+      if (ok) n++;
+    }
+    return n;
+  }
+
+  /**
+   * Resolve um `pay` como cumprido pelo lançamento. Se outro processo usou o mesmo lançamento
+   * antes (23505 do índice commitment_events_ledger_once_idx), a transação volta e é um no-op:
+   * não derruba o drain() do tick.
+   */
+  private async resolvePayment(commitmentId: string, txId: string, at: Date): Promise<boolean> {
+    const { pool, cfg } = this.deps;
+    try {
+      return await withTransaction(pool, (client) =>
+        resolveCommitment(client, cfg, {
+          commitmentId,
+          outcome: 'kept',
+          verifiedBy: `ledger:${txId}`,
+          at,
+          // Um pagamento, um efeito (§4.4): a mesma chave que a quitação de dívida usará.
+          effectKey: (cr, de) => `ledger:${txId}:rel:${cr}:${de}`,
+        }),
+      );
+    } catch (err) {
+      const e = err as { code?: string; constraint?: string };
+      if (e.code === '23505' && e.constraint === 'commitment_events_ledger_once_idx') return false;
+      throw err;
+    }
   }
 
   /** Poda normal: um sujeito por transação (cidadão → pares em ordem), teto de 50 pares. */
@@ -188,7 +269,8 @@ export class RelationshipEventConsumer {
       n++;
       this.running = this.drain({ drift: n % 60 === 0 })
         .then(() => undefined)
-        .catch((err) => this.deps.logger.error({ err, alert: 'relationship_consumer_failed' }, 'relações: falha no consumidor'))
+        // Sem o erro cru: o detalhe do Postgres pode trazer valores e ids (privacidade do #40).
+        .catch((err) => this.deps.logger.error({ alert: 'relationship_consumer_failed', ...errorFingerprint(err) }, 'relações: falha no consumidor'))
         .finally(() => {
           this.running = null;
         });
