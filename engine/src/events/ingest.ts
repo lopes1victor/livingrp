@@ -7,7 +7,8 @@ import {
   type EventType,
 } from '../bridge/contract.js';
 import { DeferredCommands } from '../commands/outbox.js';
-import { withTransaction, type Pool, type PoolClient } from '../db.js';
+import type { VirtualClock } from '../clock/clock.js';
+import { withTransaction, type Pool } from '../db.js';
 import type { EventHandlerRegistry, StoredEvent } from './registry.js';
 
 export interface IngestResult {
@@ -22,10 +23,11 @@ export interface IngestDeps {
   logger: Logger;
   /** Hora virtual para carimbar world_events.virtual_time (sem relógio: NULL). */
   /**
-   * Carimbo de hora virtual pedido DENTRO da transação do evento (VirtualClock.stamp):
-   * avança world_clock junto com o INSERT. Sem relógio: virtual_time NULL.
+   * Relógio virtual. Ordem dentro da transação do evento: hora com `peek` (sem lock) no
+   * início → INSERT (duplicado encerra aqui, sem tocar no relógio) → handlers → `stamp`
+   * (trava world_clock só agora) → comandos (advisory do seq). Sem relógio: virtual_time NULL.
    */
-  stamp?: (client: PoolClient) => Promise<Date>;
+  clock?: Pick<VirtualClock, 'peek' | 'stamp'>;
 }
 
 type Validated = { ok: true; event: Omit<StoredEvent, 'ingest_seq' | 'virtual_time'> } | { ok: false; id: string | null; reason: string };
@@ -66,7 +68,7 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
     }
     const event = v.event;
     const inserted = await withTransaction(deps.pool, async (client) => {
-      const virtualTime = deps.stamp ? await deps.stamp(client) : null;
+      const virtualTime = deps.clock ? await deps.clock.peek(client) : null;
       const { rows } = await client.query<{ ingest_seq: string }>(
         `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time)
          VALUES ($1, $2, $3, $4, $5)
@@ -85,6 +87,8 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
         enqueueCommand: (input) => deferred.add(input),
         log: deps.logger.child({ event_id: event.id, event_type: event.type }),
       });
+      // Relógio ANTES dos comandos (ordem de locks única: world_clock → advisory do seq).
+      if (deps.clock && virtualTime) await deps.clock.stamp(client, virtualTime);
       await deferred.flush(client);
       return true;
     });

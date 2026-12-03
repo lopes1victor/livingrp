@@ -42,9 +42,14 @@ CREATE TRIGGER bridge_commands_notify
 -- (mantenha-as curtas). O lock participa da detecção de deadlock do Postgres.
 ALTER TABLE bridge_commands ALTER COLUMN seq DROP DEFAULT;
 
+-- ORDEM DE LOCKS ÚNICA DO MOTOR: primeiro a linha de world_clock, depois o advisory lock
+-- do seq. O trigger trava a linha do relógio antes do advisory, então qualquer transação
+-- que enfileire comando segue essa ordem (inclusive as que nunca tocaram o relógio), e
+-- quem só avança o relógio nunca segura o advisory: sem ciclo, sem deadlock.
 CREATE FUNCTION lw_bridge_commands_assign_seq() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+  PERFORM 1 FROM world_clock WHERE id FOR UPDATE;
   PERFORM pg_advisory_xact_lock(4100000002);
   NEW.seq := nextval('bridge_commands_seq_seq');
   RETURN NEW;

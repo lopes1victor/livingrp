@@ -94,16 +94,35 @@ export class VirtualClock {
   }
 
   /**
-   * Carimbo de hora virtual para gravar NA transação `client`. TODO módulo que grava hora
-   * virtual (eventos, ledger, pedidos de dinheiro, memórias, tarefas...) deve obtê-la
-   * daqui, dentro da própria transação: o carimbo avança world_clock (monotônico, só
-   * quando está à frente) junto com o dado, então a retomada após uma queda nunca fica
-   * antes de algo já gravado. Se o relógio persistido estiver à frente deste (outra
-   * instância), este relógio salta para ele e o carimbo nunca é menor que o persistido.
-   * O banco repete a regra por trigger (migração 0006) como rede de segurança.
+   * Hora virtual para CARIMBAR o que esta transação grava, SEM travar nada: o maior entre
+   * este relógio e o persistido (lido sem lock). Se outra instância estiver à frente, este
+   * relógio salta para ela, então o carimbo nunca fica abaixo do persistido.
+   *
+   * TODO módulo que grava hora virtual (eventos, ledger, pedidos de dinheiro, memórias,
+   * tarefas...) carimba com `peek` e, no FIM da transação, persiste com `stamp(client, t)`
+   * ANTES de enfileirar comandos (ordem de locks única: relógio → advisory do seq; ver
+   * README). O banco garante o resto: triggers DEFERRED da 0006 avançam world_clock no
+   * COMMIT para qualquer hora gravada à frente dele.
    */
-  async stamp(client: PoolClient): Promise<Date> {
-    const now = new Date(this.nowMs());
+  async peek(client: Pool | PoolClient): Promise<Date> {
+    const now = this.nowMs();
+    const { rows } = await client.query<{ virtual_time: Date }>('SELECT virtual_time FROM world_clock WHERE id');
+    const persisted = rows[0]?.virtual_time?.getTime();
+    if (persisted !== undefined && persisted > now) {
+      this.advanceTo(persisted);
+      return new Date(persisted);
+    }
+    return new Date(now);
+  }
+
+  /**
+   * Persiste o avanço do relógio NA transação `client` (monotônico, só quando está à
+   * frente) e devolve o carimbo efetivo (>= persistido). Trava a linha de world_clock até
+   * o COMMIT: chame no FIM da transação, depois do trabalho e ANTES de enfileirar comandos.
+   * `at` = o carimbo usado na transação (padrão: agora).
+   */
+  async stamp(client: PoolClient, at?: Date): Promise<Date> {
+    const now = new Date(Math.max(at?.getTime() ?? 0, this.nowMs()));
     const advanced = await client.query(
       `UPDATE world_clock SET virtual_time = $1, updated_at = now() WHERE id AND virtual_time < $1`,
       [now],

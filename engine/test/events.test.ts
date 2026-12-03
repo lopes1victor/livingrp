@@ -51,7 +51,7 @@ beforeAll(async () => {
     pool: db.pool,
     logger: pino({ level: 'silent' }),
     eventRegistry: registry,
-    clock: { now: () => FIXED_VIRTUAL, stamp: async () => FIXED_VIRTUAL } as never,
+    clock: { now: () => FIXED_VIRTUAL, peek: async () => FIXED_VIRTUAL, stamp: async () => FIXED_VIRTUAL } as never,
   });
   await app.ready();
 });

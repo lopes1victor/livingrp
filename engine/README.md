@@ -87,6 +87,14 @@ npm run build && npm start
   **por mundo/banco**; o checkpoint do relógio não depende da eleição.
 - **Redis**: conexão aberta em segundo plano (`src/runtime.ts`), fora do caminho crítico: o motor
   sobe e mantém relógio, ticks, eventos e comandos com o Redis fora do ar.
+- **Ordem de locks (única em todo o motor): 1) linha de `world_clock` → 2) advisory lock do
+  `seq` de `bridge_commands`.** Quem grava hora virtual carimba com `clock.peek` (sem lock) e,
+  no FIM da transação, persiste o relógio com `clock.stamp(client, t)` **antes** de enfileirar
+  comandos; o tick faz o checkpoint antes dos comandos. O trigger de `seq` (0002) trava a linha
+  do relógio antes do advisory, então até um INSERT de comando "solto" segue a ordem. Os triggers
+  da 0006 são `DEFERRED` (rodam no COMMIT), e a linha do relógio fica travada só no fim da
+  transação. Evento duplicado não toca no relógio. Teste de carga: `test/lock-order.test.ts`
+  (6 emissores + ticks enfileirando comandos, 0 deadlocks).
 - **Snapshot/replay** (`src/events/snapshot.ts`): projeções puras `(estado, evento) → estado`
   sobre `world_events` em ordem de `ingest_seq`, com snapshots em `world_snapshots`. Exemplo:
   `presenceProjection` (jogadores online e posição).

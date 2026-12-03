@@ -13,6 +13,11 @@
 --
 -- O UPDATE só casa (e só trava a linha de world_clock) quando a hora gravada está À
 -- FRENTE do relógio persistido; no caso comum (carimbo <= relógio) não há escrita.
+--
+-- Os triggers são DEFERRABLE INITIALLY DEFERRED: rodam no COMMIT, não no INSERT. Assim a
+-- linha do relógio não fica travada durante a transação inteira (só no fim), e quem já
+-- persistiu o relógio com clock.stamp antes de enfileirar comandos (ordem relógio →
+-- advisory, ver 0002) não trava nada de novo aqui.
 
 CREATE FUNCTION lw_world_clock_advance() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -27,24 +32,29 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER world_events_advance_clock
+CREATE CONSTRAINT TRIGGER world_events_advance_clock
   AFTER INSERT ON world_events
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_world_clock_advance('virtual_time');
 
-CREATE TRIGGER ledger_transactions_advance_clock
+CREATE CONSTRAINT TRIGGER ledger_transactions_advance_clock
   AFTER INSERT ON ledger_transactions
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_world_clock_advance('virtual_time');
 
-CREATE TRIGGER money_requests_advance_clock
+CREATE CONSTRAINT TRIGGER money_requests_advance_clock
   AFTER INSERT ON money_requests
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_world_clock_advance('virtual_time');
 
-CREATE TRIGGER memories_advance_clock
+CREATE CONSTRAINT TRIGGER memories_advance_clock
   AFTER INSERT ON memories
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_world_clock_advance('virtual_time');
 
-CREATE TRIGGER tasks_advance_clock
+CREATE CONSTRAINT TRIGGER tasks_advance_clock
   AFTER INSERT OR UPDATE OF virtual_created_at ON tasks
+  DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW EXECUTE FUNCTION lw_world_clock_advance('virtual_created_at');
 
 -- Recupera o invariante para dados já gravados antes desta migração.

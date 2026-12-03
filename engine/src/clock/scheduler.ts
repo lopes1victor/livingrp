@@ -183,8 +183,9 @@ export class TickScheduler {
       for (const handler of this.opts.registry.handlersFor(kind)) {
         await handler.fn(ctx);
       }
-      await deferred.flush(client);
+      // Ordem de locks única: relógio (checkpoint) ANTES dos comandos (advisory do seq).
       await this.opts.clock.checkpoint(client);
+      await deferred.flush(client);
       log.debug('tick executado');
       return { kind, tickNo, virtualTime };
     });
