@@ -55,3 +55,20 @@ migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_T
   seu registro em `schema_migrations` (versão, nome, checksum SHA-256).
 - Um advisory lock impede dois processos migrando ao mesmo tempo.
 - **Nunca edite uma migração já aplicada**: o runner recusa checksum diferente. Crie outra.
+
+## Invariantes garantidos pelo banco
+
+- Ledger: soma zero, ≥ 2 lançamentos e moeda única por transação (checado no COMMIT);
+  lançamentos só na mesma transação SQL que criou o cabeçalho (transação contábil fechada
+  não aceita nada novo); só acréscimo (UPDATE/DELETE/TRUNCATE bloqueados); moeda e titular
+  de conta com lançamentos não mudam.
+- `bridge_commands`: conteúdo imutável; resultado final não pode ser reescrito.
+- No máximo uma tarefa de deslocamento ativa por cidadão.
+
+**Produção:** essas proteções são triggers; o dono das tabelas pode desabilitá-las
+(`ALTER TABLE ... DISABLE TRIGGER`). Em produção o motor deve conectar com um papel de
+aplicação **sem ownership** (só DML), e as migrações com o papel dono. Em dev o compose usa
+um único usuário.
+
+O `postinstall` do esbuild (dependência de tsx/vitest) está negado em `allowScripts`: o
+binário vem do pacote opcional da plataforma e o script não é necessário.

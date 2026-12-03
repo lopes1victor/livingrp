@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import type { FastifyInstance } from 'fastify';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -119,5 +120,20 @@ describe('config', () => {
     }
     expect(message).toMatch(/LW_BRIDGE_TOKEN/);
     expect(message).not.toContain('segredo-curto');
+  });
+
+  it('recusa o token de exemplo do .env.example e outros placeholders', () => {
+    const example = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
+    const exampleToken = /^LW_BRIDGE_TOKEN=(.*)$/m.exec(example)?.[1]?.trim();
+    expect(exampleToken).toBeTruthy();
+    expect(() => loadConfig({ ...valid, LW_BRIDGE_TOKEN: exampleToken })).toThrow(/valor de exemplo/);
+    expect(() => loadConfig({ ...valid, LW_BRIDGE_TOKEN: 'changeme-changeme-changeme-changeme-1234' })).toThrow(
+      /valor de exemplo/,
+    );
+    expect(() => loadConfig({ ...valid, LW_BRIDGE_TOKEN: 'a'.repeat(40) })).toThrow(/pouca variedade/);
+    expect(() => loadConfig({ ...valid, LW_BRIDGE_TOKEN: 'abc def ghi jkl mno pqr stu vwx yz012' })).toThrow(/espaços/);
+    expect(() =>
+      loadConfig({ ...valid, LW_BRIDGE_TOKEN: '9f2c4e1a7b3d8f6e0a5c2b9d4e7f1a3c6b8d0e2f4a6c8e1b3d5f7a9c0e2b4d6f' }),
+    ).not.toThrow();
   });
 });

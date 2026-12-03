@@ -147,6 +147,9 @@ CREATE TABLE ledger_transactions (
   description     text NOT NULL,
   caused_by       text NOT NULL CHECK (length(caused_by) > 0),
   virtual_time    timestamptz NOT NULL,
+  -- Transação SQL que criou o cabeçalho. Lançamentos só podem ser inseridos nessa
+  -- mesma transação SQL: depois do COMMIT, a transação contábil está fechada.
+  created_xact    xid8 NOT NULL DEFAULT pg_current_xact_id(),
   created_at      timestamptz NOT NULL DEFAULT now()
 );
 
@@ -238,6 +241,62 @@ CREATE TRIGGER ledger_entries_no_truncate
   BEFORE TRUNCATE ON ledger_entries
   FOR EACH STATEMENT EXECUTE FUNCTION lw_ledger_append_only();
 
+-- Transação contábil fechada: o cabeçalho sempre registra a transação SQL corrente
+-- (ignora valor informado), e lançamentos só entram na mesma transação SQL que o
+-- criou. Sem isso, um retry que reaproveitasse o cabeçalho existente (ON CONFLICT
+-- na idempotency_key) poderia acrescentar um novo par balanceado e duplicar dinheiro.
+CREATE FUNCTION lw_ledger_stamp_xact() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.created_xact := pg_current_xact_id();
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER ledger_transactions_stamp_xact
+  BEFORE INSERT ON ledger_transactions
+  FOR EACH ROW EXECUTE FUNCTION lw_ledger_stamp_xact();
+
+CREATE FUNCTION lw_ledger_entry_same_xact() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  tx_xact xid8;
+BEGIN
+  SELECT created_xact INTO tx_xact FROM ledger_transactions WHERE id = NEW.transaction_id;
+  IF tx_xact IS NULL THEN
+    RETURN NEW; -- a FK reporta a transação inexistente
+  END IF;
+  IF tx_xact <> pg_current_xact_id() THEN
+    RAISE EXCEPTION 'ledger: transação % já está fechada; lançamentos só na transação SQL que a criou',
+      NEW.transaction_id
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER ledger_entries_same_xact
+  BEFORE INSERT ON ledger_entries
+  FOR EACH ROW EXECUTE FUNCTION lw_ledger_entry_same_xact();
+
+-- Moeda e titular de uma conta não mudam depois que ela tem lançamentos
+-- (senão transações já validadas viram "mistas" ou mudam de dono retroativamente).
+CREATE FUNCTION lw_accounts_freeze_when_used() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF (NEW.currency, NEW.owner_kind, NEW.owner_id) IS DISTINCT FROM (OLD.currency, OLD.owner_kind, OLD.owner_id)
+     AND EXISTS (SELECT 1 FROM ledger_entries WHERE account_id = OLD.id) THEN
+    RAISE EXCEPTION 'accounts: conta % já tem lançamentos; moeda e titular não podem mudar', OLD.id
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER accounts_freeze_when_used
+  BEFORE UPDATE ON accounts
+  FOR EACH ROW EXECUTE FUNCTION lw_accounts_freeze_when_used();
+
 -- ---------------------------------------------------------------------------
 -- Tarefas
 -- ---------------------------------------------------------------------------
@@ -326,3 +385,27 @@ CREATE TABLE bridge_commands (
 
 -- Long-poll da ponte: comandos pendentes por ordem de seq.
 CREATE INDEX bridge_commands_pending_seq_idx ON bridge_commands (seq) WHERE status = 'pending';
+
+-- O conteúdo do comando é imutável; o status só sai de 'pending' uma vez e o
+-- resultado final não pode ser reescrito (o contrato responde 409 nesse caso).
+CREATE FUNCTION lw_bridge_commands_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF (NEW.id, NEW.seq, NEW.type, NEW.payload, NEW.issued_at, NEW.deadline, NEW.caused_by)
+     IS DISTINCT FROM (OLD.id, OLD.seq, OLD.type, OLD.payload, OLD.issued_at, OLD.deadline, OLD.caused_by) THEN
+    RAISE EXCEPTION 'bridge_commands: conteúdo do comando % é imutável', OLD.id
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  IF OLD.status <> 'pending'
+     AND (NEW.status, NEW.result, NEW.completed_at) IS DISTINCT FROM (OLD.status, OLD.result, OLD.completed_at) THEN
+    RAISE EXCEPTION 'bridge_commands: comando % já finalizado (%); resultado não pode ser reescrito',
+      OLD.id, OLD.status
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER bridge_commands_guard
+  BEFORE UPDATE ON bridge_commands
+  FOR EACH ROW EXECUTE FUNCTION lw_bridge_commands_guard();

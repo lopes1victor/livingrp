@@ -101,7 +101,84 @@ describe('ledger de dupla entrada', () => {
     ]);
     await expect(
       pool.query('INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, 50)', [txId, c]),
-    ).rejects.toThrow(/desbalanceada/);
+    ).rejects.toThrow(/já está fechada/);
+  });
+
+  it('rejeita par BALANCEADO acrescentado a transação já commitada (retry não duplica dinheiro)', async () => {
+    const key = `retry-${randomUUID()}`;
+    const txId = await postTransaction(key, [
+      { account: a, amount: -100 },
+      { account: b, amount: 100 },
+    ]);
+    // Simula um retry que reaproveita o cabeçalho existente pela idempotency_key.
+    await expect(
+      withTransaction(pool, async (client) => {
+        const inserted = await client.query(
+          `INSERT INTO ledger_transactions (idempotency_key, description, caused_by, virtual_time)
+           VALUES ($1, 'retry', 'test:schema', now())
+           ON CONFLICT (idempotency_key) DO NOTHING`,
+          [key],
+        );
+        expect(inserted.rowCount).toBe(0);
+        const existing = await client.query<{ id: string }>(
+          'SELECT id FROM ledger_transactions WHERE idempotency_key = $1',
+          [key],
+        );
+        const id = existing.rows[0]!.id;
+        expect(id).toBe(txId);
+        await client.query(
+          'INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, -999999), ($1, $3, 999999)',
+          [id, c, b],
+        );
+      }),
+    ).rejects.toThrow(/já está fechada/);
+    const { rows } = await pool.query('SELECT count(*)::int AS n FROM ledger_entries WHERE transaction_id = $1', [txId]);
+    expect(rows[0].n).toBe(2);
+  });
+
+  it('rejeita par balanceado em transação fechada mesmo com SQL direto', async () => {
+    const txId = await postTransaction(`direto-${randomUUID()}`, [
+      { account: a, amount: -100 },
+      { account: b, amount: 100 },
+    ]);
+    await expect(
+      withTransaction(pool, (client) =>
+        client.query(
+          'INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, -999999), ($1, $3, 999999)',
+          [txId, c, b],
+        ),
+      ),
+    ).rejects.toThrow(/já está fechada/);
+  });
+
+  it('created_xact não pode ser forjado no INSERT do cabeçalho', async () => {
+    const txId = await withTransaction(pool, async (client) => {
+      const { rows } = await client.query<{ id: string }>(
+        `INSERT INTO ledger_transactions (idempotency_key, description, caused_by, virtual_time, created_xact)
+         VALUES ($1, 'forjado', 'test:schema', now(), '1') RETURNING id`,
+        [`forjado-${randomUUID()}`],
+      );
+      const id = rows[0]!.id;
+      // Se created_xact fosse aceito como '1', os lançamentos abaixo seriam recusados.
+      await client.query(
+        'INSERT INTO ledger_entries (transaction_id, account_id, amount_cents) VALUES ($1, $2, -10), ($1, $3, 10)',
+        [id, a, b],
+      );
+      return id;
+    });
+    const { rows } = await pool.query(`SELECT created_xact::text <> '1' AS ok FROM ledger_transactions WHERE id = $1`, [txId]);
+    expect(rows[0].ok).toBe(true);
+  });
+
+  it('moeda e titular de conta com lançamentos não mudam; conta sem lançamentos pode mudar', async () => {
+    await expect(pool.query(`UPDATE accounts SET currency = 'BRL' WHERE id = $1`, [a])).rejects.toThrow(
+      /moeda e titular não podem mudar/,
+    );
+    await expect(pool.query(`UPDATE accounts SET owner_kind = 'external' WHERE id = $1`, [a])).rejects.toThrow(
+      /moeda e titular não podem mudar/,
+    );
+    const unused = await newAccount();
+    await expect(pool.query(`UPDATE accounts SET currency = 'BRL' WHERE id = $1`, [unused])).resolves.toBeDefined();
   });
 
   it('rejeita lançamento de valor zero', async () => {
@@ -255,5 +332,30 @@ describe('eventos e comandos', () => {
     await expect(
       pool.query(`INSERT INTO bridge_commands (type, status, caused_by) VALUES ('x', 'ok', 'task:t1')`),
     ).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('bridge_commands: resultado final não pode ser reescrito e o conteúdo é imutável', async () => {
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO bridge_commands (type, payload, caused_by) VALUES ('npc.drive_to', '{"a":1}', 'task:t2') RETURNING id`,
+    );
+    const id = rows[0]!.id;
+    await expect(
+      pool.query(`UPDATE bridge_commands SET payload = '{"a":2}' WHERE id = $1`, [id]),
+    ).rejects.toThrow(/imutável/);
+    await pool.query(
+      `UPDATE bridge_commands SET status = 'ok', result = '{"status":"ok"}', completed_at = now() WHERE id = $1`,
+      [id],
+    );
+    await expect(
+      pool.query(
+        `UPDATE bridge_commands SET status = 'failed', result = '{"status":"failed"}' WHERE id = $1`,
+        [id],
+      ),
+    ).rejects.toThrow(/já finalizado/);
+    await expect(
+      pool.query(`UPDATE bridge_commands SET result = '{"status":"ok","x":1}' WHERE id = $1`, [id]),
+    ).rejects.toThrow(/já finalizado/);
+    // Reaplicar exatamente o mesmo resultado é inofensivo (idempotente).
+    await expect(pool.query(`UPDATE bridge_commands SET status = 'ok' WHERE id = $1`, [id])).resolves.toBeDefined();
   });
 });
