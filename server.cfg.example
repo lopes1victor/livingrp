@@ -86,6 +86,10 @@ add_ace resource.lw_bootfix command.ensure allow
 add_ace resource.lw_bootfix command.start allow
 ensure lw_bootfix
 
+# LivingWorld: ponte com o motor (veja lw_secrets.cfg.example e docs/lw_bridge-teste-manual.md)
+# exec lw_secrets.cfg
+# ensure lw_bridge
+
 ensure [npwd-apps]
 ensure qbx_npwd
 ensure npwd
