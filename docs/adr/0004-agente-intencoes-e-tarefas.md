@@ -565,7 +565,7 @@ export class LlmIntentParser implements IntentParser {
 
 Notas de implementação:
 
-- **Modelo por env, nunca no código.** `LW_LLM_MODEL` é obrigatório quando `LW_AI_ENABLED=1`. Sem ele, a fábrica devolve o parser por regras e loga um aviso. **Padrão sugerido no `.env.example`:** `LW_LLM_MODEL=claude-opus-5-5` com `LW_LLM_EFFORT=low` (classificação curta). Trocar por um modelo mais barato (família Haiku) é decisão da guardiã, depois de medir a qualidade contra a mesma tabela de frases das regras (§11, "modo sombra").
+- **Modelo por env, nunca no código.** `LW_LLM_MODEL` é obrigatório quando `LW_LLM_ENABLED=true` e não tem valor padrão no código. Com `LW_LLM_ENABLED=true` e `LW_LLM_MODEL` vazio, a configuração é inválida: o motor loga o erro na inicialização e sobe só com o parser por regras. No `.env.example` a linha fica `LW_LLM_MODEL=` (vazia), com o comentário "preencha com um modelo Claude atual de uso geral (veja a lista de modelos na documentação da Anthropic)". Sugere-se `LW_LLM_EFFORT=low` (classificação curta). A escolha do modelo e do `effort` é da guardiã, depois de medir a qualidade contra a mesma tabela de frases das regras (§11, "modo sombra").
 - Não enviar `temperature`, `top_p` nem `thinking` explícito: versões recentes da API recusam parâmetros de amostragem, e o comportamento padrão de cada modelo basta para classificação. `effort` só é enviado se configurado.
 - **Timeouts e retries:** o timeout do SDK vale por tentativa, então o pior caso é `timeoutMs × (maxRetries + 1)` = 16 s com os padrões. O `AgentService` envolve tudo num `AbortSignal.timeout(LW_AGENT_TURN_TIMEOUT_MS=12000)` e, se estourar, usa as regras.
 - **Recusa de segurança** (`stop_reason: "refusal"`): cai nas regras. O parâmetro de fallback de modelo no servidor (beta da API) não é necessário aqui, porque o fallback já é local e de custo zero.
@@ -762,7 +762,7 @@ O custo é estimado com preços **por env** (`LW_LLM_PRICE_IN_PER_MTOK_USD`, `LW
 
 | Env | Padrão | Efeito |
 |---|---|---|
-| `LW_AI_ENABLED` | `0` | `0` = só regras e templates (padrão em dev e testes) |
+| `LW_LLM_ENABLED` | `false` | `false` = só regras e templates (padrão em dev e testes) |
 | `LW_AI_TOKENS_PER_NPC_PER_DAY` | `20000` | por NPC por **dia real** (custo é real); a métrica também é reportada por dia virtual (documento §15) |
 | `LW_AI_MONTHLY_BUDGET_USD` | `10` | teto global mensal (mês UTC) |
 | `LW_AI_MONTHLY_TOKENS` | `0` (desligado) | teto alternativo em tokens |
@@ -822,7 +822,7 @@ Todos rodam com `RuleBasedIntentParser`, `TemplateReplyComposer`, Postgres real 
 
 ### Orçamento e parser
 
-- **BUD-01** Given `LW_AI_TOKENS_PER_NPC_PER_DAY=1000` já consumidos. When chega uma mensagem com `LW_AI_ENABLED=1`. Then o cliente Anthropic falso **não** é chamado, `fallback_reason=budget_exhausted`, a decisão sai normal pelas regras e `ai.budget_exhausted` é emitido 1 vez no dia.
+- **BUD-01** Given `LW_AI_TOKENS_PER_NPC_PER_DAY=1000` já consumidos. When chega uma mensagem com `LW_LLM_ENABLED=true`. Then o cliente Anthropic falso **não** é chamado, `fallback_reason=budget_exhausted`, a decisão sai normal pelas regras e `ai.budget_exhausted` é emitido 1 vez no dia.
 - **BUD-02** Given o LLM falso devolve `usage` 600/80. When commit. Then `ai_usage` registra os valores reais e o contador passa de reservado para real.
 - **BUD-03** Given o teto mensal global atingido por outro NPC. When qualquer NPC fala. Then regras (escopo global respeitado).
 - **RUL-01** Tabela de ≥ 40 frases pt-BR → `ParsedTurn` esperado (inclui "vem me buscar na prefeitura", "me pega aqui", "bora pra casa", "avisa minha mulher q to chegando", "cancela", "vc ta onde?", "tá demitido").
