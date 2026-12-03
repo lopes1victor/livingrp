@@ -190,6 +190,11 @@ npm run build && npm start
   `--older-than-min 0` num servidor compartilhado: apaga também o replay **em andamento** de outra
   pessoa (a idade vem do `COMMENT ON DATABASE` de cada base). Handlers `{ replay: true }` são registrados em `registerReplayableHandlers`
   (`src/events/replay-check.ts`), a mesma função que o runtime chama.
+- **Simulação da economia** (calibração F4-01): `npm run econ:sim -- [--weeks 8] [--gov] [--json] [--keep]`
+  cria uma base descartável `lw_econsim_*` no servidor de `LW_DATABASE_URL`, roda o seed padrão (o mesmo
+  de `npm run seed`, `src/seed/world.ts`), fecha as semanas com a configuração `LW_ECON_*` do ambiente
+  e imprime por semana a fração endividada, a renda mínima, a distribuição do saldo, E1–E5 (E6 com
+  `--gov`) e os alertas. Sai com 1 se a meta falhar. Detalhes em `docs/economia-calibracao.md`.
 - **Orçamento de IA no runtime**: `startEngine` cria o `PgAiBudget` (tetos e preços do env, ver
   `.env.example`), loga os usos sem teto efetivo e fecha reservas órfãs mais velhas que
   `LW_AI_STALE_RESERVATION_S` no tick lento (`ai_budget:expire_stale`). `engine.aiBudget` é a

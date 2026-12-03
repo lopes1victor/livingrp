@@ -3,11 +3,7 @@ import { configFields } from '../config.js';
 import { createPool } from '../db.js';
 import { loadDotEnv } from '../env.js';
 import { createLogger } from '../logger.js';
-import { seedCarlos } from './carlos.js';
-import { seedSlicePlaces } from './slice-places.js';
-import { generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
-import { resolveEconomyPrices } from '../domain/economy/index.js';
-import { govOptions, resolveCohortWage, seedGovernment } from '../domain/government/index.js';
+import { seedWorld } from './world.js';
 
 // `npm run seed` — popula o Carlos e a família Ramos, os lugares do slice e a população do MVP; com
 // LW_GOV_ENABLED=true ou `npm run seed -- --gov`, também o governo do estado (ADR 0011: Paleto Bay,
@@ -44,38 +40,24 @@ async function main(): Promise<void> {
   const logger = createLogger(parsed.data.LW_LOG_LEVEL);
   const pool = createPool(parsed.data.LW_DATABASE_URL, 1);
   try {
-    const report = await seedCarlos(pool);
-    logger.info(report, 'seed do Carlos concluído');
-    logger.info(await seedSlicePlaces(pool), 'lugares do slice e apelidos semeados');
-    // População do MVP (ADR 0006): 1.000 no estado = individualizados vivos + coortes. Idempotente.
-    logger.info(await seedPopulationMvp(pool), 'coortes e residências do MVP semeadas');
-    if (withGov) {
-      // Antes do gerador: os eleitos saem das coortes e contam na meta de individualizados, e
-      // Paleto Bay (região, coortes, residências) já existe quando o gerador passa por ela.
-      const c = parsed.data;
-      const gov = await seedGovernment(
-        pool,
-        govOptions({
-          termDays: c.LW_GOV_TERM_DAYS,
-          turnoutBps: c.LW_GOV_TURNOUT_BPS,
-          cohortWage: resolveCohortWage(c.LW_GOV_COHORT_WAGE),
-          capWagePerWorker: c.LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER,
-          capConsumptionPerCapita: c.LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA,
-          prices: resolveEconomyPrices(c.LW_ECON_PRICES),
-        }),
-      );
-      logger.info(gov, 'governo do estado semeado');
-    } else {
-      logger.info('governo não semeado (LW_GOV_ENABLED=false e sem --gov)');
-    }
-    // O gerador promove até LW_POP_INDIVIDUAL_RATIO (padrão 10%) por região existente (semente
-    // LW_POP_SEED, padrão 'mvp'). Idempotente.
-    const seed = process.env.LW_POP_SEED ?? 'mvp';
-    const existing = new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code));
-    for (const region of REGIONS.filter((r) => existing.has(r))) {
-      const virtualTime = await worldVirtualTime(pool);
-      logger.info({ region, ...(await generateIndividuals(pool, { seed, region, virtualTime, targetRatio: parsed.data.LW_POP_INDIVIDUAL_RATIO })) }, 'individualizados gerados');
-    }
+    const c = parsed.data;
+    // Mesmo seed da simulação da economia e do teste de fumaça (seed/world.ts). O gerador promove
+    // até LW_POP_INDIVIDUAL_RATIO (padrão 10%) por região, com a semente LW_POP_SEED (padrão 'mvp').
+    await seedWorld(
+      pool,
+      {
+        gov: withGov,
+        popSeed: process.env.LW_POP_SEED ?? 'mvp',
+        individualRatio: c.LW_POP_INDIVIDUAL_RATIO,
+        prices: c.LW_ECON_PRICES,
+        govTermDays: c.LW_GOV_TERM_DAYS,
+        govTurnoutBps: c.LW_GOV_TURNOUT_BPS,
+        govCohortWage: c.LW_GOV_COHORT_WAGE,
+        govCapWagePerWorker: c.LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER,
+        govCapConsumptionPerCapita: c.LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA,
+      },
+      logger,
+    );
   } finally {
     await pool.end();
   }

@@ -9,7 +9,7 @@ import {
 } from '../ledger/index.js';
 import { writeMemory } from '../memory/repository.js';
 import { currentCellOf } from '../population/cells.js';
-import { DEFAULT_ECONOMY_PRICES, configVersion, type EconomyPrices } from './prices.js';
+import { DEFAULT_ECONOMY_PRICES, configVersion, minIncomeFor, type EconomyPrices } from './prices.js';
 import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from './weeks.js';
 
 /**
@@ -56,7 +56,7 @@ export interface EconomyOptions {
 export const DEFAULT_ECONOMY_OPTIONS: EconomyOptions = {
   prices: DEFAULT_ECONOMY_PRICES,
   wageCapPerWorkerWeek: 250_000,
-  netIssueBand: [-20_000, 20_000],
+  netIssueBand: [-10_000, 20_000],
   endowmentWeeks: 4,
   evictionWeeks: 4,
   hardshipWeeks: 6,
@@ -101,7 +101,15 @@ export interface WeekSummary {
   version: string;
   members: number;
   region: string | null;
-  income: { transfers: number; wages: number; arrears_paid: number; arrears_new: number; endowment: number };
+  income: {
+    transfers: number;
+    wages: number;
+    arrears_paid: number;
+    arrears_new: number;
+    endowment: number;
+    /** Renda mínima paga na semana (F4-01, econ:wage:floor:); ausente nos marcadores antigos. */
+    min_income?: number;
+  };
   due: Record<string, number>;
   paid: Record<string, number>;
   debts_paid: number;
@@ -599,7 +607,7 @@ function emptySummary(version: string): WeekSummary {
     version,
     members: 0,
     region: null,
-    income: { transfers: 0, wages: 0, arrears_paid: 0, arrears_new: 0, endowment: 0 },
+    income: { transfers: 0, wages: 0, arrears_paid: 0, arrears_new: 0, endowment: 0, min_income: 0 },
     due: {},
     paid: {},
     debts_paid: 0,
@@ -751,6 +759,31 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   }
   capLeft = await payEndedPeriods(client, unit, occs, w, account, capLeft, summary);
 
+  // 2b. Renda mínima (F4-01): unidade com adulto (18+) contado recebe o complemento até o piso: os
+  // gastos básicos de um domicílio de 1 adulto na região (aluguel de 1 pessoa + comida de 1 adulto,
+  // decisão do guardião) mais a comida dos demais membros (dependentes), sem o aluguel maior da casa
+  // de família. A renda da semana é o repasse, os salários e os atrasos pagos (o dote não conta: é
+  // estoque). Emissão do mundo na família econ:wage: (lista fechada do §2.1, sem migração), chave por
+  // unidade e semana: reprocessar não paga de novo. A E2 confere o valor contra o marcador e o teto.
+  // Piso 0 na região desliga a renda mínima ali (sem a parte dos dependentes também).
+  const reference = live.find((m) => ageAt(m.birth_date, w.end) >= ENDOWMENT_MIN_AGE);
+  const floorBase = reference ? minIncomeFor(region, p) : 0;
+  const floorIncome =
+    floorBase > 0 ? floorBase + live.filter((m) => m !== reference).reduce((a, m) => a + foodFor(ageAt(m.birth_date, w.end), p), 0) : 0;
+  const earned = summary.income.transfers + summary.income.wages + summary.income.arrears_paid;
+  const topUp = floor100(Math.max(0, floorIncome - earned));
+  if (topUp > 0) {
+    await issueFromWorld(client, {
+      idempotency_key: `econ:wage:floor:${unit.key}:${w.period}`,
+      description: `Renda mínima da semana (complemento até o piso da região ${region})`,
+      caused_by: cause,
+      virtual_time: vt,
+      account: { account_id: account },
+      amount_cents: topUp,
+    });
+    summary.income.min_income = topUp;
+  }
+
   // 3. Dote por pessoa (§3.4): adultos (18+) contados ainda sem dote. Quem nasceu ou chegou
   // criança recebe a parte dele na semana em que faz 18 anos.
   const hasPlace =
@@ -882,6 +915,26 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
       );
       summary.debts_new += d - pay;
     }
+  }
+
+  // 4c. Consumo discricionário (lazer e bens, F4-01): uma fração da sobra de renda da semana (renda
+  // − despesas devidas), só do disponível depois das dívidas e das categorias; nunca vira dívida. Sem
+  // ele, quem ganha acima do básico acumula sem fim (inflação de saldo, ADR 0008 §13) e a E5 sai da
+  // faixa. A sobra guardada é o que separa as faixas de renda ao longo das semanas (desigualdade).
+  const weekIncome = summary.income.transfers + summary.income.wages + summary.income.arrears_paid + (summary.income.min_income ?? 0);
+  const surplus = weekIncome - CATEGORIES.reduce((a, c) => a + dueBy[c], 0);
+  const other = floor100(Math.min(avail, Math.floor((Math.max(0, surplus) * p.discretionaryBps) / 10_000)));
+  if (other > 0) {
+    await sinkToWorld(client, {
+      idempotency_key: `econ:expense:${unit.key}:other:${w.period}`,
+      description: `Consumo discricionário da semana (${p.discretionaryBps / 100}% da sobra de renda)`,
+      caused_by: cause,
+      virtual_time: vt,
+      account: { account_id: account },
+      amount_cents: other,
+    });
+    avail -= other;
+    summary.paid.other = other;
   }
 
   // 5. Eventos (§6.2, §6.3).
