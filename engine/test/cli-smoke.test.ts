@@ -19,8 +19,8 @@ const MIGRATIONS = readdirSync(fileURLToPath(new URL('../migrations/', import.me
 let db: TestDatabase;
 
 /** Roda `tsx <script>` com só o banco descartável no ambiente (o env vence o .env local). */
-async function cli(script: string): Promise<{ stdout: string; stderr: string }> {
-  return run(process.execPath, [TSX, script], {
+async function cli(script: string, args: string[] = []): Promise<{ stdout: string; stderr: string }> {
+  return run(process.execPath, [TSX, script, ...args], {
     cwd: ENGINE_DIR,
     env: { ...process.env, LW_DATABASE_URL: db.url, LW_LOG_LEVEL: 'info' },
     timeout: 60_000,
@@ -60,5 +60,18 @@ describe('CLIs como processo filho', () => {
     await cli('src/seed/cli.ts');
     expect(await count('SELECT count(*) AS n FROM citizens')).toBe(citizens);
     expect(await count('SELECT count(*) AS n FROM places')).toBe(places);
+  }, 120_000);
+
+  it('replay cria e apaga a base descartável e confere as projeções', async () => {
+    await db.pool.query(
+      `INSERT INTO world_events (id, type, payload, occurred_at)
+       VALUES (gen_random_uuid(), 'player.loaded', $1, now())`,
+      [JSON.stringify({ citizenid: 'QBXSMOKE', name: 'X', phone_number: null })],
+    );
+    const { stdout } = await cli('src/cli/replay.ts', ['--from', '2020-01-01T00:00:00Z', '--to', '2100-01-01T00:00:00Z']);
+    // Os logs (pino) também saem no stdout; o relatório é o último bloco JSON indentado.
+    const report = JSON.parse(stdout.slice(stdout.search(/^\{$/m)));
+    expect(report).toMatchObject({ ok: true, events_copied: 1, scratch_database: null });
+    expect(await count("SELECT count(*) AS n FROM pg_database WHERE datname LIKE 'lw_replay_%'")).toBe(0);
   }, 120_000);
 });

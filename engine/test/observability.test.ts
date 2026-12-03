@@ -3,7 +3,7 @@ import { Writable } from 'node:stream';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { enqueueCommand } from '../src/commands/outbox.js';
-import { configFields, loadConfig } from '../src/config.js';
+import { loadConfig } from '../src/config.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { diffPaths, replayCheck } from '../src/events/replay-check.js';
@@ -321,9 +321,3 @@ describe('replay de conferência (npm run replay)', () => {
   });
 });
 
-describe('CLIs (migrate, replay)', () => {
-  it('conseguem recortar a configuração (.pick) mesmo com a regra entre tokens', () => {
-    const cli = configFields.pick({ LW_DATABASE_URL: true, LW_LOG_LEVEL: true });
-    expect(cli.parse({ LW_DATABASE_URL: 'postgres://u:p@127.0.0.1:5432/x' }).LW_LOG_LEVEL).toBe('info');
-  });
-});
