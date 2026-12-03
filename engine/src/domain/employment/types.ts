@@ -26,7 +26,8 @@ export interface JobOffer {
   occupation_id: string | null;
 }
 
-export type EndReason = 'employer' | 'self' | 'nonpayment' | 'admin';
+/** 'death' só pelo óbito do NPC (endContractsOnDeath), nunca pelo endContract. */
+export type EndReason = 'employer' | 'self' | 'nonpayment' | 'admin' | 'death';
 
 export interface Contract {
   occupation_id: string;

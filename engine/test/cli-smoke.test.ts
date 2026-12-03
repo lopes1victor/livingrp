@@ -3,8 +3,12 @@ import pg from 'pg';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+// Arquivo pesado (vários bancos/mundos e DROP DATABASE com a suíte em paralelo): folga só aqui;
+// o padrão global (30 s / 60 s) segue valendo para o resto da suíte (revisão do #45).
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 300_000 });
 
 /**
  * Fumaça das CLIs, rodadas DE VERDADE como processo filho (como o `npm run migrate`/`seed`

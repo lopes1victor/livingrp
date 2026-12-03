@@ -35,7 +35,8 @@ import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 // Cada teste monta um mundo (migração + seed de 1.000); sob carga do Postgres compartilhado, 30 s não bastam.
-vi.setConfig({ testTimeout: 180_000 });
+// O afterAll apaga vários bancos: hook com folga também (revisão do #45).
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 300_000 });
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T06:45:00.000Z');
@@ -752,7 +753,8 @@ describe('revisão do #44', () => {
       configurePopulation(POPULATION_ADR_DEFAULTS);
     }
     const popKeys = Object.fromEntries(Object.keys(configFields.shape).filter((k) => k.startsWith('LW_POP_')).map((k) => [k, true as const]));
-    expect(Object.keys(popKeys)).toHaveLength(8);
+    // 8 do F3-06 + 3 dos fluxos do F3-03 (LW_POP_SEED, LW_POP_RATES, LW_POP_PROTECT_SLICE).
+    expect(Object.keys(popKeys)).toHaveLength(11);
     expect(configFields.pick(popKeys as never).parse({})).toEqual({
       LW_POP_INDIVIDUAL_RATIO: 0.1,
       LW_POP_RATIO_MARGIN: 0.2,
@@ -762,6 +764,9 @@ describe('revisão do #44', () => {
       LW_POP_PROMOTIONS_PER_DAY: 10,
       LW_POP_DEMOTIONS_PER_DAY: 5,
       LW_POP_DEMOTION_RECENT_DAYS: 30,
+      LW_POP_SEED: 'mvp',
+      LW_POP_RATES: {},
+      LW_POP_PROTECT_SLICE: true,
     });
   });
 });

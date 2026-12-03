@@ -3,7 +3,7 @@ import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { currentCellOf } from './cells.js';
 import { populationConfig } from './config.js';
 import { regionState } from './generator.js';
-import { ensureCell, moveCell, moveCitizen, openEvent, REGIONS } from './ledger.js';
+import { ensureCell, lockCellsInOrder, moveCell, moveCitizen, openEvent, REGIONS } from './ledger.js';
 
 /**
  * Rebaixamento (ADR 0006 §8, F3-06). Nunca apaga: o cidadão vira 'aggregated', guarda nome,
@@ -179,9 +179,13 @@ export async function demoteInTx(client: PoolClient, input: DemoteInput): Promis
     virtual_time: input.virtualTime,
   });
   if (!ev) return { outcome: 'already', key, citizens: ids };
-  for (const m of targets) {
+  // Células primeiro, travadas na ordem única do domínio (lockCellsInOrder), depois os movimentos.
+  const plan: Array<{ id: string; cellId: string }> = [];
+  for (const m of targets) plan.push({ id: m.id, cellId: await ensureCell(client, await currentCellOf(client, m.id, input.virtualTime)) });
+  await lockCellsInOrder(client, plan.map((p) => p.cellId));
+  for (const m of plan) {
+    const cellId = m.cellId;
     const region = (await client.query<{ region: string }>('SELECT region FROM citizens WHERE id = $1', [m.id])).rows[0]!.region;
-    const cellId = await ensureCell(client, await currentCellOf(client, m.id, input.virtualTime));
     await moveCitizen(client, ev, m.id, region, -1);
     await moveCell(client, ev, cellId, 1);
     await client.query(`UPDATE citizens SET population_tier = 'aggregated', aggregated_in_cohort = $2 WHERE id = $1`, [m.id, cellId]);

@@ -58,6 +58,11 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
 
 ## Pendências registradas
 
+- **Consequências da morte de NPC (F3-03, revisão do #45; documento §6.2):** hoje a morte só muda o status e o livro demográfico, encerra os contratos (`death`) e cancela as cobranças ainda não entregues. Ficam pendentes:
+  - **Herança:** contas, saldo e veículo do falecido.
+  - **Vaga de emprego:** reabrir ou anunciar o posto do morto, e sucessão de negócio ou cargo.
+  - **Saída do domicílio:** `household_members.left_at`, com efeito na composição familiar e na regra de nascimento.
+
 - **Custo do tick rápido da viagem abstrata (PR #30, revisão):** hoje cada PICKUP em viagem grava uma linha em `citizen_position_log` por tick rápido (re-ancora a origem) numa transação que segura tarefa e cidadão; ~13 ms por tarefa. Otimizar quando houver muitos NPCs em viagem: calcular o ponto por interpolação sem gravar e só escrever na aproximação/chegada; carregar tarefas, cidadãos e últimas posições em lote.
 - **Emenda do ADR 0006 §7.3 (PR #44):** a re-promoção só tenta a célula atual do cidadão e a célula em que ele foi agregado; não tenta as vizinhas (mesma região, faixa e sexo), que exigiriam ajustar a ocupação com um evento `status_change` no mesmo COMMIT. Se as duas estiverem vazias, a promoção falha com `no_cohort_member` e alerta `population.promotion_failed` (acompanhar). Implementar as vizinhas quando o alerta aparecer na prática e atualizar o §7.3.
 - **Titulares de cargo não podem ser rebaixados (Fase 5, PR #44):** quando a Fase 5 criar mandatos (F5), o serviço de cargos grava `demotion_locked_reason` (ex.: `office:<mandate_id>`) no titular na posse e limpa no fim do mandato. Sem isso, um titular sem memória recente vira candidato ao rebaixamento do tick 30 dias depois da posse.

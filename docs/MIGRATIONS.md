@@ -22,10 +22,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0016 | (reservada: follow-up do #37) | — | — | reservada |
 | 0017 | População híbrida: regiões, coortes, livro demográfico, reconciliação, alertas (ADR 0006) | #41 | 0003, 0004, 0005, 0006 | main |
 | 0018 | Índices das métricas: BRIN em `world_events(received_at)`, `bridge_commands(completed_at)`, `ai_usage(created_at)` | #40 | 0002, 0012 | main |
-| 0019 | Promoção por importância e rebaixamento: `promotion_requests`, guarda de camada por tipo de evento, ações `population.*` em `admin_actions` (ADR 0006 §7, §8, §10) | #44 | 0007, 0015, 0017 | em revisão |
-| 0022 | Camadas de atividade A/B/C: `citizen_activity`, `citizen_activity_log`, `activity_jobs`, `agent_decisions.channel` (ADR 0007) | #46 | 0010, 0017 | em revisão |
+| 0019 | Promoção por importância e rebaixamento: `promotion_requests`, guarda de camada por tipo de evento, ações `population.*` em `admin_actions` (ADR 0006 §7, §8, §10) | #44 | 0007, 0015, 0017 | main |
 
-Próximo livre: 0020.
+Próximo livre: 0024.
 
 ## Regras
 
