@@ -70,6 +70,8 @@ export interface TaskParams {
    * failed/superseded) é ignorado.
    */
   current_cmd?: string;
+  /** Retry físico em curso (dematerialize → materialize → drive_to). */
+  retrying?: boolean;
 }
 
 interface TaskRow {
@@ -160,7 +162,7 @@ export class TaskEngine {
       });
       return null;
     }
-    return this.signal(client, p.task_id, { kind: 'entity', state: p.state }, `event:${eventId}`);
+    return this.signal(client, p.task_id, { kind: 'entity', state: p.state, detail: p.detail }, `event:${eventId}`);
   }
 
   async onPlayerDropped(client: PoolClient, eventId: string, citizenid: string): Promise<SignalOutcome[]> {
@@ -400,6 +402,7 @@ export class TaskEngine {
       status: task.status,
       attempts: task.attempts,
       physical: params.physical ?? 'none',
+      retrying: params.retrying === true,
       ...(params.contact ? { contactKind: params.contact.kind } : {}),
     };
     let r = transition(view, signal, { maxAttempts: this.cfg.maxAttempts });
@@ -458,6 +461,7 @@ export class TaskEngine {
     }
     if (physical !== view.physical) patch.physical = physical;
     if (task.params.current_cmd !== currentBefore && task.params.current_cmd) patch.current_cmd = task.params.current_cmd;
+    if ((task.params.retrying === true) !== view.retrying) patch.retrying = task.params.retrying === true;
     if (Object.keys(patch).length > 0) {
       await u.client.query('UPDATE tasks SET params = params || $2::jsonb WHERE id = $1', [taskId, JSON.stringify(patch)]);
       task.params = { ...task.params, ...patch };
@@ -663,6 +667,9 @@ export class TaskEngine {
             new Date(u.vt.getTime() + Math.round(params.eta_minutes * 60_000)),
           ]);
         }
+        return physical;
+      case 'retry':
+        task.params.retrying = e.on;
         return physical;
       case 'attempt':
         await u.client.query('UPDATE tasks SET attempts = attempts + 1 WHERE id = $1', [task.id]);

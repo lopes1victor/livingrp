@@ -290,14 +290,34 @@ describe('física (FIS)', () => {
     expect(v.rows[0].state).toBe('destroyed');
   });
 
-  it('FIS-02: stuck 3 vezes → 2 drive_to careful e depois failed(stuck)', async () => {
+  it('FIS-02: stuck recover:* não gera comando; failed stuck do drive_to → retry encadeado (dematerialize → materialize → drive_to careful) e, no limite, failed(stuck)', async () => {
     const npc = await newNpc();
     const [p] = await insertPlan(npc, [pickup()]);
-    await entity(npc, p!, 'materialized'); // drive_to só sai com a entidade criada
-    await entity(npc, p!, 'stuck');
-    await entity(npc, p!, 'stuck');
-    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 2 });
-    await entity(npc, p!, 'stuck');
+    await outbox.report((await lastCommand(p!, 'npc.materialize')).id, { status: 'ok', data: {} }); // drive_to só sai com a entidade criada
+    const before = (await commands(p!)).length;
+    for (const d of ['recover:1', 'recover:2', 'recover:3', 'recover:3:skipped']) {
+      await ingestEvents({ pool: db.pool, registry: events, logger, clock }, [
+        {
+          id: randomUUID(),
+          type: 'npc.entity.state',
+          occurred_at: new Date().toISOString(),
+          payload: { citizen_id: npc, task_id: p, state: 'stuck', detail: d, coords: { x: 1, y: 2, z: 3 }, heading: 0 },
+        },
+      ]);
+    }
+    await entity(npc, p!, 'stuck'); // definitivo: só registra; decide o failed do comando
+    expect((await commands(p!)).length).toBe(before);
+    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 0 });
+    for (let i = 1; i <= 2; i++) {
+      await outbox.report((await lastCommand(p!, 'npc.drive_to')).id, { status: 'failed', detail: 'stuck', data: {} });
+      expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: i });
+      expect((await commands(p!)).at(-1)!.type).toBe('npc.dematerialize'); // entidade terminal: primeiro apagar
+      await outbox.report((await lastCommand(p!, 'npc.dematerialize')).id, { status: 'ok', data: {} });
+      expect((await commands(p!)).at(-1)!.type).toBe('npc.materialize');
+      await outbox.report((await lastCommand(p!, 'npc.materialize')).id, { status: 'ok', data: {} });
+      expect((await commands(p!)).at(-1)!.type).toBe('npc.drive_to');
+    }
+    await outbox.report((await lastCommand(p!, 'npc.drive_to')).id, { status: 'failed', detail: 'route_blocked', data: {} });
     expect(await status(p!)).toMatchObject({ status: 'failed', failure_reason: 'stuck' });
     const drives = (await commands(p!)).filter((c) => c.type === 'npc.drive_to');
     expect(drives.map((c) => c.payload.driving_style)).toEqual(['normal', 'careful', 'careful']);
@@ -506,11 +526,12 @@ describe('ajustes da revisão do #26', () => {
     const npc = await newNpc();
     const [p] = await insertPlan(npc, [pickup()]);
     const cause = `event:${randomUUID()}`;
-    await withTransaction(db.pool, (c) => engine.signal(c, p!, { kind: 'entity', state: 'stuck' }, cause));
-    const again = await withTransaction(db.pool, (c) => engine.signal(c, p!, { kind: 'entity', state: 'stuck' }, cause));
+    const sig = { kind: 'command_result' as const, command: 'npc.drive_to' as const, status: 'failed' as const, detail: 'stuck', data: {} };
+    await withTransaction(db.pool, (c) => engine.signal(c, p!, sig, cause));
+    const again = await withTransaction(db.pool, (c) => engine.signal(c, p!, sig, cause));
     expect(again).toMatchObject({ applied: false, ignored: 'duplicate' });
     expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 1 });
-    expect((await commands(p!)).filter((c) => c.payload.driving_style === 'careful')).toHaveLength(1);
+    expect((await commands(p!)).filter((c) => c.type === 'npc.dematerialize')).toHaveLength(1);
   });
 
   it('enqueueCommand com a mesma idempotency_key e payload diferente é erro', async () => {

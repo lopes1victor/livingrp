@@ -1,7 +1,7 @@
 // Máquina de estados das tarefas do agente (ADR 0004 §7.2/§7.3) — FUNÇÃO PURA.
 // Recebe a tarefa e um sinal e devolve os passos (sequência de estados) e os efeitos que
 // o TaskEngine deve aplicar, ou `ignored`. Nunca lança e nunca "ressuscita" tarefa terminal.
-import type { NPC_ENTITY_STATES } from '../bridge/contract.js';
+import { classifyNpcStateDetail, type NPC_ENTITY_STATES } from '../bridge/contract.js';
 
 export type TaskType = 'PICKUP_PLAYER' | 'DRIVE_TO' | 'NOTIFY_CONTACT';
 export type TaskStatus = 'pending' | 'accepted' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
@@ -22,6 +22,8 @@ export interface TaskView {
   status: TaskStatus;
   attempts: number;
   physical: PhysicalState;
+  /** Retry físico em curso (dematerialize → materialize → drive_to, encadeado por resultados). */
+  retrying?: boolean;
   /** NOTIFY_CONTACT: destinatário jogador (comando) ou NPC (memória, sem ponte). */
   contactKind?: 'player' | 'npc';
 }
@@ -42,6 +44,7 @@ export type FailureReason =
   | 'predecessor_failed'
   | 'requester_cancel'
   | 'contract_ended'
+  | 'bridge_restart'
   | 'no_logical_position';
 
 export type CommandResultSignal = {
@@ -57,7 +60,7 @@ export type CommandResultSignal = {
 export type Signal =
   | { kind: 'activate' }
   | { kind: 'start' }
-  | { kind: 'entity'; state: EntityState }
+  | { kind: 'entity'; state: EntityState; detail?: unknown }
   | CommandResultSignal
   | { kind: 'requester_dropped' }
   | { kind: 'npc_unavailable' }
@@ -78,6 +81,7 @@ export type Effect =
   | { kind: 'notify_npc' }
   | { kind: 'set_eta' }
   | { kind: 'attempt' }
+  | { kind: 'retry'; on: boolean }
   | { kind: 'physical'; state: PhysicalState }
   | { kind: 'vehicle_destroyed' }
   | { kind: 'cancel_successors' }
@@ -127,10 +131,25 @@ function start(t: TaskView): TransitionResult {
 /** Entidade criada (resultado ok do materialize ou estado materialized): agora sim, drive_to. */
 function onMaterialized(t: TaskView): TransitionResult {
   if (t.physical === 'materialize_sent' && isMovement(t) && t.status === 'en_route') {
-    return { steps: [], effects: [{ kind: 'physical', state: 'materialized' }, { kind: 'drive_to', careful: false }] };
+    return t.retrying
+      ? { steps: [], effects: [{ kind: 'physical', state: 'materialized' }, { kind: 'retry', on: false }, { kind: 'drive_to', careful: true }] }
+      : { steps: [], effects: [{ kind: 'physical', state: 'materialized' }, { kind: 'drive_to', careful: false }] };
   }
   if (t.physical === 'materialized') return { ignored: 'entidade já materializada' };
   return { steps: [], effects: [{ kind: 'physical', state: 'materialized' }] };
+}
+
+/** Entidade apagada: com retry em curso, o próximo passo é materializar de novo. */
+function onDematerialized(t: TaskView): TransitionResult {
+  if (t.retrying && t.physical === 'dematerialize_sent' && isMovement(t) && t.status === 'en_route') {
+    return { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }, { kind: 'materialize' }] };
+  }
+  // Só marca "sem entidade" a partir de um estado com entidade ou pedido de apagar. Um
+  // 'dematerialized' atrasado (do apagar anterior) não pode desfazer a materialização nova.
+  if (t.physical === 'dematerialize_sent' || t.physical === 'materialized') {
+    return { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }] };
+  }
+  return { ignored: `dematerialized com ${t.physical}` };
 }
 
 function arrived(t: TaskView): TransitionResult {
@@ -150,9 +169,29 @@ function noShow(t: TaskView): TransitionResult {
   return fail(t, 'player_no_show', [{ kind: 'notice', notice: 'no_show' }]);
 }
 
-function commandFailure(t: TaskView, s: CommandResultSignal): TransitionResult {
+/** Detalhes de falha do drive_to que significam "preso" (contrato v0.2): entidade terminal. */
+const STUCK_DETAILS: ReadonlySet<string> = new Set(['stuck', 'route_blocked', 'vehicle_disabled']);
+
+/**
+ * drive_to falhou por stuck definitivo: a entidade da ponte é terminal (só aceita
+ * dematerialize). Retry, se houver tentativa, encadeado pelos resultados:
+ * dematerialize ok → materialize → materialized → drive_to careful.
+ */
+function stuckFailure(t: TaskView, cfg: StateMachineConfig): TransitionResult {
+  if (t.attempts + 1 < cfg.maxAttempts) {
+    return {
+      steps: [],
+      effects: [{ kind: 'attempt' }, { kind: 'retry', on: true }, { kind: 'notice', notice: 'delayed' }, { kind: 'dematerialize' }],
+    };
+  }
+  return fail(t, 'stuck', [{ kind: 'attempt' }, { kind: 'notice', notice: 'stuck_failed' }]);
+}
+
+function commandFailure(t: TaskView, s: CommandResultSignal, cfg?: StateMachineConfig): TransitionResult {
   if (s.status === 'rejected') return fail(t, 'bridge_rejected');
   if (s.detail === 'deadline') return fail(t, 'command_deadline');
+  if (s.detail === 'bridge_restart') return fail(t, 'bridge_restart');
+  if (cfg && s.detail && STUCK_DETAILS.has(s.detail)) return stuckFailure(t, cfg);
   return fail(t, 'command_failed');
 }
 
@@ -167,7 +206,7 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
       return fail({ ...t, physical: 'none' }, 'materialize_failed');
     case 'npc.drive_to':
       if (t.status !== 'en_route') return { ignored: `resultado de drive_to em ${t.status}` };
-      return s.status === 'ok' ? arrived(t) : commandFailure(t, s);
+      return s.status === 'ok' ? arrived(t) : commandFailure(t, s, cfg);
     case 'npc.wait_for_player':
       if (t.type !== 'PICKUP_PLAYER' || t.status !== 'in_progress') return { ignored: `wait_for_player em ${t.status}` };
       if (s.status === 'ok') return s.data.entered === true ? pickupBoarded(t) : noShow(t);
@@ -176,9 +215,7 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
       return commandFailure(t, s);
     case 'npc.dematerialize':
       // Só um ok do comando corrente (o engine descarta os antigos) marca "sem entidade".
-      return s.status === 'ok'
-        ? { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }] }
-        : { ignored: `dematerialize ${s.status}` };
+      return s.status === 'ok' ? onDematerialized(t) : { ignored: `dematerialize ${s.status}` };
     case 'phone.send_message':
       if (s.purpose === 'notify') {
         if (t.type !== 'NOTIFY_CONTACT' || t.status !== 'in_progress') return { ignored: `notify em ${t.status}` };
@@ -191,12 +228,12 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
   }
 }
 
-function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig): TransitionResult {
+function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig, detail?: unknown): TransitionResult {
   switch (state) {
     case 'materialized':
       return onMaterialized(t);
     case 'dematerialized':
-      return { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }] };
+      return onDematerialized(t);
     case 'en_route':
       return t.status === 'accepted' && isMovement(t) ? { steps: ['en_route'], effects: [] } : { ignored: `en_route em ${t.status}` };
     case 'arrived':
@@ -206,12 +243,15 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig): Trans
     case 'player_left_vehicle':
       if (t.type !== 'DRIVE_TO' || t.status !== 'in_progress') return { ignored: `desembarque em ${t.type}/${t.status}` };
       return { steps: ['completed'], effects: [{ kind: 'dematerialize' }] };
-    case 'stuck':
-      if (!isMovement(t) || t.status !== 'en_route') return { ignored: `stuck em ${t.status}` };
-      if (t.attempts + 1 < cfg.maxAttempts) {
-        return { steps: [], effects: [{ kind: 'attempt' }, { kind: 'drive_to', careful: true }, { kind: 'notice', notice: 'delayed' }] };
-      }
-      return fail(t, 'stuck', [{ kind: 'attempt' }, { kind: 'notice', notice: 'stuck_failed' }]);
+    case 'stuck': {
+      // Contrato v0.2: 'recover:N' é progresso da escada de recuperação da PONTE (não mandar
+      // comando: reiniciaria a escada). Stuck definitivo acompanha o failed do drive_to, e quem
+      // decide é esse resultado (commandFailure → stuckFailure). O evento só registra.
+      const d = classifyNpcStateDetail(detail);
+      return d.kind === 'recover'
+        ? { ignored: `stuck recover:${d.step}${d.skipped ? ':skipped' : ''} (recuperação da ponte)` }
+        : { ignored: 'stuck definitivo: decide o failed do comando' };
+    }
     case 'vehicle_destroyed':
       if (!isMovement(t)) return { ignored: 'vehicle_destroyed sem deslocamento' };
       return fail(t, 'vehicle_destroyed', [{ kind: 'vehicle_destroyed' }]);
@@ -254,7 +294,7 @@ export function transition(t: TaskView, s: Signal, cfg: StateMachineConfig): Tra
     case 'start':
       return t.status === 'accepted' ? start(t) : { ignored: `start em ${t.status}` };
     case 'entity':
-      return entity(t, s.state, cfg);
+      return entity(t, s.state, cfg, s.detail);
     case 'command_result':
       return commandResult(t, s, cfg);
     case 'requester_dropped':

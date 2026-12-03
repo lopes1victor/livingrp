@@ -15,7 +15,7 @@ import { ingestEvents } from '../../src/events/ingest.js';
 import type { EventHandlerRegistry } from '../../src/events/registry.js';
 import type { VirtualClock } from '../../src/clock/clock.js';
 
-type State = 'idle' | 'spawning' | 'stopped' | 'driving' | 'waiting' | 'despawning';
+type State = 'idle' | 'spawning' | 'stopped' | 'driving' | 'waiting' | 'despawning' | 'failed';
 const USABLE: ReadonlySet<State> = new Set(['stopped', 'driving', 'waiting']);
 
 interface Npc {
@@ -58,13 +58,13 @@ export class FsmBridge {
     await this.deps.outbox.report(cmd.id, { status, ...(detail ? { detail } : {}), data });
   }
 
-  private async entity(citizenId: string, taskId: string, state: string): Promise<void> {
+  private async entity(citizenId: string, taskId: string, state: string, detail?: string): Promise<void> {
     await ingestEvents({ pool: this.deps.pool, registry: this.deps.events, logger: this.deps.logger, clock: this.deps.clock }, [
       {
         id: randomUUID(),
         type: 'npc.entity.state',
         occurred_at: new Date().toISOString(),
-        payload: { citizen_id: citizenId, task_id: taskId, state, coords: { x: 0, y: 0, z: 0 }, heading: 0 },
+        payload: { citizen_id: citizenId, task_id: taskId, state, coords: { x: 0, y: 0, z: 0 }, heading: 0, ...(detail ? { detail } : {}) },
       },
     ]);
   }
@@ -164,7 +164,19 @@ export class FsmBridge {
     await this.entity(citizenId, this.npc(citizenId).task_id!, 'player_left_vehicle');
   }
 
-  async stuck(citizenId: string): Promise<void> {
-    await this.entity(citizenId, this.npc(citizenId).task_id!, 'stuck');
+  /** Degrau da escada de recuperação da ponte (progresso, não falha). */
+  async stuckRecover(citizenId: string, step: number): Promise<void> {
+    await this.entity(citizenId, this.npc(citizenId).task_id!, 'stuck', `recover:${step}`);
+  }
+
+  /** Stuck definitivo: entidade terminal (FAILED, só aceita dematerialize) + failed stuck do drive_to. */
+  async stuckFinal(citizenId: string): Promise<void> {
+    const n = this.npc(citizenId);
+    if (n.state !== 'driving' || !n.active) throw new Error(`stuckFinal com ${n.state}`);
+    const cmd = n.active;
+    n.state = 'failed';
+    n.active = undefined;
+    await this.entity(citizenId, n.task_id!, 'stuck');
+    await this.report(cmd, 'failed', 'stuck');
   }
 }

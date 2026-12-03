@@ -177,20 +177,45 @@ describe('encadeamento físico pelos resultados (FSM da ponte)', () => {
     expect(bridge.results.filter((r) => r.status === 'rejected')).toEqual([]);
   });
 
-  it('retry de stuck: o drive_to antigo encerrado como superseded é ignorado (comando não corrente)', async () => {
+  it('stuck: recover:* não interrompe a ponte; definitivo → retry encadeado sem recusa; limite → failed(stuck)', async () => {
     const npc = await newNpc();
     const bridge = new FsmBridge({ pool: db.pool, outbox, events, logger, clock }, new Set([npc]));
     const [p] = await insert(npc, [plan()[0]!]);
     await settle(bridge);
-    await bridge.stuck(npc);
+    for (const step of [1, 2, 3]) await bridge.stuckRecover(npc, step);
+    await settle(bridge);
+    expect(bridge.stateOf(npc)).toBe('driving'); // nenhum comando novo interrompeu a escada
+    expect(bridge.results.filter((r) => r.detail === 'superseded')).toEqual([]);
+
+    for (let i = 1; i <= 2; i++) {
+      await bridge.stuckFinal(npc);
+      await settle(bridge); // dematerialize aceito em FAILED → despawning
+      expect(bridge.stateOf(npc)).toBe('despawning');
+      await bridge.despawned(npc); // ok → materialize
+      await settle(bridge); // spawn → materialized → drive_to careful
+      expect(bridge.stateOf(npc)).toBe('driving');
+      expect(await task(p!)).toMatchObject({ status: 'en_route' });
+    }
+    await bridge.stuckFinal(npc);
+    await settle(bridge);
+    expect(await task(p!)).toMatchObject({ status: 'failed', failure_reason: 'stuck' });
+    expect(bridge.results.filter((r) => r.status === 'rejected')).toEqual([]);
+  });
+
+  it('cancelar durante o drive_to: o drive_to encerrado como superseded é ignorado (comando não corrente)', async () => {
+    const npc = await newNpc();
+    const bridge = new FsmBridge({ pool: db.pool, outbox, events, logger, clock }, new Set([npc]));
+    const [p] = await insert(npc, [plan()[0]!]);
+    await settle(bridge);
+    await withTransaction(db.pool, (c) => engine.cancelTasks(c, [p!], 'requester_cancel', `decision:${randomUUID()}`));
     await settle(bridge);
     expect(bridge.results.filter((r) => r.detail === 'superseded').map((r) => r.type)).toEqual(['npc.drive_to']);
-    expect(await task(p!)).toMatchObject({ status: 'en_route' });
-    const stale = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'task.signal_ignored' AND payload->>'reason' = 'stale_command' AND payload->>'task_id' = $1`, [p]);
+    const stale = await db.pool.query(
+      `SELECT 1 FROM world_events WHERE type = 'task.signal_ignored' AND payload->>'reason' = 'stale_command' AND payload->>'task_id' = $1`,
+      [p],
+    );
     expect(stale.rowCount).toBe(1);
-    await bridge.arrive(npc);
-    expect(await task(p!)).toMatchObject({ status: 'in_progress' });
-    expect(bridge.results.filter((r) => r.status === 'rejected')).toEqual([]);
+    expect(await task(p!)).toMatchObject({ status: 'cancelled', failure_reason: 'requester_cancel' });
   });
 
   it('um comando físico em voo por cidadão: a nova materialização espera o dematerialize anterior terminar', async () => {
