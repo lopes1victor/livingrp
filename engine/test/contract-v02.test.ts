@@ -193,7 +193,7 @@ describe('contrato v0.2 — banco e HTTP', () => {
     await db?.drop();
   });
 
-  it('phone.suggest_contact é um tipo aceito pelo banco (migração 0007)', async () => {
+  it('phone.suggest_contact é um tipo aceito pelo banco (migração 0013)', async () => {
     const cmd = await enqueueCommand(db.pool, {
       type: 'phone.suggest_contact',
       payload: { to_citizenid: 'ABC123', number: '5550100001', display_name: 'Carlos' },
