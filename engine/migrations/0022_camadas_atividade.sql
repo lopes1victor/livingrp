@@ -153,6 +153,51 @@ END $$;
 CREATE TRIGGER citizens_activity_sync AFTER INSERT OR UPDATE OF population_tier ON citizens
   FOR EACH ROW EXECUTE FUNCTION lw_citizens_activity_sync();
 
+-- ---------------------------------------------------------------------------
+-- Volta à rotina depois de algo que não é a rotina (revisão do #46). A rotina (layer_a) só roda
+-- quando next_a_at vence; sem isto, um NPC deixado fora do lugar da agenda por uma tarefa, pela
+-- ponte ou pelo admin ficaria parado até a próxima borda da agenda. No main, a rotina olhava
+-- todo NPC a cada tick médio.
+-- ---------------------------------------------------------------------------
+
+-- Posição mudou por causa que não é job das camadas ⇒ a rotina confere já.
+CREATE FUNCTION lw_activity_position_changed() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE vt timestamptz := lw_activity_now();
+BEGIN
+  UPDATE citizen_activity SET next_a_at = LEAST(coalesce(next_a_at, vt), vt), updated_at = now()
+   WHERE citizen_id = NEW.id AND (next_a_at IS NULL OR next_a_at > vt);
+  RETURN NULL;
+END $$;
+
+CREATE TRIGGER citizens_activity_position_changed AFTER UPDATE OF logical_position ON citizens
+  FOR EACH ROW
+  WHEN (NEW.kind = 'npc' AND NEW.logical_position IS DISTINCT FROM OLD.logical_position
+        AND coalesce(NEW.position_caused_by, '') NOT LIKE 'job:%')
+  EXECUTE FUNCTION lw_activity_position_changed();
+
+-- Tarefa de deslocamento terminou ⇒ a rotina do responsável confere já.
+CREATE FUNCTION lw_activity_movement_task_ended() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE vt timestamptz := lw_activity_now();
+BEGIN
+  UPDATE citizen_activity SET next_a_at = LEAST(coalesce(next_a_at, vt), vt), updated_at = now()
+   WHERE citizen_id = NEW.assignee_citizen_id AND (next_a_at IS NULL OR next_a_at > vt);
+  RETURN NULL;
+END $$;
+
+CREATE TRIGGER tasks_activity_movement_ended AFTER UPDATE OF status ON tasks
+  FOR EACH ROW
+  WHEN (NEW.is_movement AND NEW.status IN ('completed', 'failed', 'cancelled') AND OLD.status IS DISTINCT FROM NEW.status)
+  EXECUTE FUNCTION lw_activity_movement_task_ended();
+
+-- Leitura dos sinais de relevância (readSignals): conversa recente por número de NPC e última
+-- posição dos jogadores na janela, sem varrer world_events.
+CREATE INDEX IF NOT EXISTS world_events_phone_to_number_idx ON world_events ((payload ->> 'to_number'), virtual_time)
+  WHERE type IN ('phone.message.inbound', 'phone.call.inbound');
+CREATE INDEX IF NOT EXISTS world_events_player_position_idx ON world_events (virtual_time)
+  WHERE type = 'player.position';
+
 -- Backfill: NPCs individualizados já existentes começam em A, com a primeira passada devida já.
 DO $$
 DECLARE c record;

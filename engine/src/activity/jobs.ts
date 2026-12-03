@@ -4,9 +4,10 @@ import { getCitizen } from '../domain/citizens/repository.js';
 import { minutesOf, type WeeklySchedule } from '../domain/citizens/schemas.js';
 import { pgRoutineGuards } from '../domain/routine/guards.js';
 import { routineStep } from '../domain/routine/handler.js';
+import { routineTargetAt } from '../domain/routine/plan.js';
 import type { ActivityConfig } from './config.js';
 import { desiredLayer, readSignals, relevanceScore } from './relevance.js';
-import { promoteToC, setLayer, touchSignal, type ActivityRow } from './store.js';
+import { getActivity, promoteToC, setLayer, touchSignal, type ActivityRow } from './store.js';
 
 /**
  * Execução de um job (ADR 0007 §4.4), DENTRO da transação de trabalho aberta pelo worker, que já
@@ -76,26 +77,39 @@ export async function runLayerA(ctx: JobContext): Promise<void> {
     next = new Date(Math.max(Date.parse(citizen.logical_position.eta_virtual), now.getTime() + 1));
   } else if (citizen.schedule) {
     next = nextScheduleChange(citizen.schedule, now);
+    // Fora do lugar da agenda depois do passo (partida recusada, posição sem lugar): confere de
+    // novo em 15 min virtuais, como o tick médio da rotina fazia no main.
+    const target = routineTargetAt(citizen.schedule, now);
+    const pos = citizen.logical_position;
+    const offTarget = target !== null && (pos?.kind !== 'at_place' || pos.place_id !== target.place_id);
+    if (offTarget) {
+      const recheck = new Date(now.getTime() + RECHECK_MS);
+      if (next === null || recheck < next) next = recheck;
+    }
   }
   await client.query(`UPDATE citizen_activity SET next_a_at = $2, updated_at = now() WHERE citizen_id = $1`, [job.citizen_id, next]);
 }
 
-/** relevance: recalcula o escore e aplica a histerese (§3.4); troca de camada com causa job:<id>. */
+/**
+ * relevance: recalcula o escore e aplica a histerese (§3.4); troca de camada com causa job:<id>.
+ * Lê os sinais SEM trava; só quem vai subir para C pega a trava das promoções (e depois a linha,
+ * na mesma ordem da promoção por evento). Os demais travam só a própria linha: a relevância não
+ * serializa todos os NPCs numa trava global. `activity` chega sem trava (worker).
+ */
 export async function runRelevance(ctx: JobContext): Promise<void> {
-  const { client, job, activity, now, cfg } = ctx;
+  const { client, job, now, cfg } = ctx;
   const signals = await readSignals(client, job.citizen_id, now, cfg);
   const score = relevanceScore(signals, cfg.weights);
-  const want = desiredLayer(
-    { layer: activity.layer, layerSince: activity.layer_since, pinned: activity.pinned_layer },
-    score,
-    signals,
-    now,
-    cfg,
-  );
+  const wantOf = (a: ActivityRow) =>
+    desiredLayer({ layer: a.layer, layerSince: a.layer_since, pinned: a.pinned_layer }, score, signals, now, cfg);
   const cause = `job:${job.id}`;
+  if (wantOf(ctx.activity) === 'C') await client.query(`SELECT pg_advisory_xact_lock(hashtext('lw:activity:c'))`);
+  const activity = await getActivity(client, job.citizen_id, true);
+  if (!activity) return;
+  const want = wantOf(activity);
   if (want === 'C' && activity.layer !== 'C') {
     await promoteToC(client, job.citizen_id, cause, now, cfg, score);
-  } else if (want !== activity.layer) {
+  } else if (want !== activity.layer && want !== 'C') {
     await setLayer(client, activity, want, score, cause, now);
   }
   await client.query(

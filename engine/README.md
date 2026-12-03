@@ -395,7 +395,10 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
 - **Camadas**: mensagem/ligação para o NPC ou materialização sobem para C na hora (`activity.promote`,
   `replay: false`), com teto `LW_ACTIVITY_C_MAX` (interação nunca é negada: acima do teto conta
   `cOverCap`). A descida segue a histerese do ADR pelo job `relevance`. `layer_a` roda a rotina (C4)
-  por cidadão.
+  por cidadão. Posição mudada por algo que não é a rotina (tarefa, ponte, admin) ou tarefa de
+  deslocamento terminada puxa `next_a_at` para agora (trigger); fora do lugar da agenda, o `layer_a`
+  confere de novo em 15 min virtuais. Com o padrão, a rotina do Carlos fica igual à do `main`
+  (teste de paridade, inclusive depois de uma tarefa).
 - **Camada B** (desligada por padrão): plano por regras com o evento sintético `agent.plan_due` (id
   uuidv5 da vaga; não é tipo da ponte), `agent_decisions.channel = 'plan'`, sem resposta ao jogador.
   Com `LW_ACTIVITY_B_USE_LLM` e um planner LLM, usa o `PgAiBudget` com o subteto `plan:global`.

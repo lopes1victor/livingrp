@@ -204,6 +204,10 @@ describe('linhas de camada: só NPC individualizado (ACT-28, ACT-42)', () => {
     // Backfill: refaz a 0022 sobre o banco com o seed (NPCs já existentes).
     await w.db.pool.query(`
       DROP TRIGGER citizens_activity_sync ON citizens;
+      DROP TRIGGER citizens_activity_position_changed ON citizens;
+      DROP TRIGGER tasks_activity_movement_ended ON tasks;
+      DROP FUNCTION lw_activity_position_changed(), lw_activity_movement_task_ended();
+      DROP INDEX world_events_phone_to_number_idx, world_events_player_position_idx;
       DROP TABLE activity_jobs, citizen_activity_log, citizen_activity;
       DROP FUNCTION lw_citizens_activity_sync(), lw_activity_add(uuid, text), lw_activity_remove(uuid, text),
                     lw_activity_population_cause(uuid), lw_activity_now(), lw_citizen_activity_npc_only(), lw_activity_cause_ok(text);
@@ -284,12 +288,17 @@ describe('linhas de camada: só NPC individualizado (ACT-28, ACT-42)', () => {
 });
 
 describe('rotina do Carlos: camadas (padrão) x rotina no tick do main', () => {
-  it('mesmas posições e veículo, passo a passo, ao longo de um dia', async () => {
-    // Mundo "main": rotina no tick médio + chegadas no rápido. Mundo "camadas": layer_a no worker.
+  /**
+   * Dois mundos com o mesmo seed: "main" (rotina no tick médio + chegadas no rápido, como no main)
+   * e "camadas" (ticks que enfileiram + worker). A cada 5 min virtuais compara a posição dos NPCs
+   * e do carro do Carlos. `interventions` mexe nos dois mundos no mesmo instante (ex.: o fim de
+   * uma tarefa deixando o Carlos na prefeitura).
+   */
+  async function parity(startIso: string, hours: number, interventions: { at: string; fn: (w: World) => Promise<void> }[] = []) {
     const main = await makeWorld();
     const layers = await makeWorld();
-    const FAST = 5 * MIN; // passo do teste; o tick médio a cada 15 min
-    const start = new Date('2026-03-02T05:00:00.000Z').getTime();
+    const FAST = 5 * MIN;
+    const start = new Date(startIso).getTime();
     const snap = async (w: World) =>
       (
         await w.db.pool.query(
@@ -297,27 +306,32 @@ describe('rotina do Carlos: camadas (padrão) x rotina no tick do main', () => {
              LEFT JOIN vehicles v ON v.owner_citizen_id = c.id WHERE c.kind = 'npc' ORDER BY c.id, v.id`,
         )
       ).rows;
-    // As linhas nasceram com next_a_at = hora do seed (08:00); o dia do teste começa às 05:00.
+    for (const w of [main, layers]) {
+      w.clock.t = new Date(start);
+      await w.db.pool.query('UPDATE world_clock SET virtual_time = $1', [new Date(start)]);
+    }
+    // As linhas nasceram com next_a_at = hora do seed; o trecho do teste começa em \`start\`.
     await layers.db.pool.query('UPDATE citizen_activity SET next_a_at = $1', [new Date(start)]);
     let moves = 0;
     let last = JSON.stringify(await snap(main));
-    for (let t = start; t <= start + 21 * 60 * MIN; t += FAST) {
+    for (let t = start; t <= start + hours * 60 * MIN; t += FAST) {
       const vt = new Date(t);
       for (const w of [main, layers]) {
         w.clock.t = vt;
         await w.db.pool.query('UPDATE world_clock SET virtual_time = GREATEST(virtual_time, $1)', [vt]);
       }
+      for (const i of interventions) {
+        if (new Date(i.at).getTime() === t) for (const w of [main, layers]) await i.fn(w);
+      }
       const fastNo = Math.floor(t / MIN);
       const mediumNo = Math.floor(t / (15 * MIN));
       const isMedium = t % (15 * MIN) === 0;
-      // main
       await tick(main, 'fast', fastNo, vt, async (ctx) => {
         await runRoutineArrivals(ctx);
       });
       if (isMedium) await tick(main, 'medium', mediumNo, vt, async (ctx) => {
         await runRoutineTick(ctx);
       });
-      // camadas
       await tick(layers, 'fast', fastNo, vt);
       if (isMedium) await tick(layers, 'medium', mediumNo, vt);
       await layers.worker.drain();
@@ -326,7 +340,42 @@ describe('rotina do Carlos: camadas (padrão) x rotina no tick do main', () => {
       if (a !== last) moves++;
       last = a;
     }
-    expect(moves).toBeGreaterThan(1); // o Carlos de fato saiu e chegou no dia
+    return moves;
+  }
+
+  /** Fim de tarefa: o Carlos fica onde o jogador o deixou (causa que não é a rotina; o salto exige admin:). */
+  const dropAtCityHall = async (w: World) => {
+    await moveCitizen(w.db.pool, {
+      citizenId: CARLOS,
+      to: { kind: 'at_place', place_id: SEED_IDS.places.cityHall },
+      causedBy: "admin:fim_de_tarefa",
+      directJump: { authorizedBy: 'teste', logger },
+    });
+  };
+
+  it('dia útil inteiro sem interrupção: mesmas posições e veículo', async () => {
+    expect(await parity('2026-03-02T05:00:00.000Z', 21)).toBeGreaterThan(1);
+  });
+
+  it('sábado 10:00, deixado na prefeitura (lazer em casa): volta para casa como no main', async () => {
+    expect(await parity('2026-03-07T09:00:00.000Z', 4, [{ at: '2026-03-07T10:00:00.000Z', fn: dropAtCityHall }])).toBeGreaterThan(1);
+  });
+
+  it('segunda 18:30, deixado na prefeitura (casa 18:15–22:30): volta para casa como no main', async () => {
+    expect(await parity('2026-03-02T18:00:00.000Z', 4, [{ at: '2026-03-02T18:30:00.000Z', fn: dropAtCityHall }])).toBeGreaterThan(1);
+  });
+
+  it('tarefa de deslocamento que termina antecipa a rotina do responsável', async () => {
+    const w = await makeWorld();
+    await w.db.pool.query(`UPDATE citizen_activity SET next_a_at = '2026-03-02T22:30:00Z' WHERE citizen_id = $1`, [CARLOS]);
+    const { rows } = await w.db.pool.query<{ id: string }>(
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, caused_by, status, deadline_virtual)
+       VALUES ('DRIVE_TO', true, $1, 'test:act', 'in_progress', '2026-03-03T00:00:00Z') RETURNING id`,
+      [CARLOS],
+    );
+    expect((await layerOf(w, CARLOS))!.next_a_at).toEqual(new Date('2026-03-02T22:30:00Z'));
+    await w.db.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now() WHERE id = $1`, [rows[0]!.id]);
+    expect((await layerOf(w, CARLOS))!.next_a_at).toEqual(VT0);
   });
 });
 
@@ -896,6 +945,20 @@ describe('camada C e replay', () => {
     }
     expect(await count(w, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'layer_c_step' AND status = 'done'`)).toBe(1200);
     expect(await count(w, 'SELECT count(*) AS n FROM ai_usage')).toBe(0);
+  });
+
+  it('passos de C em rodízio: acima do limite por tick, todos recebem passo', async () => {
+    const w = await makeWorld({ cMax: 2 }); // limite do tick rápido = cMax × 2 = 4
+    const ids = await createNpcs(w, 6);
+    await w.db.pool.query(`UPDATE citizen_activity SET layer = 'C' WHERE citizen_id = ANY($1::uuid[])`, [ids]);
+    for (let n = 1; n <= 2; n++) {
+      await tick(w, 'fast', n, new Date(VT0.getTime() + n * MIN));
+      await w.worker.drain();
+    }
+    const { rows } = await w.db.pool.query<{ citizen_id: string }>(
+      `SELECT DISTINCT citizen_id FROM activity_jobs WHERE kind = 'layer_c_step' AND status = 'done'`,
+    );
+    expect(new Set(rows.map((r) => r.citizen_id))).toEqual(new Set(ids));
   });
 
   it('ACT-41: replay de eventos não mexe nas camadas', async () => {

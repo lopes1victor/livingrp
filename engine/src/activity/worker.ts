@@ -129,10 +129,9 @@ export class ActivityWorker {
         return r;
       }
       const result = await withTransaction(this.deps.pool, async (client) => {
-        // Relevância pode subir para C: a trava das promoções vem ANTES da linha (mesma ordem
-        // da promoção por evento), para não haver deadlock entre os dois caminhos.
-        if (job.kind === 'relevance') await client.query(`SELECT pg_advisory_xact_lock(hashtext('lw:activity:c'))`);
-        const activity = await getActivity(client, job.citizen_id, true);
+        // Relevância trava por conta própria (só pega a trava de C se for subir; ver runRelevance):
+        // aqui a linha é lida sem trava. Os outros tipos travam a linha do cidadão já.
+        const activity = await getActivity(client, job.citizen_id, job.kind !== 'relevance');
         if (!activity) {
           await this.finish(client, job.id, 'skipped'); // rebaixado: sem linha, sem trabalho
           return 'skipped' as const;

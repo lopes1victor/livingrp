@@ -48,17 +48,22 @@ async function enqueue(ctx: TickContext, cfg: Cfg, sql: string, params: unknown[
   });
 }
 
-/** C: um layer_c_step por tick rápido para quem está em C. */
+/**
+ * C: um layer_c_step por tick rápido para quem está em C. Em rodízio: quem está há mais tempo sem
+ * passo vem primeiro, para que acima do limite (over-cap) não fiquem sempre os mesmos sem passo.
+ */
 export function enqueueLayerC(ctx: TickContext, cfg: Cfg): Promise<number> {
   return enqueue(
     ctx,
     cfg,
+    // citizen_activity tem PK por cidadão: a seleção nunca traz o mesmo cidadão duas vezes.
     `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
-     SELECT DISTINCT ON (ca.citizen_id)
-            'c:' || ca.citizen_id || ':fast:' || $1, ca.citizen_id, 'layer_c_step', $2, $3
+     SELECT 'c:' || ca.citizen_id || ':fast:' || $1, ca.citizen_id, 'layer_c_step', $2, $3
        FROM citizen_activity ca
       WHERE ca.layer = 'C'
-      ORDER BY ca.citizen_id
+      ORDER BY (SELECT max(j.created_at) FROM activity_jobs j
+                 WHERE j.citizen_id = ca.citizen_id AND j.kind = 'layer_c_step') NULLS FIRST,
+               ca.relevance DESC, ca.citizen_id
       LIMIT $4
      ON CONFLICT DO NOTHING`,
     [ctx.tickNo.toString(), ctx.virtualTime, ctx.causedBy, cfg.cMax * 2],
