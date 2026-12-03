@@ -195,6 +195,32 @@ Cada arquivo de teste cria um banco `lw_test_*` próprio no Postgres do compose,
 migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_TEST_DATABASE_URL`.
 O Redis dos testes pode ser trocado com `LW_TEST_REDIS_URL`.
 
+A suíte roda em duas fases (`vitest.config.ts`), para não estourar prazo quando várias suítes
+dividem o mesmo Postgres:
+
+1. `rapidos` + `migracoes`, em paralelo (`LW_TEST_MAX_WORKERS`, padrão 4). `migracoes` são os
+   arquivos que aplicam/reaplicam migrações dentro do teste (prazo de 90 s).
+2. `mundo`, depois da fase 1: testes de mundo inteiro (população de 1.000, motor completo em
+   HTTP, CLIs como processo filho, replay), no máximo 3 arquivos por vez, prazo de 180 s.
+
+`LW_TEST_HEAVY` escolhe as fases: `on` (padrão), `off` (só a fase 1, para o ciclo rápido de
+desenvolvimento) ou `only` (só a fase 2). No PowerShell: `$env:LW_TEST_HEAVY='off'; npm test`.
+
+Testes que montam o mesmo mundo várias vezes usam `createTestDatabaseFrom` (`test/helpers/db.ts`):
+migrações e seed rodam uma vez por execução num banco-modelo (`lw_test_tpl_*`) e cada teste
+ganha uma cópia (`CREATE DATABASE ... TEMPLATE`). Os modelos são apagados no fim da execução.
+
+Modelos e clones guardam a hora de criação em `COMMENT ON DATABASE` (`lw_test criado em <ISO>`).
+Se uma execução for interrompida, o `globalSetup` da próxima apaga os `lw_test_*` (modelos e
+clones) de outras execuções com mais de 30 minutos e sem conexão. Se o modelo ainda tiver conexão
+na hora da cópia, o erro lista os processos (`pg_stat_activity`) que o seguram.
+
+`LW_TEST_MAX_WORKERS` aceita um inteiro de 1 a 32; outro valor interrompe a suíte com erro.
+
+Os prazos ficam no projeto (`test/helpers/suite-groups.ts`). Um `vi.setConfig` no arquivo
+substitui o prazo do projeto; `test/suite-config.test.ts` falha se um arquivo baixar o prazo do
+seu grupo, e todo padrão das listas de grupos precisa achar arquivos.
+
 ## Ponta a ponta sem FXServer (`test/e2e/`)
 
 `FakeBridge` (`test/e2e/fake-bridge.ts`) simula a `lw_bridge` falando o `docs/CONTRACT.md` por HTTP

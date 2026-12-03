@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { pino } from 'pino';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { IntentResolver } from '../src/agent/IntentResolver.js';
 import type { TickContext } from '../src/clock/scheduler.js';
 import { withTransaction, type Pool } from '../src/db.js';
@@ -30,13 +30,11 @@ import {
 import { runRoutineTick } from '../src/domain/routine/index.js';
 import { configFields } from '../src/config.js';
 import { buildApp } from '../src/http/app.js';
-import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
-import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { createTestDatabase, createTestDatabaseFrom, type TestDatabase } from './helpers/db.js';
 
-// Cada teste monta um mundo (migração + seed de 1.000); sob carga do Postgres compartilhado, 30 s não bastam.
-// O afterAll apaga vários bancos: hook com folga também (revisão do #45).
-vi.setConfig({ testTimeout: 180_000, hookTimeout: 300_000 });
+// Arquivo pesado: roda na fase "mundo" do vitest.config.ts (prazo de 180 s, hook de 300 s); cada
+// teste clona o mundo de um banco-modelo (createTestDatabaseFrom) e o afterAll apaga 4 por vez.
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T06:45:00.000Z');
@@ -44,17 +42,23 @@ const CARLOS = SEED_IDS.citizens.carlos;
 const dbs: TestDatabase[] = [];
 
 afterAll(async () => {
-  for (const db of dbs) await db.drop();
+  // Dezenas de mundos: apaga 4 por vez (um a um estourava o prazo do hook sob carga).
+  for (let i = 0; i < dbs.length; i += 4) await Promise.all(dbs.slice(i, i + 4).map((db) => db.drop()));
 });
 
 /** Carlos e família + coortes até 1.000 (sem o gerador: 3 individualizados, bem abaixo da meta). */
 async function world(name: string): Promise<TestDatabase> {
-  const db = await createTestDatabase(name);
+  // Clonado de um modelo montado uma vez por execução (migração + seed de 1.000): cada teste
+  // ganha a cópia em dezenas de ms em vez de refazer o mundo (o que sobrecarregava o Postgres).
+  const db = await createTestDatabaseFrom(name, {
+    key: 'promotion_mvp',
+    build: async (pool) => {
+      await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [VT]);
+      await seedCarlos(pool);
+      await seedPopulationMvp(pool);
+    },
+  });
   dbs.push(db);
-  await runMigrations(db.pool);
-  await db.pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [VT]);
-  await seedCarlos(db.pool);
-  await seedPopulationMvp(db.pool);
   return db;
 }
 
