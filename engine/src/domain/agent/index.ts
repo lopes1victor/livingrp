@@ -12,3 +12,7 @@ export { etaMinutes } from './validate/eta.js';
 export { checkReply } from './reply/ReplyGuard.js';
 export * from './reply/templates.js';
 export * from './budget/AiBudget.js';
+export * from './social/acts.js';
+export * from './social/lexicon.js';
+export * from './social/tone.js';
+export * from './validate/social.js';

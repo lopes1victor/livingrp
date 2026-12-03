@@ -22,6 +22,14 @@ Intenções possíveis (campo kind):
 - ASK_CLARIFICATION: falta informação obrigatória (missing).
 - CONFIRM_OFFER: o contato responde sim/não a uma proposta anterior do NPC (confirm_answer).
 
+Atos sociais (campo social_acts, opcional; deixe vazio se não houver):
+- insult, praise, threat, apology, thanks: o que o contato faz ao NPC na fala (intensity 1 leve, 2 clara, 3 forte).
+- promise: o contato promete algo verificável (object_kind pay/vote/meet; valores em centavos; deadline).
+- offer_bribe: oferece dinheiro em troca de um ato do cargo do NPC (object_kind bribe; amount_cents; quid).
+- pressure_arrest: manda o NPC prender alguém sem base (object_kind arrest; person).
+- offer_appointment, offer_amendment, ask_support, ask_favor: propostas políticas e pedidos.
+- Só classifique. Atos sobre terceiros ("o Zé é um ladrão") não entram.
+
 Regras:
 - Lugares são só referências: "named" com o texto do lugar, ou os tipos simbólicos. Nunca escreva coordenadas.
 - "aqui"/"onde estou" = requester_position; "casa" do contato = requester_home; casa/trabalho do NPC = npc_home/npc_workplace.

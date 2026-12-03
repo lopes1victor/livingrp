@@ -25,6 +25,7 @@ export function allowedNumbers(d: Decision): Set<string> {
     add(t.getUTCMinutes());
   }
   for (const n of f.status_text?.match(/\d+/g) ?? []) add(n);
+  for (const n of f.social?.question?.match(/\d+/g) ?? []) add(n);
   const c = d.counter_offer;
   if (c?.amount_cents !== undefined) {
     add(Math.floor(c.amount_cents / 100));

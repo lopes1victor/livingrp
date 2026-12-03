@@ -1,6 +1,7 @@
 // Tipos do Validator (ADR 0004 §3.3 e §4.4). Tudo dado: o snapshot é lido pelo chamador
 // (na mesma transação do commit, com FOR UPDATE) e entregue pronto às funções puras.
 import type { ClarifyField, Intent, IntentKind } from '../intent.js';
+import type { Tone } from '../social/tone.js';
 import { DEFAULT_WAGE_RULES, type WageRules } from './wage.js';
 
 export interface Vec3 {
@@ -177,7 +178,9 @@ export type ReasonCode =
   | 'R12_PERSONA_DECLINE'
   | 'R13_NOT_EMPLOYER'
   | 'R14_JOB_RULES'
-  | 'R15_NOTIFY_CONTENT';
+  | 'R15_NOTIFY_CONTENT'
+  /** R-REL-01 (ADR 0010 §8.1): com raiva `furious`, o NPC recusa pedidos não urgentes. */
+  | 'R16_UPSET';
 
 /** Categoria fechada de aviso a terceiros (§7.4). O `gist` nunca sai daqui. */
 export type NotifyTopic = 'arriving_home' | 'on_the_way' | 'running_late' | 'arrived' | 'generic_heads_up';
@@ -219,7 +222,14 @@ export interface CounterOffer {
   place_label?: string;
 }
 
+/** Resposta a um ato social confirmado, por código (o texto sai do template). */
+export type SocialAnswer = 'bribe_refused' | 'pressure_refused' | 'noted' | 'noted_political' | 'ack';
+
 export interface ReplyFacts {
+  /** Faixas do NPC sobre o falante, depois dos atos do turno (ADR 0010 §8). Nunca números. */
+  tone?: Tone;
+  /** Pergunta de confirmação de um ato ou resposta a um ato confirmado (ADR 0010 §5.3). */
+  social?: { question?: string; answer?: SocialAnswer };
   eta_minutes?: number;
   place_label?: string;
   contact_label?: string;

@@ -160,6 +160,8 @@ Fontes futuras (agressão física, presentes, testemunhas) entram como linhas no
 
 **Um pagamento, um efeito.** Um mesmo lançamento do ledger pode quitar uma dívida (ADR 0008) e cumprir um compromisso `pay` (§6). Para o par não ganhar `trust` +8 duas vezes, os dois caminhos usam a mesma chave de efeito, derivada da causa do lançamento: `ledger:<causa do lançamento>:rel:<subject>:<object>`. O primeiro a gravar vence, e o segundo é no-op pela `UNIQUE`. Quando o lançamento cumpre um compromisso, o verificador do compromisso grava antes (ele roda no mesmo consumidor pós-COMMIT, primeiro), então o efeito registrado é o de `commitment_kept` e o carma +2 do §6.4; a quitação da dívida não soma nada ao par. Calote e compromisso quebrado seguem a mesma regra, com a causa do evento de calote.
 
+**Mesma origem (revisão do #60):** a dívida (ADR 0008) e o compromisso `pay` são verificados a partir do **mesmo evento**: a entrada do ledger (`ledger_entries` com a causa do lançamento). O consumidor agrupa por essa causa e roda, na ordem, o verificador do compromisso e depois a quitação da dívida, na mesma transação; os dois derivam a chave de efeito da mesma causa, então o segundo nunca grava de novo. Nesta parte 1 (sem a dívida do ADR 0008 no main e sem compromissos), o consumidor só aplica período pago/falho e tarefa falha (`player_no_show`); a regra acima entra com a parte 2.
+
 ### 4.5 Quem tem estado
 
 - Só NPC `population_tier = 'individual'` é sujeito. Um NPC agregado não ganha entradas novas: o efeito é descartado e conta só em métrica.
@@ -229,7 +231,12 @@ ParsedTurn += { social_acts: SocialAct[] }   // default []; strict
 |---|---|---|
 | Léxico | `insult`, `praise`, `thanks`, `apology`, `threat` | o léxico acha o mesmo ato na mesma mensagem |
 | Padrão fixo | `promise`, `offer_*`, `ask_support`, `pressure_arrest` | um padrão do `social_patterns_v1` casa, e o objeto que ele extrai é igual ao rascunho da IA (mesmo tipo, mesmo valor, mesmo alvo) |
-| Pergunta de confirmação | os atos com objeto, quando só a IA os viu | a decisão vira `ASK_CLARIFICATION` com uma pergunta fechada montada por template a partir do objeto resolvido ("Você está me oferecendo R$ 500 para eu votar sim no projeto 12?"). Uma resposta afirmativa pelo léxico ("sim", "isso", "exato") na próxima mensagem do jogador confirma; qualquer outra coisa descarta. O ato confirmado é gravado com `caused_by` = a mensagem da confirmação e `params.proposed_by` = o ato original. |
+| Pergunta de confirmação | os atos com objeto, quando só a IA os viu | a decisão vira `ASK_CLARIFICATION` com uma pergunta fechada montada por template a partir do objeto resolvido ("Você está me oferecendo R$ 500 para eu votar sim no projeto 12?"). Uma resposta afirmativa pelo léxico ("sim", "isso", "exato") na próxima mensagem do jogador **ao mesmo NPC** confirma; qualquer outra coisa descarta. O ato confirmado é gravado com `caused_by` = a mensagem da confirmação e `confirms_act_id` = o ato original. Detalhes da pendência abaixo. |
+
+**Onde fica a pergunta pendente (revisão do #60).** A pendência é a própria linha do ato em `social_acts`, com `status = 'awaiting_confirmation'` (não há tabela nem estado em memória). A resposta grava uma linha **nova** com `confirms_act_id` = a pendente (`UNIQUE`: uma pendência só tem uma resposta), e a linha original nunca muda (só acréscimo).
+- **Janela:** conta só as mensagens `phone.message.inbound` do **mesmo jogador** (`from_citizenid`) para o **mesmo NPC** (`to_number`), em `ingest_seq` depois da mensagem que criou a pendência, até `LW_REL_CONFIRM_WINDOW_MSGS` (padrão 1, contando a resposta). Mensagens do jogador a outros NPCs não contam nem confirmam.
+- **Uma pergunta por mensagem:** se a mensagem tem mais de um ato com objeto que só a IA viu, pergunta-se só sobre o **primeiro na ordem normalizada** (por ato, depois intensidade decrescente). Os outros ficam registrados com motivo `not_asked` e o "sim" não os confirma (REL-23/REL-24).
+- **R-REL-02 de novo no "sim":** o objeto é conferido outra vez contra o mundo **do turno do "sim"** (o alvo pode ter deixado o cargo, o projeto pode ter saído de votação) e o teto diário de `pressure_arrest` é checado de novo. Se não confere, a resposta grava a linha só registrada, com o motivo, e sem carma.
 
 **Sem confirmação, o ato fica só registrado:** uma linha em `social_acts` com `confirmed = false` e intensidade aplicada 0 para carma, compromisso e notícia. Os atos puramente sociais (léxico) sem corroboração ainda mexem no par com intensidade 1 (o erro é pequeno e esfria); os atos com objeto não mexem em nada.
 
@@ -448,7 +455,7 @@ Mudar uma meia-vida ou fator muda o resultado do replay. Por isso a configuraç�
 - `commitments` e `commitment_events`, com índice `(deadline_virtual) WHERE status = 'open'`.
 - `memories.moral_weight smallint NOT NULL DEFAULT 0`, com o **índice parcial** `memories (citizen_id, subject_ref) WHERE moral_weight <> 0` para a leitura de `known_reputation` (só as memórias com peso, que são poucas).
 - `rel_rules_versions (version, config_hash, created_at)`.
-- `admin_actions`: ação `relationship.reveal` no CHECK, se ele existir.
+- `admin_actions`: ação `relationship.reveal` no CHECK. **Fica fora da 0028** (parte 1 não tem as telas de relação do admin): entra numa migração própria, com a tela (REL-17).
 - A migração não insere nem altera NPC (regra 7 não se aplica) e é independente da ordem relativa às demais.
 
 ## 12. Testes de aceite (Given / When / Then)
@@ -477,8 +484,8 @@ Mudar uma meia-vida ou fator muda o resultado do replay. Por isso a configuraç�
 | REL-20 | (a) dois turnos de NPCs diferentes que gravam pares cruzados (A→jogador, B→jogador) e um verificador de compromisso; (b) a **folha do C5** pagando o NPC A enquanto o turno de A grava o par A→jogador e o consumidor aplica o período pago ao par A→empregador; (c) um **lançamento no ledger** que cumpre um `pay` aberto de A, com o turno de A e o job de prazo do mesmo compromisso | em paralelo, 50 repetições com pausa injetada depois da primeira trava | nenhum deadlock (40P01); em `pg_locks` ninguém espera par ou compromisso segurando conta do ledger; a transação do ledger não trava par; o resultado é igual ao da execução em série; o compromisso tem um único desfecho |
 | REL-21 | **gorjeta × propina:** o LLM propõe `offer_bribe` para "fica com o troco, valeu" ao garçom, e para "toma 50 pra você" ao guarda sem contrapartida | commit | `social_acts` com `confirmed = false` (motivo `no_public_role` / `no_quid_pro_quo`); nenhum carma, compromisso ou candidato a notícia; o garçom recebe no máximo `thanks` |
 | REL-22 | "toma 50 e esquece a multa" ao guarda (padrão fixo casa, guarda é policial, multa resolvida) | commit | `offer_bribe` confirmado pela via `pattern`; carma −5; proposta avaliada por regra |
-| REL-23 | o LLM propõe `offer_bribe` e `pressure_arrest` sem léxico nem padrão | commit | os dois só registrados; a decisão vira `ASK_CLARIFICATION` com a pergunta fechada; sem carma, compromisso nem notícia |
-| REL-24 | o mesmo do REL-23, e o jogador responde "sim" | próximo turno | o ato é gravado confirmado (via `question`, `caused_by` = a mensagem do "sim"); carma aplicado uma vez; responder "não" ou outra coisa não grava nada |
+| REL-23 | o LLM propõe `offer_bribe` e `pressure_arrest` sem léxico nem padrão | commit | os dois só registrados: `offer_bribe` (1º na ordem normalizada) como `awaiting_confirmation`, `pressure_arrest` com motivo `not_asked`; a decisão vira `ASK_CLARIFICATION` com **uma** pergunta fechada, sobre o 1º; sem carma, compromisso nem notícia |
+| REL-24 | o mesmo do REL-23, e o jogador responde "sim" ao mesmo NPC | próximo turno | só o ato perguntado é gravado confirmado (via `question`, `caused_by` = a mensagem do "sim", `confirms_act_id` = a pendência), depois de passar de novo no R-REL-02; carma aplicado uma vez; "não", outra coisa, um "sim" a outro NPC ou um "sim" fora da janela não gravam nada |
 | REL-25 | `pressure_arrest` dirigido a um NPC que não é policial | commit | só registrado (motivo `target_not_police`); nenhum carma |
 | REL-26 | `promise` `pay` em que o LLM diz R$ 5.000 e o texto diz "quinhentos"; e `vote` num projeto arquivado | commit | os dois só registrados (`amount_mismatch` / `bill_not_in_voting`); nenhum compromisso |
 | REL-27 | o código da F5 (coortes) | teste de arquitetura | nenhum import do leitor de `karma_entries`; o voto da coorte muda só com fato `public:` que chegou a ela |
