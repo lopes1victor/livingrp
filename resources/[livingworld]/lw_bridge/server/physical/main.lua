@@ -479,7 +479,7 @@ local function make_handler(cmd_type)
             local ok, e = pcall(spec.run, entry, job, p)
             if not ok then
                 log('error', ('%s %s falhou: %s'):format(cmd_type, cmd.id, tostring(e)))
-                finish(entry, job, 'failed', 'erro interno da ponte')
+                finish(entry, job, 'failed', 'bridge_internal_error')
             end
         end)
         return nil -- resultado vem por complete()

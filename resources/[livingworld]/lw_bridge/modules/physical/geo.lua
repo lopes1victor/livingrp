@@ -14,12 +14,12 @@ M.finite = finite
 ---@param v any
 ---@return table? coords {x,y,z}, string? err
 function M.coords(v)
-    if type(v) ~= 'table' then return nil, 'coords ausente' end
+    if type(v) ~= 'table' then return nil, 'missing_coords' end
     local x, y, z = v.x, v.y, v.z
-    if not (finite(x) and finite(y) and finite(z)) then return nil, 'coords inválido' end
+    if not (finite(x) and finite(y) and finite(z)) then return nil, 'invalid_coords' end
     local b = M.BOUNDS
     if x < b.min_x or x > b.max_x or y < b.min_y or y > b.max_y or z < b.min_z or z > b.max_z then
-        return nil, 'coords fora do mapa'
+        return nil, 'coords_out_of_map'
     end
     return { x = x + 0.0, y = y + 0.0, z = z + 0.0 }
 end

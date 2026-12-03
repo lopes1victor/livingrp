@@ -199,7 +199,7 @@ describe('payload npc.* (dados do motor não confiáveis)', function()
 
     it('coordenadas fora do mapa / não numéricas são recusadas', function()
         local _, err = Payload.materialize(mat({ coords = { x = 1e9, y = 0, z = 0 } }), cfg)
-        assert.are.equal('coords fora do mapa', err)
+        assert.are.equal('coords_out_of_map', err)
         assert.is_nil((Payload.materialize(mat({ coords = { x = '1', y = 0, z = 0 } }), cfg)))
         assert.is_nil((Payload.materialize(mat({ coords = { x = 0 / 0, y = 0, z = 0 } }), cfg)))
     end)

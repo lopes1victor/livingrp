@@ -85,12 +85,12 @@ Conferir:
 | Idempotência | repetir o **mesmo** curl (mesma `idempotency_key`, novo comando) | `ok` igual, **saldo não muda de novo** |
 | Idempotência após reinício | `restart lw_bridge` e repetir | igual ao anterior (chave persistida em KVP) |
 | Reinício + deadline vencido | repetir a mesma `idempotency_key` com `"deadline_s": -1` depois do `restart lw_bridge` | resultado **original** (`ok`), nunca `deadline`; saldo não muda |
-| Chave reutilizada | mesma `idempotency_key` com outro `amount_cents` | `rejected` "idempotency_key já usada com outro payload" |
-| Saldo insuficiente | cobrar mais que o saldo do banco | `failed` "saldo insuficiente" `{charged:false}`; saldo intacto |
-| Centavos quebrados | `amount_cents: 2550` | `rejected` "múltiplo de 100" |
-| Jogador offline | `citizenid` de alguém fora do jogo | `rejected` "jogador offline" |
+| Chave reutilizada | mesma `idempotency_key` com outro `amount_cents` | `rejected` `idempotency_key_conflict` |
+| Saldo insuficiente | cobrar mais que o saldo do banco | `failed` `insufficient_funds` `{charged:false}`; saldo intacto |
+| Centavos quebrados | `amount_cents: 2550` | `rejected` `amount_not_multiple_of_100` |
+| Jogador offline | `citizenid` de alguém fora do jogo | `rejected` `player_offline` (o motor reenfileira com a mesma chave) |
 | Deadline | `"deadline_s": -1` no corpo do `/mock/commands` | `failed` "deadline" |
-| Tipo desconhecido | `{"type":"server.exec","payload":{}}` | `rejected` "tipo de comando desconhecido" |
+| Tipo desconhecido | `{"type":"server.exec","payload":{}}` | `rejected` `unknown_command_type` |
 
 ### Celular (npwd): mensagens e ligações para NPC
 
@@ -191,7 +191,7 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 | F1 | Materializar oculto | parado olhando a rua; âncora ~250 m **atrás** de você | `ok {ped_net_id, vehicle_net_id, coords, heading, snapped_m}` + evento `materialized`; carro aparece fora da tela (girar a câmera durante o spawn não mostra "pop"); a 120–350 m de você |
 | F2 | Sem ponto escondido | âncora a 2 km, ou em área aberta toda à sua frente | `failed no_hidden_spawn` e nada criado (a ponte não relaxa a regra) |
 | F3 | Placa de jogador | `--plate` igual à placa de um carro seu (`player_vehicles`) | `rejected plate_conflict` |
-| F4 | Modelo proibido / fora do mapa | comando `raw` acima (zumbi) ou `coords` 99999 | `rejected` "ped_model não permitido" / "coords fora do mapa" |
+| F4 | Modelo proibido / fora do mapa | comando `raw` acima (zumbi) ou `coords` 99999 | `rejected` `model_not_allowed` / `coords_out_of_map` |
 | F5 | Já materializado | `materialize` de novo | `rejected invalid_state` (o primeiro continua) |
 | F6 | Supersede | `drive --to ...` e, antes de chegar, outro `drive --to ...` | 1º `failed superseded`, 2º segue; um comando ativo por NPC |
 | F7 | Dirigir até o jogador | `drive --follow CID`; ande 50 m | `en_route` a cada 5 s com `distance_remaining_m`; destino acompanha; ao chegar encosta 3 m à direita: `arrived` + `ok {parked:true}`; pisca-alerta. Rua sem acostamento/bloqueada: em 30 s `arrived {detail:"double_parked"}` + `ok {parked:false}` |

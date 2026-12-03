@@ -138,7 +138,7 @@ function Dispatcher:_run_async(cmd, hooks)
     local function complete(status, detail, data)
         if not STATUS[status] then
             self.log('error', ('handler de %s completou com status inválido'):format(cmd.type))
-            status, detail, data = 'failed', 'erro interno da ponte', nil
+            status, detail, data = 'failed', 'bridge_internal_error', nil
         end
         local r = result(status, detail, data)
         if not self.ledger:resolve(id, r) then return false end
@@ -149,7 +149,7 @@ function Dispatcher:_run_async(cmd, hooks)
     local okh, status, detail, data = pcall(self.handlers[cmd.type], cmd, complete)
     if not okh then
         self.log('error', ('handler de %s falhou: %s'):format(cmd.type, tostring(status)))
-        complete('failed', 'erro interno da ponte')
+        complete('failed', 'bridge_internal_error')
     elseif status ~= nil then
         complete(status, detail, data)
     end
@@ -189,17 +189,17 @@ function Dispatcher:_run(cmd)
     local handler = self.handlers[cmd.type]
     if not handler then
         if validate.COMMAND_TYPES[cmd.type] then
-            return result('rejected', 'não implementado')
+            return result('rejected', 'not_implemented')
         end
-        return result('rejected', 'tipo de comando desconhecido')
+        return result('rejected', 'unknown_command_type')
     end
     local okh, status, detail, data = pcall(handler, cmd)
     if not okh then
         self.log('error', ('handler de %s falhou: %s'):format(cmd.type, tostring(status)))
-        return result('failed', 'erro interno da ponte')
+        return result('failed', 'bridge_internal_error')
     elseif not STATUS[status] then
         self.log('error', ('handler de %s devolveu status inválido'):format(cmd.type))
-        return result('failed', 'erro interno da ponte')
+        return result('failed', 'bridge_internal_error')
     end
     return result(status, detail, data)
 end

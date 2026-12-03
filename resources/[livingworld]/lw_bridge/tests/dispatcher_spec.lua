@@ -67,13 +67,13 @@ describe('dispatcher de comandos', function()
         assert.are.equal('deadline', r.detail)
     end)
 
-    it('tipos do contrato ainda sem handler -> rejected "não implementado"', function()
+    it('tipos do contrato ainda sem handler -> rejected "not_implemented"', function()
         local d = new()
         for t in pairs(validate.COMMAND_TYPES) do
             if not t:match('^money%.') then
                 local _, r = d:process(cmd({ type = t, id = ('%08d-1111-4111-8111-111111111111'):format(#t) }))
                 assert.are.equal('rejected', r.status)
-                assert.are.equal('não implementado', r.detail)
+                assert.are.equal('not_implemented', r.detail)
             end
         end
     end)
@@ -82,7 +82,7 @@ describe('dispatcher de comandos', function()
         local d = new()
         local _, r = d:process(cmd({ type = 'server.execute_command' }))
         assert.are.equal('rejected', r.status)
-        assert.are.equal('tipo de comando desconhecido', r.detail)
+        assert.are.equal('unknown_command_type', r.detail)
     end)
 
     it('erro no handler vira failed sem derrubar a ponte', function()
