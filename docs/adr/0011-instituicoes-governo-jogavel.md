@@ -1,7 +1,7 @@
 # ADR 0011 — Estrutura institucional e governo jogável no MVP (F5-01, F5-02, esqueleto do F5-03)
 
 - Status: **proposto**. Só documentação; a implementação vem em PRs separados.
-- Data: 2026-12-03 (revisado pela revisão do #73: cumulação e trava `office:`, conferências do ledger, incidência dos impostos, sem emendas, mesma conta no aceite e no voto, contrato v0.5, vínculo do jogador, privacidade, padrões do guardião; escopo reduzido pelo guardião). Re-revisão do #73: nomeação do lobby só depois da sessão, `S` em inteiros, teto próprio da `cohort_tax`, semana de cada lançamento do tesouro e job `gov_treasury`, `fiscal_params` por id, partidos fechados, soltura e rebaixamento lendo `mandates`; decisões confirmadas pelo usuário em 03/12/2026 (§14)
+- Data: 2026-12-03 (revisado pela revisão do #73: cumulação e trava `office:`, conferências do ledger, incidência dos impostos, sem emendas, mesma conta no aceite e no voto, contrato v0.5, vínculo do jogador, privacidade, padrões do guardião; escopo reduzido pelo guardião). Terceira rodada: aprovação inicial positiva onde o governador venceu, teto da `cohort_tax` por parte e com as alíquotas de W, secretaria ocupada, adiamento único da posse, E6 com o imposto de consumo, `renova` com `spend_pref` 0. Re-revisão do #73: nomeação do lobby só depois da sessão, `S` em inteiros, teto próprio da `cohort_tax`, semana de cada lançamento do tesouro e job `gov_treasury`, `fiscal_params` por id, partidos fechados, soltura e rebaixamento lendo `mandates`; decisões confirmadas pelo usuário em 03/12/2026 (§14)
 - Migração da implementação: **nenhum número citado**. O §12 traz só o esquema proposto; a implementação reserva a próxima livre no `docs/MIGRATIONS.md` na hora.
 - Depende de: **#71** (ADR 0010 parte 2: `knownReputation`, compromissos, `verifyVote`, `LW_COMMITMENT_DEFAULT_DEADLINE_H`), ainda aberto. A implementação deste ADR só começa depois dele no `main`.
 - Origem: `docs/BACKLOG.md`, "Decisões de produto registradas" (um único jogador; o jogador começa como governador eleito no 1º mandato e pode perder; estado, municípios, distritos e assembleia; referência de design de simuladores de governo; governo jogável; governador condenado). Pedido do usuário: **simplificar, sem fazer um monstro**.
@@ -212,9 +212,11 @@ voto = yes se S ≥ θ;  no se S ≤ −θ;  abstain no meio
 
 - `bill(ref)` lê `bills` pelo número (status `voting`, `archived` ou `closed`).
 - `office(text)` resolve o cargo pelo título ou código; `speaker_can_appoint` é verdadeiro quando o falante é o governador em exercício e o cargo é `state.secretary.*` vago, ou ocupado por alguém que ele pode exonerar.
+- **Secretaria ocupada:** nomear alguém para uma secretaria com titular `active` **exonera primeiro o titular** (`dismissed`, evento `office.dismissed`, `recomputeOfficeLock` dele) na **mesma transação** do `office.appoint`, antes de abrir o mandato novo. Assim o índice único `(office_code) WHERE status IN ('active','pending')` nunca vê dois mandatos. Uma secretaria com nomeação `pending` continua recusando outra nomeação (`invalid_appointee`) até a posse ou a exoneração da pendente.
 - **A nomeação só passa a valer depois da sessão.** Se o nomeado é deputado com compromisso `vote` `open` em algum projeto em `voting`, o `office.appoint` é aceito, mas o mandato de secretário nasce `pending` (evento `office.appointment_scheduled`). A posse espera o fechamento da **última** dessas sessões. Assim o deputado vota ainda no exercício do mandato, e só depois entra em licença.
   - O COMMIT do fechamento da sessão enfileira o job `gov_appointment:<mandate_id>` (`dedupe_key` igual) para cada nomeação `pending` que não espera mais nenhuma sessão.
   - O job faz a posse numa transação própria, na ordem de travas do §9: cidadão → mandatos. O mandato de deputado vai para `on_leave`, o suplente apto assume (§3.3), o de secretário vira `active`, roda `recomputeOfficeLock` e grava o evento `office.appointed`.
+  - **Novo acordo durante a espera:** se o deputado aceita um novo acordo de voto enquanto a nomeação está `pending`, a posse passa a esperar também o fechamento dessa próxima sessão. Isso vale **uma vez só** por nomeação (o mandato guarda `deferrals`, 0 ou 1). Depois desse adiamento, nenhum acordo novo adia de novo: a posse acontece no fechamento já previsto, o deputado entra em `on_leave`, e todo compromisso `vote` dele em sessão que ainda não fechou vira `cancelled` (sem carma para ninguém), porque o devedor deixou a cadeira.
   - `office.dismiss` de uma nomeação `pending` a encerra (`dismissed`) sem posse.
   - Nomeação de quem não tem voto prometido em projeto `voting` toma posse na hora, no COMMIT da ação.
 - **Cumprimento do `appoint`:** quem resolve o compromisso `appoint` é um verificador no `RelationshipEventConsumer`, que consome `office.appointed` **depois do COMMIT** (ADR 0010 §6.3), nunca a transação do painel nem a do job. Ele fica `kept` com a posse dentro do prazo.
@@ -224,7 +226,7 @@ voto = yes se S ≥ θ;  no se S ≤ −θ;  abstain no meio
 
 | `code` | `tax_pref` | `spend_pref` | `preferred_areas` | Leitura |
 |---|---|---|---|---|
-| `renova` | 0 | +1 | `{infrastructure}` | governo; neutro em imposto, quer gastar em obras |
+| `renova` | 0 | 0 | `{infrastructure}` | governo, pragmático; neutro em imposto e no gasto total, prioriza obras |
 | `popular` | +1 | +1 | `{health, education}` | aceita imposto maior e mais gasto social |
 | `mercado` | −1 | −1 | `{security}` | quer imposto e gasto menores, prioriza segurança |
 
@@ -336,18 +338,24 @@ Recusa volta como `gov.panel` com `notice` e um código da lista fechada: `not_g
 
 - **Base de consumo:** Σ `cohort_consumption.amount_cents` da região e semana (ADR 0008 §8).
 - **Base de renda (definição nova, determinística):** Σ sobre as células `employed` da região, no fim da semana, de `size × LW_GOV_COHORT_WAGE[income_band]`, com uma tabela semanal por faixa de renda (`low`, `mid`, `high`) em centavos, múltiplos de 100.
-- **Valor:** `floor100(base_consumo × consumption_tax_bps / 10000) + floor100(base_renda × income_tax_bps / 10000)`, com os `fiscal_params` de W.
-- **Teto por constantes próprias** (como o `LW_ECON_WAGE_CAP_PER_WORKER_WEEK` do ADR 0008 §3.5), independentes de `LW_GOV_COHORT_WAGE` e da tabela de consumo que geram a base:
+- **Valor (antes do teto):** `floor100(base_consumo × consumption_tax_bps / 10000) + floor100(base_renda × income_tax_bps / 10000)`, com os `fiscal_params` de W.
+- **Teto por constantes próprias** (como o `LW_ECON_WAGE_CAP_PER_WORKER_WEEK` do ADR 0008 §3.5), independentes de `LW_GOV_COHORT_WAGE` e da tabela de consumo que geram a base, calculado com as **alíquotas de W** e com **um teto para cada parte**:
 
   ```
-  teto(região, W) = floor100(Σ_células size × LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA × LW_GOV_TAX_MAX_BPS / 10000)
-                  + floor100(Σ_employed size × LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER × LW_GOV_TAX_MAX_BPS / 10000)
+  parte_consumo = floor100(base_consumo × consumption_tax_bps_W / 10000)
+  parte_renda   = floor100(base_renda   × income_tax_bps_W      / 10000)
+
+  teto_consumo  = floor100(Σ_células  size × LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA × consumption_tax_bps_W / 10000)
+  teto_renda    = floor100(Σ_employed size × LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER        × income_tax_bps_W      / 10000)
+
+  valor emitido = min(parte_consumo, teto_consumo) + min(parte_renda, teto_renda)
   ```
 
-  - `LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA`: acima da **soma** por pessoa e semana de todas as categorias de consumo das coortes, com o aluguel no pior tamanho médio de domicílio;
-  - `LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER`: acima do maior valor de `LW_GOV_COHORT_WAGE`.
-  - Com a configuração coerente, o valor nunca passa do teto. Se passar (por exemplo, `LW_GOV_COHORT_WAGE` aumentado sem mexer no teto), emite só até o teto e grava o alerta `gov.cohort_tax_cap_exceeded`; o excedente não é emitido nem guardado. Mudar a tabela que gera a base **não** mexe no teto.
-- As duas bases, as alíquotas, o teto e o valor ficam em `gov_cohort_tax_bases (region_code, week, consumption_cents, income_cents, consumption_tax_bps, income_tax_bps, cap_cents, amount_cents)`, para a conferência recalcular.
+  - `LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA` (padrão 100000 centavos por pessoa e semana): acima da **soma** por pessoa e semana de todas as categorias de consumo das coortes, com o aluguel no pior tamanho médio de domicílio. O PR de implementação confere o padrão contra os preços de `LW_ECON_PRICES`;
+  - `LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER` (padrão 150000 centavos por trabalhador e semana): acima do maior valor de `LW_GOV_COHORT_WAGE` (120000).
+  - Como as duas partes usam a mesma alíquota da base e do teto, a comparação é, na prática, base por pessoa contra constante por pessoa. Uma parte nunca empresta folga à outra.
+  - Com a configuração coerente, nenhuma parte passa do seu teto. Se passar (por exemplo, `LW_GOV_COHORT_WAGE` aumentado acima de `LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER` sem mexer no teto), aquela parte emite só até o teto dela e grava o alerta `gov.cohort_tax_cap_exceeded` (com a parte: `consumption` ou `income`); o excedente não é emitido nem guardado. Mudar a tabela que gera a base **não** mexe no teto.
+- As duas bases, as alíquotas, os dois tetos e o valor ficam em `gov_cohort_tax_bases (region_code, week, consumption_cents, income_cents, consumption_tax_bps, income_tax_bps, cap_consumption_cents, cap_income_cents, amount_cents)`, para a conferência recalcular.
 - `lw_world_tick_issue_key_allowed` passa a aceitar `^gov:cohort_tax:\S`. Nenhuma outra família `gov:` emite: `gov:spend:` com causa `tick:` como chave de emissão é recusado no COMMIT.
 
 **Gasto por área:** tesouro → `sinkToWorld`, chave `gov:spend:<semana>:<area>`, valor `floor100(spending_weekly_cents × share / 10000)`, com os `fiscal_params` de W.
@@ -363,8 +371,13 @@ Projetos e decretos **nunca** lançam dinheiro: só mudam `fiscal_params`. Quem 
 - **E6 (nova), tesouro, exata, por semana de atribuição:**
   - **Quando roda:** como a E2, só depois que **todas** as unidades fecharam ou congelaram W (todos os domicílios, todos os `economy_cohorts:<região>` e o `gov_treasury`). Um lançamento atrasado atribuído a uma W já conferida (imposto de um salário em atraso) faz o fechamento que o grava enfileirar de novo a E6 de W.
   - **Famílias fechadas:** **toda** linha da conta do tesouro pertence a uma das quatro famílias (`gov:cohort_tax:`, `gov:tax:income:`, `gov:tax:consumption:`, `gov:spend:`) e traz uma semana válida na chave. Qualquer outra linha (`admin:`, seed, transferência manual) quebra a E6.
-  - **Igualdade:** Σ das linhas do tesouro atribuídas a W = Σ `gov:cohort_tax:` + Σ `gov:tax:income:` + Σ `gov:tax:consumption:` − Σ `gov:spend:` de W. O saldo do tesouro é a soma dessas parcelas sobre todas as semanas, qualquer que seja a ordem real em que as unidades fecharam.
-  - **Valores recalculáveis:** para cada região, a `gov:cohort_tax:` de W é igual ao valor recalculado de `gov_cohort_tax_bases` com o `fiscal_params` de W e ≤ o teto; cada `gov:spend:` de W é igual a `floor100(spending_weekly_cents × share / 10000)` da linha vigente em W; cada `gov:tax:income:` é igual a `floor100(salário × income_tax_bps / 10000)` do `econ:wage:` correspondente, com a alíquota da semana de origem.
+  - **Saldo por atribuição:** com as famílias fechadas, o saldo do tesouro é a soma das parcelas de todas as semanas, qualquer que seja a ordem real em que as unidades fecharam. A força da E6 não está nessa soma, e sim nas famílias fechadas e no recálculo de **cada** lançamento a partir da sua fonte:
+  - **Recálculo, família por família:**
+    - `gov:cohort_tax:` de cada região em W = `min(parte, teto)` de cada parte, recalculado de `gov_cohort_tax_bases` com o `fiscal_params` de W;
+    - `gov:spend:` de cada área em W = `floor100(spending_weekly_cents × share / 10000)` da linha vigente em W, e há exatamente um por área;
+    - `gov:tax:income:` = `floor100(salário × income_tax_bps / 10000)` do `econ:wage:` correspondente, com a alíquota da semana de origem, e há exatamente um para cada `econ:wage:` com imposto maior que 0;
+    - `gov:tax:consumption:` = `floor100(x × consumption_tax_bps / 10000)` sobre o `econ:expense:` correspondente (mesmo domicílio, categoria e semana), com a alíquota de W, e há exatamente um para cada `econ:expense:` com imposto maior que 0.
+  - Um imposto sem a linha de origem, uma linha de origem sem o imposto devido, ou um valor diferente do recalculado quebra a E6.
   - Divergência grava `economy_checks` com `ok = false` e `system_alerts`.
 
 ## 7. Opinião das coortes (pesquisa)
@@ -381,7 +394,17 @@ fiscal (milipontos) = − Σ_imposto (Δbps_imposto × k_tax × peso(faixa, impo
 r_área       = (gasto_área_W × pop_seed × 1000) / (gasto_área_seed × pop_W) − 1000   (milésimos)
 ```
 
-- **base(região):** a aprovação no seed, derivada do voto para governador na região (§3.5): `(renova_bps × 2 − 10000) / 100`, igual para as três faixas. Com o seed: Los Santos −20, Sandy Shores −14, Paleto Bay −12.
+- **base(região):** a aprovação no seed, derivada do voto para governador na região (§3.5), igual para as três faixas. O governador recém-eleito começa **levemente positivo** onde venceu:
+
+  ```
+  venceu na região (gov_bps ≥ maior adversário):  base = clamp( 5 + (gov_bps − segundo_bps) / 100,  5,  15)
+  perdeu na região:                               base = clamp(−5 − (vencedor_bps − gov_bps) / 100, −10, −5)
+  ```
+
+  - `gov_bps` é a fatia da chapa do governador (o `renova` no seed); `segundo_bps`, a maior fatia entre os adversários; `vencedor_bps`, a fatia de quem venceu a região.
+  - Com o seed: Los Santos **+9** (margem 4), Sandy Shores **+15** (margem 10) e Paleto Bay **+15** (margem 12, cortada no teto).
+  - A base de região perdida é simétrica e nunca passa de −10, longe do gatilho de protesto do ADR 0012 (`LW_AMBIENT_PROTEST_APPROVAL` = −20). O seed não tem região perdida, mas a fórmula cobre o caso.
+  - Padrão do guardião (§14). `inputs` grava `gov_bps`, `segundo_bps` ou `vencedor_bps`, a margem e a `base`.
 - **gasto_área:** o `gov:spend` da área na semana (o de W e o da linha do seed); `pop` é a população do estado (coortes + individualizados vivos) no fim da semana, e `pop_seed` fica gravado no seed. O gasto é estadual, então `r_área` é o mesmo em todas as regiões.
 - **Constantes do seed** (em `gov_rules_versions`): `k_tax` = 2 (pontos por ponto percentual de alíquota, com peso 1000); `k_spend` = 20 (pontos por 100% a mais de gasto per capita, com `pref` somando 1000).
 
@@ -429,8 +452,8 @@ r_área       = (gasto_área_W × pop_seed × 1000) / (gasto_área_seed × pop_W
 | `LW_GOV_DECREE_SHIFT_BPS` | `500` | remanejamento por decreto, contra a última lei vigente |
 | `LW_GOV_OPEN_BILLS_MAX` | `3` | projetos do governador em votação ao mesmo tempo |
 | `LW_GOV_COHORT_WAGE` | `{"low":30000,"mid":60000,"high":120000}` (centavos por semana, ilustrativo) | base de renda das coortes |
-| `LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER` | acima do maior valor de `LW_GOV_COHORT_WAGE` (ilustrativo: `150000`) | teto da `cohort_tax`, parte de renda (§6.3) |
-| `LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA` | acima da soma por pessoa de todas as categorias de consumo das coortes, aluguel no pior tamanho médio | teto da `cohort_tax`, parte de consumo (§6.3) |
+| `LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER` | `150000` (centavos por trabalhador e semana; acima do maior valor de `LW_GOV_COHORT_WAGE`) | teto da `cohort_tax`, parte de renda (§6.3) |
+| `LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA` | `100000` (centavos por pessoa e semana; acima da soma por pessoa de todas as categorias de consumo das coortes, aluguel no pior tamanho médio; conferido contra `LW_ECON_PRICES` no PR de implementação) | teto da `cohort_tax`, parte de consumo (§6.3) |
 | `lw_gov_action_rate` (convar da ponte) | `5/10s` | limite das ações de mudança do `gov.action` |
 | `lw_gov_view_rate` (convar da ponte) | `30/10s` | limite do `panel.view` (só leitura) |
 
@@ -467,6 +490,7 @@ mandates      (id uuid PK, office_code text, holder_citizen_id uuid NULL, reserv
                started_virtual timestamptz NULL, ends_virtual timestamptz NULL, ended_virtual timestamptz NULL,
                ended_reason text NULL CHECK (ended_reason IN ('term_end','criminal_conviction','impeachment',
                  'death','resignation','dismissed','replaced')),
+               deferrals smallint NOT NULL DEFAULT 0 CHECK (deferrals BETWEEN 0 AND 1),   -- adiamento da posse pending (§4.4)
                caused_by text,
                CHECK (holder_citizen_id IS NOT NULL OR reserved_for IS NOT NULL))
   -- únicos parciais: (office_code) WHERE status IN ('active','pending');
@@ -486,7 +510,8 @@ fiscal_params (id bigserial PK, valid_from_week text NOT NULL, income_tax_bps in
   -- estado completo por linha; vigente em W = maior id com valid_from_week <= W
 gov_treasury_weeks (week text PK, closed_virtual timestamptz, caused_by text)   -- marcador do job gov_treasury
 gov_cohort_tax_bases (region_code text, week text, consumption_cents bigint, income_cents bigint,
-                      consumption_tax_bps int, income_tax_bps int, cap_cents bigint, amount_cents bigint,
+                      consumption_tax_bps int, income_tax_bps int, cap_consumption_cents bigint, cap_income_cents bigint,
+                      amount_cents bigint,
                       PRIMARY KEY (region_code, week))
 gov_actions   (event_id uuid PK, citizen_id uuid, action text, params jsonb, result text,
                reason_code text NULL, panel jsonb, created_virtual timestamptz)   -- só ações de mudança
@@ -510,7 +535,7 @@ Nos testes de voto, os números estão em milésimos (§4.3), com os pesos padr�
 
 | Id | Dado | Quando | Então |
 |---|---|---|---|
-| GOV-01 | banco novo | roda o seed, depois o primeiro `player.loaded` | antes do login: o mandato de governador existe com `reserved_for = 'player'` e sem titular; vice, 3 prefeitos, 15 deputados (5 × 5 × 5) e 4 secretários são NPCs com trava `office:`; câmaras só em `council_seats`; votos ≤ eleitorado em cada região, para governador e para o legislativo; os 2 projetos da oposição em `voting`; o tesouro com saldo 0 e a primeira linha de `fiscal_params` com `gasto_seed`. Depois do login: o jogador é o titular, com trava `office:`. Rodar o seed de novo ou reprocessar o evento não muda nada |
+| GOV-01 | banco novo | roda o seed, depois o primeiro `player.loaded` | antes do login: o mandato de governador existe com `reserved_for = 'player'` e sem titular; vice, 3 prefeitos, 15 deputados (5 × 5 × 5) e 4 secretários são NPCs com trava `office:`; câmaras só em `council_seats`; votos ≤ eleitorado em cada região, para governador e para o legislativo; os 2 projetos da oposição em `voting`; o tesouro com saldo 0 e a primeira linha de `fiscal_params` com `gasto_seed`; a pesquisa da semana 0 é ≥ 5 em todas as regiões e faixas (Los Santos +9, Sandy Shores +15, Paleto Bay +15, §7). Depois do login: o jogador é o titular, com trava `office:`. Rodar o seed de novo ou reprocessar o evento não muda nada |
 | GOV-02 | o mandato já vinculado | `player.loaded` de um 2º personagem do Qbox | nada muda; o 2º personagem recebe o painel só de leitura com `not_governor`. Com `LW_GOV_PLAYER_CITIZENID`, só aquele `citizenid` vincula |
 | GOV-03 | os votos legislativos do seed | D'Hondt por região | 3/3/3, 1/1/1 e 1/1/1, iguais à tabela do §3.5 |
 | GOV-04 | deputado com a função de presidente | é nomeado secretário; depois exonerado | o mandato de deputado vai para `on_leave` e o suplente apto assume; a presidência passa pela regra do §3.3 e não volta; a trava dele continua começando com `office:` o tempo todo (o teste confere **só o prefixo**, não o id); a do suplente some quando ele devolve a cadeira (`replaced`), e ele volta ao topo dos suplentes da `party_lists`; outra trava (`custody:`) nunca é sobrescrita |
@@ -524,13 +549,14 @@ Nos testes de voto, os números estão em milésimos (§4.3), com os pesos padr�
 | GOV-12 | ponte com `LW_BRIDGE_CONTRACT_VERSION` = 0.4 | o jogador entra | nenhum `gov.panel` emitido, alerta `gov.panel_unsupported`; sessões e impostos seguem. Com a v0.5 e o jogador offline, `gov.panel` termina em `rejected player_offline` |
 | GOV-13 | lei sancionada que sobe o imposto de consumo; um domicílio sem saldo para tudo | fechamento da semana seguinte | o domicílio paga `x` + `floor100(x × r)`, o que faltou vira dívida **da despesa** e nenhuma dívida de imposto; o imposto de renda sai logo depois do salário; reprocessar a semana não duplica |
 | GOV-14 | uma semana W com impostos e `gov:cohort_tax:`; um salário de W pago em atraso na semana W+2 | conferência | E1 aceita `gov:cohort_tax:`; E5 fecha exata com o termo de impostos pagos ao governo (só contas ativas) e sem a `cohort_tax`; a E6 de W só roda depois que todas as unidades e o `gov_treasury` fecharam W, e fecha exata; o imposto do salário atrasado tem chave e alíquota de W, conta em W e reabre a E6 de W, que fecha de novo; a `cohort_tax` de cada região é igual à recalculada e ≤ o teto. Uma semana recuperada atrasada dá o mesmo resultado. Uma linha `admin:` no tesouro faz a E6 falhar |
-| GOV-15 | `issueFromWorld` com causa `tick:` e chave `gov:spend:x`; e `LW_GOV_COHORT_WAGE` aumentado acima de `LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER`, sem mexer no teto | COMMIT; fechamento | a primeira é recusada por `lw_ledger_check_restricted`; na segunda, o teto não muda, o `gov_treasury` emite só até ele e grava `gov.cohort_tax_cap_exceeded` |
+| GOV-15 | `issueFromWorld` com causa `tick:` e chave `gov:spend:x`; e `LW_GOV_COHORT_WAGE` aumentado acima de `LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER`, sem mexer no teto | COMMIT; fechamento | a primeira é recusada por `lw_ledger_check_restricted`; na segunda, com uma região de uma única célula `employed` `high` de `size` 100, `LW_GOV_COHORT_WAGE.high` = 160000 e renda a 1.000 bps: `parte_renda = floor100(100 × 160000 × 1000 / 10000)` = 1.600.000 e `teto_renda = floor100(100 × 150000 × 1000 / 10000)` = 1.500.000; o `gov_treasury` emite 1.500.000 na parte de renda, grava `gov.cohort_tax_cap_exceeded` (parte `income`), e a parte de consumo não é afetada. Com a renda a 2.000 bps, parte e teto dobram (3.200.000 contra 3.000.000) e o alerta dispara do mesmo jeito: a alíquota não abre folga |
 | GOV-16 | os mesmos parâmetros | a opinião é calculada duas vezes | valores e `inputs` idênticos; +100 bps no imposto de consumo dá −2 na faixa `low`, −1 na `mid` e 0 na `high` (§7), e baixa o termo `O` dos deputados da região |
 | GOV-17 | o código deste ADR | teste de arquitetura | nenhum módulo de voto, opinião, pesquisa ou eleição importa o leitor de `karma_entries` (REL-27) |
 | GOV-18 | o jogador condenado, com custódia `serving`, e outro cenário com impeachment | registra a candidatura | aceita nos dois (regra E1), como o teste 36 do ADR 0009 |
 | GOV-19 | uma sessão com votos e ações do painel | `/metrics` | só as contagens do §9, sem id, nome, voto nominal, ação por tipo nem valor |
 | GOV-20 | um suplente da lista em custódia; e um deputado preso que recebe mandato e depois é solto | a cadeira vaga; a soltura | o suplente em custódia é pulado e fica na mesma posição; na soltura, `custody:` sai e `recomputeOfficeLock` grava `office:`; com a trava nula à força, o rebaixamento ainda recusa o titular, porque lê `mandates` |
 | GOV-21 | duas leis sancionadas e um decreto na mesma semana | fechamento da semana seguinte | três linhas de `fiscal_params` com a mesma `valid_from_week`; vale a de maior `id`, que contém os efeitos das três na ordem do `id`; um decreto que passa de 500 bps em relação à última lei vigente é recusado com `decree_limit` |
+| GOV-22 | a secretaria de saúde com titular; e um deputado com nomeação `pending` | o governador nomeia outro para a saúde; o deputado aceita um 2º e um 3º acordo de voto em sessões seguintes | o titular é exonerado (`dismissed`) e o novo toma posse na mesma transação, sem violar o índice único; o 2º acordo adia a posse até a próxima sessão fechar (`deferrals` = 1); o 3º não adia: a posse acontece no fechamento previsto e o `vote` do 3º acordo vira `cancelled`, sem carma |
 
 ## 14. Padrões do guardião, revisáveis pelo usuário
 
@@ -544,11 +570,12 @@ Mesma convenção da Emenda 1 do ADR 0009: o guardião fixou estes valores para 
 | Assembleia | 15 deputados, 9/3/3, **5 × 5 × 5** sem maioria | **confirmado pelo usuário em 03/12/2026** | 6 × 5 × 4 (governo mais forte) |
 | Alíquotas do seed | moderadas: renda 10%, consumo 8% | **confirmado pelo usuário em 03/12/2026** | — |
 | Áreas do seed | segurança 30%, saúde 25%, educação 25%, infraestrutura 20% | padrão do guardião | — |
-| Partidos | 3, pela tabela fechada do §4.5: `renova` (neutro em imposto, mais gasto, infraestrutura), `popular` (imposto maior, mais gasto, saúde e educação), `mercado` (imposto e gasto menores, segurança) | padrão do guardião | outros nomes ou ênfases |
+| Partidos | 3, pela tabela fechada do §4.5: `renova` (neutro em imposto e no gasto total, infraestrutura), `popular` (imposto maior, mais gasto, saúde e educação), `mercado` (imposto e gasto menores, segurança) | padrão do guardião | outros nomes ou ênfases |
 | Secretarias | 4 (as áreas acima) | padrão do guardião | mais pastas depois |
 | Painel | menus do `ox_lib` (`/governo`) | padrão do guardião | tablet NUI (depois) |
 | Câmaras | agregadas, só bancadas | padrão do guardião | vereadores individualizados (depois) |
 | Sucessão municipal | interino do maior partido da câmara | padrão do guardião | vice-prefeito |
+| Aprovação inicial (`base` do §7) | `clamp(5 + margem, 5, 15)` onde o governador venceu; `clamp(−5 − margem, −10, −5)` onde perdeu (margem em pontos percentuais). Seed: +9, +15, +15 | padrão do guardião | `5 + margem / 2` (+7, +10, +11), para diferenciar o interior |
 | Constantes da opinião e do voto | §4.3 e §7 | padrão do guardião (calibração) | ajuste no PR de implementação |
 
 ## 15. Riscos
