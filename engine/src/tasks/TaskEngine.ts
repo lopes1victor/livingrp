@@ -16,6 +16,7 @@ import type { TickRegistry } from '../clock/scheduler.js';
 import { enqueueCommand, type CommandOutbox, type CommandResultContext, type EnqueueInput } from '../commands/outbox.js';
 import type { PoolClient } from '../db.js';
 import { notifyText } from '../domain/agent/index.js';
+import { getCitizen, positionXyzAt, type Xyz } from '../domain/citizens/index.js';
 import type { NotifyTopic, PlannedTask, ResolvedContact, ResolvedLocation } from '../domain/agent/index.js';
 import type { EventHandlerRegistry } from '../events/registry.js';
 import { noticeText } from './notices.js';
@@ -377,7 +378,7 @@ export class TaskEngine {
     let r = transition(view, signal, { maxAttempts: this.cfg.maxAttempts });
     // Sem posição lógica não há materialização: nunca no ponto do jogador nem em (0,0,0).
     if (!('ignored' in r) && r.effects.some((e) => e.kind === 'materialize')) {
-      const npc = await this.npcInfo(u.client, task.assignee_citizen_id);
+      const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
       if (!npc.coords) r = { steps: ['failed'], failure: 'no_logical_position', effects: [{ kind: 'cancel_successors' }] };
     }
     if ('ignored' in r) {
@@ -481,7 +482,7 @@ export class TaskEngine {
     const params = task.params;
     switch (e.kind) {
       case 'materialize': {
-        const npc = await this.npcInfo(u.client, task.assignee_citizen_id);
+        const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
         const at = npc.coords;
         if (!at) throw new Error(`NPC ${task.assignee_citizen_id} sem posição lógica`); // barrado antes, em process()
         // Contrato v0.2: relevant_citizenid = jogador cujo escopo a ponte usa (o solicitante).
@@ -547,7 +548,7 @@ export class TaskEngine {
         });
         return 'dematerialized';
       case 'notice': {
-        const npc = await this.npcInfo(u.client, task.assignee_citizen_id);
+        const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
         // Contrato v0.2: phone.send_message exige to_number (número npwd do jogador).
         const to = await this.playerPhone(u.client, task.requester_citizen_id);
         if (!npc.phone_number || !to) return physical;
@@ -573,7 +574,7 @@ export class TaskEngine {
       case 'notify_npc': {
         const contact = params.contact;
         if (!contact || !params.topic) throw new Error(`tarefa ${task.id} sem contato/tópico`);
-        const npc = await this.npcInfo(u.client, task.assignee_citizen_id);
+        const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
         const eta = await this.predecessorEtaMinutes(u, task);
         const text = notifyText(params.topic, {
           contact_label: contact.label,
@@ -704,7 +705,11 @@ export class TaskEngine {
     return rows[0]?.qbox_citizenid ?? null;
   }
 
-  private async npcInfo(client: PoolClient, citizenId: string) {
+  /**
+   * Dados do NPC para comandos. `coords` = ponto lógico no instante virtual `at`: lugar,
+   * coords ou, em deslocamento (ex.: trajeto da rotina, C4), o ponto interpolado do trajeto.
+   */
+  private async npcInfo(client: PoolClient, citizenId: string, at: Date) {
     const { rows } = await client.query<{
       first_name: string;
       phone_number: string | null;
@@ -730,11 +735,16 @@ export class TaskEngine {
     const r = rows[0];
     if (!r) throw new Error(`cidadão ${citizenId} não encontrado`);
     const veh = v.rows[0];
+    let coords: Xyz | null = r.x !== null && r.y !== null && r.z !== null ? { x: r.x, y: r.y, z: r.z } : null;
+    if (coords === null) {
+      const pos = (await getCitizen(client, citizenId))?.logical_position;
+      if (pos?.kind === 'in_transit') coords = await positionXyzAt(client, pos, at);
+    }
     return {
       first_name: r.first_name,
       phone_number: r.phone_number,
       ped_model: r.ped_model,
-      coords: r.x !== null && r.y !== null && r.z !== null ? { x: r.x, y: r.y, z: r.z } : null,
+      coords,
       // Contrato v0.2: color é {primary, secondary} (índices do GTA); a cor textual do motor não vai.
       vehicle: veh ? { model: veh.model, plate: veh.plate } : null,
     };

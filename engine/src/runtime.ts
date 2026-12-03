@@ -5,6 +5,7 @@ import { VirtualClock, type MonotonicNow } from './clock/clock.js';
 import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
+import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
 import { CommandOutbox } from './commands/outbox.js';
 import type { Config } from './config.js';
@@ -71,6 +72,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const eventRegistry = new EventHandlerRegistry();
   registerLoggingHandlers(eventRegistry, EVENT_TYPES);
   const tickRegistry = new TickRegistry();
+  // Rotina fora de cena (C4) no tick médio.
+  registerRoutine(tickRegistry);
 
   const notifier = new PgCommandNotifier(pool, logger);
   await notifier.start();
