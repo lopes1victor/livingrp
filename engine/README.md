@@ -81,15 +81,23 @@ binário vem do pacote opcional da plataforma e o script não é necessário.
   (`repository.ts`).
 - Mudança de posição só por `moveCitizen`: um lugar por vez, causa obrigatória, sem
   teletransporte lógico (sair de um lugar exige `in_transit`; trajeto termina só no destino
-  declarado ou em `coords` como interrupção; `coords → at_place` só a até 150 m), salvo causa
-  `admin:`/`seed:`. Veículo do trajeto: travado, só do dono, utilizável, fora de outro
-  deslocamento e no mesmo lugar do cidadão; acompanha o cidadão na partida e na chegada.
+  declarado ou em `coords` como interrupção; `coords → at_place` só a até 150 m). Veículo do
+  trajeto: travado, só do dono, utilizável, fora de outro deslocamento e no mesmo lugar do
+  cidadão; acompanha o cidadão na partida e na chegada/interrupção.
   **C3/C4 devem sempre passar `expectedFrom`** (controle otimista).
+- **Salto direto** (ignorar as regras acima) só com `directJump: { authorizedBy, logger }`
+  **e** causa `admin:`/`seed:`; o prefixo sozinho não dá privilégio. Cada uso gera log `warn`
+  com quem autorizou. Quem pode usar: seed, CLI/painel admin (D3) e correções feitas por
+  pessoas; nunca código que age a partir de intenção do agente ou de evento da ponte.
+- Morte: `markCitizenDead`. Em trânsito exige `finalPosition` (coords ou o destino declarado);
+  o banco recusa cidadão não vivo em `in_transit` (CHECK `citizens_not_in_transit_unless_alive`).
 - No banco: a causa de cada mudança de posição (cidadão ou veículo) vem de
   `set_config('lw.position_cause', '<tipo>:<id>', true)` na mesma transação; o trigger a
-  consome (vale para uma mudança só), carimba a hora e grava `citizen_position_log` /
-  `vehicle_position_log`. `UPDATE` de posição sem causa é recusado; CHECK valida a forma mínima
-  da posição (`at_place` exige `place_id` etc.).
+  consome — inclusive se tiver sido definida para a sessão (`false`) —, carimba a hora e grava
+  `citizen_position_log` / `vehicle_position_log`. `UPDATE` de posição sem causa é recusado;
+  CHECK valida a forma mínima da posição (`at_place` exige `place_id` etc.). Quando o cidadão sai
+  de um `in_transit` com veículo por qualquer caminho, o trigger `citizens_vehicle_follow` deixa
+  o veículo (se ainda estava nesse trajeto) onde o cidadão ficou, com a mesma causa.
 - Números npwd de NPC: `^5550\d{6}$` (ex.: `5550100001`), fora da faixa que o qbx_core gera
   para jogadores. CHECK `citizens_npc_phone_format`.
 - Seed: `src/seed/carlos.ts` (UUIDs fixos, `ON CONFLICT DO NOTHING`; lugares com a origem das

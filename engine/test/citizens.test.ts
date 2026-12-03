@@ -1,3 +1,4 @@
+import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { withTransaction, type Pool } from '../src/db.js';
 import {
@@ -29,6 +30,8 @@ const AT_HOME: LogicalPosition = { kind: 'at_place', place_id: HOME };
 const AT_CITY_HALL: LogicalPosition = { kind: 'at_place', place_id: CITY_HALL };
 const AT_STAND: LogicalPosition = { kind: 'at_place', place_id: STAND };
 const cityHallPlace = SEED_PLACES.find((p) => p.id === CITY_HALL)!;
+/** Autorização explícita de salto direto usada nas correções dos testes. */
+const ADMIN = { authorizedBy: 'teste', logger: pino({ level: 'silent' }) };
 
 function transit(
   from: TransitEndpoint,
@@ -165,10 +168,11 @@ describe('seed do Carlos', () => {
       citizenId: CARLOS,
       to: { kind: 'coords', x: 100, y: 200, z: 30 },
       causedBy: 'admin:mundo_mudou',
+      directJump: ADMIN,
     });
     await seedCarlos(pool);
     expect((await getCitizen(pool, CARLOS))?.logical_position).toEqual({ kind: 'coords', x: 100, y: 200, z: 30 });
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
   });
 });
 
@@ -233,7 +237,7 @@ describe('invariantes de posição do cidadão', () => {
       moveCitizen(pool, { citizenId: CARLOS, to: { kind: 'coords', x: 1, y: 2, z: 3 }, causedBy: 'event:x' }),
       'teleport_forbidden',
     );
-    const r = await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:correcao' });
+    const r = await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:correcao', directJump: ADMIN });
     expect(r.changed).toBe(true);
     // Correção administrativa do cidadão não leva o carro (que continua na prefeitura).
     expect(r.vehicleMoved).toBeNull();
@@ -259,7 +263,7 @@ describe('invariantes de posição do cidadão', () => {
     const nearCityHall: LogicalPosition = { kind: 'coords', x: cityHallPlace.x + 20, y: cityHallPlace.y, z: cityHallPlace.z };
     await moveCitizen(pool, { citizenId: CARLOS, to: nearCityHall, causedBy: 'event:pos' });
     await moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'event:arrived' });
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
   });
 
   it('deslocamento não começa fora da posição atual', async () => {
@@ -283,7 +287,7 @@ describe('invariantes de posição do cidadão', () => {
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     const rejected = results.find((r) => r.status === 'rejected');
     expect((rejected as PromiseRejectedResult).reason).toMatchObject({ code: 'position_conflict' });
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
   });
 
   it('cidadão morto não se move', async () => {
@@ -356,7 +360,7 @@ describe('invariantes do veículo no deslocamento', () => {
     const stop: LogicalPosition = { kind: 'coords', x: 500, y: -500, z: 40 };
     await moveCitizen(pool, { citizenId: CARLOS, to: stop, causedBy: 'event:vehicle_stuck' });
     expect(await carPosition()).toEqual(stop);
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
     await adminSetVehiclePosition(AT_HOME);
   });
 
@@ -403,7 +407,7 @@ describe('garantias no banco', () => {
       caused_by: 'admin:uma_vez',
       to_position: AT_CITY_HALL,
     });
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
   });
 
   it('causa e carimbo não podem ser editados sem mudança de posição', async () => {

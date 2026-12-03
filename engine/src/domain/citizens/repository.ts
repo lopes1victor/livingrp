@@ -1,3 +1,4 @@
+import type { Logger } from 'pino';
 import type { z } from 'zod';
 import type { Pool, PoolClient } from '../../db.js';
 import { withTransaction } from '../../db.js';
@@ -266,8 +267,9 @@ export async function listNpcNumbers(db: Db): Promise<NpcNumber[]> {
 // ---------------------------------------------------------------------------
 
 /**
- * Causas que podem mover um cidadão "direto" (sem deslocamento): correção administrativa
- * e seed. Qualquer outra causa precisa respeitar as regras de deslocamento.
+ * Prefixos de causa exigidos num salto direto (sem deslocamento). O prefixo sozinho não
+ * dá privilégio: o salto só vale com a autorização explícita `directJump` (ver
+ * MoveCitizenInput), que fica registrada em log.
  */
 export const PRIVILEGED_CAUSE_PREFIXES = ['admin:', 'seed:'] as const;
 
@@ -289,6 +291,15 @@ export interface MoveCitizenInput {
    * concorrentes que passam nas regras terminam com a última gravando por cima.
    */
   expectedFrom?: LogicalPosition | null;
+  /**
+   * Autorização explícita para salto direto (sair de um lugar sem in_transit, encerrar um
+   * trajeto fora do destino, entrar num lugar longe dele). Quem pode usar: o seed, a CLI e o
+   * painel admin (D3) e correções operacionais feitas por pessoas. NUNCA código que age a
+   * partir de intenção do agente ou de evento da ponte (C2/C3/C4/B4). Exige causa
+   * `admin:`/`seed:`; cada uso gera um log `warn` com quem autorizou, e a causa fica em
+   * citizen_position_log.
+   */
+  directJump?: { authorizedBy: string; logger: Pick<Logger, 'warn'> };
 }
 
 export interface MoveCitizenResult {
@@ -434,7 +445,7 @@ async function checkDepartureVehicle(
  * Muda a posição lógica de um cidadão numa transação, com a linha travada (FOR UPDATE):
  * - o cidadão existe e está vivo; a posição nova é válida (zod); lugares existem;
  * - transições respeitam o deslocamento (ver checkTransition): sem teletransporte lógico,
- *   trajeto termina só no destino declarado (salvo causa admin:/seed:);
+ *   trajeto termina só no destino declarado (salvo salto direto autorizado, ver directJump);
  * - veículo do trajeto: travado (FOR UPDATE), do próprio cidadão, utilizável, não está em
  *   outro deslocamento e está onde o cidadão está; ele acompanha o cidadão na partida e na
  *   chegada (mesma causa, com histórico em vehicle_position_log);
@@ -449,6 +460,16 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
   if (!causedBy.success) throw new CitizenInvariantError('invalid_input', causedBy.error.issues[0]?.message ?? 'caused_by inválido');
   const target = to.data;
   const cause = causedBy.data;
+  const jump = input.directJump;
+  if (jump !== undefined) {
+    if (!isPrivilegedCause(cause)) {
+      throw new CitizenInvariantError(
+        'invalid_input',
+        `salto direto exige causa ${PRIVILEGED_CAUSE_PREFIXES.join('/')} (recebido '${cause}')`,
+      );
+    }
+    if (jump.authorizedBy.trim() === '') throw new CitizenInvariantError('invalid_input', 'directJump.authorizedBy vazio');
+  }
 
   return withTransaction(pool, async (client) => {
     const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
@@ -478,21 +499,115 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
       if (missing.length > 0) throw new CitizenInvariantError('unknown_place', `lugar inexistente: ${missing.join(', ')}`);
     }
 
-    checkTransition(current, target, places, isPrivilegedCause(cause));
+    checkTransition(current, target, places, jump !== undefined);
 
     let vehicleMoved: string | null = null;
     if (target.kind === 'in_transit' && target.vehicle_id !== undefined) {
       await checkDepartureVehicle(client, citizen, target.vehicle_id);
       vehicleMoved = target.vehicle_id;
     } else if (current?.kind === 'in_transit' && current.vehicle_id !== undefined) {
-      // Fim (ou interrupção) de um trajeto com veículo: o veículo fica onde o cidadão ficou.
-      await client.query('SELECT 1 FROM vehicles WHERE id = $1 FOR UPDATE', [current.vehicle_id]);
-      vehicleMoved = current.vehicle_id;
+      vehicleMoved = await lockFollowingVehicle(client, current);
     }
 
-    await writePosition(client, 'citizens', citizen.id, target, cause);
-    if (vehicleMoved !== null) await writePosition(client, 'vehicles', vehicleMoved, target, cause);
+    if (jump !== undefined) {
+      jump.logger.warn(
+        { citizen_id: citizen.id, from: current, to: target, caused_by: cause, authorized_by: jump.authorizedBy },
+        'salto direto de posição (sem deslocamento) autorizado',
+      );
+    }
 
+    // Na chegada/interrupção, o trigger citizens_vehicle_follow move o veículo junto.
+    await writePosition(client, 'citizens', citizen.id, target, cause);
+    if (target.kind === 'in_transit' && vehicleMoved !== null) {
+      await writePosition(client, 'vehicles', vehicleMoved, target, cause);
+    }
+
+    const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
+    return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved };
+  });
+}
+
+/**
+ * Trava o veículo do trajeto atual, se ele ainda viaja com o cidadão (mesma posição), e o
+ * devolve; o trigger citizens_vehicle_follow o leva para onde o cidadão ficar.
+ */
+async function lockFollowingVehicle(
+  client: PoolClient,
+  current: Extract<LogicalPosition, { kind: 'in_transit' }>,
+): Promise<string | null> {
+  const { rows } = await client.query<{ logical_position: unknown }>(
+    'SELECT logical_position FROM vehicles WHERE id = $1 FOR UPDATE',
+    [current.vehicle_id],
+  );
+  const pos = rows[0]?.logical_position;
+  return pos !== undefined && deepEqual(pos, current) ? (current.vehicle_id ?? null) : null;
+}
+
+export interface MarkCitizenDeadInput {
+  citizenId: string;
+  causedBy: string;
+  /**
+   * Onde o corpo ficou. Obrigatório se o cidadão estava em deslocamento (morto não fica
+   * in_transit): coords, ou o destino declarado do trajeto. Fora de trânsito, se omitido,
+   * a posição não muda.
+   */
+  finalPosition?: LogicalPosition;
+  expectedFrom?: LogicalPosition | null;
+}
+
+/**
+ * Registra a morte de um cidadão. Se ele estava em deslocamento com veículo, o veículo
+ * fica onde ele ficou (trigger citizens_vehicle_follow), com a mesma causa.
+ */
+export async function markCitizenDead(pool: Pool, input: MarkCitizenDeadInput): Promise<MoveCitizenResult> {
+  const causedBy = causedBySchema.safeParse(input.causedBy);
+  if (!causedBy.success) throw new CitizenInvariantError('invalid_input', causedBy.error.issues[0]?.message ?? 'caused_by inválido');
+  let final: LogicalPosition | undefined;
+  if (input.finalPosition !== undefined) {
+    const parsed = logicalPositionSchema.safeParse(input.finalPosition);
+    if (!parsed.success) throw new CitizenInvariantError('invalid_input', `posição inválida: ${parsed.error.message}`);
+    if (parsed.data.kind === 'in_transit') {
+      throw new CitizenInvariantError('invalid_input', 'morto não fica em deslocamento: informe coords ou lugar');
+    }
+    final = parsed.data;
+  }
+
+  return withTransaction(pool, async (client) => {
+    const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
+      input.citizenId,
+    ]);
+    const row = rows[0];
+    if (!row) throw new CitizenInvariantError('not_found', `cidadão ${input.citizenId} não existe`);
+    const citizen = toCitizen(row);
+    if (citizen.status !== 'alive') {
+      throw new CitizenInvariantError('not_alive', `cidadão ${citizen.id} não está vivo (${citizen.status})`);
+    }
+    if (input.expectedFrom !== undefined && !deepEqual(input.expectedFrom, citizen.logical_position)) {
+      throw new CitizenInvariantError('position_conflict', 'posição atual difere da esperada (expectedFrom)');
+    }
+    const current = citizen.logical_position;
+    let vehicleMoved: string | null = null;
+    if (current?.kind === 'in_transit') {
+      if (final === undefined) {
+        throw new CitizenInvariantError('invalid_input', 'cidadão em deslocamento: informe finalPosition (onde ele ficou)');
+      }
+      if (final.kind === 'at_place' && final.place_id !== current.to) {
+        throw new CitizenInvariantError('invalid_transit_end', 'em trânsito, o corpo fica em coords ou no destino declarado');
+      }
+      if (current.vehicle_id !== undefined) vehicleMoved = await lockFollowingVehicle(client, current);
+    } else if (final !== undefined && !deepEqual(final, current)) {
+      throw new CitizenInvariantError('invalid_input', 'fora de deslocamento, a morte não muda a posição (use moveCitizen)');
+    }
+
+    if (final !== undefined && !deepEqual(final, current)) {
+      await client.query(`SELECT set_config('lw.position_cause', $1, true)`, [causedBy.data]);
+      await client.query(`UPDATE citizens SET status = 'dead', logical_position = $2::jsonb WHERE id = $1`, [
+        citizen.id,
+        JSON.stringify(final),
+      ]);
+    } else {
+      await client.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [citizen.id]);
+    }
     const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
     return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved };
   });
