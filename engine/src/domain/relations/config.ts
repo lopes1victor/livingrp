@@ -23,6 +23,11 @@ export const relEnvSchema = z.object({
   LW_REL_PRUNE_AFTER_D: z.coerce.number().positive().max(100_000).default(180),
   LW_REL_PRUNE_EPSILON: z.coerce.number().min(0).max(100).default(2),
   LW_REL_CONFIRM_WINDOW_MSGS: z.coerce.number().int().min(1).max(5).default(1),
+  LW_REL_CONFIRM_WINDOW_H: z.coerce.number().positive().max(10_000).default(24),
+  LW_REP_HALFLIFE_D: z.coerce.number().positive().max(100_000).default(120),
+  LW_REP_MEMORY_SCALE: z.coerce.number().positive().max(100).default(10),
+  LW_REP_PAIR_WEIGHT: z.coerce.number().min(0).max(1).default(0.6),
+  LW_COMMITMENT_DEFAULT_DEADLINE_H: z.coerce.number().positive().max(10_000).default(72),
   LW_REL_UPSET_DECLINE: bool.default(true),
   LW_PRESSURE_ARREST_MAX_PER_DAY: z.coerce.number().int().min(1).max(20).default(3),
   LW_KARMA_HALFLIFE_D: z.coerce.number().positive().max(100_000).default(365),
@@ -49,6 +54,13 @@ export interface RelConfig {
   pruneAfterD: number;
   pruneEpsilon: number;
   confirmWindowMsgs: number;
+  /** Teto em horas virtuais da pergunta de confirmação pendente. */
+  confirmWindowH: number;
+  repHalfLifeD: number;
+  repMemoryScale: number;
+  repPairWeight: number;
+  /** Prazo de compromisso sem prazo próprio (meet/deliver_task sem horário). */
+  commitmentDefaultDeadlineH: number;
   upsetDecline: boolean;
   pressureArrestMaxPerDay: number;
   karmaHalfLifeD: number;
@@ -74,6 +86,11 @@ export function loadRelConfig(env: Record<string, string | undefined>): RelConfi
     pruneAfterD: e.LW_REL_PRUNE_AFTER_D,
     pruneEpsilon: e.LW_REL_PRUNE_EPSILON,
     confirmWindowMsgs: e.LW_REL_CONFIRM_WINDOW_MSGS,
+    confirmWindowH: e.LW_REL_CONFIRM_WINDOW_H,
+    repHalfLifeD: e.LW_REP_HALFLIFE_D,
+    repMemoryScale: e.LW_REP_MEMORY_SCALE,
+    repPairWeight: e.LW_REP_PAIR_WEIGHT,
+    commitmentDefaultDeadlineH: e.LW_COMMITMENT_DEFAULT_DEADLINE_H,
     upsetDecline: e.LW_REL_UPSET_DECLINE,
     pressureArrestMaxPerDay: e.LW_PRESSURE_ARREST_MAX_PER_DAY,
     karmaHalfLifeD: e.LW_KARMA_HALFLIFE_D,

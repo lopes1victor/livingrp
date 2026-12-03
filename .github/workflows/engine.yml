@@ -67,7 +67,7 @@ jobs:
       LW_TEST_HEAVY: 'on'
       LW_TEST_MAX_WORKERS: '4'
       # Testes que medem tempo de parede dependem da máquina: ficam de fora do CI.
-      LW_TEST_EXCLUDE: test/activity-perf.test.ts
+      LW_TEST_EXCLUDE: test/activity-perf.test.ts,test/relations-perf.test.ts
     steps:
       - uses: actions/checkout@v7
         with:

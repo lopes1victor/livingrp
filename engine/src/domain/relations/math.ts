@@ -120,6 +120,28 @@ export function eventDelta(points: Partial<Axes>, temp: Temperament): Axes {
   return d;
 }
 
+/** Efeito do desfecho de um compromisso no credor (§6.4), em pontos, antes do multiplicador. */
+export const COMMITMENT_EFFECTS = {
+  kept: { trust: 8, affection: 3 },
+  broken: { trust: -12, anger: 10 },
+} as const;
+
+/**
+ * Delta do desfecho de um compromisso (§6.4): o efeito base × multiplicador de `loyalty`
+ * (0,5 + loyalty/100: o leal sente mais a promessa cumprida e a quebrada). A raiva positiva
+ * alimenta o rancor pela fração do temperamento, como nos atos.
+ */
+export function commitmentDelta(outcome: keyof typeof COMMITMENT_EFFECTS, temp: Temperament): Axes {
+  const m = 0.5 + t01(temp.loyalty);
+  const e: Partial<Axes> = COMMITMENT_EFFECTS[outcome];
+  const d = { ...ZERO };
+  if (e.trust) d.trust = Math.round(e.trust * MILLI * m);
+  if (e.affection) d.affection = Math.round(e.affection * MILLI * m);
+  if (e.anger) d.anger = Math.round(e.anger * MILLI * m);
+  if (d.anger > 0) d.grudge = Math.round(d.anger * grudgeFraction(temp));
+  return d;
+}
+
 /** Entrada do livro como o replay a lê. */
 export interface LedgerEntry {
   seq: number;

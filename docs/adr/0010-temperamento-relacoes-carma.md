@@ -236,6 +236,10 @@ ParsedTurn += { social_acts: SocialAct[] }   // default []; strict
 **Onde fica a pergunta pendente (revisão do #60).** A pendência é a própria linha do ato em `social_acts`, com `status = 'awaiting_confirmation'` (não há tabela nem estado em memória). A resposta grava uma linha **nova** com `confirms_act_id` = a pendente (`UNIQUE`: uma pendência só tem uma resposta), e a linha original nunca muda (só acréscimo).
 - **Janela:** conta só as mensagens `phone.message.inbound` do **mesmo jogador** (`from_citizenid`) para o **mesmo NPC** (`to_number`), em `ingest_seq` depois da mensagem que criou a pendência, até `LW_REL_CONFIRM_WINDOW_MSGS` (padrão 1, contando a resposta). Mensagens do jogador a outros NPCs não contam nem confirmam.
 - **Uma pergunta por mensagem:** se a mensagem tem mais de um ato com objeto que só a IA viu, pergunta-se só sobre o **primeiro na ordem normalizada** (por ato, depois intensidade decrescente). Os outros ficam registrados com motivo `not_asked` e o "sim" não os confirma (REL-23/REL-24).
+- **Expiração (parte 2, revisão do #68):** além da janela de mensagens, a pendência vale só por `LW_REL_CONFIRM_WINDOW_H` horas virtuais (padrão 24) a partir do ato pendente. Um "sim" depois disso não confirma nada.
+- **Oferta viva do mesmo NPC (ADR 0004 §4.6):** enquanto houver oferta (`CONFIRM_OFFER`) viva **deste NPC para este jogador**, o "sim" é da oferta: a pendência social nem é lida, e a mensagem não abre pergunta social nova (os atos com objeto que só a IA viu ficam registrados com o motivo `offer_pending`). Oferta de outro NPC não interfere. Hoje o snapshot do turno ainda não traz `pending_offers`, então o caminho está ligado no `DecisionCommitter` e testado chamando `SocialActRules.apply` direto.
+- **Desligado:** com `LW_REL_ENABLED=false` o motor nunca pergunta (nem a pergunta fechada, nem "Prometer o quê?"); os atos ficam registrados com o motivo `disabled`.
+- **Nome na pergunta:** a pergunta de `pressure_arrest` usa o primeiro nome como o mundo o escreve ("Zé"), não a forma normalizada do rascunho.
 - **R-REL-02 de novo no "sim":** o objeto é conferido outra vez contra o mundo **do turno do "sim"** (o alvo pode ter deixado o cargo, o projeto pode ter saído de votação) e o teto diário de `pressure_arrest` é checado de novo. Se não confere, a resposta grava a linha só registrada, com o motivo, e sem carma.
 
 **Sem confirmação, o ato fica só registrado:** uma linha em `social_acts` com `confirmed = false` e intensidade aplicada 0 para carma, compromisso e notícia. Os atos puramente sociais (léxico) sem corroboração ainda mexem no par com intensidade 1 (o erro é pequeno e esfria); os atos com objeto não mexem em nada.
@@ -251,6 +255,8 @@ ParsedTurn += { social_acts: SocialAct[] }   // default []; strict
 | `deliver_task` | a tarefa existe e o devedor é o responsável |
 | `offer_bribe` | há valor (léxico numérico), **o alvo exerce função pública com poder de decisão** (policial, servidor, parlamentar, juiz, pela ocupação vigente) **e** há contrapartida de ofício resolvida (um voto, uma prisão, uma multa, uma nomeação) |
 | `pressure_arrest` | **o alvo é policial** (ocupação vigente da polícia, ADR 0009) e a pessoa a prender é um cidadão resolvido no contexto |
+
+**Função pública pelo título (até o ADR 0009 entrar):** a ocupação vigente é comparada com uma **lista fechada** de títulos inteiros, depois de normalizar acentos e espaços. Polícia: policial (militar, civil, federal, rodoviário, penal), delegado(a), investigador(a) de polícia, agente/escrivão de polícia, guarda municipal/civil e as patentes "da PM". Função pública: juiz(a), desembargador(a), promotor(a), vereador(a), deputado(a), senador(a), prefeito(a), governador(a), secretário(a) municipal/estadual, ministro(a), fiscal da prefeitura/de obras/de tributos/da receita/sanitário, auditor(a) fiscal, servidor(a) público(a), chefe de gabinete. "Agente", "cabo", "soldado", "guarda" ou "fiscal" soltos não contam ("agente de viagens", "cabo eleitoral", "guarda-volumes", "fiscal de loja"). Com o ADR 0009, a lista vira os códigos de ocupação.
 
 **Falso positivo de propina:** dinheiro sem função pública no alvo ou sem contrapartida de ofício **não é propina**. "Fica com o troco, valeu" para o garçom é `thanks` (e uma gorjeta, se houver lançamento); pagar o preço de um serviço da tabela do ADR 0008 é compra. Nenhum dos dois gera carma. A mesma frase "toma 50 pra você" vira `offer_bribe` só quando o alvo é o guarda e a mensagem (ou a confirmação) traz a contrapartida ("…e esquece a multa").
 
@@ -306,6 +312,8 @@ commitment_events (seq, commitment_id, status, verified_by text /* caused_by do 
 | `meet` | `place_id`, `at_virtual`, `tolerance_min` | posição registrada do devedor no lugar, dentro da tolerância | prazo |
 | `deliver_task` | `task_id` | tarefa `completed` | tarefa `failed` ou prazo |
 
+- **Implementado na parte 2:** `pay` (lançamento no ledger do devedor para o credor, ou cobrança Qbox `charge_player` confirmada do devedor, com valor ≥ o prometido, entre a promessa e o prazo), `deliver_task` (transição `completed`/`failed` da tarefa, em tempo virtual) e `vote` (`verifyVote`, chamado pelo registro de voto da F5). `appoint` e `amend` aceitam o compromisso e só quebram por prazo até a F5 ter o evento. **`meet` fica de fora** até existir o verificador de posição: a promessa `meet` confirmada não cria compromisso.
+- **Prazo:** o do objeto (`today`, dia da semana, `end_of_week`, fim do dia em UTC; o mesmo dia conta como hoje) ou, sem prazo no objeto, `LW_COMMITMENT_DEFAULT_DEADLINE_H` (padrão 72 h virtuais).
 - **Promessa sem objeto reconhecível** ("prometo te ajudar", "depois a gente vê") vira `ASK_CLARIFICATION` (intenção que já existe no ADR 0004), com a pergunta "Prometer o quê, exatamente, e até quando?". Nenhum compromisso é gravado. O mesmo vale para objeto sem prazo: o prazo padrão só existe para `meet` e `deliver_task` (o do próprio objeto).
 - O NPC também promete: a decisão aceita do ADR 0004 com horário futuro (memória `commitment`, §9.2 de lá) gera um compromisso `meet` ou `deliver_task` com devedor NPC e credor jogador.
 
@@ -314,6 +322,8 @@ commitment_events (seq, commitment_id, status, verified_by text /* caused_by do 
 - **Por evento, depois do COMMIT:** cada `object.kind` tem um `CommitmentVerifier` para os eventos de domínio que o resolvem (lançamento no ledger, voto, nomeação, posição, tarefa). O handler do evento **não** verifica dentro da própria transação (o do ledger segura contas; verificar ali criaria o ciclo conta → compromisso × compromisso → conta). Ele só enfileira o evento. O verificador roda numa transação própria depois do COMMIT, no `RelationshipEventConsumer` (§4.4), trava na ordem do §8.3 (cidadão credor, par credor → devedor, compromisso) e grava `commitment_events` com `verified_by` = causa do evento. A chave do enfileiramento é a causa do evento, então reentrega não duplica.
 - **Por prazo:** um job da camada A do credor (ou do devedor, quando o credor é o jogador) olha `deadline_virtual ≤ t` e marca `broken` com `verified_by = 'deadline:<id>'`. Isso é idempotente pelo status. Quando trata vários compromissos, o job trava os cidadãos por id, depois os pares em ordem de `(subject_id, object_id)` e depois os compromissos por id.
 - A verificação **nunca** usa a IA nem o texto da conversa.
+- **Tempo virtual (revisão do #68):** o consumidor lê tarefas por `task_transitions.virtual_time` (índice da 0031), não por `tasks.finished_at` (hora real). A ordem em cada passada é: pagamentos, tarefas, prazo, para um pagamento feito antes do prazo nunca perder para o job de prazo. Um compromisso por transação, travando credor → par → compromisso (§8.3).
+- **Um pagamento, um efeito:** a entrada `commitment_kept` de um `pay` usa a chave `ledger:<tx>:rel:<credor>:<devedor>` (§4.4). A quitação de dívida do ADR 0008 (#50/#58, migração 0023) ainda não está no `main`: o REL-30 fica como teste pulado até ela entrar.
 
 ### 6.4 Efeito
 
@@ -362,6 +372,7 @@ known_reputation =
 - **Estranho sem memória do ator:** reputação 0, tratamento neutro. Um estranho **não sabe** o carma de ninguém.
 - **Reconhecimento:** figura pública (o governador, titulares de cargo) tem fatos `public:` que chegam às coortes e aos individualizados da região pela notícia. Um anônimo só é reconhecido por quem já tem memória dele.
 - **Quem lê:** preços e favores (economia, F4), votos e aprovação (F5, pela informação que chegou a cada coorte) e a justiça (F5: indício vem de memória com fonte, nunca do carma). Todos usam `known_reputation`.
+- **Implementação (parte 2):** `knownReputation(observer, actor, t)` em `src/domain/relations/reputation.ts` devolve só a faixa; `reputationScore` (o número) existe para o motor e os testes. Nenhum dos dois lê `karma_entries` (teste de arquitetura). A memória de desfecho de compromisso usa `caused_by = commitment:<id>`, a mesma causa da entrada no par do credor, então ela não conta duas vezes.
 - **Coortes da F5 nunca leem o carma.** O voto e a aprovação de uma coorte agregada (que não tem memórias individuais) leem só os fatos `public:` que chegaram àquela coorte pelo caminho de notícias, com o mesmo `moral_weight` e a mesma escala. Um teste de arquitetura (REL-27) falha se algum módulo da F5 importar o leitor de `karma_entries`.
 
 ### 7.3 Do carma à notícia
@@ -416,7 +427,7 @@ Regras que saem daí:
 
 ## 9. Privacidade
 
-- **`/metrics`:** só contadores globais sem rótulo de pessoa **nem de tipo de ato**: `social_acts_total{parser, confirmed}`, `relationship_entries_total{source}` (`speech` | `economy` | `commitment` | `prune` | `rebase`), `commitments_total{status}`, `relationship_prunes_total{forced}`, `relationship_drift_total`. Com um único jogador, uma contagem por tipo de ato ("`offer_bribe` = 1") já diz o que ele fez, por isso o tipo não vira rótulo. Nenhum valor de eixo, carma, par, `citizen_id`, nome ou texto.
+- **`/metrics`:** só contadores globais sem rótulo de pessoa **nem de tipo de ato**. Desde a parte 2 (revisão do #68), por **janela** de tempo real (`window_s`), lidos pelos índices BRIN da 0031, sem `count(*)` sobre tabelas que só crescem: `social_acts_window{parser, confirmed}`, `relationship_entries_window{source}` (`speech` | `economy` | `task` | `commitment` | `prune` | `rebase`), `commitment_outcomes_window{status}`, `relationship_prunes_window{forced}`, `relationship_drift_window`; `commitments_open` (índice parcial); e os totais aproximados `social_acts_total_approx`/`relationship_entries_total_approx` (o maior `id`/`seq`, sem varrer a tabela). Com um único jogador, uma contagem por tipo de ato ("`offer_bribe` = 1") já diz o que ele fez, por isso o tipo não vira rótulo. Nenhum valor de eixo, carma, par, `citizen_id`, nome ou texto.
 - **Logs:** só ids técnicos (`decision_id`, `seq`, `commitment_id`) e contagens. Nunca deltas, faixas, ato por pessoa, texto da mensagem ou carma. Erros usam o `errorFingerprint` do #51.
 - **Painel admin (#38):** as telas de relação, compromisso e carma mostram pares e atores **mascarados** (o mesmo mascaramento do cidadão). Revelar um par é a ação `relationship.reveal` em `admin_actions`, com motivo e tempo, igual à revelação de cidadão. Editar valores não existe: correção só por entrada compensatória com causa `admin:` e registro.
 - **IA:** nenhum valor numérico, carma ou estado de outro par vai ao LLM. Só as faixas do NPC do turno sobre o falante.
@@ -442,6 +453,8 @@ Regras que saem daí:
 | `LW_REP_MEMORY_SCALE` | `10` | pontos da escala por unidade de carma (§7.2) |
 | `LW_REP_PAIR_WEIGHT` | `0.6` | peso do par na reputação conhecida (§7.2) |
 | `LW_REL_CONFIRM_WINDOW_MSGS` | `1` | quantas mensagens do jogador a pergunta de confirmação espera (§5.3) |
+| `LW_REL_CONFIRM_WINDOW_H` | `24` | validade da pergunta pendente, em horas virtuais (§5.3) |
+| `LW_COMMITMENT_DEFAULT_DEADLINE_H` | `72` | prazo do compromisso cujo objeto não traz prazo (§6.2) |
 | `LW_KARMA_NEWS_MIN` | `5` | §7.3 |
 
 Mudar uma meia-vida ou fator muda o resultado do replay. Por isso a configuração efetiva entra no `rules_version` (hash da configuração gravado numa tabela de versões, como as curvas versionadas da Fase 5).

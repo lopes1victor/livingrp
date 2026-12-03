@@ -17,6 +17,7 @@
 // módulo só grava o que a Decision mandou. Recusa/pergunta = zero tarefas e zero comandos
 // físicos (só a resposta phone.send_message).
 import { createHash, randomUUID } from 'node:crypto';
+import { errorFingerprint } from '../observability/error-fingerprint.js';
 import type { Logger } from 'pino';
 import { commandPayloadSchemas, type EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
@@ -86,12 +87,7 @@ export const TURN_FAILED_REPLY = 'Agora não consigo, te respondo já.';
 export const AGGREGATED_REPLY = 'Agora não consigo. Depois te falo.';
 
 /** Código/classe do erro e hash da mensagem (para casar com o log sem gravar o texto). */
-export function errorFingerprint(err: unknown): { error_code: string; error_hash: string } {
-  const e = err as { code?: unknown; name?: unknown; message?: unknown } | null;
-  const code = typeof e?.code === 'string' ? e.code : typeof e?.name === 'string' ? e.name : 'Error';
-  const message = typeof e?.message === 'string' ? e.message : String(err);
-  return { error_code: code.slice(0, 64), error_hash: createHash('sha256').update(message).digest('hex').slice(0, 16) };
-}
+export { errorFingerprint };
 
 /** SQLSTATE transitório (serialização, deadlock, conexão, desligamento, falta de conexões). */
 export function isTransientSqlState(err: unknown): boolean {
@@ -524,6 +520,10 @@ export class AgentService {
       ingestSeq: prep.ingestSeq,
       npcPhone: msg.to_number,
       speakerQboxId: msg.from_citizenid ?? null,
+      // Oferta viva DESTE NPC a ESTE jogador: o "sim" é dela, não da pergunta social.
+      liveOffer: (snapshot.pending_offers ?? []).some(
+        (o) => o.requester_citizen_id === requesterId && o.npc_citizen_id === npcId && Date.parse(o.expires_at) > vt.getTime(),
+      ),
     });
     // A resposta (template + ReplyGuard) já é composta e conferida contra o contrato aqui: um
     // payload que o outbox recusaria derruba o turno antes de criar tarefa (vira turno falho).

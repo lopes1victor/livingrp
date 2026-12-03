@@ -10,8 +10,11 @@ import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
 import { CommandOutbox } from '../src/commands/outbox.js';
-import { PROMISE_WHAT_QUESTION, RuleBasedIntentParser, type IntentParser, type SocialAct } from '../src/domain/agent/index.js';
-import { DEFAULT_REL_CONFIG, MILLI, warmRulesVersion, type RelConfig } from '../src/domain/relations/index.js';
+import { withTransaction } from '../src/db.js';
+import { PROMISE_WHAT_QUESTION, RuleBasedIntentParser, type Decision, type IntentParser, type ParsedTurn, type SocialAct } from '../src/domain/agent/index.js';
+import { ensureCitizenAccount, issueFromWorld, postTransaction } from '../src/domain/ledger/index.js';
+import { DEFAULT_REL_CONFIG, MILLI, RelationshipEventConsumer, warmRulesVersion, type RelConfig } from '../src/domain/relations/index.js';
+import { SocialActRules } from '../src/domain/relations/SocialActRules.js';
 import { collectMetrics } from '../src/http/admin/metrics.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
@@ -308,7 +311,7 @@ describe('atos com objeto (padrão fixo, pergunta de confirmação, R-REL-02)', 
     expect(await actsOf(ev)).toMatchObject([{ act: 'promise', status: 'registered', rejected_reason: 'no_object' }]);
     expect((await decisionOf(ev)).outcome).toBe('clarify');
     expect(await lastReply(npc)).toContain(PROMISE_WHAT_QUESTION);
-    const { rows } = await db.pool.query('SELECT count(*)::int AS n FROM commitments');
+    const { rows } = await db.pool.query('SELECT count(*)::int AS n FROM commitments WHERE debtor_ref = $1', [`citizen:${p.id}`]);
     expect(rows[0].n).toBe(0);
   });
 
@@ -389,6 +392,160 @@ describe('atos com objeto (padrão fixo, pergunta de confirmação, R-REL-02)', 
   });
 });
 
+describe('pergunta pendente: expiração, oferta viva e nome (revisão do #68)', () => {
+  const bribe = (t: string) => {
+    proposals.set(t, [{ act: 'offer_bribe', intensity: 2, object: { kind: 'bribe', amount_cents: 50000, quid: 'fine' } }]);
+    return t;
+  };
+
+  const rulesEngine = new SocialActRules(DEFAULT_REL_CONFIG);
+  /** Pendência aberta pelo turno real + entrada direta de SocialActRules.apply para o "sim" seguinte. */
+  async function pendingBribe(tag: string) {
+    const guard = await newNpc({ title: 'Policial civil' });
+    const p = await newPlayer();
+    const ev = await send(guard, p, bribe(`te dou 500 reais pela multa, ${tag}?`));
+    expect((await actsOf(ev))[0]).toMatchObject({ status: 'awaiting_confirmation' });
+    const { rows } = await db.pool.query<{ ingest_seq: string }>('SELECT ingest_seq FROM world_events WHERE id = $1', [ev]);
+    const decision = (await decisionOf(ev)).decision as Decision;
+    const input = (liveOffer: boolean, text: string, at: Date = clock.now()) => ({
+      eventId: randomUUID(),
+      npcId: guard.id,
+      speakerId: p.id,
+      speakerLabel: 'Ele',
+      text,
+      turn: { parser: 'llm', social_acts: [{ act: 'offer_bribe', intensity: 2, object: { kind: 'bribe', amount_cents: 50000, quid: 'fine' } }] } as unknown as ParsedTurn,
+      decision: { ...decision, reply_facts: { ...decision.reply_facts, social: undefined } } as unknown as Decision,
+      at,
+      ingestSeq: String(BigInt(rows[0]!.ingest_seq) + 1n),
+      npcPhone: guard.phone,
+      speakerQboxId: p.citizenid,
+      liveOffer,
+    });
+    return { guard, p, input };
+  }
+
+  it('a pendência expira em LW_REL_CONFIRM_WINDOW_H (24 h virtuais): o "sim" 25 h depois não confirma; 23 h depois confirma', async () => {
+    const late = await pendingBribe('vale');
+    const at = (h: number) => new Date(clock.now().getTime() + h * 3_600_000);
+    const tooLate = { ...late.input(false, 'sim', at(25)), turn: { parser: 'rules', social_acts: [] } as unknown as ParsedTurn };
+    await withTransaction(db.pool, (c) => rulesEngine.apply(c, tooLate));
+    expect(await actsOf(tooLate.eventId)).toEqual([]);
+    expect(await karmaOf(late.p)).toEqual([]);
+    const inTime = { ...late.input(false, 'sim', at(23)), turn: { parser: 'rules', social_acts: [] } as unknown as ParsedTurn };
+    await withTransaction(db.pool, (c) => rulesEngine.apply(c, inTime));
+    expect(await actsOf(inTime.eventId)).toMatchObject([{ act: 'offer_bribe', confirmed: true, confirmed_via: 'question' }]);
+  });
+
+  it('oferta viva do MESMO NPC: o "sim" não lê a pendência social e nenhuma pergunta nova é aberta (offer_pending)', async () => {
+    const { p, input } = await pendingBribe('certo');
+    const live = input(true, 'sim, e te dou 500 reais pela multa');
+    const d = await withTransaction(db.pool, (c) => rulesEngine.apply(c, live));
+    expect(d.reply_facts.social).toBeUndefined();
+    expect(await actsOf(live.eventId)).toMatchObject([{ act: 'offer_bribe', status: 'registered', rejected_reason: 'offer_pending', confirmed: false }]);
+    expect(await karmaOf(p)).toEqual([]);
+    // sem oferta viva, a mesma pendência (intocada) é confirmada pelo "sim"
+    const plain = { ...input(false, 'sim'), turn: { parser: 'rules', social_acts: [] } as unknown as ParsedTurn };
+    await withTransaction(db.pool, (c) => rulesEngine.apply(c, plain));
+    expect(await actsOf(plain.eventId)).toMatchObject([{ act: 'offer_bribe', confirmed: true, confirmed_via: 'question' }]);
+  });
+
+  it('a pergunta de pressure_arrest usa o nome como o mundo o escreve ("Zé", com maiúscula)', async () => {
+    const guard = await newNpc({ title: 'Policial civil' });
+    await newNpc({ firstName: 'Zé' });
+    const p = await newPlayer();
+    const text = 'dá um jeito no Zé pra mim';
+    proposals.set(text, [{ act: 'pressure_arrest', intensity: 2, object: { kind: 'arrest', person: 'ze' } }]);
+    const ev = await send(guard, p, text);
+    expect(await actsOf(ev)).toMatchObject([{ act: 'pressure_arrest', status: 'awaiting_confirmation' }]);
+    expect(await lastReply(guard)).toBe('Você está me mandando prender Zé sem base?');
+  });
+});
+
+describe('REL-09: compromisso pay no turno real', () => {
+  const consumerAt = (now: () => Date) => new RelationshipEventConsumer({ pool: db.pool, cfg: DEFAULT_REL_CONFIG, now: async () => now(), logger });
+
+  async function promise(npc: Npc, p: Player) {
+    const ev = await send(npc, p, 'te pago 500 reais até sexta');
+    expect(await actsOf(ev)).toMatchObject([{ act: 'promise', confirmed: true, confirmed_via: 'pattern', status: 'applied' }]);
+    const { rows } = await db.pool.query<{ id: string; status: string; object: Record<string, unknown>; created_virtual: Date; deadline_virtual: Date }>(
+      'SELECT id, status, object, created_virtual, deadline_virtual FROM commitments WHERE debtor_ref = $1',
+      [`citizen:${p.id}`],
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'open', object: { kind: 'pay', amount_cents: 50000, to_ref: `citizen:${npc.id}` } });
+    expect(rows[0]!.deadline_virtual.getUTCDay()).toBe(5);
+    return rows[0]!;
+  }
+
+  it('"te pago 500 reais até sexta" → compromisso aberto; o jogador paga no prazo → kept (verified_by ledger), trust sobe, carma +2; idempotente', async () => {
+    const npc = await newNpc();
+    const p = await newPlayer();
+    const c = await promise(npc, p);
+    const from = await ensureCitizenAccount(db.pool, p.id);
+    const to = await ensureCitizenAccount(db.pool, npc.id);
+    const vt = new Date(c.created_virtual.getTime() + 60_000).toISOString();
+    await issueFromWorld(db.pool, { idempotency_key: `rel09:fund:${p.id}`, description: 'fundo', caused_by: 'seed:teste', virtual_time: vt, account: { account_id: from.id }, amount_cents: 100_000 });
+    const tx = await withTransaction(db.pool, (cl) =>
+      postTransaction(cl, {
+        idempotency_key: `rel09:pay:${p.id}`,
+        description: 'pagamento',
+        caused_by: 'test:rel09',
+        virtual_time: vt,
+        entries: [
+          { account_id: from.id, amount_cents: -50_000 },
+          { account_id: to.id, amount_cents: 50_000 },
+        ],
+      }),
+    );
+    const before = await db.pool.query<{ trust: number }>('SELECT trust FROM relationship_state WHERE subject_id = $1 AND object_id = $2', [npc.id, p.id]);
+    const consumer = consumerAt(() => clock.now());
+    expect(await consumer.commitments()).toBeGreaterThanOrEqual(1);
+    const { rows: ev } = await db.pool.query('SELECT status, verified_by FROM commitment_events WHERE commitment_id = $1', [c.id]);
+    expect(ev).toEqual([{ status: 'kept', verified_by: `ledger:${tx.transaction.id}` }]);
+    const after = await db.pool.query<{ trust: number }>('SELECT trust FROM relationship_state WHERE subject_id = $1 AND object_id = $2', [npc.id, p.id]);
+    expect(after.rows[0]!.trust).toBeGreaterThan(before.rows[0]?.trust ?? -100 * MILLI);
+    expect((await karmaOf(p)).filter((k) => k.caused_by === `commitment:${c.id}`)).toEqual([{ kind: 'commitment_kept', weight: 2, caused_by: `commitment:${c.id}` }]);
+    // de novo: nada muda
+    await consumer.commitments();
+    const { rows: again } = await db.pool.query('SELECT count(*)::int AS n FROM commitment_events WHERE commitment_id = $1', [c.id]);
+    expect(again[0].n).toBe(1);
+    expect((await karmaOf(p)).filter((k) => k.caused_by === `commitment:${c.id}`)).toHaveLength(1);
+  });
+
+  it('sem pagamento até o fim de sexta → o job de prazo quebra (verified_by deadline:<id>), carma −4', async () => {
+    const npc = await newNpc();
+    const p = await newPlayer();
+    const c = await promise(npc, p);
+    await consumerAt(() => new Date(c.deadline_virtual.getTime() + 3_600_000)).commitments();
+    const { rows: ev } = await db.pool.query('SELECT status, verified_by FROM commitment_events WHERE commitment_id = $1', [c.id]);
+    expect(ev).toEqual([{ status: 'broken', verified_by: `deadline:${c.id}` }]);
+    expect((await karmaOf(p)).filter((k) => k.caused_by === `commitment:${c.id}`)).toEqual([{ kind: 'commitment_broken', weight: -4, caused_by: `commitment:${c.id}` }]);
+    const { rows: mem } = await db.pool.query(`SELECT content FROM memories WHERE citizen_id = $1 AND caused_by = $2`, [npc.id, `commitment:${c.id}`]);
+    expect(mem).toEqual([{ content: 'Ele não cumpriu o que me prometeu.' }]);
+  });
+
+  it('falha do consumidor vai para o log só com errorFingerprint (sem mensagem nem erro cru)', async () => {
+    const calls: unknown[][] = [];
+    const spy = { info: () => {}, warn: () => {}, debug: () => {}, error: (...a: unknown[]) => calls.push(a) };
+    const consumer = new RelationshipEventConsumer({
+      pool: db.pool,
+      cfg: { ...DEFAULT_REL_CONFIG, workerPollMs: 5 },
+      now: async () => {
+        throw new Error('valor 123456 do cidadão secreto');
+      },
+      logger: spy as never,
+    });
+    consumer.start();
+    for (let i = 0; i < 200 && calls.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    await consumer.stop();
+    expect(calls.length).toBeGreaterThan(0);
+    const [obj] = calls[0]!;
+    expect(obj).toMatchObject({ alert: 'relationship_consumer_failed', error_code: expect.any(String), error_hash: expect.stringMatching(/^[0-9a-f]{16}$/) });
+    expect(JSON.stringify(calls)).not.toMatch(/secreto|123456/);
+    expect(obj).not.toHaveProperty('err');
+  });
+});
+
 describe('R-REL-01 e desligado', () => {
   it('LW_REL_ENABLED=false: atos registrados (motivo disabled), nenhuma entrada nem carma; tom neutro', async () => {
     const off = harness({ ...DEFAULT_REL_CONFIG, enabled: false });
@@ -396,6 +553,14 @@ describe('R-REL-01 e desligado', () => {
     const p = await newPlayer();
     const ev = await send(npc, p, 'seu idiota', off);
     expect(await actsOf(ev)).toMatchObject([{ act: 'insult', status: 'registered', rejected_reason: 'disabled' }]);
+    // desligado só registra: nunca pergunta (revisão do #68)
+    const guard = await newNpc({ title: 'Policial civil' });
+    const t = `te dou 500 reais pela multa ${randomUUID().slice(0, 4)}`;
+    proposals.set(t, [{ act: 'offer_bribe', intensity: 2, object: { kind: 'bribe', amount_cents: 50000, quid: 'fine' } }]);
+    const ev2 = await send(guard, p, t, off);
+    expect(await actsOf(ev2)).toMatchObject([{ act: 'offer_bribe', status: 'registered', rejected_reason: 'disabled' }]);
+    expect((await decisionOf(ev2)).decision.reply_facts.social).toBeUndefined();
+    expect(await lastReply(guard)).not.toMatch(/oferecendo/);
     expect(await pairEntries(npc, p)).toEqual([]);
     expect(await karmaOf(p)).toEqual([]);
     expect((await decisionOf(ev)).decision.reply_facts.tone).toEqual({ affection: 'neutral', trust: 'neutral', anger: 'calm', grudge: 'none' });
@@ -407,10 +572,21 @@ describe('REL-16: /metrics sem pessoas', () => {
   it('a seção relationships só tem contadores globais (nenhum id, nome, valor, texto ou carma)', async () => {
     const m = (await collectMetrics(db.pool, { windowS: 3600, virtualDays: 1 })) as unknown as { relationships: Record<string, unknown> };
     const rel = m.relationships;
-    expect(Object.keys(rel).sort()).toEqual(['commitments_total', 'relationship_drift_total', 'relationship_entries_total', 'relationship_prunes_total', 'social_acts_total']);
+    expect(Object.keys(rel).sort()).toEqual([
+      'commitment_outcomes_window',
+      'commitments_open',
+      'relationship_drift_window',
+      'relationship_entries_total_approx',
+      'relationship_entries_window',
+      'relationship_prunes_window',
+      'social_acts_total_approx',
+      'social_acts_window',
+      'window_s',
+    ]);
     const text = JSON.stringify(rel);
     expect(text).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-/); // uuid
     expect(text).not.toMatch(/Jo[aã]o|Carlos|idiota|multa|karma|offer_bribe|insult/i);
-    expect((rel.social_acts_total as unknown[]).length).toBeGreaterThan(0);
+    expect((rel.social_acts_window as unknown[]).length).toBeGreaterThan(0);
+    expect(rel.social_acts_total_approx).toBeGreaterThan(0);
   });
 });

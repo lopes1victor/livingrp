@@ -65,8 +65,11 @@ describe('REL-27: leitores do carma', () => {
     }
   });
 
-  it('as regras do turno (validate, Validator, SocialActRules) não leem carma', () => {
-    const decisionFiles = files.filter((f) => f.rel.startsWith('domain/agent/') || f.rel === 'domain/relations/SocialActRules.ts' || f.rel.startsWith('agent/'));
+  it('as regras do turno (validate, Validator, SocialActRules), a reputação e os compromissos não leem carma', () => {
+    // A reputação conhecida (§7.2) e os compromissos só leem o par e as memórias (REL-27).
+    const NO_KARMA_READ = new Set(['domain/relations/SocialActRules.ts', 'domain/relations/reputation.ts', 'domain/relations/commitments.ts']);
+    const decisionFiles = files.filter((f) => f.rel.startsWith('domain/agent/') || NO_KARMA_READ.has(f.rel) || f.rel.startsWith('agent/'));
+    expect(decisionFiles.filter((f) => NO_KARMA_READ.has(f.rel))).toHaveLength(NO_KARMA_READ.size);
     for (const f of decisionFiles) expect(f.src, f.rel).not.toMatch(/readKarma|FROM\s+karma_entries/);
   });
 });

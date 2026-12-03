@@ -215,14 +215,25 @@ export async function collectMetrics(
 
   // Relações (ADR 0010 §9): contadores globais, SEM rótulo de pessoa nem de tipo de ato (com um
   // único jogador, "offer_bribe = 1" já diria o que ele fez). Nenhum valor de eixo, carma ou par.
-  const [socialActs, relEntries, commitmentsByStatus, prunes, drift] = await Promise.all([
-    q<{ parser: string; confirmed: boolean; n: string }>(`SELECT parser, confirmed, count(*) AS n FROM social_acts GROUP BY 1, 2 ORDER BY 1, 2`),
-    q<{ source: string; n: string }>(`SELECT source, count(*) AS n FROM relationship_entries GROUP BY 1 ORDER BY 1`),
-    q<{ status: string; n: string }>(`SELECT status, count(*) AS n FROM commitments GROUP BY 1 ORDER BY 1`),
+  // Sem count(*) sobre tabelas que só crescem (revisão do #68): contagens na JANELA (BRIN da 0031
+  // em created_at), totais aproximados pelo maior seq, e compromissos abertos pelo índice parcial.
+  const win = 'created_at > now() - make_interval(secs => $1)';
+  const [socialActs, relEntries, openCommitments, outcomes, prunes, drift, totals] = await Promise.all([
+    q<{ parser: string; confirmed: boolean; n: string }>(`SELECT parser, confirmed, count(*) AS n FROM social_acts WHERE ${win} GROUP BY 1, 2 ORDER BY 1, 2`, [w]),
+    q<{ source: string; n: string }>(`SELECT source, count(*) AS n FROM relationship_entries WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
+    q<{ n: string }>(`SELECT count(*) AS n FROM commitments WHERE status = 'open'`),
+    q<{ status: string; n: string }>(`SELECT status, count(*) AS n FROM commitment_events WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
     q<{ forced: string; n: string }>(
-      `SELECT coalesce(params->>'forced', 'false') AS forced, count(*) AS n FROM relationship_entries WHERE kind = 'prune' GROUP BY 1 ORDER BY 1`,
+      `SELECT coalesce(params->>'forced', 'false') AS forced, count(*) AS n FROM relationship_entries WHERE kind = 'prune' AND ${win} GROUP BY 1 ORDER BY 1`,
+      [w],
     ),
-    q<{ n: string | null }>(`SELECT sum((payload->>'drift')::int) AS n FROM world_events WHERE type = 'relationship.drift'`),
+    q<{ n: string | null }>(
+      `SELECT sum((payload->>'drift')::int) AS n FROM world_events WHERE type = 'relationship.drift' AND received_at > now() - make_interval(secs => $1)`,
+      [w],
+    ),
+    q<{ acts: string | null; entries: string | null }>(
+      `SELECT (SELECT max(id) FROM social_acts) AS acts, (SELECT max(seq) FROM relationship_entries) AS entries`,
+    ),
   ]);
 
   const rate = eventRates[0]!;
@@ -315,11 +326,16 @@ export async function collectMetrics(
       oldest_open_reservation_s: aiOpen[0]?.oldest_s === null || aiOpen[0]?.oldest_s === undefined ? null : num(aiOpen[0].oldest_s),
     },
     relationships: {
-      social_acts_total: socialActs.map((r) => ({ parser: r.parser, confirmed: r.confirmed, count: num(r.n) })),
-      relationship_entries_total: Object.fromEntries(relEntries.map((r) => [r.source, num(r.n)])),
-      commitments_total: Object.fromEntries(commitmentsByStatus.map((r) => [r.status, num(r.n)])),
-      relationship_prunes_total: Object.fromEntries(prunes.map((r) => [r.forced === 'true' ? 'forced' : 'normal', num(r.n)])),
-      relationship_drift_total: num(drift[0]?.n),
+      window_s: w,
+      social_acts_window: socialActs.map((r) => ({ parser: r.parser, confirmed: r.confirmed, count: num(r.n) })),
+      relationship_entries_window: Object.fromEntries(relEntries.map((r) => [r.source, num(r.n)])),
+      commitments_open: num(openCommitments[0]?.n),
+      commitment_outcomes_window: Object.fromEntries(outcomes.map((r) => [r.status, num(r.n)])),
+      relationship_prunes_window: Object.fromEntries(prunes.map((r) => [r.forced === 'true' ? 'forced' : 'normal', num(r.n)])),
+      relationship_drift_window: num(drift[0]?.n),
+      // Aproximados (maior seq; a sequência pode ter buracos): para tendência, não para auditoria.
+      social_acts_total_approx: num(totals[0]?.acts),
+      relationship_entries_total_approx: num(totals[0]?.entries),
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {

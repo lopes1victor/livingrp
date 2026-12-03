@@ -6,3 +6,5 @@ export * from './math.js';
 export * from './repository.js';
 export * from './SocialActRules.js';
 export * from './consumer.js';
+export * from './commitments.js';
+export * from './reputation.js';

@@ -157,6 +157,18 @@ describe('R-REL-02: objeto contra o mundo', () => {
     expect(publicRoleOf(['Fiscal de obras'])).toBe('official');
     expect(publicRoleOf(['Motorista particular'])).toBeNull();
   });
+
+  it('lista fechada (revisão do #68): títulos com "agente", "cabo", "soldado", "guarda" ou "fiscal" fora do serviço público não contam', () => {
+    for (const t of ['Agente de viagens', 'Cabo eleitoral', 'Guarda-volumes', 'Fiscal de loja', 'Soldado', 'Agente', 'Guarda noturno', 'Segurança', 'Cabo de turma']) {
+      expect(publicRoleOf([t]), t).toBeNull();
+    }
+    for (const t of ['Policial', 'Policial civil', 'Delegada de polícia', 'Guarda municipal', 'Cabo da PM', 'Soldado PM', 'Agente de Polícia Federal']) {
+      expect(publicRoleOf([t]), t).toBe('police');
+    }
+    for (const t of ['Vereadora', 'Fiscal da prefeitura', 'Juiz de direito', 'Secretário municipal de obras', 'Auditor fiscal']) {
+      expect(publicRoleOf([t]), t).toBe('official');
+    }
+  });
 });
 
 describe('wire do LLM e faixas', () => {

@@ -137,6 +137,8 @@ export interface WriteEntryInput {
   at: Date;
   /** Delta já multiplicado, calculado sobre o estado esfriado até o instante da entrada. */
   delta: (current: Axes, temp: Temperament) => Axes;
+  /** Versão das regras já obtida NESTA transação (evita a releitura; o efeito é o mesmo). */
+  rulesVersion?: number;
 }
 
 export interface WriteEntryResult {
@@ -151,10 +153,8 @@ export interface WriteEntryResult {
  */
 export async function writeEntry(client: PoolClient, cfg: RelConfig, input: WriteEntryInput): Promise<WriteEntryResult> {
   // Versão das regras ANTES da trava do par (a trava consultiva nunca espera segurando um par).
-  const version = await ensureRulesVersion(client, cfg.rules);
-  const dup = await client.query('SELECT 1 FROM relationship_entries WHERE idempotency_key = $1', [input.idempotencyKey]);
+  const version = input.rulesVersion ?? (await ensureRulesVersion(client, cfg.rules));
   const st = await lockPair(client, input.subject, input.object, cfg);
-  if (dup.rowCount) return { created: false, axes: st.axes };
   const t = Math.max(st.t0, input.at.getTime());
   const cooled = st.hasEntries ? decay(st.axes, st.temp, cfg.rules, st.t0, t) : st.axes;
   const d = input.delta(cooled, st.temp);
@@ -168,6 +168,7 @@ export async function writeEntry(client: PoolClient, cfg: RelConfig, input: Writ
     [input.idempotencyKey, input.subject, input.object, input.kind, input.source, d.affection, d.trust, d.anger, d.grudge,
       params ? JSON.stringify(params) : null, new Date(t), input.causedBy, version],
   );
+  // Chave repetida: o INSERT não grava e o cache não muda (o par já estava travado acima).
   if (!ins.rows[0]) return { created: false, axes: st.axes };
   const seq = Number(ins.rows[0].seq);
   await client.query(
@@ -418,10 +419,10 @@ export async function checkDrift(client: PoolClient, sample = 50): Promise<{ che
 export async function writeKarma(
   client: PoolClient,
   cfg: RelConfig,
-  input: { actor: string; kind: string; weight: number; idempotencyKey: string; causedBy: string; at: Date },
+  input: { actor: string; kind: string; weight: number; idempotencyKey: string; causedBy: string; at: Date; rulesVersion?: number },
 ): Promise<boolean> {
   if (input.weight === 0) return false;
-  const version = await ensureRulesVersion(client, cfg.rules);
+  const version = input.rulesVersion ?? (await ensureRulesVersion(client, cfg.rules));
   const r = await client.query(
     `INSERT INTO karma_entries (idempotency_key, actor_id, kind, weight, caused_by, virtual_time, rules_version)
      VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (idempotency_key) DO NOTHING`,

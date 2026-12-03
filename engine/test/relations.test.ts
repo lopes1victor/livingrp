@@ -9,6 +9,13 @@ import { lockNpcForEmployment } from '../src/domain/employment/contracts.js';
 import { ensureCitizenAccount, issueFromWorld, postTransaction } from '../src/domain/ledger/index.js';
 import {
   applyPairEvents,
+  commitmentDelta,
+  createCommitment,
+  deadlineOf,
+  knownReputation,
+  reputationScore,
+  resolveCommitment,
+  verifyVote,
   checkDrift,
   DEFAULT_REL_CONFIG,
   actDelta,
@@ -61,7 +68,7 @@ async function player(): Promise<string> {
 }
 
 /** Escrita como o turno faz: trava o cidadão sujeito, depois o par. */
-function speak(subject: string, object: string, points: { anger?: number; affection?: number; trust?: number }, at: Date, key = randomUUID(), pool: Pool = db.pool) {
+function speak(subject: string, object: string, points: { anger?: number; affection?: number; trust?: number }, at: Date, key: string = randomUUID(), pool: Pool = db.pool) {
   return withTransaction(pool, async (client) => {
     await lockCitizens(client, [subject]);
     return writeEntry(client, cfg, {
@@ -288,14 +295,14 @@ describe('consumidor pós-COMMIT (§4.4)', () => {
   it('drain sem fatos pendentes não grava nada; drift sem divergência não alerta', async () => {
     const consumer = new RelationshipEventConsumer({ pool: db.pool, cfg, now: async () => T0, logger });
     const r = await consumer.drain({ prune: false, drift: true });
-    expect(r).toEqual({ applied: 0, pruned: 0, drift: 0 });
+    expect(r).toEqual({ applied: 0, commitments: 0, pruned: 0, drift: 0 });
     const { rows } = await db.pool.query(`SELECT count(*)::int AS n FROM world_events WHERE type = 'relationship.drift'`);
     expect(rows[0].n).toBe(0);
   });
 });
 
-describe('REL-20: ordem global de travas (cidadãos → pares → contas)', () => {
-  it('turnos, consumidor, folha (lockNpcForEmployment + contas) e ledger cruzados: 0 deadlocks, nenhuma falha', async () => {
+describe('REL-20: ordem global de travas (cidadãos → pares → compromissos → contas)', () => {
+  it('50 rodadas com pausa injetada depois da 1ª trava: turno (par + ledger), consumidor em lote, folha, ledger, override/rebase, poda e prazo de compromisso → 0 deadlocks, drift 0, um desfecho por compromisso', async () => {
     const npcs = [await npc(), await npc(), await npc(), await npc()];
     const players = [await player(), await player(), await player()];
     const accounts = new Map<string, string>();
@@ -311,61 +318,119 @@ describe('REL-20: ordem global de travas (cidadãos → pares → contas)', () =
         amount_cents: 10_000_000,
       });
     }
-    const before = await deadlocks();
+    const ROUNDS = 50;
     const pick = <T,>(xs: readonly T[], i: number) => xs[i % xs.length]!;
-    const ROUNDS = 25;
-    const turn = (i: number) => speak(pick(npcs, i), pick(players, i * 7), { anger: 1 }, new Date(T0.getTime() + i * 1000), randomUUID(), wide);
-    const consumer = (i: number) =>
-      withTransaction(wide, (c) =>
-        applyPairEvents(
-          c,
-          cfg,
-          [3, 1, 2, 0].map((k) => ({
-            subject: pick(npcs, i + k),
-            object: pick(players, i + k),
-            kind: 'period_paid',
-            source: 'economy' as const,
-            causedBy: `contract:${randomUUID()}:period:${i}`,
-            points: SOURCE_EFFECTS.period_paid,
-          })),
-          new Date(T0.getTime() + i * 1000),
-        ),
+    // Compromissos abertos (credor NPC, devedor jogador), já vencidos: o job de prazo os resolve.
+    const commitments: string[] = [];
+    for (let i = 0; i < ROUNDS; i++) {
+      const id = await withTransaction(db.pool, (c) =>
+        createCommitment(c, cfg, {
+          creditor: pick(npcs, i),
+          debtor: pick(players, i),
+          object: { kind: 'pay', amount_cents: 100, to_ref: 'npc', deadline: 'today' },
+          idempotencyKey: `rel20:c:${randomUUID()}`,
+          causedBy: `msg:${randomUUID()}`,
+          at: T0,
+          debtorLabel: 'Ele',
+          eventId: randomUUID(),
+        }),
       );
-    // Folha: trava o NPC (cidadão) e lança nas contas, na mesma transação. Nunca toca par.
+      commitments.push(id!);
+    }
+    const before = await deadlocks();
+    const pause = (c: PoolClient) => c.query('SELECT pg_sleep(0.02)');
+    const at = (i: number) => new Date(T0.getTime() + 2 * DAY + i * 1000);
+    const pay = (c: PoolClient, from: string, to: string, cents: number) =>
+      postTransaction(c, {
+        idempotency_key: `rel20:tx:${randomUUID()}`,
+        description: 'transferência',
+        caused_by: 'test:rel20',
+        virtual_time: T0.toISOString(),
+        entries: [
+          { account_id: accounts.get(from)!, amount_cents: -cents },
+          { account_id: accounts.get(to)!, amount_cents: cents },
+        ],
+      });
+    // (a) turno: NPC → pausa → par → lançamento no ledger (o par antes das contas, §8.3).
+    const turn = (i: number) =>
+      withTransaction(wide, async (c) => {
+        const n = pick(npcs, i);
+        const p = pick(players, i * 7);
+        await lockCitizens(c, [n]);
+        await pause(c);
+        await writeEntry(c, cfg, { subject: n, object: p, kind: 'insult', source: 'speech', idempotencyKey: randomUUID(), causedBy: `msg:${randomUUID()}`, at: at(i), delta: (_x, t) => eventDelta({ anger: 1 }, t) });
+        await pay(c, p, n, 10);
+      });
+    // (b) consumidor em lote de 4 sujeitos: cidadãos → pausa → pares em ordem.
+    const consumer = (i: number) =>
+      withTransaction(wide, async (c) => {
+        const evs: PairEvent[] = [3, 1, 2, 0].map((k) => ({
+          subject: pick(npcs, i + k),
+          object: pick(players, i + k),
+          kind: 'period_paid',
+          source: 'economy',
+          causedBy: `contract:${randomUUID()}:period:${i}`,
+          points: SOURCE_EFFECTS.period_paid,
+        }));
+        await lockCitizens(c, evs.map((e) => e.subject));
+        await pause(c);
+        await applyPairEvents(c, cfg, evs, at(i));
+      });
+    // (c) folha: lockNpcForEmployment → pausa → contas. Nunca toca par.
     const payroll = (i: number) =>
       withTransaction(wide, async (c) => {
         const n = pick(npcs, i * 3);
         await lockNpcForEmployment(c, n);
-        await postTransaction(c, {
-          idempotency_key: `rel20:pay:${randomUUID()}`,
-          description: 'salário',
-          caused_by: 'test:payroll',
-          virtual_time: T0.toISOString(),
-          entries: [
-            { account_id: accounts.get(pick(players, i))!, amount_cents: -100 },
-            { account_id: accounts.get(n)!, amount_cents: 100 },
-          ],
-        });
+        await pause(c);
+        await pay(c, pick(players, i), n, 100);
       });
+    // (d) ledger puro: contas → pausa → mais contas.
     const ledger = (i: number) =>
-      postTransaction(wide, {
-        idempotency_key: `rel20:tx:${randomUUID()}`,
-        description: 'transferência',
-        caused_by: 'test:ledger',
-        virtual_time: T0.toISOString(),
-        entries: [
-          { account_id: accounts.get(pick(npcs, i + 1))!, amount_cents: -50 },
-          { account_id: accounts.get(pick(players, i + 2))!, amount_cents: 50 },
-        ],
+      withTransaction(wide, async (c) => {
+        await pay(c, pick(npcs, i + 1), pick(players, i + 2), 50);
+        await pause(c);
+        await pay(c, pick(players, i + 2), pick(npcs, i + 1), 50);
+      });
+    // (e) override/rebase: cidadão → pausa → pares em ordem.
+    const override = (i: number) =>
+      withTransaction(wide, async (c) => {
+        const n = pick(npcs, i * 5);
+        await lockCitizens(c, [n]);
+        await pause(c);
+        await setTemperamentOverride(c, cfg, n, { temper: (i * 37) % 101 }, `admin:rel20:${i}`, at(i));
+      });
+    // (f) poda: cidadão → pausa → pares em ordem.
+    const prune = (i: number) =>
+      withTransaction(wide, async (c) => {
+        const n = pick(npcs, i * 11);
+        await lockCitizens(c, [n]);
+        await pause(c);
+        await pruneSubject(c, cfg, n, new Date(T0.getTime() + 400 * DAY));
+      });
+    // (g) prazo de compromisso: credor → pausa → par → compromisso.
+    const deadline = (i: number) =>
+      withTransaction(wide, async (c) => {
+        const id = commitments[i]!;
+        const { rows } = await c.query<{ creditor_ref: string }>('SELECT creditor_ref FROM commitments WHERE id = $1', [id]);
+        await lockCitizens(c, [rows[0]!.creditor_ref.slice(8)]);
+        await pause(c);
+        await resolveCommitment(c, cfg, { commitmentId: id, outcome: 'broken', verifiedBy: `deadline:${id}`, at: at(i) });
       });
     const jobs: Promise<unknown>[] = [];
-    for (let i = 0; i < ROUNDS; i++) jobs.push(turn(i), consumer(i), payroll(i), ledger(i));
+    for (let i = 0; i < ROUNDS; i++) jobs.push(turn(i), consumer(i), payroll(i), ledger(i), override(i), prune(i), deadline(i), deadline(i));
     const results = await Promise.allSettled(jobs);
     const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected').map((r) => String(r.reason?.code ?? r.reason));
     expect(failures).toEqual([]);
     expect(await deadlocks()).toBe(before);
-    expect((await withTransaction(db.pool, (c) => checkDrift(c, 1000))).drift).toBe(0);
-  });
+    expect((await withTransaction(db.pool, (c) => checkDrift(c, 10_000))).drift).toBe(0);
+    // cada compromisso: um desfecho, um carma (o 2º prazo concorrente é no-op)
+    const { rows } = await db.pool.query<{ n: number; k: number }>(
+      `SELECT (SELECT count(*)::int FROM commitment_events WHERE commitment_id = ANY($1::uuid[])) AS n,
+              (SELECT count(*)::int FROM karma_entries WHERE caused_by = ANY($2::text[])) AS k`,
+      [commitments, commitments.map((id) => `commitment:${id}`)],
+    );
+    expect(rows[0]).toEqual({ n: ROUNDS, k: ROUNDS });
+  }, 180_000);
 
   it('a transação da folha/ledger não segura trava de relationship_state; a do turno não segura conta', async () => {
     const n = await npc();
@@ -413,5 +478,132 @@ describe('REL-20: ordem global de travas (cidadãos → pares → contas)', () =
     });
     expect(turnRels).toContain('relationship_state');
     expect(turnRels.filter((r) => r.startsWith('ledger_') || r === 'accounts')).toEqual([]);
+  });
+});
+
+describe('compromissos (§6)', () => {
+  it('prazo: "até sexta" numa quarta = fim da sexta; numa sexta = fim do dia; fim de semana = domingo', () => {
+    const wed = new Date('2026-03-04T10:00:00.000Z'); // quarta
+    expect(deadlineOf('friday', wed).toISOString()).toBe('2026-03-06T23:59:59.999Z');
+    expect(deadlineOf('friday', new Date('2026-03-06T10:00:00.000Z')).toISOString()).toBe('2026-03-06T23:59:59.999Z');
+    expect(deadlineOf('end_of_week', wed).toISOString()).toBe('2026-03-08T23:59:59.999Z');
+    expect(deadlineOf('tomorrow', wed).toISOString()).toBe('2026-03-05T23:59:59.999Z');
+  });
+
+  it('REL-11: compromisso vote(12, yes) aberto; o devedor vota no → broken, verified_by = causa do voto, trust −12 × loyalty, carma −4', async () => {
+    const n = await npc();
+    const p = await player();
+    const id = await withTransaction(db.pool, (c) =>
+      createCommitment(c, cfg, {
+        creditor: n,
+        debtor: p,
+        object: { kind: 'vote', bill_ref: '12', position: 'yes' },
+        idempotencyKey: `rel11:${randomUUID()}`,
+        causedBy: `msg:${randomUUID()}`,
+        at: T0,
+        debtorLabel: 'Ele',
+        eventId: randomUUID(),
+      }),
+    );
+    const voteCause = `vote:${randomUUID()}`;
+    const resolved = await withTransaction(db.pool, (c) => verifyVote(c, cfg, { voter: p, billRef: '12', position: 'no', causedBy: voteCause, at: new Date(T0.getTime() + HOUR) }));
+    expect(resolved).toBe(1);
+    const { rows: ev } = await db.pool.query('SELECT status, verified_by FROM commitment_events WHERE commitment_id = $1', [id]);
+    expect(ev).toEqual([{ status: 'broken', verified_by: voteCause }]);
+    const st = await stateOf(n, p);
+    const temp = deriveTemperament(n, 1);
+    expect(st.trust - restAxes(temp).trust).toBe(commitmentDelta('broken', temp).trust);
+    const { rows: k } = await db.pool.query('SELECT weight, caused_by FROM karma_entries WHERE actor_id = $1', [p]);
+    expect(k).toEqual([{ weight: -4, caused_by: `commitment:${id}` }]);
+    // votar de novo não resolve de novo
+    expect(await withTransaction(db.pool, (c) => verifyVote(c, cfg, { voter: p, billRef: '12', position: 'yes', causedBy: `vote:${randomUUID()}`, at: T0 }))).toBe(0);
+  });
+
+  it('memória commitment do credor arquivada no desfecho; episódica com moral_weight do desfecho', async () => {
+    const n = await npc();
+    const p = await player();
+    const cause = `msg:${randomUUID()}`;
+    const id = await withTransaction(db.pool, (c) =>
+      createCommitment(c, cfg, { creditor: n, debtor: p, object: { kind: 'vote', bill_ref: '3', position: 'no' }, idempotencyKey: `m:${randomUUID()}`, causedBy: cause, at: T0, debtorLabel: 'O patrão', eventId: randomUUID() }),
+    );
+    await withTransaction(db.pool, (c) => resolveCommitment(c, cfg, { commitmentId: id!, outcome: 'kept', verifiedBy: `vote:${randomUUID()}`, at: T0 }));
+    const { rows } = await db.pool.query('SELECT kind, archived, moral_weight, caused_by FROM memories WHERE citizen_id = $1 ORDER BY kind', [n]);
+    expect(rows).toEqual([
+      { kind: 'commitment', archived: true, moral_weight: 0, caused_by: cause },
+      { kind: 'episodic', archived: false, moral_weight: 2, caused_by: `commitment:${id}` },
+    ]);
+  });
+
+  // Dívida (ADR 0008 §6) ainda não está no main: depende do #50/#58 (migração 0023). Quando entrar, o
+  // consumidor roda o verificador do pay e DEPOIS a quitação com a mesma chave de efeito
+  // (ledger:<tx>:rel:<credor>:<devedor>, já usada pelo pay), e este teste passa a valer.
+  it.skip('REL-30: lançamento que quita uma dívida e cumpre um pay do mesmo devedor → uma entrada no par (commitment_kept), trust +8 uma vez (depende do #50/#58, 0023)', () => {});
+});
+
+describe('reputação conhecida (§7.2)', () => {
+  /** Memória com peso moral como o motor grava (template), com a fonte dada. */
+  async function moralMemory(observer: string, actor: string, weight: number, source: string, causedBy = `msg:${randomUUID()}`, confidence = 1) {
+    await db.pool.query(
+      `INSERT INTO memories (citizen_id, kind, content, source, importance, confidence, subject_ref, predicate, caused_by, virtual_time, moral_weight)
+       VALUES ($1, 'episodic', 'ato', $2, 6, $3, $4, 'social_act_0', $5, $6, $7)`,
+      [observer, source, confidence, `citizen:${actor}`, causedBy, T0, weight],
+    );
+    return causedBy;
+  }
+
+  it('REL-12: ameaça a A sem testemunha → um estranho B lê 0 (neutral); o carma do jogador caiu, mas B não muda', async () => {
+    const a = await npc();
+    const b = await npc();
+    const p = await player();
+    const cause = await moralMemory(a, p, -3, `conversation:${randomUUID()}`);
+    await speak(a, p, { anger: 10, trust: -5 }, T0, cause.slice(4));
+    await db.pool.query(
+      `INSERT INTO karma_entries (idempotency_key, actor_id, kind, weight, caused_by, virtual_time, rules_version)
+       VALUES ($1, $2, 'threat', -3, $3, $4, (SELECT max(version) FROM rel_rules_versions))`,
+      [`rel12:${p}`, p, cause, T0],
+    );
+    const at = new Date(T0.getTime() + HOUR);
+    expect(await withTransaction(db.pool, (c) => reputationScore(c, cfg, b, p, at))).toBe(0);
+    expect(await withTransaction(db.pool, (c) => knownReputation(c, cfg, b, p, at))).toBe('neutral');
+    expect(await withTransaction(db.pool, (c) => reputationScore(c, cfg, a, p, at))).toBeLessThan(0);
+  });
+
+  it('REL-13: C testemunhou (memória witnessed) → C usa o peso da memória; B continua neutro', async () => {
+    const b = await npc();
+    const cWit = await npc();
+    const p = await player();
+    await moralMemory(cWit, p, -6, `witnessed:${randomUUID()}`);
+    const at = new Date(T0.getTime() + HOUR);
+    const score = await withTransaction(db.pool, (c) => reputationScore(c, cfg, cWit, p, at));
+    expect(score).toBeCloseTo(-6 * cfg.repMemoryScale * Math.pow(2, -HOUR / (cfg.repHalfLifeD * DAY)), 2);
+    expect(await withTransaction(db.pool, (c) => knownReputation(c, cfg, cWit, p, at))).toBe('hated');
+    expect(await withTransaction(db.pool, (c) => knownReputation(c, cfg, b, p, at))).toBe('neutral');
+    // boato vale menos (confidence < 1)
+    const d = await npc();
+    await moralMemory(d, p, -6, `rumor:${randomUUID()}`, `msg:${randomUUID()}`, 0.3);
+    expect(Math.abs(await withTransaction(db.pool, (c) => reputationScore(c, cfg, d, p, at)))).toBeLessThan(Math.abs(score));
+  });
+
+  it('REL-29: insultou A e ameaçou B na frente de A → o insulto conta só pelo par; a ameaça só pela memória; resultado em −100..100', async () => {
+    const a = await npc();
+    const p = await player();
+    // insulto a A: entra no par A → jogador (e uma memória com a MESMA causa, que fica de fora de M)
+    const insultKey = randomUUID();
+    await speak(a, p, { anger: 16, affection: -6 }, T0, insultKey);
+    await moralMemory(a, p, -1, `conversation:${randomUUID()}`, `msg:${insultKey}`);
+    // ameaça a B na frente de A: só memória witnessed em A, sem entrada no par de A
+    await moralMemory(a, p, -3, `witnessed:${randomUUID()}`);
+    const at = new Date(T0.getTime() + HOUR);
+    const score = await withTransaction(db.pool, (c) => reputationScore(c, cfg, a, p, at));
+    const pair = await withTransaction(db.pool, (c) => readPair(c, cfg, a, p, at));
+    const P = (pair.axes.trust + pair.axes.affection) / 2 / MILLI;
+    const M = cfg.repMemoryScale * -3 * Math.pow(2, -HOUR / (cfg.repHalfLifeD * DAY));
+    expect(score).toBeCloseTo(cfg.repPairWeight * P + (1 - cfg.repPairWeight) * M, 2);
+    expect(score).toBeGreaterThanOrEqual(-100);
+    expect(score).toBeLessThanOrEqual(100);
+    // muitas memórias graves: satura em −100, nunca passa
+    for (let i = 0; i < 30; i++) await moralMemory(a, p, -6, `witnessed:${randomUUID()}`);
+    const sat = await withTransaction(db.pool, (c) => reputationScore(c, cfg, a, p, at));
+    expect(sat).toBeGreaterThanOrEqual(-100);
   });
 });
