@@ -7,6 +7,8 @@
  * Sem dependência externa (nada de Prometheus por ora).
  */
 
+import type { ImmersionSurface } from '../domain/agent/reply/ImmersionGuard.js';
+
 export interface TickStats {
   runs: number;
   failures: number;
@@ -73,7 +75,7 @@ export class EngineMetrics {
   }
 
   /** immersion_guard_rejections_total{surface}: só a contagem, nunca o texto (ADR 0013 §3.3). */
-  recordImmersionRejection(surface: string): void {
+  recordImmersionRejection(surface: ImmersionSurface): void {
     this.immersion.set(surface, (this.immersion.get(surface) ?? 0) + 1);
   }
 
