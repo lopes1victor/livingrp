@@ -294,11 +294,25 @@ export const ARRIVAL_RADIUS_M = 150;
 export const TRANSIT_EXIT_TOLERANCE_M = ARRIVAL_RADIUS_M;
 
 /**
- * Folga do `at` informado pelo chamador além do relógio persistido (world_clock). Quem move com
- * a hora do próprio relógio em memória persiste-a antes (clock.stamp), como manda a regra de
- * carimbo; um `at` além disso escolheria o ponto do trajeto no futuro (salto).
+ * Folga do `at` além do relógio PERSISTIDO (world_clock). O relógio em memória (VirtualClock)
+ * fica à frente do persistido por até um intervalo de checkpoint × escala, e mover não grava o
+ * relógio (ele é o último lock da transação, avançado no COMMIT pelos triggers da 0006). Folga =
+ * 2 × LW_CLOCK_CHECKPOINT_MS × time_scale (de world_clock) + MOVE_AT_MARGIN_MS. Um `at` além
+ * disso escolheria o ponto do trajeto no futuro (salto).
  */
-export const MOVE_AT_TOLERANCE_MS = 5_000;
+export const MOVE_AT_MARGIN_MS = 10_000;
+let checkpointMsForMoves = 1_000;
+
+/** O runtime informa LW_CLOCK_CHECKPOINT_MS (padrão 1000) para a folga do `at`. */
+export function configureMoveClock(opts: { checkpointMs: number }): void {
+  if (!(opts.checkpointMs > 0)) throw new Error('checkpointMs deve ser positivo');
+  checkpointMsForMoves = opts.checkpointMs;
+}
+
+/** Velocidade implícita máxima de coords → coords sem deslocamento (m/s virtuais). */
+export const MAX_IMPLIED_SPEED_MPS = 60;
+/** Ajuste fino sempre aceito em coords → coords (m). */
+export const FINE_ADJUST_M = 10;
 
 export function isPrivilegedCause(causedBy: string): boolean {
   return PRIVILEGED_CAUSE_PREFIXES.some((p) => causedBy.startsWith(p));
@@ -369,30 +383,49 @@ function distance(a: { x: number; y: number; z: number }, b: { x: number; y: num
 /**
  * Regras que dependem do instante do movimento (todos os chamadores; salto autorizado fica de
  * fora; posição física da ponte usa syncFromPhysicalTx):
- * - `at` limitado a [partida do trajeto atual, relógio persistido + MOVE_AT_TOLERANCE_MS] → senão invalid_at;
+ * - `at` limitado a [partida do trajeto atual, relógio persistido + folga do checkpoint] → senão invalid_at;
  * - in_transit → coords só a até TRANSIT_EXIT_TOLERANCE_M do ponto interpolado em `at`;
  * - in_transit → at_place(destino) só com o ETA cumprido em `at`;
- * - coords → coords só até ARRIVAL_RADIUS_M; acima disso, deslocamento (in_transit).
+ * - coords → coords só com velocidade implícita ≤ MAX_IMPLIED_SPEED_MPS (mais ajuste fino);
+ *   acima disso, deslocamento (in_transit).
  */
 async function checkTimedTransition(
   client: PoolClient,
+  citizenId: string,
   current: LogicalPosition | null,
   target: LogicalPosition,
   requestedAt: Date | undefined,
 ): Promise<void> {
   if (current === null) return;
+  const clockRow = (
+    await client.query<{ virtual_time: Date; time_scale: string }>('SELECT virtual_time, time_scale FROM world_clock WHERE id')
+  ).rows[0];
+  const clockNow = clockRow?.virtual_time ?? new Date();
+  const scale = Number(clockRow?.time_scale ?? 1);
   if (current.kind === 'coords' && target.kind === 'coords') {
+    // Velocidade implícita: distância desde a última posição ÷ tempo virtual decorrido desde
+    // ela (position_updated_at é hora real; × escala). Saltos encadeados de passos curtos no
+    // mesmo instante não somam distância.
     const d = distance(current, target);
-    if (d > ARRIVAL_RADIUS_M) {
-      throw new CitizenInvariantError('teleport_forbidden', `salto de ${Math.round(d)} m entre coords; use um deslocamento (in_transit)`);
+    const updated = (
+      await client.query<{ elapsed_s: number }>(
+        'SELECT extract(epoch FROM clock_timestamp() - position_updated_at)::float8 AS elapsed_s FROM citizens WHERE id = $1',
+        [citizenId],
+      )
+    ).rows[0]?.elapsed_s ?? 0;
+    const allowed = FINE_ADJUST_M + MAX_IMPLIED_SPEED_MPS * Math.max(0, updated) * scale;
+    if (d > allowed) {
+      throw new CitizenInvariantError(
+        'teleport_forbidden',
+        `salto de ${Math.round(d)} m entre coords (velocidade implícita acima de ${MAX_IMPLIED_SPEED_MPS} m/s); use um deslocamento (in_transit)`,
+      );
     }
   }
   const transitEnd = current.kind === 'in_transit' && (target.kind === 'coords' || target.kind === 'at_place');
   if (requestedAt === undefined && !transitEnd) return;
-  const clockNow =
-    (await client.query<{ virtual_time: Date }>('SELECT virtual_time FROM world_clock WHERE id')).rows[0]?.virtual_time ?? new Date();
   const at = requestedAt ?? clockNow;
-  if (at.getTime() > clockNow.getTime() + MOVE_AT_TOLERANCE_MS) {
+  const toleranceMs = 2 * checkpointMsForMoves * scale + MOVE_AT_MARGIN_MS;
+  if (at.getTime() > clockNow.getTime() + toleranceMs) {
     throw new CitizenInvariantError('invalid_at', `instante ${at.toISOString()} além do relógio do mundo (${clockNow.toISOString()})`);
   }
   if (current.kind !== 'in_transit') return;
@@ -633,7 +666,7 @@ async function moveCitizenCore(
   }
 
   checkTransition(current, target, places, directJump);
-  if (!directJump) await checkTimedTransition(client, current, target, input.at);
+  if (!directJump) await checkTimedTransition(client, citizen.id, current, target, input.at);
 
   let vehicleMoved: string | null = null;
   if (target.kind === 'in_transit' && target.vehicle_id !== undefined) {

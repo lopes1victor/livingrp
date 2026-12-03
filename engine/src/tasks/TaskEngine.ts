@@ -442,7 +442,7 @@ export class TaskEngine {
       `SELECT s.id, s.start_condition, p.status AS pred_status, p.eta_virtual AS pred_eta
          FROM tasks s LEFT JOIN tasks p ON p.id = s.depends_on_task_id
         WHERE s.status = 'pending' AND s.start_condition->>'type' IN ('eta_below', 'at_virtual_time')
-        ORDER BY s.created_at`,
+        ORDER BY s.assignee_citizen_id, s.created_at`,
     );
     const activated: string[] = [];
     const unit = new Unit(client, await this.deps.clock.peek(client));
@@ -467,7 +467,7 @@ export class TaskEngine {
     const { rows } = await client.query<{ id: string }>(
       `SELECT id FROM tasks
         WHERE status NOT IN ('completed', 'failed', 'cancelled') AND deadline_virtual <= $1
-        ORDER BY chain_seq NULLS FIRST, created_at`,
+        ORDER BY assignee_citizen_id, chain_seq NULLS FIRST, created_at`,
       [now],
     );
     const failed: string[] = [];
@@ -494,7 +494,9 @@ export class TaskEngine {
       `SELECT id FROM tasks
         WHERE type = 'PICKUP_PLAYER' AND status = 'en_route'
           AND coalesce(params->>'physical', 'none') IN ('none', 'dematerialized')
-        ORDER BY created_at, id`,
+        -- Ordem de travas entre cidadãos = a da rotina (por citizen id): sem ciclo entre transações
+        -- que percorrem vários cidadãos.
+        ORDER BY assignee_citizen_id, created_at, id`,
     );
     const approached: string[] = [];
     const unit = new Unit(client, now);
@@ -1324,11 +1326,11 @@ export class TaskEngine {
   }
 
   /**
-   * moveCitizenTx com o instante do movimento já persistido no relógio (clock.stamp): o domínio
-   * de cidadão limita `at` ao relógio persistido + folga (MOVE_AT_TOLERANCE_MS).
+   * moveCitizenTx. NÃO grava o relógio (ordem de locks: o relógio é o último lock da transação,
+   * avançado no COMMIT pelos triggers adiados da 0006). O domínio de cidadão valida `at` contra
+   * o relógio persistido com folga que cobre o atraso do checkpoint.
    */
   private async move(client: PoolClient, input: MoveCitizenInput) {
-    if (input.at) await this.deps.clock.stamp(client, input.at);
     return moveCitizenTx(client, input);
   }
 

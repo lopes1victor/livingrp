@@ -520,10 +520,22 @@ describe('regra de movimento endurecida (revisão do #39)', () => {
     eta_virtual: '2026-12-05T00:30:00Z', // depois do relógio
   });
 
-  it('B2: coords → coords acima de 150 m exige deslocamento; perto é ajuste fino; admin pode', async () => {
+  it('B2: coords → coords limitado pela velocidade implícita (60 m/s) desde a última posição; ajuste fino; admin pode', async () => {
     const id = await walker({ kind: 'coords', x: 0, y: 0, z: 0 });
     await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5000, y: 5000, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
-    await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 100, y: 0, z: 0 }, causedBy: 'event:ajuste' });
+    // saltos encadeados de 140 m no mesmo instante não passam (antes: 40 × 140 m = 5,6 km)
+    await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 140, y: 0, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
+    await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5, y: 0, z: 0 }, causedBy: 'event:ajuste' }); // ajuste fino
+    // 1 s real com escala 10 = 10 s virtuais: até 10 + 60 × 10 = 610 m
+    await pool.query('UPDATE world_clock SET time_scale = 10 WHERE id');
+    try {
+      await new Promise((r) => setTimeout(r, 1000));
+      await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 500, y: 0, z: 0 }, causedBy: 'event:andou' });
+      // logo em seguida, outro salto grande: velocidade implícita alta
+      await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5500, y: 0, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
+    } finally {
+      await pool.query('UPDATE world_clock SET time_scale = 1 WHERE id');
+    }
     await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5000, y: 5000, z: 0 }, causedBy: 'admin:corrige', directJump: ADMIN });
   });
 

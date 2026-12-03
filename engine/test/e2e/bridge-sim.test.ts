@@ -626,9 +626,10 @@ describe('E2E: PICKUP_PLAYER pelo motor de tarefas contra a FSM da ponte', () =>
       `INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'player.position', $2::jsonb, now())`,
       [randomUUID(), JSON.stringify({ citizenid: cid, coords: { x: -265.0, y: -963.6, z: 31.2 }, heading: 0 })],
     );
-    await withTransaction(world.db.pool, (client) =>
-      tasks.advanceTravel(client, new Date(engine.clock.nowMs() + 15 * 60_000), `tick:fast:e2e-${randomUUID()}`),
-    );
+    // Tick 15 min virtuais depois: o relógio persistido acompanha (como o agendador faria).
+    const later = new Date(engine.clock.nowMs() + 15 * 60_000);
+    await world.db.pool.query('UPDATE world_clock SET virtual_time = GREATEST(virtual_time, $1) WHERE id', [later]);
+    await withTransaction(world.db.pool, (client) => tasks.advanceTravel(client, later, `tick:fast:e2e-${randomUUID()}`));
 
     // o drive_to do PICKUP é respondido pela ponte...
     const drive = await bridge.waitFor(async () => {

@@ -428,6 +428,7 @@ describe('física (FIS)', () => {
     const npc = await newNpc();
     const [p, d] = await insertPlan(npc, [pickup(0, { deadline_virtual: inMinutes(10) }), driveTo(1)]);
     advanceMinutes(11);
+    await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     const now = clock.now();
     const failed = await withTransaction(db.pool, (c) => engine.runWatchdog(c, now, 'tick:slow:1'));
     expect(failed).toContain(p);
@@ -455,6 +456,7 @@ describe('física (FIS)', () => {
     const tr = await db.pool.query(`SELECT count(*)::int AS n FROM task_transitions WHERE task_id = $1 AND to_status = 'failed'`, [p]);
     expect(tr.rows[0].n).toBe(1);
     advanceMinutes(61);
+    await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     await scheduler.runDue();
     expect((await db.pool.query(`SELECT count(*)::int AS n FROM task_transitions WHERE task_id = $1`, [p])).rows[0].n).toBe(
       tr.rows[0].n + 2, // null→accepted e accepted→en_route + failed (sem nova transição depois)
@@ -489,6 +491,7 @@ describe('persistência (PER)', () => {
     expect(await tick(1)).toEqual([]); // ETA 12 min > 5
     await boot(); // reinício antes do gatilho
     advanceMinutes(8); // faltam ~4 min
+    await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     expect(await tick(2)).toEqual([n]);
     expect(await tick(3)).toEqual([]);
     const msgs = (await commands(n!)).filter((c) => c.type === 'phone.send_message');
@@ -608,6 +611,7 @@ describe('pendências do C3', () => {
     expect(log.rows.map((r) => r.kind)).toEqual(['in_transit', 'at_place']);
     // a ponte apagou a entidade um pouco adiante: essa é a posição final (plausível: 10 min depois do materialize)
     advanceMinutes(10);
+    await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     await outbox.report((await lastCommand(d!, 'npc.dematerialize')).id, {
       status: 'ok',
       data: { coords: { x: 320, y: -610, z: 43 }, heading: 0, hidden: true },
@@ -677,6 +681,7 @@ describe('follow-up do #37: trilha de posição', () => {
     await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
     const materializedAt = (await params(d!)).materialized_at_virtual as string;
     advanceMinutes(12);
+    await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     await entity(npc, d!, 'arrived');
     await entity(npc, d!, 'player_left_vehicle');
     const transit = (await trail(npc, d!)).find((p) => p.kind === 'in_transit')!;
@@ -703,6 +708,7 @@ describe('follow-up do #37: trilha de posição', () => {
     await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
     const anchor = (await params(d!)).materialize_anchor as { x: number; y: number; z: number };
     advanceMinutes(5);
+    await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     await entity(npc, d!, 'arrived');
     await entity(npc, d!, 'player_left_vehicle');
     const t = await trail(npc, d!);
@@ -717,6 +723,7 @@ describe('follow-up do #37: trilha de posição', () => {
     const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
     await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
     advanceMinutes(3);
+    await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     const seen = { x: -230, y: -930, z: 31 };
     await ingestEvents({ pool: db.pool, registry: events, logger, clock }, [
       {

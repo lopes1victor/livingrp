@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { configureMoveClock } from './domain/citizens/index.js';
 import type { Logger } from 'pino';
 import { EVENT_TYPES, type CommandType } from './bridge/contract.js';
 import { VirtualClock, type MonotonicNow } from './clock/clock.js';
@@ -64,6 +65,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   redis.connect().catch(() => undefined);
 
   // Relógio virtual retoma do último ponto persistido (sem contar o tempo desligado).
+  // Folga do `at` nas mudanças de posição: cobre o atraso do checkpoint do relógio.
+  configureMoveClock({ checkpointMs: config.LW_CLOCK_CHECKPOINT_MS });
   const clock = await VirtualClock.resume(pool, {
     scale: config.LW_TIME_SCALE,
     ...(opts.realNow ? { realNow: opts.realNow } : {}),
