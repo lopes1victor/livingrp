@@ -11,6 +11,7 @@ import {
   type CommandType,
 } from '../bridge/contract.js';
 import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from '../db.js';
+import { safeDetail } from '../observability/codes.js';
 import { commandLogFields } from '../observability/log-fields.js';
 import type { PgCommandNotifier } from './notifier.js';
 
@@ -425,7 +426,7 @@ export class CommandOutbox {
         } else {
           await client.query('UPDATE bridge_commands SET reconciliation = $2 WHERE id = $1', [row.id, JSON.stringify(result)]);
           this.deps.logger.info(
-            { ...commandLogFields(row), status: result.status, detail: result.detail, previous_status: previous.status, previous_detail: previous.detail },
+            { ...commandLogFields(row), status: result.status, detail: safeDetail(result.detail), previous_status: previous.status, previous_detail: safeDetail(previous.detail) },
             'resultado da ponte reconcilia final incerto',
           );
           const handlerError = await this.runHandlers(client, row, result, true);
@@ -434,7 +435,7 @@ export class CommandOutbox {
       }
       // Não sobrescreve (triggers de imutabilidade), mas deixa rastro.
       this.deps.logger.warn(
-        { ...commandLogFields(row), stored_status: previous.status, stored_detail: previous.detail, status: result.status, detail: result.detail },
+        { ...commandLogFields(row), stored_status: previous.status, stored_detail: safeDetail(previous.detail), status: result.status, detail: safeDetail(result.detail) },
         'resultado diferente para comando já finalizado (409)',
       );
       return { outcome: 'conflict', status: previous.status } as const;
@@ -455,7 +456,8 @@ export class CommandOutbox {
     const fields = {
       ...commandLogFields(row),
       status: result.status,
-      detail: result.detail,
+      // Só código conhecido (lista fechada, #38); texto livre da ponte vira 'other'.
+      detail: safeDetail(result.detail),
       source: result.source,
       ...(result.data.uncertain === true ? { uncertain: true } : {}),
     };

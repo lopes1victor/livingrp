@@ -74,4 +74,25 @@ describe('CLIs como processo filho', () => {
     expect(report).toMatchObject({ ok: true, events_copied: 1, scratch_database: null });
     expect(await count("SELECT count(*) AS n FROM pg_database WHERE datname LIKE 'lw_replay_%'")).toBe(0);
   }, 120_000);
+
+  it('replay --cleanup apaga lw_replay_* antigos (sem comentário de criação) e poupa os recentes', async () => {
+    const old = 'lw_replay_0bad0000';
+    const fresh = 'lw_replay_0f0f0f0f';
+    await db.pool.query(`DROP DATABASE IF EXISTS ${old} WITH (FORCE)`);
+    await db.pool.query(`DROP DATABASE IF EXISTS ${fresh} WITH (FORCE)`);
+    await db.pool.query(`CREATE DATABASE ${old}`);
+    await db.pool.query(`CREATE DATABASE ${fresh}`);
+    await db.pool.query(`COMMENT ON DATABASE ${fresh} IS 'lw_replay criado em ${new Date().toISOString()}'`);
+    try {
+      const { stdout } = await cli('src/cli/replay.ts', ['--cleanup']);
+      const report = JSON.parse(stdout.slice(stdout.search(/^\{$/m)));
+      expect(report.dropped).toContain(old);
+      expect(report.dropped).not.toContain(fresh);
+      const left = await db.pool.query<{ datname: string }>(`SELECT datname FROM pg_database WHERE datname IN ($1, $2)`, [old, fresh]);
+      expect(left.rows.map((r) => r.datname)).toEqual([fresh]);
+    } finally {
+      await db.pool.query(`DROP DATABASE IF EXISTS ${old} WITH (FORCE)`);
+      await db.pool.query(`DROP DATABASE IF EXISTS ${fresh} WITH (FORCE)`);
+    }
+  }, 120_000);
 });

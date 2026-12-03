@@ -108,6 +108,27 @@ describe('logs com caused_by e ids de correlação', () => {
         payload: { status: 'failed', detail: 'stuck', data: {} },
       });
       expect(r.statusCode).toBe(200);
+      // detail plantado com cara de código: vira 'other' no log.
+      const other = await enqueueCommand(db.pool, {
+        type: 'npc.dematerialize',
+        payload: { citizen_id: CARLOS, task_id: randomUUID() },
+        causedBy: 'teste:obs',
+      });
+      await app.inject({
+        method: 'POST',
+        url: `/v1/bridge/commands/${other.id}/result`,
+        headers: { authorization: `Bearer ${BRIDGE_TOKEN}` },
+        payload: { status: 'failed', detail: 'fulano_tal:minha_senha', data: {} },
+      });
+      expect(lines.find((l) => l.command_id === other.id && l.msg === 'comando finalizado sem sucesso')).toMatchObject({ detail: 'other' });
+      // Resultado diferente para comando já finalizado (409): stored_detail/detail também passam pelo filtro.
+      await app.inject({
+        method: 'POST',
+        url: `/v1/bridge/commands/${other.id}/result`,
+        headers: { authorization: `Bearer ${BRIDGE_TOKEN}` },
+        payload: { status: 'ok', detail: 'outro_fulano:x', data: {} },
+      });
+      expect(JSON.stringify(lines)).not.toMatch(/fulano/);
       expect(lines.find((l) => l.msg === 'comando finalizado sem sucesso')).toMatchObject({
         command_id: cmd.id,
         command_type: 'npc.drive_to',
@@ -201,7 +222,7 @@ describe('GET /v1/admin/metrics', () => {
     }
   });
 
-  it('detail que não é código vira "other" (sem ecoar texto livre)', async () => {
+  it('detail e motivo fora da lista fechada viram "other", mesmo com cara de código', async () => {
     const cmd = await enqueueCommand(db.pool, {
       type: 'npc.dematerialize',
       payload: { citizen_id: CARLOS, task_id: randomUUID() },
@@ -211,6 +232,25 @@ describe('GET /v1/admin/metrics', () => {
       cmd.id,
       JSON.stringify({ status: 'failed', detail: 'Fulano Saiu Do Jogo', data: {}, reported_at: new Date().toISOString(), source: 'bridge' }),
     ]);
+    // Valores plantados com formato de código (snake_case com sufixo), fora da lista.
+    const planted = await enqueueCommand(db.pool, {
+      type: 'npc.drive_to',
+      payload: { citizen_id: CARLOS, task_id: randomUUID(), destination: { x: 1, y: 2, z: 3 } },
+      causedBy: 'teste:obs',
+    });
+    await db.pool.query(`UPDATE bridge_commands SET status = 'failed', completed_at = now(), result = $2 WHERE id = $1`, [
+      planted.id,
+      JSON.stringify({ status: 'failed', detail: 'fulano_tal:x', data: {}, reported_at: new Date().toISOString(), source: 'bridge' }),
+    ]);
+    await db.pool.query(
+      `INSERT INTO world_events (id, type, payload, occurred_at) VALUES (gen_random_uuid(), 'npc.entity.state', $1, now())`,
+      [JSON.stringify({ citizen_id: CARLOS, task_id: randomUUID(), state: 'stuck', coords: { x: 0, y: 0, z: 0 }, heading: 0, detail: 'marcela_quintanilha:senha' })],
+    );
+    await db.pool.query(
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, caused_by, status, failure_reason, finished_at)
+       VALUES ('PICKUP_PLAYER', true, $1, 'teste:obs', 'failed', 'fulano_tal', now())`,
+      [CARLOS],
+    );
     const app = await buildApp({
       config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
       pool: db.pool,
@@ -219,12 +259,47 @@ describe('GET /v1/admin/metrics', () => {
     try {
       const res = await app.inject({ method: 'GET', url: '/v1/admin/metrics', headers: asAdmin });
       expect(res.body).not.toContain('Fulano');
-      expect(res.json().commands.results).toEqual(
-        expect.arrayContaining([expect.objectContaining({ type: 'npc.dematerialize', status: 'failed', detail: 'other' })]),
+      expect(res.body).not.toMatch(/fulano|marcela/i);
+      const m = res.json();
+      expect(m.commands.results).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: 'npc.dematerialize', status: 'failed', detail: 'other' }),
+          expect.objectContaining({ type: 'npc.drive_to', status: 'failed', detail: 'other' }),
+          // Código conhecido continua aparecendo.
+          expect.objectContaining({ type: 'npc.drive_to', status: 'failed', detail: 'stuck' }),
+        ]),
       );
+      expect(m.physical_failures.commands_by_detail).toEqual(expect.arrayContaining([expect.objectContaining({ detail: 'other' })]));
+      expect(m.physical_failures.entity_states).toEqual(expect.arrayContaining([expect.objectContaining({ state: 'stuck', detail: 'other' })]));
+      expect(m.physical_failures.tasks_by_reason).toEqual(expect.arrayContaining([expect.objectContaining({ reason: 'other' })]));
       // Sem EngineMetrics: process null e ticks.process vazio.
       expect(res.json().process).toBeNull();
       expect(res.json().ticks.process).toEqual({});
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('cache do /metrics', () => {
+  it('responde do cache por alguns segundos (mesmos parâmetros)', async () => {
+    const app = await buildApp({
+      config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
+      pool: db.pool,
+      logger: pino({ level: 'silent' }),
+    });
+    try {
+      const get = async (q = '') => (await app.inject({ method: 'GET', url: `/v1/admin/metrics${q}`, headers: asAdmin })).json();
+      const a = await get();
+      await ingestEvents({ pool: db.pool, registry: new EventHandlerRegistry(), logger: pino({ level: 'silent' }) }, [
+        ev('player.position', { citizenid: 'QBXCACHE', coords: { x: 0, y: 0, z: 0 }, heading: 0 }),
+      ]);
+      const b = await get();
+      expect(b.generated_at).toBe(a.generated_at);
+      expect(b.events.in_window).toBe(a.events.in_window);
+      // Outros parâmetros: outra entrada do cache, já com o evento novo.
+      const c = await get('?window_s=3601');
+      expect(c.events.in_window).toBe(a.events.in_window + 1);
     } finally {
       await app.close();
     }
@@ -309,6 +384,27 @@ describe('replay de conferência (npm run replay)', () => {
       } finally {
         await scratch2.drop();
       }
+    } finally {
+      await scratch.drop();
+      await source.drop();
+    }
+  });
+
+  it('janela exata por ingest_seq (--from-seq/--to-seq)', async () => {
+    const source = await createTestDatabase('obs_seq');
+    const scratch = await createTestDatabase('obs_seq_s');
+    try {
+      await runMigrations(source.pool);
+      await runMigrations(scratch.pool);
+      const registry = new EventHandlerRegistry();
+      const silent = pino({ level: 'silent' });
+      await ingestEvents({ pool: source.pool, registry, logger: silent }, [
+        ev('player.loaded', { citizenid: 'QBXA', name: 'Ana', phone_number: '' }),
+        ev('player.loaded', { citizenid: 'QBXB', name: 'Bia', phone_number: '' }),
+        ev('player.dropped', { citizenid: 'QBXA', reason: 'saiu' }),
+      ]);
+      const r = await replayCheck({ source: source.pool, scratch: scratch.pool, seq: { afterSeq: 1n, untilSeq: 2n }, registry, logger: silent });
+      expect(r).toMatchObject({ ok: true, from: null, to: null, after_seq: '1', until_seq: '2', events_in_window: 1, events_copied: 2 });
     } finally {
       await scratch.drop();
       await source.drop();

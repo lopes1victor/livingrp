@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Pool } from '../../db.js';
+import { sqlKnownCode } from '../../observability/codes.js';
 import type { EngineMetrics } from '../../observability/metrics.js';
 import type { AdminExtension } from '../routes/admin.js';
 
@@ -14,8 +15,12 @@ import type { AdminExtension } from '../routes/admin.js';
  * `window_s` (padrão 3600, máx. 7 dias) é a janela das contagens "recentes". Custo por NPC e
  * por dia virtual (documento §15) vem de ai_usage.virtual_day.
  *
- * Privacidade: só tipos, status, códigos de detail (o código base, antes do primeiro ':') e
- * ids de NPC. Nada de payload, texto, telefone ou nome.
+ * Privacidade: só tipos, status, códigos da lista fechada (KNOWN_DETAIL_CODES do #38 mais os
+ * motivos de falha de tarefa; o código base, antes do primeiro ':'; o resto vira 'other') e ids
+ * de NPC. Nada de payload, texto, telefone ou nome.
+ *
+ * Cache: a resposta fica `cacheMs` (padrão 5 s) em memória por combinação de parâmetros, para
+ * várias abas ou um coletor não multiplicarem as ~19 consultas agregadas.
  */
 
 const query = z.strictObject({
@@ -24,11 +29,8 @@ const query = z.strictObject({
   virtual_days: z.coerce.number().int().min(1).max(90).default(7),
 });
 
-/** Código base de um detail; texto que não seja código vira 'other' (nunca ecoa texto livre). */
-const DETAIL_BASE = `CASE WHEN split_part(coalesce(%s, ''), ':', 1) ~ '^[a-z0-9_]{1,64}$'
-                          THEN split_part(%s, ':', 1)
-                          WHEN %s IS NULL THEN NULL ELSE 'other' END`;
-const detailBase = (expr: string) => DETAIL_BASE.split('%s').join(expr);
+/** Código base de um detail/motivo, só da lista fechada (codes.ts); texto livre vira 'other'. */
+const detailBase = sqlKnownCode;
 
 const FAILURE_STATES = ['stuck', 'vehicle_destroyed', 'ped_dead', 'player_unreachable'];
 
@@ -289,7 +291,9 @@ const round3 = (n: number) => Math.round(n * 1000) / 1000;
 const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
 
 /** Extensão do painel: GET /v1/admin/metrics. */
-export function adminMetrics(metrics?: EngineMetrics): AdminExtension {
+export function adminMetrics(metrics?: EngineMetrics, opts: { cacheMs?: number } = {}): AdminExtension {
+  const cacheMs = opts.cacheMs ?? 5000;
+  const cache = new Map<string, { value: ReturnType<typeof collectMetrics>; expiresAt: number }>();
   return async (scope, { pool }) => {
     scope.get('/metrics', async (request, reply) => {
       const parsed = query.safeParse(request.query ?? {});
@@ -300,11 +304,19 @@ export function adminMetrics(metrics?: EngineMetrics): AdminExtension {
         });
       }
       reply.header('cache-control', 'no-store');
-      return collectMetrics(pool, {
+      const key = `${parsed.data.window_s}:${parsed.data.virtual_days}`;
+      const now = Date.now();
+      const hit = cache.get(key);
+      if (hit && hit.expiresAt > now) return hit.value;
+      // Guarda a PROMESSA: chamadas simultâneas esperam a mesma consulta.
+      const value = collectMetrics(pool, {
         windowS: parsed.data.window_s,
         virtualDays: parsed.data.virtual_days,
         ...(metrics ? { metrics } : {}),
       });
+      cache.set(key, { value, expiresAt: now + cacheMs });
+      value.catch(() => cache.delete(key));
+      return value;
     });
   };
 }

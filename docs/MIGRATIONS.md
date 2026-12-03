@@ -21,8 +21,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0015 | Painel admin: `citizen.reveal`, `citizen.search` e `money_request.reveal` nos CHECKs de `admin_actions` | #38 | 0007 | main |
 | 0016 | (reservada: follow-up do #37) | — | — | reservada |
 | 0017 | População híbrida: regiões, coortes, livro demográfico, reconciliação, alertas (ADR 0006) | #41 | 0003, 0004, 0005, 0006 | em revisão |
+| 0018 | Índices das métricas: BRIN em `world_events(received_at)`, `bridge_commands(completed_at)`, `ai_usage(created_at)` | #40 | 0002, 0012 | em revisão |
 
-Próximo livre: 0018.
+Próximo livre: 0019.
 
 ## Regras
 

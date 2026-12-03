@@ -154,13 +154,20 @@ npm run build && npm start
   processo líder), tarefas por tipo/status, falhas físicas (detail de comando, estados de entidade,
   motivo de tarefa, taxa de stuck do `npc.drive_to`), pedidos de dinheiro abertos/`uncertain`,
   erros do ledger, uso do orçamento de IA e **custo por NPC por dia virtual** (documento §15, de
-  `ai_usage.virtual_day`). Detail que não é código vira `other`. Sem Prometheus por ora.
-- **Replay de conferência**: `npm run replay -- --from <ISO> --to <ISO> [--keep] [--source <url>]`.
-  Cria uma base descartável `lw_replay_*` no mesmo servidor, copia `world_events` até `--to`,
+  `ai_usage.virtual_day`). `detail` e motivo de falha só aparecem se forem código da lista fechada
+  (`KNOWN_DETAIL_CODES` do painel + motivos de tarefa, `src/observability/codes.ts`); o resto vira
+  `other`, nos logs e no `/metrics`. A resposta fica 5 s em cache por parâmetros; a migração 0018
+  indexa as janelas de tempo (BRIN em `world_events.received_at`). Sem Prometheus por ora.
+- **Replay de conferência**: `npm run replay -- --from <ISO> --to <ISO> [--keep] [--source <url>]`
+  ou `--from-seq <n> --to-seq <n>` (faixa exata de `ingest_seq`). A janela por hora usa
+  `received_at` (início da transação de ingestão): numa transação longa, um evento na borda pode
+  cair do lado errado; para janela exata, use as faixas de seq.
+  Cria uma base descartável `lw_replay_*` no mesmo servidor, copia `world_events` até o fim da janela,
   roda `replayEvents` na janela e compara as projeções (`REPLAY_PROJECTIONS`) da réplica com as
   da origem, e o último snapshot salvo com o cálculo do zero. Imprime JSON (só caminhos das
-  diferenças, nunca valores) e sai com 1 se algo divergir. A origem só é lida; a base é apagada no
-  fim. Handlers `{ replay: true }` são registrados em `registerReplayableHandlers`
+  diferenças, nunca valores) e sai com 1 se algo divergir. A origem só é lida; a base (que tem
+  cópia de dados de jogador) é apagada no fim, também em Ctrl+C/SIGTERM. Se um encerramento à força
+  deixar alguma, `npm run replay -- --cleanup [--older-than-min 60]` apaga as antigas. Handlers `{ replay: true }` são registrados em `registerReplayableHandlers`
   (`src/events/replay-check.ts`), a mesma função que o runtime chama.
 - **Orçamento de IA no runtime**: `startEngine` cria o `PgAiBudget` (tetos e preços do env, ver
   `.env.example`), loga os usos sem teto efetivo e fecha reservas órfãs mais velhas que

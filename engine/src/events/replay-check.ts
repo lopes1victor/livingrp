@@ -29,7 +29,14 @@ export interface SeqRange {
   eventsUpToTo: number;
 }
 
-/** Converte o intervalo de tempo (received_at, ordem de ingestão) em faixa de ingest_seq. */
+/**
+ * Converte o intervalo de tempo em faixa de ingest_seq, por world_events.received_at.
+ *
+ * LIMITAÇÃO: received_at é o now() do INÍCIO da transação de ingestão, e o ingest_seq é dado na
+ * hora do INSERT. Uma transação longa pode gravar um seq maior com hora menor, então eventos na
+ * borda da janela podem cair do lado errado. Para uma janela exata, use --from-seq/--to-seq.
+ * (O replay segue a ordem de ingestão, não a hora do jogo: occurred_at não define a janela.)
+ */
 export async function seqRange(pool: Pool, from: Date, to: Date): Promise<SeqRange> {
   const { rows } = await pool.query<{ after_seq: string | null; until_seq: string | null; in_window: string; up_to: string }>(
     `SELECT (SELECT max(ingest_seq) FROM world_events WHERE received_at < $1) AS after_seq,
@@ -110,8 +117,8 @@ export interface ProjectionCheck {
 }
 
 export interface ReplayReport {
-  from: string;
-  to: string;
+  from: string | null;
+  to: string | null;
   after_seq: string;
   until_seq: string;
   events_in_window: number;
@@ -140,13 +147,27 @@ async function snapshotAtOrBefore<S>(pool: Pool, projection: Projection<S>, unti
 export async function replayCheck(opts: {
   source: Pool;
   scratch: Pool;
-  from: Date;
-  to: Date;
+  /** Janela por received_at (ver limitação em seqRange)… */
+  from?: Date;
+  to?: Date;
+  /** …ou por ingest_seq, exata: (afterSeq, untilSeq]. Tem precedência sobre from/to. */
+  seq?: { afterSeq: bigint; untilSeq: bigint };
   registry: EventHandlerRegistry;
   logger: Logger;
   projections?: readonly Projection<unknown>[];
 }): Promise<ReplayReport> {
-  const range = await seqRange(opts.source, opts.from, opts.to);
+  let range: SeqRange;
+  if (opts.seq) {
+    const { rows } = await opts.source.query<{ n: string }>(
+      'SELECT count(*) AS n FROM world_events WHERE ingest_seq > $1 AND ingest_seq <= $2',
+      [opts.seq.afterSeq.toString(), opts.seq.untilSeq.toString()],
+    );
+    range = { ...opts.seq, eventsInWindow: Number(rows[0]!.n), eventsUpToTo: 0 };
+  } else if (opts.from && opts.to) {
+    range = await seqRange(opts.source, opts.from, opts.to);
+  } else {
+    throw new Error('replayCheck: informe from/to ou seq');
+  }
   const copied = await copyEvents(opts.source, opts.scratch, range.untilSeq);
   const replayed = await replayEvents(opts.scratch, opts.registry, {
     afterSeq: range.afterSeq,
@@ -176,8 +197,8 @@ export async function replayCheck(opts: {
   }
 
   return {
-    from: opts.from.toISOString(),
-    to: opts.to.toISOString(),
+    from: opts.seq ? null : (opts.from?.toISOString() ?? null),
+    to: opts.seq ? null : (opts.to?.toISOString() ?? null),
     after_seq: range.afterSeq.toString(),
     until_seq: range.untilSeq.toString(),
     events_in_window: range.eventsInWindow,
