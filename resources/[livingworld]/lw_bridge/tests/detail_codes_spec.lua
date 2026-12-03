@@ -1,24 +1,48 @@
 -- Códigos de `detail` que a ponte devolve ao motor (docs/CONTRACT.md §2): estáveis, em inglês,
--- snake_case. O motor decide por eles (ex.: `player_offline` => retryable no ledger), então
--- texto livre em português quebra a integração sem erro visível.
+-- snake_case, com sufixos opcionais `:<sub>` (ex.: `spawn_error:vehicle`, `recover:3`). O motor
+-- decide por eles (ex.: `player_offline` => retryable no ledger), então texto livre em português
+-- quebra a integração sem erro visível.
+--
+-- A varredura cobre TODOS os .lua de modules/ e server/ (não só uma lista fixa): um módulo novo
+-- já nasce coberto.
 local MoneyService = require 'modules.money_service'
 local validate = require 'modules.validate'
 local money = require 'modules.money'
 
+-- código: snake_case, com zero ou mais sufixos `:<sub>`. Um literal pode terminar em ':' quando é o
+-- prefixo de uma concatenação (`'recover:' .. step`).
 local CODE = '^[a-z][a-z0-9_]*$'
+local function is_code(s)
+    local head, rest = s:match('^([^:]*)(.*)$')
+    if not head:match(CODE) then return false end
+    for sub in rest:gmatch(':([^:]*)') do
+        if sub ~= '' and not sub:match('^[a-z0-9_]+$') then return false end
+    end
+    return true
+end
 
--- Arquivos cujos `detail` vão para o motor como resultado de comando.
-local FILES = {
-    'modules/validate.lua',
-    'modules/money.lua',
-    'modules/money_service.lua',
-    'modules/dispatcher.lua',
-    'modules/physical/payload.lua',
-    'modules/physical/geo.lua',
-    'modules/physical/fsm.lua',
-    'modules/phone/service.lua',
-    'server/physical/main.lua',
+-- Onde um `detail` (ou um erro que vira `detail`) aparece como literal no código.
+local PATTERNS = {
+    "'rejected',%s*'([^']*)'",
+    "'failed',%s*'([^']*)'",
+    "return nil,%s*'([^']*)'",
+    "return false,%s*'([^']*)'",
+    "reject%('([^']*)'%)",
+    "fail%('([^']*)'%)",
+    "detail%s*=%s*'([^']*)'",
+    -- detail montado com fallback: `detail or 'x'`, `err or 'x'`, `e or 'x'`
+    "detail%s+or%s+'([^']*)'",
+    "%f[%w_]err%s+or%s+'([^']*)'",
+    "%f[%w_]e%s+or%s+'([^']*)'",
 }
+
+local function lua_files()
+    local p = io.popen("find modules server -name '*.lua' | sort")
+    local files = {}
+    for line in p:lines() do files[#files + 1] = line end
+    p:close()
+    return files
+end
 
 local function read(f)
     local fh = assert(io.open(f, 'r'))
@@ -27,28 +51,46 @@ local function read(f)
     return s
 end
 
+local function scan(src)
+    local hits = {}
+    for _, pat in ipairs(PATTERNS) do
+        for code in src:gmatch(pat) do hits[#hits + 1] = code end
+    end
+    return hits
+end
+
 describe('códigos de detail (contrato)', function()
-    for _, f in ipairs(FILES) do
-        it('só códigos snake_case em ' .. f, function()
-            local src = read(f)
-            local found = 0
-            -- 'rejected'/'failed' seguidos de um literal; erros de validação `return nil|false, '<x>'`
-            for _, pat in ipairs({
-                "'rejected',%s*'([^']*)'",
-                "'failed',%s*'([^']*)'",
-                "return nil,%s*'([^']*)'",
-                "return false,%s*'([^']*)'",
-                "reject%('([^']*)'%)",
-                "detail%s*=%s*'([^']*)'",
-            }) do
-                for code in src:gmatch(pat) do
-                    found = found + 1
-                    assert.truthy(code:match(CODE), ('%s: detail fora do padrão: %q'):format(f, code))
-                end
+    it('o próprio teste reconhece códigos válidos e inválidos', function()
+        for _, ok in ipairs({ 'player_offline', 'spawn_error:vehicle', 'recover:3', 'recover:3:skipped', 'recover:' }) do
+            assert.is_true(is_code(ok), ok)
+        end
+        for _, bad in ipairs({ 'jogador offline', 'Player_Offline', 'spawn_error:Vehicle', 'saldo insuficiente', '' }) do
+            assert.is_false(is_code(bad), bad)
+        end
+        -- fallback com `or` também é pego
+        assert.are.same({ 'texto livre' }, scan("local d = err or 'texto livre'"))
+        assert.are.same({ 'spawn_error' }, scan("return abort('failed', x or (err or 'spawn_error'))"))
+        assert.are.same({ 'forced' }, scan("delete, detail = true, detail or 'forced'"))
+    end)
+
+    local files = lua_files()
+    it('varre todos os módulos (modules/ e server/)', function()
+        assert.is_true(#files >= 30, 'poucos arquivos encontrados: ' .. #files)
+    end)
+
+    local total = 0
+    for _, f in ipairs(files) do
+        it('só códigos em ' .. f, function()
+            for _, code in ipairs(scan(read(f))) do
+                total = total + 1
+                assert.is_true(is_code(code), ('%s: detail fora do padrão: %q'):format(f, code))
             end
-            assert.is_true(found > 0, f .. ': nenhum detail encontrado (padrão do teste quebrou?)')
         end)
     end
+
+    it('a varredura encontrou detail de verdade (o padrão do teste não quebrou)', function()
+        assert.is_true(total >= 100, 'só ' .. total .. ' detail encontrados')
+    end)
 
     it('detalhes compostos de coordenadas também são códigos', function()
         local payload = require 'modules.physical.payload'

@@ -26,17 +26,17 @@ end
 ---@return table? payload, string? reason
 function M.message_event(ctx, player, directory)
     local data = type(ctx) == 'table' and ctx.data
-    if type(data) ~= 'table' then return nil, 'contexto sem data' end
+    if type(data) ~= 'table' then return nil, 'missing_context' end
     local entry = directory:lookup(data.tgtPhoneNumber)
-    if not entry then return nil, 'destino não é número de NPC ativo' end
-    if type(player) ~= 'table' or type(player.citizenid) ~= 'string' then return nil, 'jogador não resolvido' end
+    if not entry then return nil, 'not_npc_number' end
+    if type(player) ~= 'table' or type(player.citizenid) ~= 'string' then return nil, 'player_unresolved' end
     -- Número de origem vem do Qbox, não do payload do cliente.
     local from = Number.normalize(player.phone_number)
-    if not from then return nil, 'jogador sem número de telefone' end
+    if not from then return nil, 'player_without_phone' end
     local has_embed = truthy_flag(data.is_embed) or (data.embed ~= nil and data.embed ~= '')
     local text, err = Text.check(data.message == nil and '' or data.message, M.MAX_TEXT_CHARS,
         { allow_empty = has_embed })
-    if not text then return nil, 'texto inválido (' .. err .. ')' end
+    if not text then return nil, 'invalid_text:' .. err end
     return {
         from_citizenid = player.citizenid,
         from_number = from,
@@ -53,10 +53,10 @@ end
 ---@param to_number string número de NPC (canônico)
 ---@return table? payload, string? reason
 function M.call_event(player, caller, to_number)
-    if type(player) ~= 'table' or type(player.citizenid) ~= 'string' then return nil, 'jogador não resolvido' end
+    if type(player) ~= 'table' or type(player.citizenid) ~= 'string' then return nil, 'player_unresolved' end
     local from = Number.normalize(player.phone_number)
         or Number.normalize(type(caller) == 'table' and caller.number or nil)
-    if not from then return nil, 'jogador sem número de telefone' end
+    if not from then return nil, 'player_without_phone' end
     return {
         from_citizenid = player.citizenid,
         from_number = from,
