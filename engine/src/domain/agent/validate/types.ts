@@ -1,6 +1,7 @@
 // Tipos do Validator (ADR 0004 §3.3 e §4.4). Tudo dado: o snapshot é lido pelo chamador
 // (na mesma transação do commit, com FOR UPDATE) e entregue pronto às funções puras.
 import type { ClarifyField, Intent, IntentKind } from '../intent.js';
+import { DEFAULT_WAGE_RULES, type WageRules } from './wage.js';
 
 export interface Vec3 {
   x: number;
@@ -63,6 +64,23 @@ export interface NpcSnapshot {
   employer_citizen_id: string | null;
   /** Salário de reserva (C5): abaixo disso o NPC não aceita emprego. */
   reservation_wage_cents_per_day: number;
+  /** Ofertas pendentes registradas pelo motor (PendingOfferStore), para CONFIRM_OFFER. */
+  pending_offers?: PendingOffer[];
+}
+
+/**
+ * Oferta que o NPC pôs na mesa e espera o "sim" do jogador. Valor, unidade e expiração são
+ * gravados pelo motor; a confirmação usa SEMPRE estes dados, nunca a mensagem seguinte.
+ */
+export interface PendingOffer {
+  id: string;
+  kind: 'job_wage';
+  npc_citizen_id: string;
+  requester_citizen_id: string;
+  amount_cents: number;
+  unit: 'day';
+  created_at: string;
+  expires_at: string;
 }
 
 export interface RequesterSnapshot {
@@ -105,8 +123,12 @@ export interface ValidatorConfig {
   deadlineSlackMinutes: number;
   /** Veículo `damaged` ainda serve (regra de C6). */
   allowDamagedVehicle: boolean;
-  /** Teto de salário diário (regra de C5): acima disso, só com confirmação. */
+  /** Teto de salário diário (regra de C5): acima disso, contraproposta pelo salário de reserva. */
   maxWageCentsPerDay: number;
+  /** Validade (minutos virtuais) de uma oferta pendente. */
+  offerTtlMinutes: number;
+  /** Conversão de hora/semana/mês para diária. */
+  wageRules: WageRules;
 }
 
 export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
@@ -121,6 +143,8 @@ export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
   deadlineSlackMinutes: 120,
   allowDamagedVehicle: true,
   maxWageCentsPerDay: 200_000,
+  offerTtlMinutes: 30,
+  wageRules: DEFAULT_WAGE_RULES,
 };
 
 export type Outcome = 'accept' | 'decline' | 'negotiate' | 'clarify' | 'reply_only';
@@ -173,8 +197,11 @@ interface PlannedBase<T extends string, P> {
 }
 
 export interface CounterOffer {
-  topic: 'overtime_fee' | 'salary' | 'delay' | 'pickup_place';
+  /** `salary_confirm`: o valor do jogador, normalizado por dia, volta para confirmação. */
+  topic: 'overtime_fee' | 'salary' | 'salary_confirm' | 'delay' | 'pickup_place';
   amount_cents?: number;
+  /** Unidade do valor; salário é sempre por dia. */
+  unit?: 'day';
   delay_minutes?: number;
   place_label?: string;
 }
@@ -188,7 +215,7 @@ export interface ReplyFacts {
 }
 
 export type JobAction =
-  | { kind: 'accept_job'; wage_cents_per_day: number }
+  | { kind: 'accept_job'; wage_cents_per_day: number; offer_id: string }
   | { kind: 'end_contract'; initiated_by: 'self' | 'employer' };
 
 export interface Decision {
@@ -208,4 +235,8 @@ export interface Decision {
   job_action?: JobAction;
   /** O aviso a terceiro foi recusado pelo GistGuard, mas o resto seguiu. */
   notify_refused?: boolean;
+  /** Oferta que o motor deve REGISTRAR (outcome negotiate de salário). */
+  pending_offer?: PendingOffer;
+  /** Oferta pendente respondida neste turno (o motor a encerra). */
+  offer_resolution?: { offer_id: string; answer: 'yes' | 'no' };
 }

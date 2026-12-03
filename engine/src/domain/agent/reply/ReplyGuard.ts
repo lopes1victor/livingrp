@@ -33,6 +33,9 @@ export function allowedNumbers(d: Decision): Set<string> {
     for (const g of formatBrl(c.amount_cents).match(/\d+/g) ?? []) add(g);
   }
   if (c?.delay_minutes !== undefined) add(c.delay_minutes);
+  if (d.job_action?.kind === 'accept_job') {
+    for (const g of formatBrl(d.job_action.wage_cents_per_day).match(/\d+/g) ?? []) add(g);
+  }
   return out;
 }
 

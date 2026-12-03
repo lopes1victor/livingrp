@@ -230,13 +230,14 @@ describe('Validator: um caso por código de recusa', () => {
     expect(replyOf(d)).toMatch(/cancela e me pede de novo/);
   });
 
-  it('R14: ACCEPT_JOB sem salário → negotiate(salary) pelo salário de reserva; com salário ok → aceite', () => {
+  it('R14: ACCEPT_JOB sem salário → negotiate(salary) pela reserva; com salário → confirmação, nunca aceite direto', () => {
     const free = { employer_citizen_id: null };
     expect(run('quer trabalhar pra mim?', free)).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'salary', amount_cents: 20_000 } });
-    expect(run('quer trabalhar pra mim? pago R$ 300 por dia', free)).toMatchObject({
-      outcome: 'accept',
-      job_action: { kind: 'accept_job', wage_cents_per_day: 30_000 },
-    });
+    const d = run('quer trabalhar pra mim? pago R$ 300 por dia', free);
+    expect(d).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'salary_confirm', amount_cents: 30_000, unit: 'day' } });
+    expect(d.job_action).toBeUndefined();
+    expect(replyOf(d)).toMatch(/R\$ 300,00 por dia/);
+    expect(checkReply(replyOf(d), d)).toEqual([]);
     expect(run('quer trabalhar pra mim? pago R$ 100 por dia', free)).toMatchObject({ outcome: 'decline', reasons: ['R14_JOB_RULES'] });
   });
 

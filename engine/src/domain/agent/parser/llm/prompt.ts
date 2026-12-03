@@ -20,6 +20,7 @@ Intenções possíveis (campo kind):
 - CANCEL_TASK: cancelar o pedido em andamento.
 - STATUS_QUERY: perguntar onde o NPC está ou quanto falta.
 - ASK_CLARIFICATION: falta informação obrigatória (missing).
+- CONFIRM_OFFER: o contato responde sim/não a uma proposta anterior do NPC (confirm_answer).
 
 Regras:
 - Lugares são só referências: "named" com o texto do lugar, ou os tipos simbólicos. Nunca escreva coordenadas.

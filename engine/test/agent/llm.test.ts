@@ -21,6 +21,7 @@ const PRICES = { inputPerMTokUsd: 1, outputPerMTokUsd: 5, cacheReadPerMTokUsd: 0
 function blankWire(over: Partial<WireIntent>): WireIntent {
   return {
     kind: 'SMALL_TALK',
+    confirm_answer: 'none',
     place: { kind: 'none', text: null },
     then_place: { kind: 'none', text: null },
     contact_relation: 'none',
@@ -254,47 +255,6 @@ describe('CAU-05: fallback para regras, decisão idêntica', () => {
     expect(d.outcome).toBe('decline');
     expect(d.plan).toEqual([]);
     expect(d.counter_offer).toBeUndefined();
-  });
-});
-
-describe('Salário do LLM ancorado na mensagem do jogador', () => {
-  const text = 'quer trabalhar pra mim? pago R$ 300 por dia';
-  const decideJob = async (amount: number, message = text) => {
-    const wire: LlmTurnWire = { intents: [blankWire({ kind: 'ACCEPT_JOB', amount_cents: amount })], confidence: 1 };
-    const { parser } = setup(async () => fakeResponse({ parsed_output: { ok: true, value: wire } }));
-    const turn = await parser.parse(input(message));
-    expect(turn.parser).toBe('llm');
-    return validate(
-      turn.intents.map((intent) => ({ intent })),
-      makeSnap({ employer_citizen_id: null }),
-      makeReq(),
-      { now: NOW },
-      CFG,
-      { message_text: message },
-    );
-  };
-
-  it('número inventado pelo LLM (não está na mensagem) → negotiate com o valor das regras, sem job_action', async () => {
-    const d = await decideJob(3_000_000);
-    expect(d).toMatchObject({ outcome: 'negotiate', reasons: ['R14_JOB_RULES'], counter_offer: { topic: 'salary', amount_cents: 20_000 } });
-    expect(d.job_action).toBeUndefined();
-    expect(JSON.stringify(d)).not.toContain('3000000');
-  });
-
-  it('número presente literalmente na mensagem → accept com esse salário', async () => {
-    const d = await decideJob(30_000);
-    expect(d).toMatchObject({ outcome: 'accept', job_action: { kind: 'accept_job', wage_cents_per_day: 30_000 } });
-  });
-
-  it('"200 por dia" sem R$ também ancora', async () => {
-    const d = await decideJob(20_000, 'te contrato, pago 200 por dia');
-    expect(d).toMatchObject({ outcome: 'accept', job_action: { wage_cents_per_day: 20_000 } });
-  });
-
-  it('presente na mensagem mas acima do teto da regra → negotiate', async () => {
-    const d = await decideJob(500_000, 'quer trabalhar pra mim? pago R$ 5000 por dia');
-    expect(d).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'salary', amount_cents: 20_000 } });
-    expect(d.job_action).toBeUndefined();
   });
 });
 

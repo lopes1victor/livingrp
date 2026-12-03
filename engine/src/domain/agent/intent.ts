@@ -164,6 +164,10 @@ export const Intent = z.discriminatedUnion('kind', [
       ...base,
     })
     .strict(),
+
+  // Extensão do ADR (decisão da guardiã na revisão do #17): resposta do jogador a uma oferta
+  // pendente registrada pelo motor ("fechado", "não"). O valor vem SEMPRE da oferta gravada.
+  z.object({ kind: z.literal('CONFIRM_OFFER'), answer: z.enum(['yes', 'no']), ...base }).strict(),
 ]);
 export type Intent = z.infer<typeof Intent>;
 export type IntentKind = Intent['kind'];

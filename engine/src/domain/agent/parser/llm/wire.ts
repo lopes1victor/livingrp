@@ -32,7 +32,9 @@ const WireIntent = z.object({
     'CANCEL_TASK',
     'STATUS_QUERY',
     'ASK_CLARIFICATION',
+    'CONFIRM_OFFER',
   ]),
+  confirm_answer: z.enum(['yes', 'no', 'none']),
   place: WirePlace, // pickup / destination / proposed_place
   then_place: WirePlace, // PICKUP_PLAYER.then_to
   contact_relation: z.enum(['spouse', 'partner', 'mother', 'father', 'child', 'boss', 'friend', 'none']),
@@ -171,6 +173,9 @@ function toIntent(w: WireIntent, i: number): unknown {
       return { kind: w.kind, initiated_by: w.quit_initiated_by, ...common };
     case 'CANCEL_TASK':
       return { kind: w.kind, scope: 'chain', ...common };
+    case 'CONFIRM_OFFER':
+      if (w.confirm_answer === 'none') fail(i, 'CONFIRM_OFFER sem confirm_answer');
+      return { kind: w.kind, answer: w.confirm_answer, ...common };
     case 'STATUS_QUERY':
       return { kind: w.kind, about: 'general', ...common };
     case 'ASK_CLARIFICATION':

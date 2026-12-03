@@ -3,8 +3,8 @@
 // recusado/inválido gera plano vazio (zero tarefas, zero comandos físicos).
 import type { ClarifyField, Intent, IntentKind } from '../intent.js';
 import { addMinutes, driveMinutes, etaMinutes, minutesBetween } from './eta.js';
-import { moneyAmountsInText } from '../parser/rules/RuleBasedIntentParser.js';
 import { guardGist } from './GistGuard.js';
+import { extractWageOffer } from './wage.js';
 import {
   ACTIVE_STATUSES,
   OPEN_STATUSES,
@@ -13,6 +13,7 @@ import {
   type JobAction,
   type NpcSnapshot,
   type Outcome,
+  type PendingOffer,
   type PlannedTask,
   type ReasonCode,
   type ReplyFacts,
@@ -39,6 +40,8 @@ interface Verdict {
   status?: Pick<ReplyFacts, 'status_text' | 'eta_minutes'>;
   cancel?: Decision['cancel'];
   job?: JobAction;
+  offer?: PendingOffer;
+  resolution?: NonNullable<Decision['offer_resolution']>;
 }
 
 interface ValidateArgs {
@@ -50,13 +53,15 @@ interface ValidateArgs {
   turn: TurnInput;
 }
 
-/** Dados do turno que as regras conferem contra a proposta do parser. */
+/** Dados do turno que as regras usam no lugar da proposta do parser. */
 export interface TurnInput {
   /**
-   * Texto CRU recebido do jogador. Valor monetário proposto pelo parser (possivelmente o LLM)
-   * só é aceito se aparecer literalmente aqui. Ausente = nada ancorado (fail-closed).
+   * Texto CRU recebido do jogador. Salário é extraído daqui pela regra; o valor do parser
+   * (possivelmente o LLM) é ignorado. Ausente = sem valor (contraproposta pela reserva).
    */
   message_text?: string;
+  /** Id do evento de entrada: semente do id da oferta pendente. */
+  inbound_event_id?: string;
 }
 
 export function validate(
@@ -118,8 +123,13 @@ class TurnValidator {
       if (decision.clarify.length === 0) decision.clarify = ['intent'];
     }
     if (outcome === 'negotiate') {
-      const offer = counted.find(({ v }) => v.outcome === 'negotiate')?.v.counter;
-      if (offer) decision.counter_offer = offer;
+      const neg = counted.find(({ v }) => v.outcome === 'negotiate')?.v;
+      if (neg?.counter) decision.counter_offer = neg.counter;
+      if (neg?.offer) decision.pending_offer = neg.offer;
+    }
+    if (outcome === 'accept' || outcome === 'reply_only') {
+      const resolution = this.verdicts.find((v) => v.resolution)?.resolution;
+      if (resolution) decision.offer_resolution = resolution;
     }
     if (outcome === 'accept') {
       const cancel = this.verdicts.find((v) => v.cancel)?.cancel;
@@ -177,29 +187,83 @@ class TurnValidator {
         }
         if (snap.employer_citizen_id === null) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
         return { outcome: 'accept', job: { kind: 'end_contract', initiated_by: 'self' } };
-      case 'ACCEPT_JOB': {
-        if (snap.employer_citizen_id !== null) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
-        const wage = it.offered_wage_cents_per_day;
-        // Salário do parser é só proposta: vale apenas se o jogador o escreveu literalmente
-        // (mesma extração das regras) e está dentro dos limites. Senão, pede confirmação com
-        // o valor calculado pelas regras (salário de reserva). O contrato nasce em C5.
-        const anchored = wage !== undefined && moneyAmountsInText(this.a.turn.message_text ?? '').has(wage);
-        if (wage === undefined || !anchored || wage > cfg.maxWageCentsPerDay) {
-          return {
-            outcome: 'negotiate',
-            reason: 'R14_JOB_RULES',
-            counter: { topic: 'salary', amount_cents: snap.reservation_wage_cents_per_day },
-          };
-        }
-        if (wage < snap.reservation_wage_cents_per_day) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
-        return { outcome: 'accept', job: { kind: 'accept_job', wage_cents_per_day: wage } };
-      }
+      case 'ACCEPT_JOB':
+        return this.evaluateJobOffer();
+      case 'CONFIRM_OFFER':
+        return this.evaluateConfirm(it.answer);
       case 'NOTIFY_CONTACT':
         return this.evaluateNotify(ri, it, i);
       case 'PICKUP_PLAYER':
       case 'DRIVE_TO':
         return this.evaluateMovement(ri, it, i);
     }
+  }
+
+  /**
+   * ACCEPT_JOB nunca é aceito no mesmo turno (decisão da guardiã). O valor do parser (regras ou
+   * LLM) é IGNORADO: a regra extrai o salário do texto cru (`extractWageOffer`), converte para
+   * diária e devolve "Fechado em R$ X por dia?" como oferta pendente. Ambíguo, ausente ou acima
+   * do teto → contraproposta pelo salário de reserva. Abaixo da reserva → recusa.
+   */
+  private evaluateJobOffer(): Verdict {
+    const { snap, cfg } = this.a;
+    if (snap.employer_citizen_id !== null) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+    const ex = extractWageOffer(this.a.turn.message_text ?? '', cfg.wageRules);
+    if (ex.status === 'ok' && ex.cents_per_day < snap.reservation_wage_cents_per_day) {
+      return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+    }
+    const usePlayerValue = ex.status === 'ok' && ex.cents_per_day <= cfg.maxWageCentsPerDay;
+    const amount = usePlayerValue ? ex.cents_per_day : snap.reservation_wage_cents_per_day;
+    return {
+      outcome: 'negotiate',
+      ...(usePlayerValue ? {} : { reason: 'R14_JOB_RULES' as const }),
+      counter: { topic: usePlayerValue ? 'salary_confirm' : 'salary', amount_cents: amount, unit: 'day' },
+      offer: this.newOffer(amount),
+    };
+  }
+
+  private newOffer(amount: number): PendingOffer {
+    const { snap, req, clock, cfg, turn } = this.a;
+    return {
+      id: turn.inbound_event_id ? `offer:${turn.inbound_event_id}` : `offer:${req.citizen_id}:${clock.now}`,
+      kind: 'job_wage',
+      npc_citizen_id: snap.citizen_id,
+      requester_citizen_id: req.citizen_id,
+      amount_cents: amount,
+      unit: 'day',
+      created_at: clock.now,
+      expires_at: addMinutes(clock.now, cfg.offerTtlMinutes),
+    };
+  }
+
+  /** Resposta a oferta pendente: o valor vem SEMPRE da oferta gravada, nunca desta mensagem. */
+  private evaluateConfirm(answer: 'yes' | 'no'): Verdict {
+    const { snap, req, clock, cfg } = this.a;
+    const mine = (snap.pending_offers ?? [])
+      .filter((o) => o.kind === 'job_wage' && o.requester_citizen_id === req.citizen_id && o.npc_citizen_id === snap.citizen_id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    const live = mine.find((o) => Date.parse(o.expires_at) > Date.parse(clock.now));
+    if (!live) {
+      return {
+        outcome: 'reply_only',
+        status: { status_text: mine.length > 0 ? 'Essa proposta já expirou. Se quiser, me faz de novo.' : 'Não tenho proposta pendente com você.' },
+      };
+    }
+    if (answer === 'no') {
+      return { outcome: 'reply_only', status: { status_text: 'Tudo bem, fica pra próxima.' }, resolution: { offer_id: live.id, answer: 'no' } };
+    }
+    if (
+      snap.employer_citizen_id !== null ||
+      live.amount_cents < snap.reservation_wage_cents_per_day ||
+      live.amount_cents > Math.max(cfg.maxWageCentsPerDay, snap.reservation_wage_cents_per_day)
+    ) {
+      return { outcome: 'decline', reason: 'R14_JOB_RULES' };
+    }
+    return {
+      outcome: 'accept',
+      job: { kind: 'accept_job', wage_cents_per_day: live.amount_cents, offer_id: live.id },
+      resolution: { offer_id: live.id, answer: 'yes' },
+    };
   }
 
   private counterFor(topic: CounterOffer['topic']): CounterOffer {

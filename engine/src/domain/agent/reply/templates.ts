@@ -31,6 +31,7 @@ const ACCEPT: Partial<Record<IntentKind, Template[]>> = {
   NOTIFY_CONTACT: ['Pode deixar, {req}, eu aviso {contact}.'],
   CANCEL_TASK: ['Tudo bem, {req}, cancelado.', 'Beleza, {req}, cancelei aqui.'],
   ACCEPT_JOB: ['Fechado, {req}! Pode contar comigo como motorista.'],
+  CONFIRM_OFFER: ['Fechado, {req}! Pode contar comigo como motorista, por {wage} por dia.'],
   QUIT_JOB: ['Entendido, {req}. Foi bom trabalhar com você.'],
 };
 
@@ -63,6 +64,7 @@ const CLARIFY: Record<string, Template[]> = {
 const NEGOTIATE: Record<string, Template[]> = {
   overtime_fee: ['Fora do horário, só como hora extra: {amount}. Fechado?'],
   salary: ['Topo, mas por {amount} por dia. Fechado?'],
+  salary_confirm: ['Fechado em {amount} por dia, {req}?', 'Então fica {amount} por dia, {req}. Fechado?'],
   delay: ['Consigo, mas vou precisar de uns {delay} minutos a mais. Pode ser?'],
   pickup_place: ['Consigo te pegar em {place}. Pode ser?'],
 };
@@ -71,6 +73,7 @@ const REPLY_ONLY: Partial<Record<IntentKind, Template[]>> = {
   SMALL_TALK: ['Opa, {req}! Precisa de alguma coisa?', 'Fala, {req}. Tô por aqui.'],
   STATUS_QUERY: ['{status}'],
   CANCEL_TASK: ['{status}'],
+  CONFIRM_OFFER: ['{status}'],
 };
 
 const NOTIFY: Record<NotifyTopic, { withEta?: string; plain: string }> = {
@@ -127,6 +130,7 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
     shift: hhmm(f.shift_ends_at),
     amount: d.counter_offer?.amount_cents !== undefined ? formatBrl(d.counter_offer.amount_cents) : undefined,
     delay: d.counter_offer?.delay_minutes,
+    wage: d.job_action?.kind === 'accept_job' ? formatBrl(d.job_action.wage_cents_per_day) : undefined,
   };
   const reason = d.reasons.find((r) => r !== 'R15_NOTIFY_CONTENT') ?? d.reasons[0];
   let t: Template | undefined;
@@ -157,14 +161,14 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
       return fill(t, v);
     case 'negotiate': {
       const topic = d.counter_offer?.topic ?? 'overtime_fee';
-      const needsAmount = topic === 'overtime_fee' || topic === 'salary';
+      const needsAmount = topic === 'overtime_fee' || topic === 'salary' || topic === 'salary_confirm';
       if (needsAmount && v.amount === undefined) return fill('Dá pra conversar, {req}. Quanto você pensou?', v);
       t = pick(NEGOTIATE[topic], seed) ?? 'Dá pra conversar, {req}.';
       return fill(t, v);
     }
     case 'reply_only':
       if (d.reasons.includes('R11_RATE_LIMITED')) return fill('Calma, {req}, uma coisa de cada vez.', v);
-      if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK')) return String(v.status);
+      if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER')) return String(v.status);
       t = pick(REPLY_ONLY[d.primary_intent], seed) ?? 'Pode falar, {req}.';
       return fill(t, v);
   }

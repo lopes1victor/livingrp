@@ -1,6 +1,7 @@
 // RuleBasedIntentParser (ADR 0004 §5.1): parser padrão, determinístico e sem rede.
 // Nunca propõe DECLINE (recusar é papel do Validator) e nunca produz coordenadas.
 import { ParsedTurn, type ContactMention, type Intent, type PlaceMention, type Trigger, type Urgency } from '../../intent.js';
+import { extractWageOffer } from '../../validate/wage.js';
 import type { IntentParser, ParseInput } from '../IntentParser.js';
 import { capitalizedWords, normalizeText, splitClauses, stripAccents, type Clause } from './normalize.js';
 
@@ -56,7 +57,10 @@ const STATUS_LOCATION_RE = /\b(?:onde (?:voce )?esta|(?:voce )?esta onde|cade)\b
 const STATUS_ETA_RE = /\b(?:vai demorar|quanto tempo|ja chegou|falta muito)\b/;
 const STATUS_ETA_QUESTION_RE = /\bchegando\b/;
 const NEGOTIATE_RE = /\b(?:quanto (?:voce )?cobra|hora extra|aumento|desconto)\b/;
-const SMALL_TALK: ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_TALK' }>['topic']]> = [
+const CONFIRM_YES_RE =
+  /^(?:sim|fechado|esta fechado|combinado|pode ser|aceito|topo|negocio fechado|ok|okay|feito|beleza|claro|pode fechar|fechou)(?: (?:chefe|carlos|entao|sim|fechado))*$/;
+const CONFIRM_NO_RE = /^(?:nao|nao quero|nao topo|negativo|nem pensar|deixa quieto|nao obrigado)(?: (?:chefe|carlos))*$/;
+const SMALL_TALK:ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_TALK' }>['topic']]> = [
   [/\b(?:valeu|obrigad[oa]|agradeco)\b/, 'thanks'],
   [/\b(?:parabens|mandou bem|otimo trabalho)\b/, 'compliment'],
   [/\b(?:que demora|demorou demais|pessimo)\b/, 'complaint'],
@@ -144,7 +148,10 @@ export class RuleBasedIntentParser implements IntentParser {
       return { intent: { kind: 'QUIT_JOB', initiated_by: 'employer', when: { type: 'now' }, ...common }, defaulted: false };
     }
     if (ACCEPT_JOB_RE.test(c)) {
-      const wage = parseMoneyCents(c) ?? parseMoneyCents(ctx.full);
+      // Salário por regra (unidade convertida para dia; ambíguo = sem valor). Mesmo assim é só
+      // proposta: o Validator sempre devolve para confirmação do jogador.
+      const offer = extractWageOffer(ctx.full);
+      const wage = offer.status === 'ok' && offer.cents_per_day <= 10_000_000 ? offer.cents_per_day : undefined;
       return {
         intent: {
           kind: 'ACCEPT_JOB',
@@ -216,6 +223,13 @@ export class RuleBasedIntentParser implements IntentParser {
         },
         defaulted: false,
       };
+    }
+
+    // Resposta curta a uma oferta pendente ("fechado", "não"). Só a cláusula inteira conta.
+    const bare = c.replace(/[,]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (CONFIRM_YES_RE.test(bare) || CONFIRM_NO_RE.test(bare)) {
+      const answer = CONFIRM_YES_RE.test(bare) ? 'yes' : 'no';
+      return { intent: { kind: 'CONFIRM_OFFER', answer, when: { type: 'now' }, ...common }, defaulted: false };
     }
 
     for (const [re, topic] of SMALL_TALK) {
@@ -360,28 +374,6 @@ function toCents(numeral: string): number | undefined {
 export function parseMoneyCents(c: string): number | undefined {
   const m = /r\$\s?(\d[\d.,]*)/.exec(c) ?? /(\d[\d.,]*)\s?reais\b/.exec(c);
   return m?.[1] ? toCents(m[1]) : undefined;
-}
-
-const AMOUNT_RES: readonly RegExp[] = [
-  /r\$\s?(\d[\d.,]*)/g,
-  /(\d[\d.,]*)\s?(?:reais|real|conto|pila)\b/g,
-  /(\d[\d.,]*)\s?(?:por dia|ao dia|\/dia|diarios?|a diaria)\b/g,
-];
-
-/**
- * Todos os valores monetários escritos literalmente na mensagem (texto CRU do jogador; a
- * função normaliza). Âncora para salário vindo do parser: só vale número que o jogador disse.
- */
-export function moneyAmountsInText(text: string): Set<number> {
-  const c = normalizeText(text);
-  const out = new Set<number>();
-  for (const re of AMOUNT_RES) {
-    for (const m of c.matchAll(re)) {
-      const cents = m[1] ? toCents(m[1]) : undefined;
-      if (cents !== undefined) out.add(cents);
-    }
-  }
-  return out;
 }
 
 export { stripAccents };
