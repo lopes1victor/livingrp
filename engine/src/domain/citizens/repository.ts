@@ -688,13 +688,21 @@ async function recordIndividualDeath(client: PoolClient, citizenId: string, caus
   );
   const r = rows[0];
   if (!r?.counted || !r.region) return;
+  // Uma chave por episódio: quem voltou (immigration/adjustment) pode morrer de novo.
+  // O chamador já travou a linha do cidadão, então a contagem não corre.
+  const prev = await client.query<{ n: number }>(
+    `SELECT count(DISTINCT e.id)::int AS n FROM demographic_events e JOIN demographic_moves m ON m.event_id = e.id
+      WHERE e.type = 'death' AND m.citizen_id = $1`,
+    [citizenId],
+  );
   const ev = await openEvent(client, {
-    idempotency_key: `death:${citizenId}`,
+    idempotency_key: `death:${citizenId}:${prev.rows[0]!.n + 1}`,
     type: 'death',
     caused_by: causedBy,
     virtual_time: await worldVirtualTime(client),
   });
-  if (ev) await moveIndividual(client, ev, citizenId, r.region, -1);
+  if (!ev) throw new Error(`morte: evento death de ${citizenId} já existe`);
+  await moveIndividual(client, ev, citizenId, r.region, -1);
 }
 
 export interface PositionLogEntry {

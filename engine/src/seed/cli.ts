@@ -23,7 +23,7 @@ async function main(): Promise<void> {
     const report = await seedCarlos(pool);
     logger.info(report, 'seed do Carlos concluído');
     logger.info(await seedSlicePlaces(pool), 'lugares do slice e apelidos semeados');
-    // População do MVP (ADR 0006): 997 em coortes + Carlos e família; o gerador promove até 10%
+    // População do MVP (ADR 0006): 1.000 no estado = individualizados vivos + coortes; o gerador promove até 10%
     // por região (semente LW_POP_SEED, padrão 'mvp'). Idempotente.
     logger.info(await seedPopulationMvp(pool), 'coortes e residências do MVP semeadas');
     const seed = process.env.LW_POP_SEED ?? 'mvp';

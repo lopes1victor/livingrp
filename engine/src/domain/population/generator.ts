@@ -151,32 +151,60 @@ function birthDate(band: AgeBand, at: Date, rnd: () => number): string {
   return d.toISOString().slice(0, 10);
 }
 
-async function generateHousehold(pool: Pool, opts: GeneratorOptions, n: number, remaining: number): Promise<number | null> {
-  const rnd = prng(`${opts.seed}|${opts.region}|${n}`);
-  const type = weightedPick(rnd, HOUSEHOLD_WEIGHTS, (h) => h[1])[0];
-  const roles = rolesFor(type, rnd).slice(0, Math.max(1, remaining));
-  const surname = LAST[Math.floor(rnd() * LAST.length)]!;
-  const cause = `gen:${opts.seed}`;
+/** Serializa o gerador por região (casa livre e `n` não colidem entre geradores concorrentes). */
+export async function lockRegion(client: Pick<PoolClient, 'query'>, region: string): Promise<void> {
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext('population:gen:' || $1))`, [region]);
+}
 
+/** Próxima residência livre da região, travada; confere de novo depois do FOR UPDATE. */
+export async function freeResidence(client: PoolClient, region: string): Promise<{ id: string; name: string } | null> {
+  const skip: string[] = [];
+  for (;;) {
+    const house = await client.query<{ id: string; name: string }>(
+      `SELECT p.id, p.name FROM places p
+        WHERE p.kind = 'residence' AND p.region = $1 AND NOT (p.id = ANY($2::uuid[]))
+          AND NOT EXISTS (
+            SELECT 1 FROM households h JOIN household_members m ON m.household_id = h.id AND m.left_at IS NULL
+             WHERE h.place_id = p.id)
+        ORDER BY p.code LIMIT 1
+          FOR UPDATE OF p`,
+      [region, skip],
+    );
+    const place = house.rows[0];
+    if (!place) return null;
+    // Novo comando, novo retrato (READ COMMITTED): vê domicílio confirmado enquanto esperávamos o lock.
+    const busy = await client.query(
+      `SELECT 1 FROM households h JOIN household_members m ON m.household_id = h.id AND m.left_at IS NULL
+        WHERE h.place_id = $1 LIMIT 1`,
+      [place.id],
+    );
+    if ((busy.rowCount ?? 0) === 0) return place;
+    skip.push(place.id);
+  }
+}
+
+type HouseholdOutcome = { made: number } | { done: true };
+
+async function generateHousehold(pool: Pool, opts: GeneratorOptions, ratio: number): Promise<HouseholdOutcome> {
   return withTransaction(pool, async (client) => {
+    await lockRegion(client, opts.region);
+    const st = await regionState(client, opts.region);
+    const remaining = Math.round(ratio * st.total) - st.individuals;
+    if (remaining <= 0) return { done: true };
+    const n = await nextHouseholdNo(client, opts.seed, opts.region);
+    const rnd = prng(`${opts.seed}|${opts.region}|${n}`);
+    const type = weightedPick(rnd, HOUSEHOLD_WEIGHTS, (h) => h[1])[0];
+    const roles = rolesFor(type, rnd).slice(0, Math.max(1, remaining));
+    const surname = LAST[Math.floor(rnd() * LAST.length)]!;
+    const cause = `gen:${opts.seed}`;
     const ev = await openEvent(client, {
       idempotency_key: `gen:${opts.seed}:${opts.region}:${n}`,
       type: 'promotion',
       caused_by: cause,
       virtual_time: opts.virtualTime,
     });
-    if (!ev) return null; // domicílio já feito
-    const house = await client.query<{ id: string; name: string }>(
-      `SELECT p.id, p.name FROM places p
-        WHERE p.kind = 'residence' AND p.region = $1
-          AND NOT EXISTS (
-            SELECT 1 FROM households h JOIN household_members m ON m.household_id = h.id AND m.left_at IS NULL
-             WHERE h.place_id = p.id)
-        ORDER BY p.code LIMIT 1
-          FOR UPDATE OF p`,
-      [opts.region],
-    );
-    const place = house.rows[0];
+    if (!ev) throw new Error(`gerador: evento gen:${opts.seed}:${opts.region}:${n} já existe sob o lock da região`);
+    const place = await freeResidence(client, opts.region);
     if (!place) throw new GenerationStop('no_free_residence', `sem residência livre em ${opts.region}`);
     const hh = await client.query<{ id: string }>(
       `INSERT INTO households (address, region, place_id) VALUES ($1, $2, $3) RETURNING id`,
@@ -217,7 +245,7 @@ async function generateHousehold(pool: Pool, opts: GeneratorOptions, n: number, 
       await moveCell(client, ev, cell.id, -1);
       await moveCitizen(client, ev, citizenId, opts.region, 1);
     }
-    return roles.length;
+    return { made: roles.length };
   });
 }
 
@@ -225,23 +253,19 @@ export async function generateIndividuals(pool: Pool, opts: GeneratorOptions): P
   const ratio = opts.targetRatio ?? 0.1;
   const report: GeneratorReport = { households: 0, citizens: 0, stopped: 'target_reached' };
   for (;;) {
-    const st = await regionState(pool, opts.region);
-    const target = Math.round(ratio * st.total);
-    const remaining = target - st.individuals;
-    if (remaining <= 0) {
-      report.stopped = 'target_reached';
-      return report;
-    }
     if (opts.maxHouseholds !== undefined && report.households >= opts.maxHouseholds) {
-      report.stopped = 'max_households';
+      const st = await regionState(pool, opts.region);
+      report.stopped = Math.round(ratio * st.total) - st.individuals <= 0 ? 'target_reached' : 'max_households';
       return report;
     }
-    const n = await nextHouseholdNo(pool, opts.seed, opts.region);
     try {
-      const made = await generateHousehold(pool, opts, n, remaining);
-      if (made === null) continue;
+      const out = await generateHousehold(pool, opts, ratio);
+      if ('done' in out) {
+        report.stopped = 'target_reached';
+        return report;
+      }
       report.households++;
-      report.citizens += made;
+      report.citizens += out.made;
     } catch (err) {
       if (err instanceof GenerationStop) {
         report.stopped = err.reason;

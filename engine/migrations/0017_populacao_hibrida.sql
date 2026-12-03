@@ -267,9 +267,23 @@ CREATE TRIGGER population_cohorts_guard BEFORE INSERT OR UPDATE ON population_co
 
 CREATE FUNCTION lw_citizens_population_default() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+  ev      uuid;
+  ev_type text;
 BEGIN
   IF NEW.kind = 'npc' AND NEW.population_tier IS NULL THEN
     NEW.population_tier := 'individual';
+  END IF;
+  -- Nome dentro de uma célula só nasce de um rebaixamento (ou ajuste do admin) desta transação.
+  IF NEW.kind = 'npc' AND NEW.population_tier = 'aggregated' THEN
+    ev := lw_demographic_event_current();
+    IF ev IS NOT NULL THEN
+      SELECT type INTO ev_type FROM demographic_events WHERE id = ev;
+    END IF;
+    IF ev_type IS NULL OR ev_type NOT IN ('demotion', 'adjustment') THEN
+      RAISE EXCEPTION 'população: npc agregado % só entra com evento demotion ou adjustment desta transação (veio %)',
+        NEW.id, coalesce(ev_type, 'nenhum') USING ERRCODE = 'check_violation';
+    END IF;
   END IF;
   RETURN NEW;
 END;

@@ -3,15 +3,18 @@ import { AGE_BANDS, cellIsValid, ensureCell, moveCell, openEvent, worldVirtualTi
 import { prng } from './random.js';
 
 /**
- * Seed do MVP (ADR 0006 §6): 997 pessoas em coortes (pirâmide ilustrativa por região, documento
- * §6.5) + o Carlos e a família (3 individualizados do seed:carlos) = 1.000. O gerador promove
+ * Seed do MVP (ADR 0006 §6): 1.000 pessoas no estado, sempre. As coortes recebem, por região,
+ * a meta da região menos os individualizados vivos ali (Carlos e família, se vivos), com a
+ * pirâmide ilustrativa (documento §6.5). O gerador promove
  * depois até 10% por região (Los Santos 80, Sandy Shores 20) → 100 individualizados e 900 em
  * coortes. Também cria o catálogo de residências que o gerador usa.
  *
- * Idempotente: um evento 'seed' por célula (chave seed:population_mvp:<cohort_id>).
+ * Idempotente: um evento 'seed' por célula (chave seed:population_mvp:<cohort_id>); se o seed
+ * já rodou (qualquer chave seed:<key>:), as coortes não são tocadas de novo.
  */
 
-export const MVP_CELL_POPULATION: Record<string, number> = { los_santos: 800, sandy_shores: 197 };
+/** Meta do MVP por região (soma 1.000): o Carlos e a família moram em Los Santos. */
+export const MVP_REGION_TOTAL: Record<string, number> = { los_santos: 803, sandy_shores: 197 };
 
 /** Peso de cada faixa etária (pirâmide ilustrativa). */
 const AGE_WEIGHTS: Record<AgeBand, number> = {
@@ -115,15 +118,29 @@ export async function seedPopulationMvp(
   pool: Pool,
   opts: { cells?: Record<string, number>; residences?: Record<string, number>; key?: string } = {},
 ): Promise<PopulationSeedReport> {
-  const cells = opts.cells ?? MVP_CELL_POPULATION;
+  const key = opts.key ?? 'population_mvp';
   return withTransaction(pool, async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('population:seed:' || $1))`, [key]);
     const vt = await worldVirtualTime(client);
     const report: PopulationSeedReport = { cells: 0, people: 0, residences: 0 };
+    const done = await client.query(`SELECT 1 FROM demographic_events WHERE idempotency_key LIKE $1 LIMIT 1`, [`seed:${key}:%`]);
+    let cells: Record<string, number> = {};
+    if ((done.rowCount ?? 0) === 0) {
+      if (opts.cells) cells = opts.cells;
+      else {
+        const alive = await client.query<{ region: string; n: string }>(
+          `SELECT region, count(*) AS n FROM citizens
+            WHERE kind = 'npc' AND population_tier = 'individual' AND status IN ('alive', 'missing') GROUP BY region`,
+        );
+        const living = Object.fromEntries(alive.rows.map((r) => [r.region, Number(r.n)]));
+        for (const [region, total] of Object.entries(MVP_REGION_TOTAL)) cells[region] = Math.max(0, total - (living[region] ?? 0));
+      }
+    }
     for (const [region, total] of Object.entries(cells)) {
       for (const c of pyramid(region, total)) {
         const id = await ensureCell(client, c);
         const ev = await openEvent(client, {
-          idempotency_key: `seed:${opts.key ?? 'population_mvp'}:${id}`,
+          idempotency_key: `seed:${key}:${id}`,
           type: 'seed',
           caused_by: 'seed:population_mvp',
           virtual_time: vt,

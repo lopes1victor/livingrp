@@ -12,6 +12,7 @@ import {
   computeReconciliation,
   ensureCell,
   generateIndividuals,
+  migrateIndividuals,
   moveCell,
   moveCitizen,
   openEvent,
@@ -23,6 +24,7 @@ import {
   worldVirtualTime,
   type AgeBand,
 } from '../src/domain/population/index.js';
+import { markCitizenDead } from '../src/domain/citizens/repository.js';
 import { DEFAULT_MIGRATIONS_DIR, runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
@@ -39,7 +41,7 @@ async function freshDb(name: string): Promise<TestDatabase> {
   return db;
 }
 
-/** Mundo do MVP: Carlos e família + 997 em coortes + residências. */
+/** Mundo do MVP: Carlos e família + coortes até 1.000 + residências. */
 async function mvpDb(name: string): Promise<TestDatabase> {
   const db = await freshDb(name);
   await seedCarlos(db.pool);
@@ -571,4 +573,112 @@ describe('tick demographic (TCK)', () => {
 it('pirâmide do MVP soma exatamente o total pedido por região', () => {
   expect(pyramid('los_santos', 800).reduce((a, c) => a + c.size, 0)).toBe(800);
   expect(pyramid('sandy_shores', 197).reduce((a, c) => a + c.size, 0)).toBe(197);
+});
+
+// ---------------------------------------------------------------------------
+// Revisão do #41
+// ---------------------------------------------------------------------------
+
+describe('revisão do #41', () => {
+  it('GEN-08: 3 geradores em paralelo na mesma região → uma família por casa e R1–R3 ok', async () => {
+    const db = await mvpDb('gen08');
+    const reports = await Promise.all(
+      ['a', 'b', 'a'].map((seed) => generateIndividuals(db.pool, { seed, region: 'los_santos', virtualTime: VT, maxHouseholds: 15 })),
+    );
+    expect(reports.reduce((a, r) => a + r.households, 0)).toBeGreaterThan(15);
+    const dup = await db.pool.query(
+      `SELECT h.place_id, count(DISTINCT h.id)::int AS n FROM households h
+         JOIN household_members m ON m.household_id = h.id AND m.left_at IS NULL
+        WHERE h.place_id IS NOT NULL GROUP BY h.place_id HAVING count(DISTINCT h.id) > 1`,
+    );
+    expect(dup.rows).toEqual([]);
+    const keys = await db.pool.query(
+      `SELECT idempotency_key FROM demographic_events WHERE idempotency_key LIKE 'gen:%' GROUP BY 1 HAVING count(*) > 1`,
+    );
+    expect(keys.rows).toEqual([]);
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
+
+  it('morte por episódio: morre, volta por imigração e morre de novo', async () => {
+    const db = await mvpDb('death2');
+    const marta = SEED_IDS.citizens.marta;
+    await markCitizenDead(db.pool, { citizenId: marta, causedBy: 'event:morte1' });
+    await withTransaction(db.pool, async (c) => {
+      const ev = await openEvent(c, { idempotency_key: `imm:${marta}`, type: 'immigration', caused_by: 'admin:teste', reason: 'volta', virtual_time: VT });
+      await moveCitizen(c, ev!, marta, 'los_santos', 1);
+      await c.query(`SELECT lw_set_cause('status_cause', 'admin:teste')`);
+      await c.query(`UPDATE citizens SET status = 'alive' WHERE id = $1`, [marta]);
+    });
+    await markCitizenDead(db.pool, { citizenId: marta, causedBy: 'event:morte2' });
+    const keys = await db.pool.query(`SELECT idempotency_key FROM demographic_events WHERE type = 'death' ORDER BY 1`);
+    expect(keys.rows.map((r) => r.idempotency_key)).toEqual([`death:${marta}:1`, `death:${marta}:2`]);
+    expect((await populationTotals(db.pool)).los_santos).toBe(802);
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
+
+  it('npc agregado só entra com evento demotion/adjustment desta transação', async () => {
+    const db = await mvpDb('agg');
+    const cell = await anyCell(db.pool, 'los_santos');
+    const insert = (c: Pick<PoolClient, 'query'>) =>
+      c.query(
+        `INSERT INTO citizens (kind, first_name, sex, region, population_tier, aggregated_in_cohort) VALUES ('npc', 'Nome', $2, 'los_santos', 'aggregated', $1)`,
+        [cell.id, cell.sex],
+      );
+    await expect(insert(db.pool)).rejects.toThrow(/agregado .* só entra com evento demotion ou adjustment/);
+    await expect(
+      withTransaction(db.pool, async (c) => {
+        await openEvent(c, { idempotency_key: 'agg:birth', type: 'birth', caused_by: 'test:agg', virtual_time: VT });
+        await insert(c);
+      }),
+    ).rejects.toThrow(/veio birth/);
+    await withTransaction(db.pool, async (c) => {
+      await openEvent(c, { idempotency_key: 'agg:adj', type: 'adjustment', caused_by: 'admin:teste', reason: 'nome', virtual_time: VT });
+      await insert(c);
+    });
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
+
+  it('migração de região: família inteira leva o domicílio; um membro sozinho sai do domicílio', async () => {
+    const db = await mvpDb('hhmig');
+    const fam = [SEED_IDS.citizens.carlos, SEED_IDS.citizens.marta, SEED_IDS.citizens.lucas];
+    const hhOf = async (id: string) =>
+      (await db.pool.query(
+        `SELECT h.id, h.region, p.region AS place_region FROM household_members m JOIN households h ON h.id = m.household_id
+           LEFT JOIN places p ON p.id = h.place_id WHERE m.citizen_id = $1 AND m.left_at IS NULL`,
+        [id],
+      )).rows[0];
+    const before = await hhOf(fam[0]!);
+    // Só o Lucas vai para Sandy Shores: sai do domicílio, os pais ficam.
+    const r1 = await withTransaction(db.pool, (c) =>
+      migrateIndividuals(c, { citizenIds: [fam[2]!], toRegion: 'sandy_shores', idempotencyKey: 'mig:lucas', causedBy: 'test:mig', virtualTime: VT }),
+    );
+    expect(r1).toMatchObject({ householdsMoved: [], membersLeft: [fam[2]] });
+    expect(await hhOf(fam[2]!)).toBeUndefined();
+    expect(await hhOf(fam[0]!)).toMatchObject({ id: before.id, region: 'los_santos' });
+    // Carlos e Marta (o domicílio inteiro agora) vão juntos: o domicílio vai junto, com casa em SS.
+    const r2 = await withTransaction(db.pool, (c) =>
+      migrateIndividuals(c, { citizenIds: [fam[0]!, fam[1]!], toRegion: 'sandy_shores', idempotencyKey: 'mig:pais', causedBy: 'test:mig', virtualTime: VT }),
+    );
+    expect(r2.householdsMoved).toEqual([before.id]);
+    expect(await hhOf(fam[1]!)).toMatchObject({ id: before.id, region: 'sandy_shores', place_region: 'sandy_shores' });
+    expect(await populationTotals(db.pool)).toEqual({ los_santos: 800, sandy_shores: 200 });
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+    // Idempotente pela chave.
+    const again = await withTransaction(db.pool, (c) =>
+      migrateIndividuals(c, { citizenIds: [fam[2]!], toRegion: 'los_santos', idempotencyKey: 'mig:lucas', causedBy: 'test:mig', virtualTime: VT }),
+    );
+    expect(again.eventId).toBeNull();
+  });
+
+  it('seed do MVP fecha em 1.000 a partir dos vivos (Lucas morto antes do seed)', async () => {
+    const db = await freshDb('seedlive');
+    await seedCarlos(db.pool);
+    await markCitizenDead(db.pool, { citizenId: SEED_IDS.citizens.lucas, causedBy: 'event:antes_do_seed' });
+    await seedPopulationMvp(db.pool);
+    expect(await populationTotals(db.pool)).toEqual({ los_santos: 803, sandy_shores: 197 });
+    await seedPopulationMvp(db.pool);
+    await generateMvp(db.pool);
+    expect(await counts(db.pool)).toEqual({ los_santos: { individuals: 80, cells: 723 }, sandy_shores: { individuals: 20, cells: 177 } });
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
 });
