@@ -16,8 +16,11 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'lw-mig-'));
   // Fora a 0010 e as que dependem dela (docs/MIGRATIONS.md, coluna "Depende de"): a 0025 altera
   // agent_decisions, criada pela 0010, e entra junto com ela no segundo passo; a 0031 indexa
-  // task_transitions (0010).
-  await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true, filter: (src) => !/(0010_agente_tarefas|0025_worker_turno_agente|0031_relacoes_compromissos)\.sql$/.test(src) });
+  // task_transitions (0010); a 0034 reescreve o CHECK tasks_movement_types, criado pela 0010.
+  await cp(DEFAULT_MIGRATIONS_DIR, dir, {
+    recursive: true,
+    filter: (src) => !/(0010_agente_tarefas|0025_worker_turno_agente|0031_relacoes_compromissos|0034_justica_operacao_custodia)\.sql$/.test(src),
+  });
 });
 
 afterAll(async () => {
@@ -44,7 +47,7 @@ describe('migração 0010 sobre banco usado', () => {
     );
 
     const r = await runMigrations(db.pool);
-    expect(r.applied).toEqual(['0010_agente_tarefas.sql', '0025_worker_turno_agente.sql', '0031_relacoes_compromissos.sql']);
+    expect(r.applied).toEqual(['0010_agente_tarefas.sql', '0025_worker_turno_agente.sql', '0031_relacoes_compromissos.sql', '0034_justica_operacao_custodia.sql']);
     const after = await db.pool.query(
       `SELECT type, status, is_movement, deadline_virtual IS NOT NULL AS has_deadline FROM tasks ORDER BY type, status`,
     );
