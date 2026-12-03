@@ -435,7 +435,11 @@ describe('prompt e configuração', () => {
       },
     });
     const { client } = fakeClient(async () => fakeResponse());
-    expect(createIntentParser({ env: { LW_LLM_ENABLED: '1', LW_LLM_MODEL: 'modelo-ficticio-de-teste', ...PRICED }, client }).name).toBe('llm');
+    const llmEnv = { LW_LLM_ENABLED: '1', LW_LLM_MODEL: 'modelo-ficticio-de-teste', ...PRICED };
+    const budget = new InMemoryAiBudget({ tokensPerNpcPerDay: 0, monthlyTokens: 0, monthlyMicroUsd: 10_000_000, prices: PRICES });
+    expect(createIntentParser({ env: llmEnv, client, budget }).name).toBe('llm');
+    // F2-12: sem orçamento persistente injetado, o LLM não liga (só regras)
+    expect(createIntentParser({ env: llmEnv, client }).name).toBe('rules');
   });
 
   it.each([

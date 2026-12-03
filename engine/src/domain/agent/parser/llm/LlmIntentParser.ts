@@ -76,6 +76,8 @@ export class LlmIntentParser implements IntentParser {
         estimatedInput: estimateTokens(prompt),
         maxOutput: this.cfg.maxTokens,
         inboundEventId: input.inbound_event_id,
+        model: this.cfg.model,
+        virtualAt: input.context.now_virtual,
       });
     } catch (err) {
       this.log.error({ err, event: input.inbound_event_id }, 'orçamento de IA indisponível; usando regras');

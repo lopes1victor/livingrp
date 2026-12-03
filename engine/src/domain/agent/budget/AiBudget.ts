@@ -1,14 +1,27 @@
 // Orçamento de IA (ADR 0004 §10): interface + implementação em memória (testes).
-// A versão persistente (ai_usage / ai_budget_counters no Postgres) fica para o PR de tarefas.
+// A versão persistente é `PgAiBudget` (src/domain/ai), injetada pela raiz de composição.
 
-export type AiPurpose = 'intent' | 'reply' | 'summary';
+/** intent/reply/summary (ADR 0004), plan (ADR 0007), stt/tts (ADR 0005). */
+export type AiPurpose = 'intent' | 'reply' | 'summary' | 'plan' | 'stt' | 'tts';
 
 export interface AiReservationRequest {
   citizenId: string;
   purpose: AiPurpose;
+  /** Tokens de entrada estimados (LLM). 0 para voz. */
   estimatedInput: number;
+  /** Teto de tokens de saída (LLM). 0 para voz. */
   maxOutput: number;
   inboundEventId?: string;
+  /** Modelo/provedor usado (registro em ai_usage). */
+  model?: string;
+  /** Voz: unidade e quantidade estimada (caracteres no TTS, ms de áudio no STT). */
+  unit?: 'tokens' | 'chars' | 'audio_ms';
+  units?: number;
+  voiceSessionId?: string;
+  /** Voz: jogador do escopo diário `voice:player`. */
+  playerCitizenid?: string;
+  /** Instante virtual ISO (clock.stamp quando o #10 entrar): só registra o dia virtual (o período do teto é o dia/mês REAL). */
+  virtualAt?: string;
 }
 
 export interface AiReservation {
@@ -27,6 +40,8 @@ export interface AiUsage {
   output_tokens: number;
   cache_read_input_tokens?: number | null;
   cache_creation_input_tokens?: number | null;
+  /** Voz: caracteres ou ms de áudio efetivamente cobrados pelo provedor. */
+  units_used?: number;
 }
 
 export type ReservationStatus = 'reserved' | 'committed' | 'released';
