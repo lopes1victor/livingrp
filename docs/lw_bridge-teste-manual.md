@@ -1,6 +1,6 @@
 # lw_bridge: teste manual no servidor local
 
-Recurso: `resources/[livingworld]/lw_bridge`. Contrato: `docs/CONTRACT.md` (v0).
+Recurso: `resources/[livingworld]/lw_bridge`. Contrato: `docs/CONTRACT.md` (v0.1).
 
 ## 0. Testes automáticos (antes de tudo)
 
@@ -11,7 +11,7 @@ sh "resources/[livingworld]/lw_bridge/tests/run.sh"
 ```
 
 Faz `luac -p` (Lua 5.4) em todos os `.lua` do recurso e roda o `busted` em `tests/*_spec.lua`
-(fila/backoff, dedupe de comandos, deadline, validação, dinheiro com idempotência, guarda de segurança).
+(fila/backoff, dedupe de comandos, deadline, validação, dinheiro com idempotência, telefonia, guarda de segurança).
 A primeira execução constrói a imagem `lw-bridge-tests:lua5.4` (cerca de 1 minuto).
 No PowerShell: `bash "resources/[livingworld]/lw_bridge/tests/run.sh"`.
 
@@ -93,9 +93,80 @@ Conferir:
 | Não implementado | `{"type":"npc.drive_to","payload":{}}` | `rejected` "não implementado" |
 | Tipo desconhecido | `{"type":"server.exec","payload":{}}` | `rejected` "tipo de comando desconhecido" |
 
+### Celular (npwd): mensagens e ligações para NPC
+
+ADR `docs/adr/0003-telefonia-npc-npwd.md`; contrato v0.1 (§1 `phone.*`, §2 `phone.*`, §4).
+Pré-requisitos: `npwd` e `qbx_npwd` iniciados antes (ou depois, tanto faz) da `lw_bridge`; personagem com
+o item `phone`; mock rodando. O mock já serve o Carlos (`5550100001`) em `GET /v1/bridge/npc-numbers`.
+Para trocar a lista: `curl -s -H "$H" -H "Content-Type: application/json" $B/mock/npc-numbers -d '{"numbers":[...]}'`
+(a ponte relê em até 60 s; `set lw_phone_refresh_s 10` acelera o teste).
+
+0. **Colisão (uma vez, administrador, só leitura):** no MariaDB,
+   `SELECT citizenid FROM players WHERE phone_number LIKE '5550%' OR JSON_VALUE(charinfo,'$.phone') LIKE '5550%';`
+   deve vir vazio.
+1. **Registro:** `ensure lw_bridge`. Esperado no console:
+   `npwd: onMessage/onCall registrados para 1 número(s) de NPC` e `números de NPC: 1 ativos (+1 / -0)`.
+   Nenhum `já pertence a um jogador`.
+2. **Número inválido do motor:** troque a lista no mock para incluir `{"number":"5551234567",...}`.
+   Esperado: `npc-numbers: item N ignorado: número fora do padrão ...`; o Carlos continua funcionando.
+3. **Mensagem do jogador → NPC:** no app Mensagens, nova conversa para `5550100001`, enviar "me busca".
+   Esperado: no mock, **um** `evento phone.message.inbound` com `from_citizenid` do personagem,
+   `from_number` = número do personagem, `to_number: "5550100001"`, `text: "me busca"`,
+   `npwd_conversation_id` e `has_embed: false`.
+4. **Formato com hífen:** repetir digitando `555-010-0001`. Anotar se a UI do npwd normaliza o número.
+   Se não normalizar, o npwd não chama o `onMessage` e nenhum evento chega (risco conhecido do ADR); anotar no PR.
+5. **NPC → jogador (online):** (troque `CID` e `FONE` pelo `citizenid` e `phone_number` do `player.loaded`)
+   ```bash
+   curl -s -H "$H" -H "Content-Type: application/json" $B/mock/commands \
+     -d '{"type":"phone.send_message","payload":{"from_number":"5550100001","to_citizenid":"CID","to_number":"FONE","text":"Tô chegando."}}'
+   ```
+   Esperado: notificação no celular, mensagem na conversa do `5550100001`; resultado
+   `ok` `{delivered:true, online:true}`.
+6. **NPC → jogador (offline):** desconecte, repita o comando, reconecte. Esperado: resultado
+   `ok` `{delivered:true, online:false}` e a mensagem aparece não lida na conversa.
+7. **Idempotência:** o motor reentrega o mesmo comando (mesmo `id`) após `restart lw_bridge`.
+   Com o mock: crie o comando com a ponte parada (`stop lw_bridge`), suba a ponte, espere o `ok`, e
+   rode `restart lw_bridge` antes do mock registrar o resultado (ou confira no `GET /mock/state` que só
+   houve um resultado). Esperado: **uma** mensagem no celular. Registro em KVP: `phone:send:<id>`.
+8. **Recusas** (nada chega ao celular):
+
+   | Caso | Payload | Esperado |
+   |---|---|---|
+   | Origem fora da lista | `from_number: "5550199999"` | `rejected` `unknown_from_number` |
+   | Destino é NPC | `to_number: "5550100001"` | `rejected` `invalid_to_number` |
+   | Número errado do jogador online | `to_number` diferente do personagem | `rejected` `to_number_mismatch` |
+   | Texto vazio | `text: "  "` | `rejected` `text_empty` |
+   | Texto longo | 501 caracteres | `rejected` `text_too_long` |
+   | npwd parado | `stop npwd` (ambiente de teste) | `failed` `npwd_unavailable` |
+
+9. **Sugestão de contato:**
+   ```bash
+   curl -s -H "$H" -H "Content-Type: application/json" $B/mock/commands \
+     -d '{"type":"phone.suggest_contact","payload":{"to_citizenid":"CID","number":"5550100001","display_name":"Carlos"}}'
+   ```
+   Esperado: o npwd abre Contatos com "Carlos" / `5550100001` preenchidos (abra o celular se estiver fechado);
+   resultado `ok` `{shown:true}`. Após confirmar, a conversa passa a mostrar "Carlos".
+   Sem o item `phone`: `ok` `{shown:false}`. Jogador offline: `rejected` "jogador offline".
+   Cliente travado/sem resposta em 8 s (`lw_phone_contact_timeout_ms`): `failed` `client_timeout`.
+10. **Ligação:** ligar para `5550100001`. Esperado: a ligação cai como indisponível em poucos segundos,
+    chega um SMS do `5550100001` com o texto de `lw_phone_call_reply` ("Não consigo atender agora. Me manda
+    mensagem."), o mock recebe `evento phone.call.inbound` com `outcome: "auto_declined"` e o celular continua
+    utilizável (ligar de novo funciona; sem chamada pendurada).
+11. **Restart do npwd** (ambiente de teste): `restart npwd`, esperar o `qbx_npwd` recarregar os jogadores,
+    repetir 3 e 10. Esperado: a ponte loga o registro de novo sozinha; **um** SMS automático por ligação
+    (não dois: o `onCall` é registrado uma única vez por ciclo do npwd).
+12. **Restart da ponte:** `restart lw_bridge`, repetir 3 e 10. Esperado: funciona sem reiniciar o npwd;
+    **um** SMS automático por ligação.
+13. **Número removido:** troque a lista do mock para `[]`, espere o refresh (`-1` no log), mande mensagem e
+    ligue para o `5550100001`. Esperado: nenhum evento; a ligação cai como indisponível sem SMS.
+14. **Grupo:** conversa em grupo com o Carlos e outro jogador. Esperado: nenhum evento (o npwd só chama o
+    `onMessage` em conversa 1:1) — comportamento documentado, não bug.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do
 servidor. Em ambiente de teste podem ficar; não apague em produção (é o que impede cobrança dupla).
 Registros `done` mais antigos que `lw_money_kvp_ttl_days` (padrão 30) são apagados por uma limpeza automática
 (1 min após o start e depois a cada 6 h). Registros `applying` (estado incerto) nunca são apagados.
+Os registros de dedupe do celular (`phone:send:<id do comando>`) são apagados pela própria ponte
+depois de `lw_phone_dedupe_ttl_days` (padrão 7 dias), no start do recurso.

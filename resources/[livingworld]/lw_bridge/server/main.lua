@@ -254,7 +254,11 @@ CreateThread(function()
         Wait(6 * 3600 * 1000)
     end
 end)
--- Demais tipos do contrato (npc.*, phone.send_message) respondem 'rejected' / 'não implementado'
+
+-- Telefonia (npwd): phone.send_message, phone.suggest_contact, onMessage/onCall dos números de NPC.
+require('server.phone').start({ http = http, emit = emit, dispatcher = dispatcher, store = kvp_store, log = log,
+    get_source = active_source })
+-- Demais tipos do contrato (npc.*) respondem 'rejected' / 'não implementado'
 -- até as tarefas B4/C6.
 
 -- Long-poll de comandos.
