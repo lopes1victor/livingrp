@@ -8,6 +8,7 @@ import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
+import { GovTreasuryWorker, govOptions, registerGovernmentEvents, resolveCohortWage } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -104,6 +105,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   registerLoggingHandlers(eventRegistry, EVENT_TYPES);
   // Handlers reexecutáveis (replay): mesma função que a ferramenta npm run replay usa.
   registerReplayableHandlers(eventRegistry);
+  // Governo (ADR 0011 §3.5): vínculo do jogador ao mandato reservado no primeiro player.loaded.
+  if (config.LW_GOV_ENABLED) registerGovernmentEvents(eventRegistry, { playerCitizenId: config.LW_GOV_PLAYER_CITIZENID });
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
   const activityCfg = loadActivityConfig(process.env);
@@ -272,6 +275,28 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       )
     : null;
   economy?.start();
+  // Governo (ADR 0011): job do tesouro e vínculo do jogador. Só com LW_GOV_ENABLED (desligado por
+  // padrão); o tesouro precisa do consumo das coortes, que vem da economia (LW_ECON_ENABLED).
+  if (config.LW_GOV_ENABLED && !config.LW_ECON_ENABLED) {
+    logger.warn({ alert: 'gov.treasury_without_economy' }, 'governo ligado sem a economia: o tesouro não fecha semanas');
+  }
+  const govTreasury =
+    config.LW_GOV_ENABLED && config.LW_ECON_ENABLED
+      ? new GovTreasuryWorker(
+          pool,
+          govOptions({
+            termDays: config.LW_GOV_TERM_DAYS,
+            turnoutBps: config.LW_GOV_TURNOUT_BPS,
+            cohortWage: resolveCohortWage(config.LW_GOV_COHORT_WAGE),
+            capWagePerWorker: config.LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER,
+            capConsumptionPerCapita: config.LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA,
+            prices: resolveEconomyPrices(config.LW_ECON_PRICES),
+            maxWeeksPerRun: config.LW_ECON_MAX_WEEKS_PER_RUN,
+          }),
+          logger,
+        )
+      : null;
+  govTreasury?.start();
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
   const relationsConsumer = new RelationshipEventConsumer({ pool, cfg: relations, now: (c) => clock.peek(c), logger });
@@ -314,6 +339,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
       await economy?.stop();
+      await govTreasury?.stop();
       await promotions.stop();
       await relationsConsumer.stop();
       outbox.stopExpiry();
