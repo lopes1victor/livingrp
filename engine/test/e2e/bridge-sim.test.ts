@@ -452,3 +452,174 @@ describe('E2E: conformidade com as regras de validação da ponte real', () => {
     expect(bridge.rejectedByRules).toEqual([{ id, type: 'phone.send_message', detail: 'invalid_to_number' }]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Máquina de estados física da ponte real (bridge-fsm.ts, porta do fsm.lua)
+// ---------------------------------------------------------------------------
+describe('E2E: FSM física da ponte (um comando por cidadão, recusa por estado)', () => {
+  const npcIds = () => ({ citizen_id: randomUUID(), task_id: randomUUID() });
+  const materialize = (ids: { citizen_id: string; task_id: string }) => ({
+    type: 'npc.materialize' as const,
+    payload: { ...ids, ped_model: 'a_m_m_business_01', relevant_citizenid: PLAYER, coords: { x: 100, y: 200, z: 30 }, heading: 0 },
+    causedBy: 'test:fsm',
+  });
+  const driveTo = (ids: { citizen_id: string; task_id: string }) => ({
+    type: 'npc.drive_to' as const,
+    payload: { ...ids, destination: { x: 300, y: 400, z: 30 }, arrive_radius_m: 25, driving_style: 'normal' as const },
+    causedBy: 'test:fsm',
+  });
+  const enqueue = (c: Parameters<typeof enqueueCommand>[1]) => withTransaction(world.db.pool, (client) => enqueueCommand(client, c));
+  const finalOf = async (id: string) => {
+    await expect.poll(async () => (await commandRow(id))?.status, { timeout: 10_000 }).not.toBe('pending');
+    return (await commandRow(id)).result;
+  };
+
+  it('drive_to enquanto o materialize ainda cria a entidade → rejected invalid_state (como a ponte real)', async () => {
+    const bridge = newBridge();
+    installNpcAutopilot(bridge, { stepMs: 800 });
+    bridge.start();
+    const ids = npcIds();
+    const m = await enqueue(materialize(ids));
+    await bridge.waitFor(() => bridge.physical.stateOf(ids.citizen_id) === 'spawning');
+    const d = await enqueue(driveTo(ids));
+    expect(await finalOf(d.id)).toMatchObject({ status: 'rejected', detail: 'invalid_state' });
+    expect(await finalOf(m.id)).toMatchObject({ status: 'ok' }); // a recusa não derruba o materialize
+    // depois de materializado, o mesmo drive_to (comando novo) é aceito
+    const d2 = await enqueue(driveTo(ids));
+    expect(await finalOf(d2.id)).toMatchObject({ status: 'ok', data: { parked: false } });
+    const { rows } = await world.db.pool.query(
+      `SELECT payload->>'state' AS s FROM world_events WHERE type = 'npc.entity.state' AND payload->>'citizen_id' = $1 ORDER BY ingest_seq`,
+      [ids.citizen_id],
+    );
+    expect(rows.map((r) => r.s)).toEqual(['materialized', 'en_route', 'arrived']);
+  });
+
+  it('drive_to sem entidade → rejected not_materialized; dematerialize sem entidade → ok already_gone', async () => {
+    const bridge = newBridge();
+    bridge.start();
+    const ids = npcIds();
+    expect(await finalOf((await enqueue(driveTo(ids))).id)).toMatchObject({ status: 'rejected', detail: 'not_materialized' });
+    const g = await enqueue({ type: 'npc.dematerialize', payload: ids, causedBy: 'test:fsm' });
+    expect(await finalOf(g.id)).toMatchObject({ status: 'ok', detail: 'already_gone', data: { hidden: true } });
+  });
+
+  it('um comando físico por cidadão: o novo encerra o anterior com failed superseded', async () => {
+    const bridge = newBridge();
+    installNpcAutopilot(bridge, { stepMs: 50 });
+    bridge.physical.configure({ delayMs: { 'npc.drive_to': 3000 } });
+    bridge.start();
+    const ids = npcIds();
+    expect(await finalOf((await enqueue(materialize(ids))).id)).toMatchObject({ status: 'ok' });
+    const first = await enqueue(driveTo(ids));
+    await bridge.waitFor(() => bridge.physical.stateOf(ids.citizen_id) === 'driving');
+    const stop = await enqueue({ type: 'npc.dematerialize', payload: ids, causedBy: 'test:fsm' });
+    expect(await finalOf(first.id)).toMatchObject({ status: 'failed', detail: 'superseded' });
+    expect(await finalOf(stop.id)).toMatchObject({ status: 'ok', data: { hidden: true } });
+    expect(bridge.physical.stateOf(ids.citizen_id)).toBe('idle');
+  });
+
+  it('desfecho forçado: stuck deixa o NPC terminal (FAILED) e drive_to seguinte é invalid_state', async () => {
+    const bridge = newBridge();
+    installNpcAutopilot(bridge, {
+      stepMs: 50,
+      outcome: (cmd) => (cmd.type === 'npc.drive_to' ? { event: 'stuck' } : undefined),
+    });
+    bridge.start();
+    const ids = npcIds();
+    await finalOf((await enqueue(materialize(ids))).id);
+    expect(await finalOf((await enqueue(driveTo(ids))).id)).toMatchObject({ status: 'failed', detail: 'stuck' });
+    expect(bridge.physical.stateOf(ids.citizen_id)).toBe('failed');
+    expect(await finalOf((await enqueue(driveTo(ids))).id)).toMatchObject({ status: 'rejected', detail: 'invalid_state' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slice do Carlos: TaskEngine real (C3) + FakeBridge com a FSM da ponte
+// ---------------------------------------------------------------------------
+describe('E2E: PICKUP_PLAYER pelo motor de tarefas contra a FSM da ponte', () => {
+  /**
+   * DEVE FALHAR HOJE (achado da revisão do #33). Ao aceitar o PICKUP, o TaskEngine enfileira
+   * `npc.materialize` e `npc.drive_to` na MESMA transação; a ponte real recusa o drive_to com
+   * `rejected invalid_state` porque a entidade ainda está em SPAWNING. O conserto (encadeamento
+   * físico por resultados: drive_to só depois do `ok` do materialize) vem num PR do motor; quando
+   * ele entrar, este teste passa e o `.fails` tem de ser removido (o vitest acusa se passar com ele).
+   *
+   * Comportamento esperado: o drive_to do PICKUP nunca é recusado por estado e a tarefa chega em
+   * `arrived` com o NPC parado no ponto de encontro.
+   */
+  it.fails('PICKUP aceito → materialize e drive_to → drive_to NÃO é recusado e a tarefa chega (hoje: rejected invalid_state)', async () => {
+    const { TaskEngine } = await import('../../src/tasks/TaskEngine.js');
+    const { seedCarlos, SEED_IDS } = await import('../../src/seed/carlos.js');
+    const { seedSlicePlaces } = await import('../../src/seed/slice-places.js');
+    const { pino } = await import('pino');
+    const engine = world.engine;
+    const tasks = new TaskEngine({ clock: engine.clock, logger: pino({ level: 'silent' }) });
+    tasks.register({ events: engine.eventRegistry, outbox: engine.outbox, ticks: engine.tickRegistry });
+    await seedCarlos(world.db.pool).catch(() => undefined);
+    await seedSlicePlaces(world.db.pool).catch(() => undefined);
+
+    const bridge = newBridge();
+    installNpcAutopilot(bridge, { stepMs: 500 }); // materialize leva 500 ms: drive_to chega no meio
+    bridge.start();
+
+    const requester = (
+      await world.db.pool.query<{ id: string }>(
+        `INSERT INTO citizens (kind, first_name, qbox_citizenid, phone_number) VALUES ('player', 'Jogador', $1, $2) RETURNING id`,
+        [`PK${randomUUID().slice(0, 8).toUpperCase().replace(/-/g, '')}`, `4155${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
+      )
+    ).rows[0]!.id;
+    const npc = randomUUID();
+    await world.db.pool.query(
+      `INSERT INTO citizens (id, kind, first_name, last_name, status, region, logical_position, position_caused_by,
+                             position_updated_at, phone_number)
+       VALUES ($1, 'npc', 'Carlos', 'E2E', 'alive', 'los_santos', $2, 'seed:e2e', clock_timestamp(), $3)`,
+      [npc, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.ramosHome }), `5550${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`],
+    );
+    await world.db.pool.query(`INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`, [
+      npc,
+      randomUUID().slice(0, 6).toUpperCase(),
+    ]);
+    const [pickupTask] = await withTransaction(world.db.pool, (client) =>
+      tasks.insertPlan(client, {
+        npc_citizen_id: npc,
+        requester_citizen_id: requester,
+        requester_label: 'chefe',
+        decision_id: null,
+        caused_by: `event:${randomUUID()}`,
+        transition_caused_by: `decision:${randomUUID()}`,
+        plan: [
+          {
+            seq: 0,
+            intent_index: 0,
+            type: 'PICKUP_PLAYER',
+            is_movement: true,
+            initial_status: 'accepted',
+            start_condition: null,
+            params: {
+              pickup: { kind: 'place', place_id: SEED_IDS.places.cityHall, code: 'city_hall', label: 'Prefeitura', coords: { x: -265.0, y: -963.6, z: 31.2 }, heading: 0 },
+              requester_citizen_id: requester,
+            },
+            eta_minutes: 10,
+            deadline_virtual: new Date(engine.clock.nowMs() + 120 * 60_000).toISOString(),
+          } as never,
+        ],
+      }),
+    );
+
+    // o drive_to do PICKUP é respondido pela ponte...
+    const drive = await bridge.waitFor(async () => {
+      const { rows } = await world.db.pool.query(
+        `SELECT id, status, result FROM bridge_commands WHERE task_id = $1 AND type = 'npc.drive_to' AND status <> 'pending'`,
+        [pickupTask],
+      );
+      return rows[0];
+    }, 15_000);
+    // ...e NÃO pode ser recusado por estado (hoje é: rejected invalid_state)
+    expect(drive.result).not.toMatchObject({ status: 'rejected', detail: 'invalid_state' });
+    await expect
+      .poll(async () => (await world.db.pool.query('SELECT status FROM tasks WHERE id = $1', [pickupTask])).rows[0]?.status, {
+        timeout: 15_000,
+      })
+      .toMatch(/^(arrived|in_progress|completed)$/);
+  });
+});

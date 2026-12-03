@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { checkCommand, type BridgeRulesOptions } from './bridge-rules.js';
+import { hasEntity, onCommand, onEvent, S, type EventOutcome, type PhysState } from './bridge-fsm.js';
 
 /**
  * FakeBridge: simulador da lw_bridge (Lua/FiveM) para testes ponta a ponta do motor SEM FXServer.
@@ -162,7 +163,15 @@ export class FakeBridge {
   private readonly crashed = new Set<number>();
   /** id -> geração que começou a executar (para saber se a execução morreu num crash). */
   private readonly startedIn = new Map<string, number>();
+  /** Comandos físicos cuja execução se perdeu num reinício (reentrega -> bridge_restart). */
+  readonly lostCommands = new Set<string>();
   private stateSeq = new Map<string, number>();
+  /** Mundo físico simulado: FSM da ponte real por citizen_id (npc.* sem roteiro explícito). */
+  readonly physical: PhysicalWorld = new PhysicalWorld(this);
+  /** Usado pelo PhysicalWorld: o resultado só sai se a geração não caiu num crash. */
+  isCrashed(gen: number): boolean {
+    return this.crashed.has(gen);
+  }
 
   constructor(private readonly opts: FakeBridgeOptions) {
     // Padrões: dinheiro pela carteira falsa; o resto sem roteiro responde como a ponte real.
@@ -212,6 +221,9 @@ export class FakeBridge {
     if (opts.crash) this.crashed.add(this.generation);
     await this.stop();
     this.maxSeq = 0;
+    // Qualquer reinício da lw_bridge apaga as entidades físicas (onResourceStop / limpeza no
+    // start) e emite dematerialized {bridge_restart}; o físico em andamento se perde.
+    await this.physical.reset();
     this.start();
   }
 
@@ -345,7 +357,7 @@ export class FakeBridge {
     const known = this.journal.get(cmd.id);
     if (known === 'pending') {
       // execução perdida num crash: responde como o journal da ponte (nunca reexecuta)
-      if (this.crashed.has(this.startedIn.get(cmd.id) ?? -1)) {
+      if (this.crashed.has(this.startedIn.get(cmd.id) ?? -1) || this.lostCommands.has(cmd.id)) {
         const r = FakeBridge.crashResult(cmd);
         this.journal.set(cmd.id, r);
         await this.report(cmd.id, r);
@@ -374,6 +386,8 @@ export class FakeBridge {
     this.journal.set(cmd.id, 'pending');
     this.executed.push(cmd);
     const script = this.scripts.get(cmd.type);
+    // 4) físico sem roteiro explícito: máquina de estados da ponte real (bridge-fsm.ts)
+    if (!script && cmd.type.startsWith('npc.')) return this.physical.handle(cmd, gen);
     const plan: Plan = script
       ? await script(cmd, this)
       : { result: { status: 'rejected', detail: 'not_implemented' } };
@@ -462,82 +476,227 @@ export interface Coords {
 }
 
 // ---------------------------------------------------------------------------
-// Ganchos para os cenários do Carlos (C3: pedido -> decisão -> tarefas -> físico)
+// Mundo físico simulado (FSM da ponte real) — ganchos para os cenários do Carlos (C3)
 // ---------------------------------------------------------------------------
+
+type PhysType = 'npc.materialize' | 'npc.drive_to' | 'npc.wait_for_player' | 'npc.dematerialize';
+
+/** Forçar um desfecho físico (em vez do caminho feliz). `event` é um evento do fsm.lua. */
+export interface PhysOutcome {
+  /** ex.: 'spawn_failed', 'stuck', 'ped_dead', 'vehicle_destroyed', 'route_blocked', 'wait_timeout' */
+  event: string;
+  /** detail do npc.entity.state (quando houver) */
+  detail?: string;
+  /** detail do failed quando o fsm não define um (ex.: spawn_failed -> 'no_hidden_spawn') */
+  failDetail?: string;
+}
+
+export interface PhysicalOptions {
+  /** Atraso (ms) até a ação física terminar, por tipo. Padrão 50 ms para todos. */
+  delayMs?: Partial<Record<PhysType, number>>;
+  /** Desfecho forçado por comando (undefined = caminho feliz). */
+  outcome?: (cmd: WireCommand) => PhysOutcome | undefined;
+  /** Onde o NPC aparece no materialized. Padrão: âncora do comando. */
+  spawnAt?: (cmd: WireCommand) => Coords;
+}
+
+interface PhysJob {
+  cmd: WireCommand;
+  gen: number;
+  done: boolean;
+}
+
+interface PhysEntry {
+  citizenId: string;
+  taskId: string;
+  state: PhysState;
+  job?: PhysJob;
+  broken?: boolean;
+  terminal?: boolean;
+  coords: Coords;
+}
+
+const coordsOf = (v: unknown): Coords => {
+  const c = v as Partial<Coords> | undefined;
+  return { x: Number(c?.x ?? 0), y: Number(c?.y ?? 0), z: Number(c?.z ?? 0) };
+};
+
+/**
+ * Um comando físico ativo por cidadão (o novo encerra o anterior com failed superseded),
+ * aceitação/recusa por estado com os mesmos `detail` da ponte real, resultado assíncrono depois
+ * de um atraso configurável e eventos npc.entity.state coerentes com cada transição.
+ */
+export class PhysicalWorld {
+  readonly entries = new Map<string, PhysEntry>();
+  /** Histórico de decisões (para asserções): comando, estado antes, aceito/recusado. */
+  readonly log: { id: string; type: string; from: PhysState; accepted: boolean; detail?: string }[] = [];
+  private opts: PhysicalOptions = {};
+  private net = 1000;
+
+  constructor(private readonly bridge: FakeBridge) {}
+
+  configure(opts: PhysicalOptions): void {
+    this.opts = { ...this.opts, ...opts, delayMs: { ...this.opts.delayMs, ...opts.delayMs } };
+  }
+
+  stateOf(citizenId: string): PhysState {
+    return this.entries.get(citizenId)?.state ?? S.IDLE;
+  }
+
+  private entry(cmd: WireCommand): PhysEntry {
+    const cid = String(cmd.payload.citizen_id);
+    let e = this.entries.get(cid);
+    if (!e) {
+      e = { citizenId: cid, taskId: String(cmd.payload.task_id), state: S.IDLE, coords: { x: 0, y: 0, z: 0 } };
+      this.entries.set(cid, e);
+    }
+    return e;
+  }
+
+  private async emit(e: PhysEntry, state: string, commandId: string | undefined, detail?: string, extra?: Record<string, unknown>) {
+    const payload = this.bridge.npcState({
+      citizen_id: e.citizenId,
+      task_id: e.taskId,
+      state,
+      coords: e.coords,
+      ...(commandId ? { command_id: commandId } : {}),
+      ...(detail ? { detail } : {}),
+      ...(extra ? { extra } : {}),
+    });
+    await this.bridge.sendEvents([this.bridge.event('npc.entity.state', payload)]);
+  }
+
+  private async finish(job: PhysJob, result: ResultBody): Promise<void> {
+    if (job.done) return;
+    job.done = true;
+    if (this.bridge.isCrashed(job.gen) || this.bridge.lostCommands.has(job.cmd.id)) return;
+    this.bridge.journal.set(job.cmd.id, result);
+    await this.bridge.report(job.cmd.id, result);
+  }
+
+  /** Aplica um evento do fsm.lua: transição, npc.entity.state e failed do comando ativo. */
+  private async apply(e: PhysEntry, event: string, detail?: string, failDetail?: string): Promise<EventOutcome> {
+    const r = onEvent(e.state, event, detail, { broken: e.broken === true, terminal: e.terminal === true });
+    e.state = r.next;
+    if (r.broken) e.broken = true;
+    if (r.terminal) e.terminal = true;
+    const job = e.job;
+    if (r.emit) await this.emit(e, r.emit, job?.cmd.id, r.detail);
+    const fail = r.fail ?? failDetail;
+    if (fail && job && !job.done) await this.finish(job, { status: 'failed', detail: fail });
+    return r;
+  }
+
+  async handle(cmd: WireCommand, gen: number): Promise<void> {
+    const e = this.entry(cmd);
+    const from = e.state;
+    const d = onCommand(e.state, cmd.type, { passenger: cmd.payload.passenger_citizenid !== undefined });
+    if (!d.accept) {
+      this.log.push({ id: cmd.id, type: cmd.type, from, accepted: false, detail: d.detail });
+      const r: ResultBody = { status: 'rejected', detail: d.detail };
+      this.bridge.journal.set(cmd.id, r);
+      await this.bridge.report(cmd.id, r);
+      return;
+    }
+    this.log.push({ id: cmd.id, type: cmd.type, from, accepted: true });
+    // um comando físico ativo por cidadão: o anterior termina com failed superseded
+    if (e.job && !e.job.done) await this.finish(e.job, { status: 'failed', detail: 'superseded' });
+    e.taskId = String(cmd.payload.task_id);
+    e.state = d.next;
+    const job: PhysJob = { cmd, gen, done: false };
+    e.job = job;
+    if (d.immediateOk) {
+      await this.finish(job, { status: 'ok', detail: d.immediateOk, data: { hidden: true } });
+      return;
+    }
+    const delay = this.opts.delayMs?.[cmd.type as PhysType] ?? 50;
+    await sleep(delay);
+    if (job.done || this.bridge.isCrashed(gen) || this.bridge.lostCommands.has(cmd.id)) return; // superseded / perdido
+    const forced = this.opts.outcome?.(cmd);
+    if (forced) {
+      await this.apply(e, forced.event, forced.detail, forced.failDetail ?? forced.event);
+      if (!job.done) await this.finish(job, { status: 'ok', data: {} }); // ex.: wait_timeout -> ok
+      return;
+    }
+    await this.happyPath(e, job);
+  }
+
+  private async happyPath(e: PhysEntry, job: PhysJob): Promise<void> {
+    const cmd = job.cmd;
+    const p = cmd.payload;
+    switch (cmd.type) {
+      case 'npc.materialize': {
+        e.coords = this.opts.spawnAt?.(cmd) ?? coordsOf(p.coords);
+        await this.apply(e, 'spawned');
+        return this.finish(job, {
+          status: 'ok',
+          data: {
+            ped_net_id: ++this.net,
+            ...(p.vehicle ? { vehicle_net_id: ++this.net } : {}),
+            coords: e.coords,
+            heading: Number(p.heading ?? 0),
+            snapped_m: 0,
+          },
+        });
+      }
+      case 'npc.drive_to': {
+        const dest = coordsOf(p.destination);
+        await this.emit(e, 'en_route', cmd.id, undefined, { distance_remaining_m: 100 });
+        const park = p.park === true || (p.park === undefined && p.target_citizenid !== undefined);
+        if (park) await this.apply(e, 'near_destination');
+        e.coords = dest;
+        await this.apply(e, 'arrived');
+        return this.finish(job, { status: 'ok', data: { coords: dest, heading: 0, parked: park, distance_m: 0 } });
+      }
+      case 'npc.wait_for_player': {
+        // a ponte real emite player_entered_vehicle pelo monitor de ocupantes
+        await this.emit(e, 'player_entered_vehicle', cmd.id, undefined, { citizenid: p.citizenid, seat: 1 });
+        await this.apply(e, 'player_entered');
+        return this.finish(job, { status: 'ok', data: { entered: true, seat: 1 } });
+      }
+      case 'npc.dematerialize': {
+        const at = e.coords;
+        await this.apply(e, 'deleted');
+        this.entries.delete(e.citizenId);
+        return this.finish(job, { status: 'ok', data: { coords: at, heading: 0, hidden: true } });
+      }
+    }
+  }
+
+  /**
+   * Reinício da ponte: entidades apagadas (dematerialized {bridge_restart} para quem existia),
+   * físico em andamento perdido (a reentrega recebe failed bridge_restart).
+   */
+  async reset(): Promise<void> {
+    const entries = [...this.entries.values()];
+    this.entries.clear();
+    for (const e of entries) {
+      if (e.job && !e.job.done) this.bridge.lostCommands.add(e.job.cmd.id);
+      if (hasEntity(e.state) || e.state === S.SPAWNING) {
+        if (hasEntity(e.state)) await this.emit(e, 'dematerialized', e.job?.cmd.id, 'bridge_restart');
+      }
+    }
+  }
+}
 
 export interface NpcAutopilotOptions {
   /** Onde o NPC "aparece" (coords do materialized). Padrão: âncora do comando. */
   spawnAt?: (cmd: WireCommand) => Coords;
   /** Atraso de cada ação física (ms). Padrão 50. */
   stepMs?: number;
-  /** Sobrescreve o plano por tipo (ex.: forçar stuck ou no_hidden_spawn). */
-  override?: Partial<Record<string, Script>>;
+  /** Desfecho forçado por comando (ex.: no_hidden_spawn, stuck). */
+  outcome?: PhysicalOptions['outcome'];
 }
 
 /**
- * Roteiros físicos plausíveis para npc.* (ADR 0002): materialize -> materialized + ok com
- * net ids; drive_to -> en_route/arrived + ok; wait_for_player -> player_entered_vehicle + ok;
- * dematerialize -> dematerialized + ok. Use em `installNpcAutopilot(bridge)` quando o C3
- * enfileirar comandos físicos do Carlos.
+ * Liga o mundo físico simulado com a FSM da ponte real (já é o padrão para npc.* sem roteiro):
+ * aqui só se ajustam atraso, ponto de spawn e desfechos forçados.
  */
 export function installNpcAutopilot(bridge: FakeBridge, opts: NpcAutopilotOptions = {}): void {
   const step = opts.stepMs ?? 50;
-  let net = 1000;
-  const coordsOf = (v: unknown): Coords => {
-    const c = v as Partial<Coords> | undefined;
-    return { x: Number(c?.x ?? 0), y: Number(c?.y ?? 0), z: Number(c?.z ?? 0) };
-  };
-  const base = (cmd: WireCommand) => ({
-    citizen_id: String(cmd.payload.citizen_id),
-    task_id: String(cmd.payload.task_id),
-    command_id: cmd.id,
+  bridge.physical.configure({
+    delayMs: { 'npc.materialize': step, 'npc.drive_to': step, 'npc.wait_for_player': step, 'npc.dematerialize': step },
+    ...(opts.spawnAt ? { spawnAt: opts.spawnAt } : {}),
+    ...(opts.outcome ? { outcome: opts.outcome } : {}),
   });
-  const plans: Record<string, Script> = {
-    'npc.materialize': (cmd, b) => {
-      const at = opts.spawnAt?.(cmd) ?? coordsOf(cmd.payload.coords);
-      return {
-        delayMs: step,
-        events: [{ type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'materialized', coords: at }) }],
-        result: {
-          status: 'ok',
-          data: {
-            ped_net_id: ++net,
-            ...(cmd.payload.vehicle ? { vehicle_net_id: ++net } : {}),
-            coords: at,
-            heading: Number(cmd.payload.heading ?? 0),
-            snapped_m: 0,
-          },
-        },
-      };
-    },
-    'npc.drive_to': (cmd, b) => {
-      const dest = coordsOf(cmd.payload.destination);
-      return {
-        delayMs: step,
-        events: [
-          { type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'en_route', extra: { distance_remaining_m: 100 } }) },
-          { type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'arrived', coords: dest }) },
-        ],
-        result: { status: 'ok', data: { coords: dest, heading: 0, parked: cmd.payload.park === true, distance_m: 0 } },
-      };
-    },
-    'npc.wait_for_player': (cmd, b) => ({
-      delayMs: step,
-      events: [
-        {
-          type: 'npc.entity.state',
-          payload: b.npcState({ ...base(cmd), state: 'player_entered_vehicle', extra: { citizenid: cmd.payload.citizenid, seat: 1 } }),
-        },
-      ],
-      result: { status: 'ok', data: { entered: true, seat: 1 } },
-    }),
-    'npc.dematerialize': (cmd, b) => ({
-      delayMs: step,
-      events: [{ type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'dematerialized' }) }],
-      result: { status: 'ok', data: { coords: { x: 0, y: 0, z: 0 }, heading: 0, hidden: true } },
-    }),
-  };
-  for (const [type, fn] of Object.entries({ ...plans, ...opts.override })) {
-    if (fn) bridge.script(type, fn);
-  }
 }
