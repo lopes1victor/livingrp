@@ -76,6 +76,7 @@ Princípios técnicos (derivados do documento §4 e §13):
 **Lote D** — testes do slice ponta a ponta, observabilidade, painel admin mínimo, limites de custo (F2-12, F2-13, F1-14, F1-15)
 
 Depois: Fase 3 (população híbrida), 4 (economia/social), 5 (política/justiça/imprensa; o governador condenado cumpre pena curta na cela e nunca fica inelegível, ADR 0009 §7; a vida pessoal do governador entra em ondas: equipe e agenda, depois família, finanças pessoais e corrupção, conforme o BACKLOG), 6 (expansão).
+- Fase 5, agressão autônoma e imersão (ADR 0013): NPCs nunca falam como NPC; a violência é decidida por regras em degraus, com tetos e consequência pela justiça do ADR 0009, e a morte do jogador segue o fluxo do Qbox, sem morte permanente. Fatias AGR-01..05 no BACKLOG.
 
 ## 5. Critérios de aceitação do slice (check de produto)
 

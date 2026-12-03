@@ -141,6 +141,21 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
     - **Corrupção ligada às finanças pessoais:** desvio, propina e lavagem deixam rastro no ledger (`caused_by`). O sistema nunca abre caso sozinho lendo o ledger. A investigação só nasce quando alguém percebe e denuncia (um secretário, o cônjuge, a imprensa, um auditor), ou quando uma investigação já aberta encontra o rastro, conforme o ADR 0009 §3.2 e a percepção do ADR 0004, e o processo pode chegar à pena curta da Emenda 1. A elegibilidade nunca é bloqueada (E1).
   - **Depois:** campanha completa (comícios, debate, alianças), crises com prazo e atentados.
 
+- **Fases 4–5, agressão autônoma de NPC e imersão (decisão do usuário, 03/12/2026; ADR 0013):** o usuário é o único jogador, e todo o resto é NPC. Diretriz: **manter simples no MVP**.
+  - **Imersão:** os NPCs nunca sabem que são NPCs nem que estão numa simulação. Prompts e personas falam do mundo como real, e todo texto que sai da IA para o mundo passa pelo `ImmersionGuard`, um filtro determinístico de meta-referências (NPC, jogo, simulação, servidor, IA). Se reprovar, entra o template.
+  - **Agressão:** o NPC pode partir para a violência pela raiva, pelo rancor e pelo temperamento do ADR 0010. Quem decide são regras determinísticas (`AggressionRules`): relação, temperamento, testemunhas, polícia por perto, arma disponível e medo da punição, numa escada de um degrau por vez (ameaça verbal, empurrão, briga, arma branca, arma de fogo). A IA só dá a fala e classifica o insulto (#68). A ponte executa com natives de combate pelo contrato v0.7.
+  - **Limites:** desligado por padrão; cooldown por NPC e por par; teto de 2 cenas com contato por dia virtual (1 contra o jogador); uma cena ativa por vez; carência depois de login, soltura e hospital; briga com freio, e só 3% sem freio, com teto de uma cena letal por semana virtual.
+  - **Consequências:** sem contato físico não há crime. Com contato, a cena vira incidente do ADR 0009, com testemunhas por linha de visão, denúncia, flagrante ou mandado, prisão e custódia com visita. Há efeitos no par, no carma e na reputação conhecida (ADR 0010).
+  - **Morte do jogador:** usa o fluxo do Qbox (last stand, hospital, respawn) só escutando eventos e state bags. O mundo registra tentativa de homicídio, e o hospital avisa a polícia. O jogador mantém a vida e o cargo, sem morte permanente. A conta do hospital é uma só, a taxa que o `qbx_ambulancejob` já cobra. O motor não cobra de novo e paga a indenização do agressor condenado pelo ledger, do saldo dele, sem dinheiro novo.
+  - **Decisão pendente do usuário:** o `qbx_ambulancejob` apaga o inventário no respawn (`wipeInvOnRespawn = true`). Mudar isso é editar um recurso de terceiros (ADR 0013 §13).
+  - **Tarefas:**
+    - **AGR-01 (motor), imersão:** `ImmersionGuard` e léxico, 5ª checagem do `ReplyGuard`, prompts e personas do mundo, resposta a pergunta meta; testes IMM-01..08. Sem dependência.
+    - **AGR-02 (motor), regra da briga:** `AggressionRules`, gatilhos, job `agr_eval`, tarefa `CONFRONT`, limites, degraus D1–D3 contra o jogador; testes AGR-01..09 e 15..18. Migração: próxima livre na hora.
+    - **AGR-03 (contrato e ponte):** v0.7 (`npc.confront`, `npc.combat`, `player.health_state`), state bag `lw:combat`, escuta do `qbx_medical`; testes AGR-B1..B8. Depende do `npc.perceived` da v0.3 ou o traz junto.
+    - **AGR-04 (motor), prisão do agressor e morte do jogador:** incidente, percepções, denúncia da vítima e do hospital, efeitos no par e no carma, indenização; testes AGR-10..14, 19 e 20. Depende das etapas 1 a 3 do ADR 0009.
+    - **AGR-05 (calibração):** 8 semanas simuladas e teste em jogo antes de `LW_AGR_ENABLED=true`.
+    - **Depois:** AGR-06 arma branca; AGR-07 ataque a policial e desarme só pela regra `R-AGR-DISARM`, com chance de 3%; AGR-08 arma de fogo; AGR-09 NPC contra NPC fora de cena.
+
 ## Pendências registradas
 
 - **Consequências da morte de NPC (F3-03, revisão do #45; documento §6.2):** hoje a morte só muda o status e o livro demográfico, encerra os contratos (`death`) e cancela as cobranças ainda não entregues. Ficam pendentes:
