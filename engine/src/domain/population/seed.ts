@@ -108,6 +108,18 @@ const RESIDENCE_CENTERS: Record<string, Array<{ name: string; x: number; y: numb
 };
 export const RESIDENCES_PER_REGION: Record<string, number> = { los_santos: 70, sandy_shores: 25 };
 
+/**
+ * Ponto público de chegada por região (`arrival:<região>`, kind `landmark`): destino de quem migra
+ * para a região sem casa (migrateIndividuals). Coordenadas de lugares conhecidos do mapa; validar
+ * in-game, como as residências.
+ */
+export const ARRIVAL_POINTS: Record<string, { name: string; x: number; y: number; z: number; heading: number }> = {
+  los_santos: { name: 'Praça Legion (centro de Los Santos)', x: 195.2, y: -933.8, z: 30.7, heading: 145 },
+  sandy_shores: { name: 'Ponto de ônibus da Alhambra Drive (Sandy Shores)', x: 1951.6, y: 3740.9, z: 32.3, heading: 210 },
+};
+
+export const arrivalPointCode = (region: string) => `arrival:${region}`;
+
 export interface PopulationSeedReport {
   cells: number;
   people: number;
@@ -174,6 +186,15 @@ export async function seedPopulationMvp(
         );
         report.residences += r.rowCount ?? 0;
       }
+    }
+    // Ponto de chegada de cada região do catálogo (idempotente pelo código).
+    for (const [region, p] of Object.entries(ARRIVAL_POINTS)) {
+      await client.query(
+        `INSERT INTO places (code, name, kind, region, x, y, z, heading, source)
+         SELECT $1, $2, 'landmark', $3, $4, $5, $6, $7, $8 WHERE EXISTS (SELECT 1 FROM regions WHERE code = $3)
+         ON CONFLICT (code) DO NOTHING`,
+        [arrivalPointCode(region), p.name, region, p.x, p.y, p.z, p.heading, 'ponto de chegada de migrantes; coordenadas do mapa, validar in-game'],
+      );
     }
     return report;
   });
