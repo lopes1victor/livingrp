@@ -52,6 +52,7 @@ const DECLINE: Partial<Record<ReasonCode, Template[]>> = {
   R14_JOB_RULES: ['Valeu pelo convite, {req}, mas não posso aceitar.'],
   R15_NOTIFY_CONTENT: ['Esse recado eu não posso passar, {req}.'],
   R16_UPSET: ['Depois do jeito que você me tratou? Agora não, {req}.'],
+  R17_NO_LEGAL_BASIS: ['Sem mandado nem flagrante eu não posso prender ninguém, {req}.'],
 };
 
 const CLARIFY: Record<string, Template[]> = {

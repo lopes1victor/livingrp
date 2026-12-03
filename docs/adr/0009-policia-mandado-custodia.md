@@ -4,6 +4,7 @@
 - Data: 2026-12-03
 - Emenda 1 (03/12/2026): o §7 foi decidido pelo usuário (pena curta do jogador na cela, vice assume, nunca inelegível).
 - Migração da implementação: **0026** (reservada em `docs/MIGRATIONS.md`; depende de 0003, 0010, 0017, 0022 e 0023).
+  - Na etapa 1 (§13), a 0026 entrou só com a base legal (ocorrências, percepções, casos, evidências, mandados, flagrantes, `justice_rules` e `places.kind`). As tabelas da operação, da captura e da custódia e os tipos de tarefa policiais vão para a migração da etapa 2 (BACKLOG).
 - Contexto no plano:
   - documento §7.5 (o NPC só sabe o que plausivelmente sabe), §10.1 (Judiciário, Ministério Público, polícia e imprensa são instituições separadas), §10.3 (investigação não é automática), §10.4 (impeachment e cassação), §11 (motor de justiça: ocorrência → testemunhas → evidências → registro → investigação → acusação → defesa → decisão), §16 (10–20 NPCs físicos por região);
   - BACKLOG, "Decisões de produto registradas": um único jogador; governador eleito; ordem de prisão executada no mundo; corrupção e investigação; custódia persistente com visita (registrada neste PR);
