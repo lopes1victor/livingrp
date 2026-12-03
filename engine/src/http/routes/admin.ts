@@ -27,7 +27,9 @@ import {
   listMoneyRequests,
   listPlaces,
   MONEY_REQUEST_STATUSES,
+  type CitizenListItem,
 } from '../admin/queries.js';
+import { maskPlayer, maskSettlementDescription, maskValue } from '../admin/privacy.js';
 import { requireAdminToken, type AdminRateLimitOptions } from '../plugins/admin-auth.js';
 
 /**
@@ -40,7 +42,8 @@ import { requireAdminToken, type AdminRateLimitOptions } from '../plugins/admin-
  *                não há sessão para um site de terceiros explorar (CSRF).
  *
  * Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos do ledger,
- * money_requests (ênfase nos 'uncertain').
+ * money_requests (ênfase nos 'uncertain'). Nome, telefone e nascimento de JOGADOR saem mascarados
+ * (../admin/privacy.ts); POST /v1/admin/citizens/:id/reveal mostra e grava 'citizen.reveal'.
  * Escrita (só duas, pelos serviços de domínio, com causa 'admin:<operador>'):
  *   POST /v1/admin/money-requests/:id/resolve  → resolveUncertainMoneyRequest
  *   POST /v1/admin/citizens/:id/position       → moveCitizen com directJump autorizado pelo operador
@@ -64,12 +67,12 @@ export interface AdminRoutesOptions {
   rateLimit?: AdminRateLimitOptions;
 }
 
-type AdminAction = 'citizen.position' | 'money_request.resolve';
+type AdminAction = 'citizen.position' | 'money_request.resolve' | 'citizen.reveal' | 'citizen.search' | 'money_request.reveal';
 
 /** Grava a ação em admin_actions (só inserção). `db` pode ser o client da transação da própria ação. */
 async function recordAction(
   db: Pick<Pool, 'query'>,
-  entry: { action: AdminAction; operator: string; targetId: string; note: string; changed: boolean; detail: object },
+  entry: { action: AdminAction; operator: string; targetId: string | null; note: string; changed: boolean; detail: object },
 ): Promise<void> {
   await db.query(
     `INSERT INTO admin_actions (action, operator, caused_by, target_id, note, changed, detail)
@@ -124,6 +127,21 @@ const moneyRequestsQuery = z.object({ status: z.enum(MONEY_REQUEST_STATUSES).opt
 const resolveBody = z.object({
   operator: operatorSchema,
   resolution: z.enum(['confirmed', 'failed']),
+  note: z.string().trim().min(1).max(500),
+});
+
+const revealBody = z.strictObject({
+  operator: operatorSchema,
+  note: z.string().trim().min(1).max(500),
+});
+
+const citizenSearchRevealBody = z.strictObject({
+  kind: z.enum(['npc', 'player']).optional(),
+  status: z.enum(['alive', 'dead', 'missing', 'emigrated']).optional(),
+  q: z.string().trim().min(1).max(100),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+  operator: operatorSchema,
   note: z.string().trim().min(1).max(500),
 });
 
@@ -215,12 +233,44 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
 
   // --- Cidadãos -----------------------------------------------------------
 
-  app.get('/citizens', async (request) => listCitizens(pool, parse(citizensQuery, request.query, 'query')));
+  // Ficha e lista: nome, telefone, posição, emprego, domicílio e histórico de JOGADOR saem
+  // mascarados (privacy.ts). A busca `q` casa jogador só por id/citizenid exatos (sem oráculo do
+  // nome mascarado); por nome/telefone de jogador, só POST /citizens/search/reveal (com nota).
+  const maskListItem = (c: CitizenListItem): CitizenListItem => {
+    if (c.kind !== 'player') {
+      return c.occupation?.employer_kind === 'player'
+        ? { ...c, occupation: { ...c.occupation, employer_name: maskValue(c.occupation.employer_name) as string | null } }
+        : c;
+    }
+    return { ...maskPlayer(c), occupation: c.occupation ? (maskValue(c.occupation) as never) : null };
+  };
 
-  app.get('/citizens/:id', async (request, reply) => {
-    const { id } = parse(idParams, request.params, 'id');
+  app.get('/citizens', async (request) => {
+    const result = await listCitizens(pool, parse(citizensQuery, request.query, 'query'));
+    return { ...result, items: result.items.map(maskListItem) };
+  });
+
+  app.post('/citizens/search/reveal', async (request) => {
+    const body = parse(citizenSearchRevealBody, request.body, 'corpo');
+    const { operator, note, ...filter } = body;
+    const result = await listCitizens(pool, { ...filter, matchPlayerPersonal: true });
+    const entry = {
+      action: 'citizen.search' as const,
+      operator,
+      targetId: null,
+      note,
+      changed: false,
+      detail: { q: filter.q, kind: filter.kind ?? null, status: filter.status ?? null, total: result.total },
+    };
+    await recordAction(pool, entry);
+    audit(request, { ...entry, detail: { total: result.total }, caused_by: `admin:${operator}` });
+    return { ...result, revealed: true };
+  });
+
+  /** Ficha completa (sem máscara); quem chama decide se mascara. */
+  const citizenDetail = async (id: string) => {
     const citizen = await getCitizen(pool, id);
-    if (!citizen) return reply.code(404).send({ error: 'not_found', message: `cidadão ${id} não existe` });
+    if (!citizen) return null;
     const [occupations, vehicles, household, history, accounts] = await Promise.all([
       getCurrentOccupations(pool, id),
       getVehiclesOf(pool, id),
@@ -238,6 +288,39 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
       position_history: history.slice(-50).reverse(),
       accounts: accounts.map((a, i) => ({ ...a, ...balances[i] })),
     };
+  };
+
+  app.get('/citizens/:id', async (request, reply) => {
+    const { id } = parse(idParams, request.params, 'id');
+    const d = await citizenDetail(id);
+    if (!d) return reply.code(404).send({ error: 'not_found', message: `cidadão ${id} não existe` });
+    if (d.citizen.kind !== 'player') return d;
+    return {
+      ...d,
+      citizen: maskPlayer(d.citizen),
+      occupations: d.occupations.map((o) => ({ ...o, title: maskValue(o.title), employer_citizen_id: maskValue(o.employer_citizen_id) })),
+      household: d.household ? maskValue(d.household) : null,
+      position_history: d.position_history.map((h) => ({ ...h, from_position: maskValue(h.from_position), to_position: maskValue(h.to_position) })),
+    };
+  });
+
+  app.post('/citizens/:id/reveal', async (request) => {
+    const { id } = parse(idParams, request.params, 'id');
+    // Nota no corpo (não na URL): não cai em log de acesso.
+    const body = parse(revealBody, request.body, 'corpo');
+    const d = await citizenDetail(id);
+    if (!d) throw new CitizenInvariantError('not_found', `cidadão ${id} não existe`);
+    const entry = {
+      action: 'citizen.reveal' as const,
+      operator: body.operator,
+      targetId: id,
+      note: body.note,
+      changed: false,
+      detail: { kind: d.citizen.kind },
+    };
+    await recordAction(pool, entry);
+    audit(request, { ...entry, caused_by: `admin:${body.operator}` });
+    return d;
   });
 
   app.post('/citizens/:id/position', async (request) => {
@@ -297,7 +380,11 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
 
   // --- Ledger -------------------------------------------------------------
 
-  app.get('/accounts', async (request) => ({ items: await listAccounts(pool, parse(accountsQuery, request.query, 'query')) }));
+  app.get('/accounts', async (request) => ({
+    items: (await listAccounts(pool, parse(accountsQuery, request.query, 'query'))).map((a) =>
+      a.owner_citizen_kind === 'player' ? { ...a, owner_name: maskValue(a.owner_name) as string | null } : a,
+    ),
+  }));
 
   app.get('/accounts/:id/statement', async (request) => {
     const { id } = parse(idParams, request.params, 'id');
@@ -307,17 +394,40 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
       limit: q.limit,
       ...(q.before_entry_id !== undefined ? { before_entry_id: q.before_entry_id } : {}),
     });
-    return { balance, lines };
+    // Descrição de liquidação de pedido ao jogador: "<kind> <citizenid>: <reason>" → só o kind.
+    return { balance, lines: lines.map((l) => ({ ...l, description: maskSettlementDescription(l.description) })) };
   });
 
   // --- money_requests -----------------------------------------------------
 
-  app.get('/money-requests', async (request) => listMoneyRequests(pool, parse(moneyRequestsQuery, request.query, 'query')));
+  // citizenid (jogador) e reason (texto) mascarados; POST /money-requests/:id/reveal mostra,
+  // com nota (o operador precisa do citizenid para conferir o banco no Qbox antes de conciliar).
+  const maskMoney = <T extends { citizenid: string; reason: string }>(r: T): T => ({
+    ...r,
+    citizenid: maskValue(r.citizenid) as string,
+    reason: maskValue(r.reason) as string,
+  });
+
+  app.get('/money-requests', async (request) => {
+    const result = await listMoneyRequests(pool, parse(moneyRequestsQuery, request.query, 'query'));
+    return { ...result, items: result.items.map(maskMoney) };
+  });
 
   app.get('/money-requests/:id', async (request, reply) => {
     const { id } = parse(idParams, request.params, 'id');
     const found = await getMoneyRequest(pool, { request_id: id });
     if (!found) return reply.code(404).send({ error: 'money_request_not_found', message: `pedido ${id} não existe` });
+    return { request: maskMoney(found) };
+  });
+
+  app.post('/money-requests/:id/reveal', async (request, reply) => {
+    const { id } = parse(idParams, request.params, 'id');
+    const body = parse(revealBody, request.body, 'corpo');
+    const found = await getMoneyRequest(pool, { request_id: id });
+    if (!found) return reply.code(404).send({ error: 'money_request_not_found', message: `pedido ${id} não existe` });
+    const entry = { action: 'money_request.reveal' as const, operator: body.operator, targetId: id, note: body.note, changed: false, detail: {} };
+    await recordAction(pool, entry);
+    audit(request, { ...entry, caused_by: `admin:${body.operator}` });
     return { request: found };
   });
 

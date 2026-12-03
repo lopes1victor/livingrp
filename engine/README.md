@@ -50,9 +50,21 @@ npm run build && npm start
   Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos, `money_requests`
   (os `uncertain` primeiro) e, pelo gancho `extensions` (`src/http/admin/world-listings.ts`),
   eventos do mundo, tarefas e comandos da ponte (`GET /v1/admin/events|tasks|commands`; só `limit`,
-  1..200, dos mais recentes; parâmetro desconhecido como `offset` dá 400). Nelas o texto das
-  mensagens e os telefones vêm mascarados; `?reveal=1&operator=&note=` mostra tudo e grava a
-  consulta em `admin_actions` (`world.reveal`). Ações, sempre com nota e causa `admin:<operador>`:
+  1..200, dos mais recentes; parâmetro desconhecido como `offset` dá 400).
+  **Privacidade** (`src/http/admin/privacy.ts`): eventos, comandos (payload, resultado e
+  conciliação) e tarefas mostram só os campos da lista de PERMITIDOS de cada tipo; o resto (texto,
+  telefone, nome do personagem, `reason`, campo novo como transcrição de voz, tipo desconhecido)
+  vem mascarado. `detail` aparece só se for código da lista fechada `KNOWN_DETAIL_CODES` (com
+  sufixo conhecido); `test/admin-privacy.test.ts` exige uma decisão para todo campo do contrato.
+  De JOGADOR, a lista e a ficha mascaram nome, telefone, nascimento, posição, emprego, domicílio e
+  histórico de posição; os pedidos de dinheiro mascaram `citizenid` e `reason`, e o extrato, a
+  descrição das liquidações. A busca `q` casa jogador só por id ou citizenid exatos (nome e
+  telefone só de NPC) e jogadores são ordenados por id, para a busca e a ordem não servirem de
+  oráculo. Revelar é sempre `POST` com `operator` e `note` no corpo (a nota não vai para URL
+  nem log de acesso), gravado em `admin_actions`: `POST /v1/admin/events|tasks|commands/reveal`
+  (`world.reveal`), `POST /v1/admin/citizens/:id/reveal` (`citizen.reveal`),
+  `POST /v1/admin/citizens/search/reveal` (busca por nome/telefone de jogador, `citizen.search`) e
+  `POST /v1/admin/money-requests/:id/reveal` (`money_request.reveal`). Ações, sempre com nota e causa `admin:<operador>`:
   conciliar um pedido `uncertain` (`POST /v1/admin/money-requests/:id/resolve`) e corrigir a
   posição de um NPC (`POST /v1/admin/citizens/:id/position`, salto direto com `directJump`
   autorizado pelo operador). As duas são idempotentes e gravam operador, causa e nota em

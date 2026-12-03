@@ -29,9 +29,10 @@
   <main id="app" hidden>
     <section id="tab-citizens">
       <form id="citizen-filter" class="filters">
-        <input name="q" placeholder="nome, telefone ou id">
+        <input name="q" placeholder="nome/telefone (NPC) ou id/citizenid">
         <select name="kind"><option value="">todos</option><option value="npc">NPC</option><option value="player">jogador</option></select>
         <select name="status"><option value="">qualquer status</option><option>alive</option><option>dead</option><option>missing</option><option>emigrated</option></select>
+        <label title="Busca também nome e telefone de jogador; pede um motivo e fica registrada"><input type="checkbox" name="reveal" value="1"> incluir nome/telefone de jogador</label>
         <button type="submit">Filtrar</button>
       </form>
       <table>
@@ -75,11 +76,12 @@
         <select name="what"><option value="events">eventos</option><option value="tasks">tarefas</option><option value="commands">comandos da ponte</option></select>
         <input name="status" placeholder="status (tarefas/comandos)">
         <input name="type" placeholder="tipo (eventos/comandos)">
-        <label><input type="checkbox" name="reveal" value="1"> revelar texto e telefone</label>
+        <label><input type="checkbox" name="reveal" value="1"> revelar campos mascarados</label>
         <button type="submit">Listar</button>
       </form>
-      <p class="muted">Só leitura: os 100 mais recentes (máximo da API: 200). Texto de mensagem e telefone
-        vêm mascarados; revelar pede um motivo e fica registrado em admin_actions.</p>
+      <p class="muted">Só leitura: os 100 mais recentes (máximo da API: 200). Só aparecem os campos
+        permitidos de cada tipo (texto, telefone, nome e campos novos vêm mascarados); revelar pede um motivo e
+        fica registrado em admin_actions.</p>
       <table>
         <thead id="world-head"></thead>
         <tbody id="world-body"></tbody>

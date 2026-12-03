@@ -13,6 +13,12 @@ export interface CitizenListFilter {
   q?: string | undefined;
   limit: number;
   offset: number;
+  /**
+   * false (padrão): `q` casa nome/telefone só de NPC; jogador só por id ou citizenid EXATOS,
+   * para a busca (e o `total`) não servir de oráculo do nome/telefone mascarado.
+   * true: busca por nome/telefone também de jogador (só via POST com nota, auditado).
+   */
+  matchPlayerPersonal?: boolean;
 }
 
 export interface CitizenListItem {
@@ -27,7 +33,12 @@ export interface CitizenListItem {
   position_label: string | null;
   position_caused_by: string | null;
   position_updated_at: Date | null;
-  occupation: { title: string; employer_citizen_id: string | null; employer_name: string | null } | null;
+  occupation: {
+    title: string;
+    employer_citizen_id: string | null;
+    employer_name: string | null;
+    employer_kind: 'npc' | 'player' | null;
+  } | null;
   vehicles: Array<{ id: string; model: string; plate: string; state: string }>;
 }
 
@@ -44,8 +55,11 @@ export async function listCitizens(pool: Pool, f: CitizenListFilter): Promise<{ 
   }
   if (f.q) {
     params.push(`%${f.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
+    const like = params.length;
+    const personal = `((c.first_name || ' ' || c.last_name) ILIKE $${like} OR c.phone_number ILIKE $${like})`;
     where.push(
-      `((c.first_name || ' ' || c.last_name) ILIKE $${params.length} OR c.phone_number ILIKE $${params.length} OR c.id::text = $${params.length + 1})`,
+      `(${f.matchPlayerPersonal ? personal : `(c.kind = 'npc' AND ${personal})`}
+        OR c.id::text = $${like + 1} OR c.qbox_citizenid = $${like + 1})`,
     );
     params.push(f.q);
   }
@@ -68,7 +82,8 @@ export async function listCitizens(pool: Pool, f: CitizenListFilter): Promise<{ 
             (SELECT json_build_object(
                       'title', o.title,
                       'employer_citizen_id', o.employer_citizen_id,
-                      'employer_name', nullif(btrim(e.first_name || ' ' || e.last_name), ''))
+                      'employer_name', nullif(btrim(e.first_name || ' ' || e.last_name), ''),
+                      'employer_kind', e.kind)
                FROM occupations o LEFT JOIN citizens e ON e.id = o.employer_citizen_id
               WHERE o.citizen_id = c.id AND o.valid_from <= now() AND (o.valid_to IS NULL OR o.valid_to > now())
               ORDER BY o.valid_from DESC, o.id LIMIT 1) AS occupation,
@@ -78,7 +93,11 @@ export async function listCitizens(pool: Pool, f: CitizenListFilter): Promise<{ 
        FROM citizens c
        LEFT JOIN places pl ON pl.id::text = coalesce(c.logical_position ->> 'place_id', c.logical_position ->> 'to')
        ${whereSql}
-      ORDER BY c.kind, c.last_name, c.first_name, c.id
+      -- Jogador por id (a ordem alfabética do sobrenome também vazaria o nome mascarado).
+      ORDER BY c.kind,
+               CASE WHEN c.kind = 'npc' THEN c.last_name END,
+               CASE WHEN c.kind = 'npc' THEN c.first_name END,
+               c.id
       LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params,
   );
@@ -98,6 +117,8 @@ export interface AccountListItem {
   owner_kind: string;
   owner_id: string | null;
   owner_name: string | null;
+  /** kind do cidadão dono (só owner_kind = 'citizen'): o painel mascara o nome de jogador. */
+  owner_citizen_kind: 'npc' | 'player' | null;
   type: string;
   code: string | null;
   currency: string;
@@ -125,6 +146,7 @@ export async function listAccounts(
   >(
     `SELECT a.id, a.owner_kind, a.owner_id, a.type, a.code, a.currency,
             CASE WHEN a.owner_kind = 'citizen' THEN nullif(btrim(c.first_name || ' ' || c.last_name), '') END AS owner_name,
+            c.kind AS owner_citizen_kind,
             coalesce((SELECT sum(e.amount_cents) FROM ledger_entries e WHERE e.account_id = a.id), 0) AS balance_cents,
             lw_account_available_cents(a.id) AS available_cents
        FROM accounts a

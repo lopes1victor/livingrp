@@ -160,8 +160,23 @@ function openDialog(title, bodyNodes, onConfirm) {
 // ---------------------------------------------------------------------------
 
 async function loadCitizens() {
+  const fields = Object.fromEntries(new FormData($('#citizen-filter')));
+  let request;
+  if (fields.reveal === '1' && fields.q) {
+    // Nome/telefone de jogador só por POST com motivo (registrado em admin_actions).
+    const note = (window.prompt('Motivo para buscar por nome/telefone de jogador (vai para admin_actions):') || '').trim();
+    if (!note) return setStatus('Sem motivo, a busca não inclui jogadores por nome/telefone.', true);
+    const body = { q: fields.q, operator: state.operator, note };
+    if (fields.kind) body.kind = fields.kind;
+    if (fields.status) body.status = fields.status;
+    request = api('/citizens/search/reveal', { method: 'POST', body });
+  } else {
+    const params = new URLSearchParams();
+    for (const key of ['q', 'kind', 'status']) if (fields[key]) params.set(key, fields[key]);
+    request = api(`/citizens?${params}`);
+  }
   try {
-    const data = await api(`/citizens?${formQuery($('#citizen-filter'))}`);
+    const data = await request;
     $('#citizens-body').replaceChildren(
       ...data.items.map((c) =>
         el(
@@ -188,6 +203,17 @@ $('#citizen-filter').addEventListener('submit', (event) => {
   loadCitizens();
 });
 
+function revealCitizen(c) {
+  openDialog(
+    `Revelar dados do jogador ${short(c.id)}`,
+    [el('p', {}, 'Mostra nome, telefone e nascimento do jogador. A consulta fica registrada em admin_actions com a nota.')],
+    async (note) => {
+      const { citizen } = await api(`/citizens/${c.id}/reveal`, { method: 'POST', body: { operator: state.operator, note } });
+      return `${citizen.display_name} · telefone ${citizen.phone_number || 'nenhum'} · nascimento ${citizen.birth_date || '?'}`;
+    },
+  );
+}
+
 async function showCitizen(id) {
   const panel = $('#citizen-detail');
   try {
@@ -197,6 +223,7 @@ async function showCitizen(id) {
       el('h2', {}, `${c.display_name} `, el('span', { class: 'muted' }, `${c.kind} · ${c.status} · ${c.id}`)),
       el('p', {}, `Posição: ${positionText(c.logical_position)} `, el('span', { class: 'muted' }, `(${c.position_caused_by || 'sem causa'}, ${when(c.position_updated_at)})`)),
       c.kind === 'npc' ? el('button', { onclick: () => correctPosition(c) }, 'Corrigir posição') : null,
+      c.kind === 'player' ? el('button', { onclick: () => revealCitizen(c) }, 'Revelar nome e telefone') : null,
       el('h3', {}, 'Emprego'),
       d.occupations.length
         ? d.occupations.map((o) => el('div', {}, `${o.title} · ${money(o.salary_cents)}/${o.pay_period}`))
@@ -383,6 +410,19 @@ async function resolveMoney(row, resolution) {
       el('pre', {}, JSON.stringify({ status: detail.bridge_status, data: detail.bridge_data }, null, 2)),
       el('p', { class: 'uncertain' }, verb),
       el('p', { class: 'muted' }, 'Confira o banco do jogador no Qbox antes de confirmar.'),
+      el('button', {
+        type: 'button',
+        onclick: async (event) => {
+          const note = (window.prompt('Motivo para ver o citizenid e o motivo do pedido (vai para admin_actions):') || '').trim();
+          if (!note) return;
+          try {
+            const shown = (await api(`/money-requests/${row.id}/reveal`, { method: 'POST', body: { operator: state.operator, note } })).request;
+            event.target.replaceWith(el('p', {}, `jogador ${shown.citizenid} · ${shown.reason}`));
+          } catch (error) {
+            setStatus(error.message, true);
+          }
+        },
+      }, 'Mostrar jogador e motivo (registra)'),
     ],
     async (note) => {
       const result = await api(`/money-requests/${row.id}/resolve`, {
@@ -440,17 +480,19 @@ async function loadWorld() {
   const form = $('#world-filter');
   const fields = Object.fromEntries(new FormData(form));
   const view = WORLD_VIEWS[fields.what] || WORLD_VIEWS.events;
-  const params = new URLSearchParams({ limit: '100' });
-  for (const [key, value] of Object.entries(view.query(fields))) if (value) params.set(key, String(value).trim());
+  const filters = { limit: 100 };
+  for (const [key, value] of Object.entries(view.query(fields))) if (value) filters[key] = String(value).trim();
+  let request;
   if (fields.reveal === '1') {
-    const note = (window.prompt('Motivo para revelar texto e telefone (vai para admin_actions):') || '').trim();
+    // Revelar vai por POST com a nota no corpo: a nota não aparece em URL nem em log de acesso.
+    const note = (window.prompt('Motivo para revelar os campos mascarados (vai para admin_actions):') || '').trim();
     if (!note) return setStatus('Sem motivo, a listagem não é revelada.', true);
-    params.set('reveal', '1');
-    params.set('operator', state.operator);
-    params.set('note', note);
+    request = api(`/${fields.what}/reveal`, { method: 'POST', body: { ...filters, operator: state.operator, note } });
+  } else {
+    request = api(`/${fields.what}?${new URLSearchParams(filters)}`);
   }
   try {
-    const data = await api(`/${fields.what}?${params}`);
+    const data = await request;
     $('#world-head').replaceChildren(el('tr', {}, ...view.head.map((h) => el('th', {}, h))));
     $('#world-body').replaceChildren(...data.items.map((item) => el('tr', {}, ...view.row(item).map((cell) => el('td', {}, cell)))));
   } catch (error) {

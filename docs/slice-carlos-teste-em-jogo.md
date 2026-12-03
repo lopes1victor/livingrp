@@ -8,7 +8,7 @@ Não precisa saber programar. Você vai copiar comandos para o **PowerShell** e 
 - 📝 **o que anotar se der errado**: quais logs copiar para mandar ao time.
 
 > **Passos marcados com "depende de #N"** só funcionam depois que o PR #N entrar no `main`. Antes disso, pule esses passos ou anote o que aconteceu. A guardiã do plano avisa quando eles entrarem.
-> PRs ainda abertos que afetam este roteiro: **#20** (painel admin), **#22** (contratar e salário pelo celular), **#30** (o Carlos sai de onde está e aparece perto de você) e **#35** (encadeamento dos comandos físicos: sem ele, o carro não sai do lugar). A rotina do Carlos fora de cena (#19) já está no `main`.
+> Já estão no `main`: a rotina do Carlos fora de cena (**#19**), o painel admin (**#20**), contratar e salário pelo celular (**#22**) e o encadeamento dos comandos físicos (**#35**). Ainda em revisão: **#30** (o Carlos sai de onde está e aparece perto de você); só o passo 6.3 depende dele.
 >
 > Cada passo termina com **↩️ Para desfazer**, caso você queira parar no meio. A seção 9 desfaz tudo de uma vez.
 
@@ -79,6 +79,7 @@ git pull
    notepad .env
    ```
    Troque a linha `LW_BRIDGE_TOKEN=troque-por-...` por `LW_BRIDGE_TOKEN=<o token que você copiou>`, salve e feche.
+4. (Opcional, para o painel admin do passo 7.1) Rode o comando do item 2 **de novo** para gerar um **segundo** token, diferente do primeiro. No `.env`, preencha a linha `LW_ADMIN_TOKEN=` com ele. Guarde esse token: é a senha do painel. Sem ele, o painel fica desligado e o resto funciona igual.
 
 ✅ O arquivo `D:\LivingWorld\server-data\engine\.env` existe e tem o seu token. Ele **não** vai para o git.
 📝 Não há log neste passo. Se o passo 3 reclamar do token, refaça este.
@@ -173,16 +174,15 @@ No app Contatos, adicione **Carlos**, número **`5550100001`**.
 ✅ O contato fica salvo. O Carlos é um NPC do Living World, e o número dele não pertence a nenhum jogador.
 📝 Se o celular não abrir, confira se o item `phone` está no inventário.
 
-### 6.2 Contratar o Carlos (depende de #22)
+### 6.2 Contratar o Carlos
 
 Mande para o Carlos: **`quer trabalhar de motorista pra mim por $200 por dia?`**
 
 ✅ Ele responde aceitando ou negociando. Se ele aceitar ou fizer uma contraproposta que você aceite, responda **`fechado`**, e ele confirma a contratação.
 📝 Anote a resposta exata dele, e também se não houve resposta. No log do motor, procure `phone.message.inbound` (a mensagem chegou) e `phone.send_message` (a resposta saiu).
 
-> Antes do #22, o Carlos pode responder que não entendeu ou recusar. Anote e siga para o 6.3.
 
-### 6.3 "Vem me buscar na prefeitura" (depende de #30 e #35)
+### 6.3 "Vem me buscar na prefeitura" (depende de #30)
 
 Vá a pé até perto da **Prefeitura (City Services)** e mande: **`vem me buscar na prefeitura`**.
 
@@ -194,7 +194,7 @@ Vá a pé até perto da **Prefeitura (City Services)** e mande: **`vem me buscar
 📝 Anote:
 - **Quanto tempo levou** e **de onde** o carro veio.
 - Se o carro **surgiu na sua frente**: isso não deveria acontecer.
-- Se o Carlos respondeu mas **nenhum carro apareceu**: copie do console do FXServer as linhas `[lw_bridge]` e rode a consulta de comandos do passo 7.4. Antes do #35, o `npc.drive_to` volta `rejected invalid_state` e o carro não sai.
+- Se o Carlos respondeu mas **nenhum carro apareceu**: copie do console do FXServer as linhas `[lw_bridge]` e rode a consulta de comandos do passo 7.4. Antes do #30, o Carlos pode demorar a aparecer ou surgir perto de onde estava, e não perto de você; anote.
 - Se o carro travou no caminho: anote onde, e se apareceram mensagens `stuck` no log do motor.
 
 ### 6.4 Entrar como passageiro
@@ -232,9 +232,22 @@ Depois que ele te deixar, afaste-se mais de 400 m.
 
 ## 7. Conferir o que o mundo guardou
 
-### 7.1 Pelo painel admin (depende de #20)
+### 7.1 Pelo painel admin
 
-Quando o #20 entrar, este passo ganha o endereço e o login do painel. Até lá, use as consultas abaixo.
+Precisa do `LW_ADMIN_TOKEN` no `.env` (passo 2, item 4). Se você acabou de colocá-lo, reinicie o motor (`dev-up.ps1 -Stop` e depois `dev-up.ps1`).
+
+1. No navegador do mesmo PC, abra **http://127.0.0.1:4100/admin**.
+2. Em **Token**, cole o token do painel (o `LW_ADMIN_TOKEN`, **não** o da ponte). Em **Operador**, escreva seu apelido em minúsculas (ex.: `ana`). Clique em **Entrar**.
+3. Aba **Cidadãos**: procure `Carlos` e clique nele. Aparecem a posição e o motivo, o emprego, o carro, o domicílio e as contas.
+4. Aba **Pedidos de dinheiro**: a contratação e o salário (passo 6.2). Os marcados `uncertain` são os que a ponte não soube dizer se o dinheiro se moveu.
+5. Aba **Eventos · Tarefas · Comandos**: escolha `tarefas` ou `comandos da ponte` e clique em **Listar**.
+
+✅ Você vê o mesmo que as consultas do 7.3 e do 7.4, sem abrir o banco.
+📝 Por privacidade, o painel **mascara** o seu nome e o seu telefone de jogador e o texto das mensagens (aparece `[oculto: N caracteres]`). Isso é esperado. Só marque **revelar** se o time pedir: o painel pede um motivo e registra a consulta.
+📝 Se a página disser **"Token recusado"**, confira se usou o `LW_ADMIN_TOKEN`. Depois de muitas tentativas erradas, o painel mostra `rate_limited` por até 1 minuto: espere e tente de novo com o token certo.
+↩️ **Para desfazer:** apague o valor da linha `LW_ADMIN_TOKEN=` no `.env` e reinicie o motor; o painel desliga.
+
+Se preferir, ou se o painel não abrir, use as consultas abaixo.
 
 ### 7.2 Abrindo o banco
 
@@ -271,12 +284,12 @@ SELECT type, status, failure_reason, created_at FROM tasks
 ```
 ✅ `PICKUP_PLAYER` e `DRIVE_TO` terminam `completed`, e `NOTIFY_CONTACT` também.
 
-**Salário e dinheiro** (depende de #22):
+**Salário e dinheiro:**
 ```sql
 SELECT kind, amount_cents / 100 AS valor, status, created_at FROM money_requests
  ORDER BY created_at DESC LIMIT 10;
 ```
-✅ Depois do #22, aparecem a contratação e o pagamento do salário (com `status` `confirmed`). O seu saldo no banco do jogo muda de acordo.
+✅ Aparecem a contratação e o pagamento do salário (com `status` `confirmed`). O seu saldo no banco do jogo muda de acordo.
 
 ### 7.4 Para diagnóstico (mande junto quando algo falhar)
 
@@ -301,7 +314,7 @@ Com o jogo aberto e depois de pelo menos o passo 6.2:
    ```powershell
    powershell -ExecutionPolicy Bypass -File D:\LivingWorld\server-data\tools\dev-up.ps1
    ```
-   ✅ O console mostra `motor conectado` de novo. As consultas do passo 7.3 mostram **o mesmo** estado de antes: o Carlos continua contratado (depois do #22), as mesmas memórias e tarefas, e nada duplicado.
+   ✅ O console mostra `motor conectado` de novo. As consultas do passo 7.3 mostram **o mesmo** estado de antes: o Carlos continua contratado, as mesmas memórias e tarefas, e nada duplicado.
 3. Mande uma mensagem simples para o Carlos (`oi`).
    ✅ Ele responde normalmente e lembra de você.
 
