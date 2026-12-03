@@ -71,6 +71,9 @@ export const configFields = z
     // Idade máxima para (re)entregar comando de dinheiro; < lw_money_kvp_ttl_days da ponte (30).
     LW_MONEY_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(29),
     LW_CLOCK_CHECKPOINT_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
+    // Idade (s reais) para uma reserva de IA aberta ser tratada como órfã e fechada pelo estimado
+    // no tick lento (PgAiBudget.expireStale). Bem acima do teto de tempo de uma chamada.
+    LW_AI_STALE_RESERVATION_S: z.coerce.number().int().min(60).max(86_400).default(900),
     LW_LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
   });
 

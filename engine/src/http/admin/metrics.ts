@@ -1,0 +1,333 @@
+import { z } from 'zod';
+import type { Pool } from '../../db.js';
+import { sqlKnownCode } from '../../observability/codes.js';
+import type { EngineMetrics } from '../../observability/metrics.js';
+import type { AdminExtension } from '../routes/admin.js';
+
+/**
+ * GET /v1/admin/metrics — métricas básicas do motor (F1-14/D2), protegidas pelo token admin
+ * (gancho `extensions` do painel). JSON simples, sem Prometheus por ora.
+ *
+ * Quase tudo sai do BANCO na hora (fonte de verdade, vale com várias instâncias). Só a duração
+ * e o atraso dos ticks e os contadores de ingestão vêm da memória deste processo
+ * (EngineMetrics): os ticks são do líder, então um seguidor mostra `ticks.process` vazio.
+ *
+ * `window_s` (padrão 3600, máx. 7 dias) é a janela das contagens "recentes". Custo por NPC e
+ * por dia virtual (documento §15) vem de ai_usage.virtual_day.
+ *
+ * Privacidade: só tipos, status, códigos da lista fechada (KNOWN_DETAIL_CODES do #38 mais os
+ * motivos de falha de tarefa; o código base, antes do primeiro ':'; o resto vira 'other') e ids
+ * de NPC. Nada de payload, texto, telefone ou nome.
+ *
+ * Cache: a resposta fica `cacheMs` (padrão 5 s) em memória por combinação de parâmetros, para
+ * várias abas ou um coletor não multiplicarem as ~19 consultas agregadas. LRU de no máximo
+ * `cacheMax` (padrão 50) entradas; as vencidas saem a cada inserção.
+ */
+
+const query = z.strictObject({
+  window_s: z.coerce.number().int().min(60).max(7 * 86_400).default(3600),
+  /** Quantos dias virtuais (mais recentes) entram no custo por NPC/dia. */
+  virtual_days: z.coerce.number().int().min(1).max(90).default(7),
+});
+
+/** Código base de um detail/motivo, só da lista fechada (codes.ts); texto livre vira 'other'. */
+const detailBase = sqlKnownCode;
+
+const FAILURE_STATES = ['stuck', 'vehicle_destroyed', 'ped_dead', 'player_unreachable'];
+
+const num = (v: unknown) => (v === null || v === undefined ? 0 : Number(v));
+
+export async function collectMetrics(pool: Pool, opts: { windowS: number; virtualDays: number; metrics?: EngineMetrics }) {
+  const w = opts.windowS;
+  const q = async <T extends object>(sql: string, params: unknown[] = []) => (await pool.query<T & Record<string, unknown>>(sql, params)).rows;
+
+  const [
+    eventRates,
+    eventsByType,
+    commandsOpen,
+    results,
+    reconciliations,
+    ticksDb,
+    tasks,
+    cmdFailures,
+    stateFailures,
+    taskFailures,
+    stuckRate,
+    money,
+    aiCounters,
+    aiUsage,
+    aiOpen,
+    costPerNpcDay,
+    costTop,
+    calls,
+    ledgerErrors,
+  ] = await Promise.all([
+    q<{ last_60s: string; last_300s: string; window: string }>(
+      `SELECT count(*) FILTER (WHERE received_at > now() - interval '60 seconds') AS last_60s,
+              count(*) FILTER (WHERE received_at > now() - interval '300 seconds') AS last_300s,
+              count(*) AS window
+         FROM world_events WHERE received_at > now() - make_interval(secs => $1)`,
+      [w],
+    ),
+    q<{ type: string; n: string }>(
+      `SELECT type, count(*) AS n FROM world_events WHERE received_at > now() - make_interval(secs => $1)
+        GROUP BY type ORDER BY type`,
+      [w],
+    ),
+    q<{ type: string; pending: string; in_flight: string; oldest_pending_s: string | null }>(
+      `SELECT type,
+              count(*) FILTER (WHERE delivered_at IS NULL) AS pending,
+              count(*) FILTER (WHERE delivered_at IS NOT NULL) AS in_flight,
+              extract(epoch FROM now() - min(issued_at))::int AS oldest_pending_s
+         FROM bridge_commands WHERE status = 'pending' GROUP BY type ORDER BY type`,
+    ),
+    q<{ type: string; status: string; detail: string | null; n: string }>(
+      `SELECT type, status, ${detailBase("result->>'detail'")} AS detail, count(*) AS n
+         FROM bridge_commands
+        WHERE status <> 'pending' AND completed_at > now() - make_interval(secs => $1)
+        GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`,
+      [w],
+    ),
+    q<{ n: string }>(
+      `SELECT count(*) AS n FROM bridge_commands
+        WHERE reconciliation IS NOT NULL AND completed_at > now() - make_interval(secs => $1)`,
+      [w],
+    ),
+    q<{ kind: string; interval_ms: string; last_tick_no: string | null; last_virtual_time: Date | null; last_run_at: Date | null }>(
+      `SELECT kind, interval_ms, last_tick_no, last_virtual_time, last_run_at FROM world_ticks ORDER BY interval_ms`,
+    ),
+    q<{ type: string; status: string; n: string }>(
+      `SELECT type, status, count(*) AS n FROM tasks
+        WHERE status NOT IN ('completed', 'failed', 'cancelled') OR finished_at > now() - make_interval(secs => $1)
+        GROUP BY 1, 2 ORDER BY 1, 2`,
+      [w],
+    ),
+    q<{ type: string; status: string; detail: string | null; n: string }>(
+      `SELECT type, status, ${detailBase("result->>'detail'")} AS detail, count(*) AS n
+         FROM bridge_commands
+        WHERE type LIKE 'npc.%' AND status IN ('failed', 'rejected') AND completed_at > now() - make_interval(secs => $1)
+        GROUP BY 1, 2, 3 ORDER BY 4 DESC`,
+      [w],
+    ),
+    q<{ state: string; detail: string | null; n: string }>(
+      `SELECT payload->>'state' AS state, ${detailBase("payload->>'detail'")} AS detail, count(*) AS n
+         FROM world_events
+        WHERE type = 'npc.entity.state' AND received_at > now() - make_interval(secs => $1)
+          AND (payload->>'state' = ANY($2::text[]) OR payload->>'detail' = 'bridge_restart')
+        GROUP BY 1, 2 ORDER BY 3 DESC`,
+      [w, FAILURE_STATES],
+    ),
+    q<{ reason: string | null; n: string }>(
+      `SELECT ${detailBase('failure_reason')} AS reason, count(*) AS n FROM tasks
+        WHERE status = 'failed' AND finished_at > now() - make_interval(secs => $1)
+        GROUP BY 1 ORDER BY 2 DESC`,
+      [w],
+    ),
+    q<{ finished: string; stuck: string }>(
+      `SELECT count(*) AS finished,
+              count(*) FILTER (WHERE split_part(result->>'detail', ':', 1) = 'stuck') AS stuck
+         FROM bridge_commands
+        WHERE type = 'npc.drive_to' AND status <> 'pending' AND completed_at > now() - make_interval(secs => $1)`,
+      [w],
+    ),
+    q<{ kind: string; status: string; n: string; amount_cents: string }>(
+      `SELECT kind, status, count(*) AS n, coalesce(sum(amount_cents), 0) AS amount_cents
+         FROM money_requests WHERE status IN ('requested', 'uncertain') GROUP BY 1, 2 ORDER BY 1, 2`,
+    ),
+    q<{ scope: string; cap_tokens: string; cap_micro_usd: string; used_tokens: string; used_micro_usd: string }>(
+      `SELECT scope, cap_tokens, cap_micro_usd, used_tokens, used_micro_usd FROM ai_budget_counters
+        WHERE scope IN ('global:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'),
+                        'plan:global:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'),
+                        'voice:global:' || to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM'))
+        ORDER BY scope`,
+    ),
+    q<{ purpose: string; status: string; calls: string; tokens: string; cost_micro_usd: string }>(
+      `SELECT purpose, status, count(*) AS calls,
+              coalesce(sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)), 0) AS tokens,
+              coalesce(sum(coalesce(cost_micro_usd, est_cost_micro_usd)), 0) AS cost_micro_usd
+         FROM ai_usage WHERE created_at > now() - make_interval(secs => $1)
+        GROUP BY 1, 2 ORDER BY 1, 2`,
+      [w],
+    ),
+    q<{ n: string; oldest_s: string | null }>(
+      `SELECT count(*) AS n, extract(epoch FROM now() - min(created_at))::int AS oldest_s
+         FROM ai_usage WHERE status = 'reserved'`,
+    ),
+    q<{ virtual_day: string; npcs: string; calls: string; tokens: string; cost_micro_usd: string }>(
+      `WITH days AS (
+         SELECT DISTINCT virtual_day FROM ai_usage WHERE virtual_day IS NOT NULL AND citizen_id IS NOT NULL
+          ORDER BY virtual_day DESC LIMIT $1)
+       SELECT to_char(u.virtual_day, 'YYYY-MM-DD') AS virtual_day,
+              count(DISTINCT u.citizen_id) AS npcs,
+              count(*) AS calls,
+              coalesce(sum(coalesce(u.input_tokens, 0) + coalesce(u.output_tokens, 0)), 0) AS tokens,
+              coalesce(sum(CASE WHEN u.status = 'released' THEN 0 ELSE coalesce(u.cost_micro_usd, u.est_cost_micro_usd) END), 0) AS cost_micro_usd
+         FROM ai_usage u JOIN days d ON d.virtual_day = u.virtual_day
+         JOIN citizens c ON c.id = u.citizen_id AND c.kind = 'npc'
+        GROUP BY u.virtual_day ORDER BY u.virtual_day DESC`,
+      [opts.virtualDays],
+    ),
+    q<{ citizen_id: string; virtual_day: string; calls: string; cost_micro_usd: string }>(
+      `WITH days AS (
+         SELECT DISTINCT virtual_day FROM ai_usage WHERE virtual_day IS NOT NULL AND citizen_id IS NOT NULL
+          ORDER BY virtual_day DESC LIMIT $1)
+       SELECT u.citizen_id, to_char(u.virtual_day, 'YYYY-MM-DD') AS virtual_day, count(*) AS calls,
+              coalesce(sum(CASE WHEN u.status = 'released' THEN 0 ELSE coalesce(u.cost_micro_usd, u.est_cost_micro_usd) END), 0) AS cost_micro_usd
+         FROM ai_usage u JOIN days d ON d.virtual_day = u.virtual_day
+         JOIN citizens c ON c.id = u.citizen_id AND c.kind = 'npc'
+        GROUP BY 1, 2 ORDER BY 4 DESC, 1 LIMIT 20`,
+      [opts.virtualDays],
+    ),
+    q<{ type: string; n: string }>(
+      `SELECT type, count(*) AS n FROM world_events
+        WHERE type IN ('phone.message.inbound', 'phone.call.inbound') AND received_at > now() - make_interval(secs => $1)
+        GROUP BY 1 ORDER BY 1`,
+      [w],
+    ),
+    q<{ handler_errors: string; finalize_failures: string }>(
+      `SELECT count(*) FILTER (WHERE handler_error IS NOT NULL) AS handler_errors,
+              count(*) FILTER (WHERE split_part(result->>'detail', ':', 1) = 'handler_error') AS finalize_failures
+         FROM bridge_commands WHERE completed_at > now() - make_interval(secs => $1)`,
+      [w],
+    ),
+  ]);
+
+  const rate = eventRates[0]!;
+  const proc = opts.metrics?.snapshot();
+  const stuck = stuckRate[0]!;
+  const perDay = costPerNpcDay.map((d) => ({
+    virtual_day: d.virtual_day,
+    npcs: num(d.npcs),
+    calls: num(d.calls),
+    tokens: num(d.tokens),
+    cost_micro_usd: num(d.cost_micro_usd),
+    cost_usd_per_npc: num(d.npcs) > 0 ? round6(num(d.cost_micro_usd) / num(d.npcs) / 1_000_000) : 0,
+  }));
+
+  return {
+    generated_at: new Date().toISOString(),
+    window_s: w,
+    process: proc ? { started_at: proc.started_at, uptime_s: proc.uptime_s, ingest: proc.ingest } : null,
+    events: {
+      per_s_last_60s: round3(num(rate.last_60s) / 60),
+      per_s_last_300s: round3(num(rate.last_300s) / 300),
+      in_window: num(rate.window),
+      by_type: Object.fromEntries(eventsByType.map((r) => [r.type, num(r.n)])),
+      calls_and_messages: Object.fromEntries(calls.map((r) => [r.type, num(r.n)])),
+    },
+    commands: {
+      open_by_type: commandsOpen.map((r) => ({
+        type: r.type,
+        pending: num(r.pending),
+        in_flight: num(r.in_flight),
+        oldest_pending_s: r.oldest_pending_s === null ? null : num(r.oldest_pending_s),
+      })),
+      results: results.map((r) => ({ type: r.type, status: r.status, detail: r.detail, count: num(r.n) })),
+      reconciliations: num(reconciliations[0]?.n),
+    },
+    ticks: {
+      // Do banco: último tick feito por QUALQUER instância.
+      db: ticksDb.map((t) => ({
+        kind: t.kind,
+        interval_ms: num(t.interval_ms),
+        last_tick_no: t.last_tick_no,
+        last_virtual_time: t.last_virtual_time,
+        last_run_at: t.last_run_at,
+      })),
+      // Deste processo (só o líder roda ticks): duração e atraso.
+      process: proc?.ticks ?? {},
+    },
+    tasks: {
+      by_type_status: tasks.map((r) => ({ type: r.type, status: r.status, count: num(r.n) })),
+    },
+    physical_failures: {
+      commands_by_detail: cmdFailures.map((r) => ({ type: r.type, status: r.status, detail: r.detail, count: num(r.n) })),
+      entity_states: stateFailures.map((r) => ({ state: r.state, detail: r.detail, count: num(r.n) })),
+      tasks_by_reason: taskFailures.map((r) => ({ reason: r.reason, count: num(r.n) })),
+      drive_to_stuck_rate: num(stuck.finished) > 0 ? round3(num(stuck.stuck) / num(stuck.finished)) : null,
+    },
+    money: {
+      open: money.map((r) => ({ kind: r.kind, status: r.status, count: num(r.n), amount_cents: num(r.amount_cents) })),
+      uncertain_total: money.filter((r) => r.status === 'uncertain').reduce((a, r) => a + num(r.n), 0),
+      ledger_errors: { handler_errors: num(ledgerErrors[0]?.handler_errors), finalize_failures: num(ledgerErrors[0]?.finalize_failures) },
+    },
+    ai_budget: {
+      counters: aiCounters.map((c) => ({
+        scope: c.scope,
+        cap_tokens: num(c.cap_tokens),
+        used_tokens: num(c.used_tokens),
+        cap_micro_usd: num(c.cap_micro_usd),
+        used_micro_usd: num(c.used_micro_usd),
+        used_pct:
+          num(c.cap_micro_usd) > 0
+            ? round3((num(c.used_micro_usd) / num(c.cap_micro_usd)) * 100)
+            : num(c.cap_tokens) > 0
+              ? round3((num(c.used_tokens) / num(c.cap_tokens)) * 100)
+              : null,
+      })),
+      usage_in_window: aiUsage.map((r) => ({
+        purpose: r.purpose,
+        status: r.status,
+        calls: num(r.calls),
+        tokens: num(r.tokens),
+        cost_micro_usd: num(r.cost_micro_usd),
+      })),
+      open_reservations: num(aiOpen[0]?.n),
+      oldest_open_reservation_s: aiOpen[0]?.oldest_s === null || aiOpen[0]?.oldest_s === undefined ? null : num(aiOpen[0].oldest_s),
+    },
+    // Documento §15: custo por NPC e por dia virtual.
+    cost_per_npc_virtual_day: {
+      days: perDay,
+      top_npc_days: costTop.map((r) => ({
+        citizen_id: r.citizen_id,
+        virtual_day: r.virtual_day,
+        calls: num(r.calls),
+        cost_micro_usd: num(r.cost_micro_usd),
+      })),
+    },
+  };
+}
+
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
+const round6 = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
+
+/** Extensão do painel: GET /v1/admin/metrics. */
+export function adminMetrics(metrics?: EngineMetrics, opts: { cacheMs?: number; cacheMax?: number } = {}): AdminExtension {
+  const cacheMs = opts.cacheMs ?? 5000;
+  // LRU limitado: variar window_s × virtual_days não cresce a memória sem fim.
+  const cacheMax = opts.cacheMax ?? 50;
+  const cache = new Map<string, { value: ReturnType<typeof collectMetrics>; expiresAt: number }>();
+  const ext: AdminExtension = async (scope, { pool }) => {
+    scope.get('/metrics', async (request, reply) => {
+      const parsed = query.safeParse(request.query ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: 'invalid_input',
+          message: parsed.error.issues.map((i) => `${i.path.join('.') || '(query)'}: ${i.message}`).join('; '),
+        });
+      }
+      reply.header('cache-control', 'no-store');
+      const key = `${parsed.data.window_s}:${parsed.data.virtual_days}`;
+      const now = Date.now();
+      const hit = cache.get(key);
+      if (hit && hit.expiresAt > now) {
+        cache.delete(key);
+        cache.set(key, hit); // mais recente no fim (ordem do Map = LRU)
+        return hit.value;
+      }
+      // Guarda a PROMESSA: chamadas simultâneas esperam a mesma consulta.
+      const value = collectMetrics(pool, {
+        windowS: parsed.data.window_s,
+        virtualDays: parsed.data.virtual_days,
+        ...(metrics ? { metrics } : {}),
+      });
+      cache.delete(key);
+      cache.set(key, { value, expiresAt: now + cacheMs });
+      for (const [k, e] of cache) if (e.expiresAt <= now) cache.delete(k);
+      while (cache.size > cacheMax) cache.delete(cache.keys().next().value as string);
+      value.catch(() => cache.delete(key));
+      return value;
+    });
+  };
+  return ext;
+}

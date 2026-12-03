@@ -15,9 +15,13 @@ import type { Config } from './config.js';
 import { createPool, type Pool } from './db.js';
 import { registerLoggingHandlers } from './events/ingest.js';
 import { EventHandlerRegistry } from './events/registry.js';
+import { registerReplayableHandlers } from './events/replay-check.js';
 import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
+import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
+import { PgAiBudget } from './domain/ai/PgAiBudget.js';
+import { EngineMetrics } from './observability/metrics.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
 export interface Engine {
@@ -30,6 +34,9 @@ export interface Engine {
   outbox: CommandOutbox;
   scheduler: TickScheduler;
   app: FastifyInstance;
+  /** Orçamento de IA persistente (reservas em ai_usage; órfãs fechadas no tick lento). */
+  aiBudget: PgAiBudget;
+  metrics: EngineMetrics;
   /** Para tudo na ordem certa (checkpoint final do relógio incluso). */
   stop(): Promise<void>;
 }
@@ -76,6 +83,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Registros onde os lotes de domínio plugam seus handlers.
   const eventRegistry = new EventHandlerRegistry();
   registerLoggingHandlers(eventRegistry, EVENT_TYPES);
+  // Handlers reexecutáveis (replay): mesma função que a ferramenta npm run replay usa.
+  registerReplayableHandlers(eventRegistry);
   const tickRegistry = new TickRegistry();
   // Rotina fora de cena (C4) no tick médio.
   registerRoutine(tickRegistry);
@@ -83,6 +92,16 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   registerPayroll(tickRegistry);
   // População híbrida (ADR 0006): reconciliação enfileirada no tick demographic; o worker roda o job.
   registerPopulation(tickRegistry);
+
+  // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
+  // reserva e o commit) fecham pelo estimado no tick lento. Quem chamar a IA usa esta instância.
+  const aiBudgetCfg = loadAiBudgetEnv(process.env);
+  const aiBudget = new PgAiBudget(pool, { ...aiBudgetCfg, logger });
+  aiBudget.registerTicks(tickRegistry, config.LW_AI_STALE_RESERVATION_S * 1000);
+  const uncapped = uncappedPurposes(aiBudgetCfg);
+  if (uncapped.length > 0) logger.warn({ purposes: uncapped }, 'orçamento de IA: sem teto efetivo para estes usos (a reserva os recusa)');
+
+  const metrics = new EngineMetrics();
 
   const notifier = new PgCommandNotifier(pool, logger);
   await notifier.start();
@@ -123,6 +142,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       demographic: config.LW_TICK_DEMOGRAPHIC_S,
     },
     checkpointMs: config.LW_CLOCK_CHECKPOINT_MS,
+    metrics,
     // Eleição por advisory lock do Postgres: por mundo (banco) e independente do Redis.
     lease: new PgLeaderLock(pool, logger),
   });
@@ -130,7 +150,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const reconciliations = new ReconciliationWorker(pool, logger);
   reconciliations.start();
 
-  const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox });
+  const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox, metrics });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });
   else await app.ready();
@@ -146,6 +166,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     outbox,
     scheduler,
     app,
+    aiBudget,
+    metrics,
     stop: async () => {
       if (stopped) return;
       stopped = true;

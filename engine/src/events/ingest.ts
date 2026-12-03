@@ -9,6 +9,8 @@ import {
 import { DeferredCommands } from '../commands/outbox.js';
 import type { VirtualClock } from '../clock/clock.js';
 import { withTransaction, type Pool } from '../db.js';
+import { correlationFromPayload } from '../observability/log-fields.js';
+import type { EngineMetrics } from '../observability/metrics.js';
 import type { EventHandlerRegistry, StoredEvent } from './registry.js';
 
 export interface IngestResult {
@@ -28,7 +30,21 @@ export interface IngestDeps {
    * (trava world_clock só agora) → comandos (advisory do seq). Sem relógio: virtual_time NULL.
    */
   clock?: Pick<VirtualClock, 'peek' | 'stamp'>;
+  /** Contadores em memória da ingestão (GET /v1/admin/metrics). */
+  metrics?: Pick<EngineMetrics, 'recordIngest'>;
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REJECTION_CLASSES = new Set(['invalid_envelope', 'unknown_type', 'invalid_payload']);
+
+/** Classe do motivo de recusa ('invalid_envelope' | 'unknown_type' | 'invalid_payload'), sem o detalhe. */
+function rejectionClass(reason: string): string {
+  const cls = reason.split(':', 1)[0] ?? '';
+  return REJECTION_CLASSES.has(cls) ? cls : 'invalid';
+}
+
+// Eventos frequentes e sem efeito de negócio: log de aceite em debug (o resto em info).
+const NOISY_EVENTS = new Set<string>(['player.position']);
 
 type Validated = { ok: true; event: Omit<StoredEvent, 'ingest_seq' | 'virtual_time'> } | { ok: false; id: string | null; reason: string };
 
@@ -64,9 +80,21 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
     const v = validateEvent(raw);
     if (!v.ok) {
       result.rejected.push({ id: v.id, reason: v.reason });
+      // id e tipo vêm da ponte e são recusados justamente por não seguirem o contrato: podem ter
+      // texto livre. No log só vai o id se for UUID e a CLASSE do motivo (nunca o valor recusado).
+      deps.logger.warn(
+        { event_id: v.id !== null && UUID_RE.test(v.id) ? v.id : null, reason: rejectionClass(v.reason) },
+        'evento recusado (payload fora do contrato)',
+      );
       continue;
     }
     const event = v.event;
+    const log = deps.logger.child({
+      event_id: event.id,
+      event_type: event.type,
+      caused_by: `event:${event.id}`,
+      ...correlationFromPayload(event.payload),
+    });
     const inserted = await withTransaction(deps.pool, async (client) => {
       const virtualTime = deps.clock ? await deps.clock.peek(client) : null;
       const { rows } = await client.query<{ ingest_seq: string }>(
@@ -85,15 +113,23 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
         causedBy: `event:${event.id}`,
         replay: false,
         enqueueCommand: (input) => deferred.add(input),
-        log: deps.logger.child({ event_id: event.id, event_type: event.type }),
+        log,
       });
       // Relógio ANTES dos comandos (ordem de locks única: world_clock → advisory do seq).
       if (deps.clock && virtualTime) await deps.clock.stamp(client, virtualTime);
-      await deferred.flush(client);
+      const commands = await deferred.flush(client, log);
+      const fields = { ingest_seq: seq, commands: commands.length };
+      if (NOISY_EVENTS.has(event.type)) log.debug(fields, 'evento aceito');
+      else log.info(fields, 'evento aceito');
       return true;
     });
-    (inserted ? result.accepted : result.duplicates).push(event.id);
+    if (inserted) result.accepted.push(event.id);
+    else {
+      result.duplicates.push(event.id);
+      log.debug('evento duplicado (já gravado)');
+    }
   }
+  deps.metrics?.recordIngest(result.accepted.length, result.duplicates.length, result.rejected.length);
   return result;
 }
 

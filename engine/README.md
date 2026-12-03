@@ -24,7 +24,7 @@ Variáveis (validadas por zod em `src/config.ts`): `LW_DATABASE_URL`, `LW_REDIS_
 diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 `LW_TIME_SCALE` (1), `LW_TICK_FAST_S`/`LW_TICK_MEDIUM_S`/`LW_TICK_SLOW_S`/`LW_TICK_DEMOGRAPHIC_S`
 (60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
-`LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
+`LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_AI_STALE_RESERVATION_S` (900), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
 precedência sobre o `.env`.
 
 ## Rodar
@@ -138,6 +138,49 @@ npm run build && npm start
 - **Snapshot/replay** (`src/events/snapshot.ts`): projeções puras `(estado, evento) → estado`
   sobre `world_events` em ordem de `ingest_seq`, com snapshots em `world_snapshots`. Exemplo:
   `presenceProjection` (jogadores online e posição).
+
+## Observabilidade (D2, F1-14)
+
+- **Logs estruturados** (pino, JSON). Os caminhos principais logam com os mesmos nomes de campo
+  (`src/observability/log-fields.ts`): `caused_by` sempre e, quando houver, `event_id`,
+  `command_id`, `task_id`, `citizen_id` (e `citizenid` do jogador). Buscar um id junta a
+  história: `evento aceito` → `agente: decisão` → `tarefas: plano gravado`/`transição` →
+  `comando enfileirado` → `comando reentregue à ponte` → `comando finalizado`. Ticks logam
+  `tick atrasado` (warn) quando o atraso passa do próprio intervalo, e `tick executado` em debug
+  com `duration_ms`/`lag_ms`. Payload, texto de mensagem, telefone e nome **não** vão para o log.
+- **Métricas**: `GET /v1/admin/metrics?window_s=3600&virtual_days=7`, com o token do painel admin
+  (`LW_ADMIN_TOKEN`). JSON com eventos/s, comandos pendentes e em voo por tipo, resultados por
+  status/código de detail, ticks (último feito, no banco; duração e atraso, na memória do
+  processo líder), tarefas por tipo/status, falhas físicas (detail de comando, estados de entidade,
+  motivo de tarefa, taxa de stuck do `npc.drive_to`), pedidos de dinheiro abertos/`uncertain`,
+  erros do ledger, uso do orçamento de IA e **custo por NPC por dia virtual** (documento §15, de
+  `ai_usage.virtual_day`). `detail` e motivo de falha só aparecem se forem código da lista fechada
+  (`KNOWN_DETAIL_CODES` do painel + motivos de tarefa, `src/observability/codes.ts`); o resto vira
+  `other`, nos logs e no `/metrics`. Evento recusado loga só o id se for UUID e a classe do motivo
+  (`invalid_envelope`/`unknown_type`/`invalid_payload`), nunca o valor recusado. A resposta fica 5 s
+  em cache por parâmetros (LRU de 50 entradas); a migração 0018 indexa as janelas de tempo (BRIN em
+  `world_events.received_at`). **Produção:** a 0018 usa `CREATE INDEX` comum (o runner aplica cada
+  migração numa transação, e `CONCURRENTLY` não roda em transação): durante a criação as escritas em
+  `world_events`/`bridge_commands` esperam. O BRIN leva segundos com milhões de linhas; num banco
+  muito grande, crie os três índices antes com `CREATE INDEX CONCURRENTLY IF NOT EXISTS` (mesmos
+  nomes) e a migração vira no-op. Sem Prometheus por ora.
+- **Replay de conferência**: `npm run replay -- --from <ISO> --to <ISO> [--keep] [--source <url>]`
+  ou `--from-seq <n> --to-seq <n>` (faixa exata de `ingest_seq`). A janela por hora usa
+  `received_at` (início da transação de ingestão): numa transação longa, um evento na borda pode
+  cair do lado errado; para janela exata, use as faixas de seq.
+  Cria uma base descartável `lw_replay_*` no mesmo servidor, copia `world_events` até o fim da janela,
+  roda `replayEvents` na janela e compara as projeções (`REPLAY_PROJECTIONS`) da réplica com as
+  da origem, e o último snapshot salvo com o cálculo do zero. Imprime JSON (só caminhos das
+  diferenças, nunca valores) e sai com 1 se algo divergir. A origem só é lida; a base (que tem
+  cópia de dados de jogador) é apagada no fim, também em Ctrl+C/SIGTERM. Se um encerramento à força
+  deixar alguma, `npm run replay -- --cleanup [--older-than-min 60]` apaga as antigas. Cuidado com
+  `--older-than-min 0` num servidor compartilhado: apaga também o replay **em andamento** de outra
+  pessoa (a idade vem do `COMMENT ON DATABASE` de cada base). Handlers `{ replay: true }` são registrados em `registerReplayableHandlers`
+  (`src/events/replay-check.ts`), a mesma função que o runtime chama.
+- **Orçamento de IA no runtime**: `startEngine` cria o `PgAiBudget` (tetos e preços do env, ver
+  `.env.example`), loga os usos sem teto efetivo e fecha reservas órfãs mais velhas que
+  `LW_AI_STALE_RESERVATION_S` no tick lento (`ai_budget:expire_stale`). `engine.aiBudget` é a
+  instância para quem chamar a IA.
 
 ## Testar
 

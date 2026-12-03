@@ -20,11 +20,16 @@ export interface ProjectionState<S> {
   lastSeq: bigint;
 }
 
-/** Aplica os eventos com ingest_seq > from.lastSeq, em ordem. */
-export async function foldEvents<S>(pool: Pool, projection: Projection<S>, from?: ProjectionState<S>): Promise<ProjectionState<S>> {
+/** Aplica os eventos com ingest_seq > from.lastSeq (e <= untilSeq, se dado), em ordem. */
+export async function foldEvents<S>(
+  pool: Pool,
+  projection: Projection<S>,
+  from?: ProjectionState<S>,
+  untilSeq?: bigint,
+): Promise<ProjectionState<S>> {
   let state = from?.state ?? projection.initial();
   let lastSeq = from?.lastSeq ?? 0n;
-  for await (const event of readEvents(pool, { afterSeq: lastSeq })) {
+  for await (const event of readEvents(pool, { afterSeq: lastSeq, ...(untilSeq === undefined ? {} : { untilSeq }) })) {
     state = projection.apply(state, event);
     lastSeq = event.ingest_seq;
   }

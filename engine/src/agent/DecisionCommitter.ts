@@ -152,7 +152,10 @@ export class AgentService {
       if (isTransientError(err)) throw err;
       await client.query('ROLLBACK TO SAVEPOINT lw_agent_turn');
       await client.query('RELEASE SAVEPOINT lw_agent_turn');
-      this.deps.logger.error({ err, event_id: eventId, npc: npcId }, 'ALERTA agente: turno falhou; resposta neutra');
+      this.deps.logger.error(
+        { err, event_id: eventId, citizen_id: npcId, citizenid: msg.from_citizenid, caused_by: `event:${eventId}` },
+        'ALERTA agente: turno falhou; resposta neutra',
+      );
       // Sem a mensagem crua (erros do pg podem trazer dados da linha, inclusive texto do
       // jogador): só o código/classe e um hash para casar com o log, que tem o texto.
       await this.event(client, 'agent.turn_failed', `event:${eventId}`, { citizen_id: npcId, ...errorFingerprint(err) }, null);
@@ -279,7 +282,20 @@ export class AgentService {
         idempotencyKey: `decision:${decisionId}:reply`,
       });
     }
-    this.deps.logger.info({ decision_id: decisionId, npc: npcId, outcome: decision.outcome, reasons: decision.reasons }, 'agente: decisão');
+    this.deps.logger.info(
+      {
+        event_id: eventId,
+        decision_id: decisionId,
+        citizen_id: npcId,
+        citizenid: msg.from_citizenid,
+        caused_by: `event:${eventId}`,
+        outcome: decision.outcome,
+        reasons: decision.reasons,
+        task_ids: taskIds,
+        parser: turn.parser,
+      },
+      'agente: decisão',
+    );
     return { decision_id: decisionId, outcome: decision.outcome, reasons: decision.reasons, task_ids: taskIds, created: true };
   }
 
