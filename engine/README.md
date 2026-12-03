@@ -431,3 +431,22 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   `request_id`, nota obrigatória, `admin_actions` na mesma transação; jogador nunca aparece).
 - A rotina e o agente toleram NPC sem casa ("casa" sem resposta vira pergunta; sem posição, a
   rotina ignora).
+
+## Consequências da morte de NPC (F3-03, parte 1)
+
+- No mesmo COMMIT do óbito (`markCitizenDeadTx` → `applyDeathConsequencesTx`), na ordem de locks
+  cidadão → ocupações → cobranças/comandos → vínculos de domicílio:
+  - toda ocupação aberta do morto é encerrada com `ended_reason = 'death'` (contrato do C5, emprego
+    comum e ocupação autônoma); cobranças de salário não entregues à ponte são canceladas;
+  - cada posto de empregado vira uma vaga `open` em `job_vacancies` (`vacancy:death:<ocupação>`:
+    cargo, salário, agenda, empregador, região; nunca o nome de quem ocupava). Não é preenchida
+    automaticamente;
+  - sucessão em `business_successions` (`pending`): negócio próprio (ocupação autônoma) e, se o
+    morto empregava outros cidadãos, uma sucessão `employer` com essas ocupações (seguem abertas);
+  - o vínculo de domicílio ganha `left_at`, `left_reason = 'death'` e `left_caused_by`: o morto sai
+    da composição familiar e da regra de nascimento.
+    `left_reason` por enquanto só aceita `death`: a emigração entre regiões (F3-04) leva o domicílio
+    inteiro e não grava `left_at`.
+- `reprocessDeathConsequences` refaz tudo para quem já está morto, sem duplicar (chaves únicas). A
+  migração 0024 tira do domicílio quem já estava morto.
+- Fora daqui: herança (ADR 0008, #48), preencher vagas e resolver sucessões.

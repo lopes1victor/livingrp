@@ -27,8 +27,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0021 | (reservada: F3-04, migração e imigração) | — | — | reservada |
 | 0022 | Camadas de atividade (ADR 0007) | #46 | — | em revisão |
 | 0023 | Economia dos NPCs (ADR 0008): emissão `tick:` só para `econ:wage:`/`econ:endow:` em `lw_ledger_check_restricted`, dote por pessoa, semanas fechadas em sequência, dívidas e pagamentos (só acréscimo), atraso de salário abstrato, consumo das coortes, conferências, `shelter` em `places.kind` | F4-01 (ADR no #48) | 0004, 0008, 0017, 0020 | reservada |
+| 0024 | Consequências da morte, parte 1: `household_members.left_reason/left_caused_by` (+ backfill dos mortos), `job_vacancies`, `business_successions` | F3-03 (consequências) | 0001, 0003, 0005, 0008, 0017, 0020 | em revisão |
 
-Próximo livre: 0024.
+Próximo livre: 0025.
 
 ## Regras
 
