@@ -7,6 +7,7 @@ import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
+import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -238,6 +239,26 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   activity?.start();
   const reconciliations = new ReconciliationWorker(pool, logger);
   reconciliations.start();
+  // Economia dos NPCs (ADR 0008): fechamento semanal por domicílio, coortes e conferências.
+  // Só com LW_ECON_ENABLED (desligada por padrão até a calibração).
+  const economy = config.LW_ECON_ENABLED
+    ? new EconomyWorker(
+        pool,
+        economyOptions({
+          prices: resolveEconomyPrices(config.LW_ECON_PRICES),
+          wageCapPerWorkerWeek: config.LW_ECON_WAGE_CAP_PER_WORKER_WEEK,
+          netIssueBand: config.LW_ECON_NET_ISSUE_BAND,
+          endowmentWeeks: config.LW_ECON_ENDOWMENT_WEEKS,
+          evictionWeeks: config.LW_ECON_EVICTION_WEEKS,
+          hardshipWeeks: config.LW_ECON_HARDSHIP_WEEKS,
+          routeFactor: config.LW_ECON_ROUTE_FACTOR,
+          maxWeeksPerRun: config.LW_ECON_MAX_WEEKS_PER_RUN,
+          protectSlice: config.LW_ECON_PROTECT_SLICE,
+        }),
+        logger,
+      )
+    : null;
+  economy?.start();
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
   const relationsConsumer = new RelationshipEventConsumer({ pool, cfg: relations, now: (c) => clock.peek(c), logger });
@@ -279,6 +300,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await activity?.stop();
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
+      await economy?.stop();
       await promotions.stop();
       await relationsConsumer.stop();
       outbox.stopExpiry();
