@@ -1,6 +1,7 @@
 // Esquema `Intent` (ADR 0004 §3.2). Copiado do ADR sem mudança de semântica.
 // A Intent descreve o que o NPC SE PROPÕE a fazer; nunca carrega coordenadas.
 import { z } from 'zod';
+import { SocialAct } from './social/acts.js';
 
 /** Nível de urgência declarado/inferido. Afeta prioridade e regras de expediente (ver §5). */
 export const Urgency = z.enum(['low', 'normal', 'high', 'emergency']);
@@ -191,6 +192,11 @@ export const ParsedTurn = z
     confidence: z.number().min(0).max(1),
     /** Preenchido quando o LlmIntentParser recaiu nas regras. */
     fallback_reason: z.enum(FALLBACK_REASONS).optional(),
+    /**
+     * Atos sociais e políticos propostos (ADR 0010 §5.2): só classificação e intensidade, até 3.
+     * Ausente = nenhum. A regra confirma e decide o efeito no commit.
+     */
+    social_acts: z.array(SocialAct).max(3).optional(),
   })
   .strict()
   .superRefine((t, ctx) => {

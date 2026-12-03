@@ -34,6 +34,8 @@ import {
   type ValidatorConfig,
 } from '../domain/agent/index.js';
 import { writeMemory } from '../domain/memory/index.js';
+import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
+import { SocialActRules } from '../domain/relations/SocialActRules.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
@@ -166,6 +168,8 @@ export interface AgentDeps {
   rulesParser?: IntentParser;
   assembler?: ContextAssembler;
   config?: Partial<AgentConfig>;
+  /** Relações, atos sociais e carma (ADR 0010). Padrão: DEFAULT_REL_CONFIG (LW_REL_*). */
+  relations?: RelConfig;
 }
 
 /** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
@@ -227,6 +231,7 @@ export class AgentService {
   private readonly assembler: ContextAssembler;
   private readonly cfg: AgentConfig;
   private readonly resolver: IntentResolver;
+  private readonly social: SocialActRules;
 
   constructor(private readonly deps: AgentDeps) {
     // Com o worker de turno, o parse roda fora de qualquer transação: o adaptador LLM é aceito
@@ -236,6 +241,7 @@ export class AgentService {
     this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
+    this.social = new SocialActRules(deps.relations ?? DEFAULT_REL_CONFIG);
   }
 
   get parserName(): IntentParser['name'] {
@@ -492,7 +498,7 @@ export class AgentService {
       requester_citizen_id: requesterId,
       requester_qbox_citizenid: req.qbox_citizenid,
     });
-    const decision = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, { message_text: msg.text });
+    const validated = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, { message_text: msg.text });
 
     // Destinatário validado e normalizado NESTA transação, antes de qualquer tarefa: sem endereço
     // que a ponte aceite, recusa o turno (sem decisão, sem tarefa, sem comando).
@@ -502,6 +508,23 @@ export class AgentService {
       return { status: 'ignored' };
     }
     const replyTarget: ReplyTarget = { ...addr, requester_label: req.label, npc_name: snapshot.display_name };
+    // ADR 0010 §8.1: atos sociais (social_acts → par → carma → memórias), faixas do tom em
+    // decision.reply_facts.tone, R-REL-01 e a pergunta/resposta social. Antes de compor e
+    // conferir a resposta: o texto conferido aqui é o mesmo que deliverReply recompõe.
+    // Travas: o NPC já está travado (readNpcSnapshot); daqui só o par NPC → falante (§8.3).
+    const decision = await this.social.apply(client, {
+      eventId,
+      npcId,
+      speakerId: requesterId,
+      speakerLabel: req.label,
+      text: msg.text,
+      turn,
+      decision: validated,
+      at: vt,
+      ingestSeq: prep.ingestSeq,
+      npcPhone: msg.to_number,
+      speakerQboxId: msg.from_citizenid ?? null,
+    });
     // A resposta (template + ReplyGuard) já é composta e conferida contra o contrato aqui: um
     // payload que o outbox recusaria derruba o turno antes de criar tarefa (vira turno falho).
     // O id da decisão nasce aqui porque é a semente da variante do template (a mesma que a 2ª

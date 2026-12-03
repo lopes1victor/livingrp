@@ -1,0 +1,206 @@
+// RelationshipEventConsumer (ADR 0010 §4.4, §6.3, §8.3): aplica nos pares o efeito dos eventos
+// econômicos e de tarefa DEPOIS do COMMIT de quem os produziu, numa transação própria. A folha
+// (C5), o ledger e o TaskEngine não travam par nenhum: eles só gravam o fato (período pago ou
+// falho, tarefa falha), e este consumidor lê a fila derivada desses fatos.
+//
+// Fila reconstruível: um fato está pendente enquanto não existe entrada no livro com a causa dele
+// (relationship_entries.caused_by). Fatos mais velhos que LW_REL_SOURCE_MAX_AGE_D dias virtuais,
+// ou de sujeito que não é individualizado, nunca entram (efeito descartado, §4.5).
+//
+// Lote: trava primeiro todos os cidadãos sujeitos por id, depois os pares em ordem de
+// (subject_id, object_id) (a escrita de cada um, já ordenada). Nunca um par antes de um cidadão.
+//
+// Também roda, fora do tick: a poda normal (§4.6) e a conferência de drift (§4.3).
+import type { Logger } from 'pino';
+import { withTransaction, type Pool, type PoolClient } from '../../db.js';
+import type { RelConfig } from './config.js';
+import { eventDelta, type Axes } from './math.js';
+import { checkDrift, lockCitizens, pruneSubject, writeEntry } from './repository.js';
+
+const DAY_MS = 86_400_000;
+/** Idade máxima (dias virtuais) de um fato ainda aplicado ao par. */
+export const SOURCE_MAX_AGE_D = 7;
+
+export interface PairEvent {
+  subject: string;
+  object: string;
+  kind: string;
+  source: 'economy' | 'task';
+  causedBy: string;
+  points: Partial<Axes>;
+}
+
+/** Efeitos base em pontos (§4.4). */
+export const SOURCE_EFFECTS = {
+  period_paid: { trust: 5, affection: 2 },
+  period_failed: { trust: -5, anger: 5 },
+  task_no_show: { trust: -6, anger: 4 },
+} as const satisfies Record<string, Partial<Axes>>;
+
+export interface ConsumerDeps {
+  pool: Pool;
+  cfg: RelConfig;
+  /** Instante virtual atual (ctx.virtualTime do consumidor). */
+  now: (client: PoolClient) => Promise<Date>;
+  logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+}
+
+/** Fatos pendentes, já com sujeito e objeto (só sujeito NPC individualizado e vivo). */
+export async function pendingPairEvents(client: PoolClient, at: Date, limit: number): Promise<PairEvent[]> {
+  const since = new Date(at.getTime() - SOURCE_MAX_AGE_D * DAY_MS);
+  const periods = await client.query<{ occupation_id: string; period_no: number; status: string; npc: string; employer: string }>(
+    `SELECT p.occupation_id, p.period_no, p.status, o.citizen_id AS npc, o.employer_citizen_id AS employer
+       FROM contract_pay_periods p
+       JOIN occupations o ON o.id = p.occupation_id
+       JOIN citizens c ON c.id = o.citizen_id
+      WHERE p.status IN ('paid', 'failed') AND o.employer_citizen_id IS NOT NULL AND p.due_virtual >= $1
+        AND c.kind = 'npc' AND c.population_tier = 'individual' AND c.status = 'alive'
+        AND NOT EXISTS (SELECT 1 FROM relationship_entries e
+                         WHERE e.caused_by = 'contract:' || p.occupation_id || ':period:' || p.period_no)
+      ORDER BY p.due_virtual, p.occupation_id, p.period_no
+      LIMIT $2`,
+    [since, limit],
+  );
+  const noShows = await client.query<{ id: string; npc: string; requester: string }>(
+    `SELECT t.id, t.assignee_citizen_id AS npc, t.requester_citizen_id AS requester
+       FROM tasks t JOIN citizens c ON c.id = t.assignee_citizen_id
+      WHERE t.status = 'failed' AND t.failure_reason = 'player_no_show' AND t.requester_citizen_id IS NOT NULL
+        AND t.assignee_citizen_id <> t.requester_citizen_id AND t.finished_at >= now() - interval '7 days'
+        AND c.kind = 'npc' AND c.population_tier = 'individual' AND c.status = 'alive'
+        AND NOT EXISTS (SELECT 1 FROM relationship_entries e WHERE e.caused_by = 'task:' || t.id || ':failed')
+      ORDER BY t.finished_at, t.id
+      LIMIT $1`,
+    [limit],
+  );
+  return [
+    ...periods.rows.map((p) => ({
+      subject: p.npc,
+      object: p.employer,
+      kind: p.status === 'paid' ? 'period_paid' : 'period_failed',
+      source: 'economy' as const,
+      causedBy: `contract:${p.occupation_id}:period:${p.period_no}`,
+      points: p.status === 'paid' ? SOURCE_EFFECTS.period_paid : SOURCE_EFFECTS.period_failed,
+    })),
+    ...noShows.rows.map((t) => ({
+      subject: t.npc,
+      object: t.requester,
+      kind: 'task_no_show',
+      source: 'task' as const,
+      causedBy: `task:${t.id}:failed`,
+      points: SOURCE_EFFECTS.task_no_show,
+    })),
+  ];
+}
+
+/**
+ * Aplica um lote de fatos na ordem global: cidadãos sujeitos por id, depois pares ordenados.
+ * Idempotente: a chave de efeito é `<causa>:eff:<sujeito>:<objeto>`.
+ */
+export async function applyPairEvents(client: PoolClient, cfg: RelConfig, events: readonly PairEvent[], at: Date): Promise<number> {
+  if (events.length === 0) return 0;
+  await lockCitizens(client, events.map((e) => e.subject));
+  const sorted = [...events].sort((a, b) =>
+    a.subject !== b.subject ? (a.subject < b.subject ? -1 : 1) : a.object !== b.object ? (a.object < b.object ? -1 : 1) : a.causedBy < b.causedBy ? -1 : 1,
+  );
+  let applied = 0;
+  for (const e of sorted) {
+    const r = await writeEntry(client, cfg, {
+      subject: e.subject,
+      object: e.object,
+      kind: e.kind,
+      source: e.source,
+      idempotencyKey: `${e.causedBy}:eff:${e.subject}:${e.object}`,
+      causedBy: e.causedBy,
+      at,
+      delta: (_cur, temp) => eventDelta(e.points, temp),
+    });
+    if (r.created) applied++;
+  }
+  return applied;
+}
+
+export class RelationshipEventConsumer {
+  private timer: NodeJS.Timeout | undefined;
+  private running: Promise<void> | null = null;
+  private stopped = false;
+
+  constructor(private readonly deps: ConsumerDeps) {}
+
+  /** Uma passada: fatos pendentes, poda e drift. Devolve quantas entradas gravou. */
+  async drain(opts: { batch?: number; prune?: boolean; drift?: boolean } = {}): Promise<{ applied: number; pruned: number; drift: number }> {
+    const batch = opts.batch ?? 200;
+    let applied = 0;
+    for (;;) {
+      const n = await withTransaction(this.deps.pool, async (client) => {
+        const at = await this.deps.now(client);
+        const events = await pendingPairEvents(client, at, batch);
+        return { got: events.length, wrote: await applyPairEvents(client, this.deps.cfg, events, at) };
+      });
+      applied += n.wrote;
+      if (n.got < batch || n.wrote === 0) break;
+    }
+    let pruned = 0;
+    if (opts.prune !== false) pruned = await this.prune();
+    let drift = 0;
+    if (opts.drift) drift = await this.drift();
+    return { applied, pruned, drift };
+  }
+
+  /** Poda normal: um sujeito por transação (cidadão → pares em ordem), teto de 50 pares. */
+  async prune(): Promise<number> {
+    const subjects = await withTransaction(this.deps.pool, async (client) => {
+      const at = await this.deps.now(client);
+      const cutoff = new Date(at.getTime() - this.deps.cfg.pruneAfterD * DAY_MS);
+      const { rows } = await client.query<{ subject_id: string }>(
+        `SELECT DISTINCT subject_id FROM relationship_state
+          WHERE last_seq IS NOT NULL AND last_interaction_virtual < $1 ORDER BY subject_id LIMIT 20`,
+        [cutoff],
+      );
+      return rows.map((r) => r.subject_id);
+    });
+    let pruned = 0;
+    for (const s of subjects) {
+      pruned += await withTransaction(this.deps.pool, async (client) => pruneSubject(client, this.deps.cfg, s, await this.deps.now(client)));
+    }
+    return pruned;
+  }
+
+  /** Conferência de drift: sem ids no alerta; o total vai para /metrics. */
+  async drift(sample = 50): Promise<number> {
+    return withTransaction(this.deps.pool, async (client) => {
+      const r = await checkDrift(client, sample);
+      if (r.drift > 0) {
+        this.deps.logger.error({ alert: 'relationship.drift', checked: r.checked, drift: r.drift }, 'ALERTA relações: cache diverge do replay');
+        await client.query(
+          `INSERT INTO world_events (id, type, payload, occurred_at, caused_by) VALUES (gen_random_uuid(), 'relationship.drift', $1, now(), 'job:relationship_drift')`,
+          [JSON.stringify({ checked: r.checked, drift: r.drift })],
+        );
+      }
+      return r.drift;
+    });
+  }
+
+  start(): void {
+    if (!this.deps.cfg.enabled || this.timer) return;
+    let n = 0;
+    const tick = () => {
+      if (this.stopped || this.running) return;
+      n++;
+      this.running = this.drain({ drift: n % 60 === 0 })
+        .then(() => undefined)
+        .catch((err) => this.deps.logger.error({ err, alert: 'relationship_consumer_failed' }, 'relações: falha no consumidor'))
+        .finally(() => {
+          this.running = null;
+        });
+    };
+    this.timer = setInterval(tick, this.deps.cfg.workerPollMs);
+    this.timer.unref?.();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    await this.running;
+  }
+}
