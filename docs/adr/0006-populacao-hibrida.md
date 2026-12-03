@@ -391,6 +391,22 @@ registry.register('demographic', 'population.reconcile', reconcile);   // INSERT
 - Promoções e rebaixamentos que tocam muitas linhas rodam no **worker** (uma transação por pedido/domicílio), não no tick; o handler só seleciona e enfileira.
 - A reconciliação roda no worker em `REPEATABLE READ READ ONLY`. Erro dela vira `status = 'error'` + alerta; o tick já terminou e não é revertido.
 
+### 9.1 Fluxos demográficos implementados (F3-03, PR #45)
+
+- **Coortes:** óbitos, envelhecimento e nascimentos por célula, com taxas anuais configuráveis (`LW_POP_RATES`) e arredondamento probabilístico semeado (`LW_POP_SEED`, N, célula). As frações ficam em `carry`, e `carry.tick` marca a última N aplicada.
+- **Óbito de individualizado:** via `markCitizenDeadTx`, com evento `death` por episódio. Na mesma transação, a morte encerra os contratos (`ended_reason = 'death'`) e cancela as cobranças ainda não entregues à ponte; as já entregues seguem a conciliação.
+- **Quem não morre pelo fluxo:**
+  - NPC em deslocamento;
+  - NPC com tarefa não terminal;
+  - NPC materializado;
+  - protagonista do slice (`demotion_locked_reason = 'slice_protagonist'`, e, enquanto `LW_POP_PROTECT_SLICE` estiver ligada, os cidadãos do seed do Carlos e os domicílios deles).
+- **Nascimento em família individualizada (simplificação do MVP):** uma mulher viva de 15 a 54 anos tem a chance da fecundidade da faixa quando:
+  - há **outro adulto** (18+) vivo no domicílio;
+  - não há bebê de menos de 1 ano na casa.
+
+  O outro adulto **não precisa ser parceiro**: um pai, uma avó ou um filho adulto também contam. É uma regra simples e sem LLM, aceita para o MVP. Quando houver relações (cônjuge) no modelo, a regra passa a exigir parceiro, para não gerar nascimentos estranhos (documento §6.2: evitar eventos arbitrários). No máximo um nascimento por domicílio e tick. O bebê é um cidadão `individual` novo, no domicílio, com evento `birth`, e não passa pelo pedido de promoção `family:` do §7.1.
+- **Erro nunca derruba o tick:** cada efeito roda num savepoint com R2/R3 antecipadas (`SET CONSTRAINTS … IMMEDIATE`); a falha vira `system_alerts` `population.flow_failed`.
+
 ## 10. API e observabilidade
 
 - `GET /v1/admin/population/summary?region=` → totais, individualizados, coortes, última reconciliação, pedidos abertos.

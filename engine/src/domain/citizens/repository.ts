@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import type { Pool, PoolClient } from '../../db.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { withTransaction } from '../../db.js';
+import { endEmploymentOnDeath } from '../employment/death.js';
 import {
   causedBySchema,
   logicalPositionSchema,
@@ -797,6 +798,13 @@ export async function markCitizenDeadTx(client: PoolClient, input: MarkCitizenDe
     // Livro demográfico (ADR 0006): a morte de um individualizado é um evento 'death' com −1
     // na região dele, na mesma transação (R3 conferida no COMMIT).
     await recordIndividualDeath(client, citizen.id, causedBy.data, input.virtualTime);
+    // Emprego (revisão do #45): contratos encerrados por 'death' e cobranças ainda não entregues
+    // à ponte canceladas, na mesma transação do óbito.
+    await endEmploymentOnDeath(client, {
+      citizenId: citizen.id,
+      causedBy: causedBy.data,
+      virtualTime: input.virtualTime ?? (await worldVirtualTime(client)),
+    });
     if (final !== undefined && !deepEqual(final, current)) {
       await client.query(`SELECT lw_set_cause('position_cause', $1)`, [causedBy.data]);
       await client.query(`UPDATE citizens SET status = 'dead', logical_position = $2::jsonb WHERE id = $1`, [

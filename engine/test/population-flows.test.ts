@@ -1,7 +1,8 @@
 // Fluxos demográficos (F3-03; ADR 0006 §9, TCK-03; documento §6.1–§6.4): nascimentos, óbitos e
 // envelhecimento no tick `demographic`, com reconciliação R1–R3 sempre fechando.
 import { pino } from 'pino';
-import { afterAll, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry, TickScheduler, type TickContext } from '../src/clock/scheduler.js';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
@@ -24,6 +25,9 @@ import {
   type FlowReport,
 } from '../src/domain/population/index.js';
 import { loadConfig } from '../src/config.js';
+import { DeferredCommands } from '../src/commands/outbox.js';
+import { markCitizenDead } from '../src/domain/citizens/repository.js';
+import { confirmJobOffer, createJobOffer, runPayrollTick } from '../src/domain/employment/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
@@ -33,9 +37,12 @@ const VT = new Date('2026-12-03T12:00:00.000Z');
 const DAY_S = 86_400;
 const dbs: TestDatabase[] = [];
 
-afterAll(async () => {
-  for (const db of dbs) await db.drop();
-});
+// Cada teste apaga os próprios bancos (o teste de um ano é longo; não acumular conexões).
+async function dropAll(): Promise<void> {
+  while (dbs.length > 0) await dbs.pop()!.drop();
+}
+afterEach(dropAll, 180_000);
+afterAll(dropAll, 180_000);
 
 async function freshDb(name: string): Promise<TestDatabase> {
   const db = await createTestDatabase(name);
@@ -266,7 +273,7 @@ describe('individualizados', () => {
       mortality: { '0_4': 50, '5_14': 50, '15_24': 50, '25_34': 50, '35_44': 50, '45_54': 50, '55_64': 50, '65_plus': 50 },
       fertility: { '15_24': 0, '25_34': 0, '35_44': 0, '45_54': 0 },
     });
-    const r = await flowsAt(db.pool, TICK0, { seed: 'd', rates, dtYears: 1 });
+    const r = await flowsAt(db.pool, TICK0, { seed: 'd', rates, dtYears: 1, protectSlice: false });
     expect(r.individualDeaths).toBe(alive);
     const carlos = await db.pool.query(`SELECT status, status_caused_by FROM citizens WHERE id = $1`, [SEED_IDS.citizens.carlos]);
     expect(carlos.rows[0]).toEqual({ status: 'dead', status_caused_by: `tick:demographic:${TICK0}` });
@@ -279,13 +286,33 @@ describe('individualizados', () => {
     expect((await computeReconciliation(db.pool)).ok).toBe(true);
   });
 
-  it('quem está em deslocamento ou com tarefa ativa não morre pelo fluxo', async () => {
+  it('quem está em deslocamento, com tarefa não terminal ou materializado não morre pelo fluxo', async () => {
     const db = await mvpDb('flw_ind_protect');
     const { carlos, marta, lucas } = SEED_IDS.citizens;
+    const others = (
+      await db.pool.query<{ id: string }>(
+        `SELECT id FROM citizens WHERE kind = 'npc' AND status = 'alive' AND NOT (id = ANY($1::uuid[])) ORDER BY id LIMIT 5`,
+        [[carlos, marta, lucas]],
+      )
+    ).rows.map((r) => r.id);
+    const [accepted, enRoute, arrived, materialized, commanded] = others as [string, string, string, string, string];
+    const task = (who: string, status: string) =>
+      db.pool.query(
+        `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by, deadline_virtual)
+         VALUES ('PICKUP_PLAYER', true, $1, $2, 'test:tarefa', '2026-12-31T00:00:00Z')`,
+        [who, status],
+      );
+    await task(carlos, 'in_progress');
+    await task(accepted, 'accepted');
+    await task(enRoute, 'en_route');
+    await task(arrived, 'arrived');
     await db.pool.query(
-      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by, deadline_virtual)
-       VALUES ('PICKUP_PLAYER', true, $1, 'in_progress', 'test:tarefa', '2026-12-31T00:00:00Z')`,
-      [carlos],
+      `INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'npc.entity.state', $2::jsonb, now())`,
+      [randomUUID(), JSON.stringify({ citizen_id: materialized, state: 'materialized' })],
+    );
+    await db.pool.query(
+      `INSERT INTO bridge_commands (type, payload, caused_by) VALUES ('npc.materialize', $1::jsonb, 'test:cmd')`,
+      [JSON.stringify({ citizen_id: commanded })],
     );
     await withTransaction(db.pool, async (c) => {
       await c.query(`SELECT lw_set_cause('position_cause', 'test:viagem')`);
@@ -297,9 +324,67 @@ describe('individualizados', () => {
       );
     });
     const all50 = Object.fromEntries(['0_4', '5_14', '15_24', '25_34', '35_44', '45_54', '55_64', '65_plus'].map((b) => [b, 50]));
-    await flowsAt(db.pool, TICK0, { seed: 'p', rates: resolvePopulationRates({ mortality: all50 }), dtYears: 1 });
-    const st = await db.pool.query(`SELECT id, status FROM citizens WHERE id = ANY($1::uuid[])`, [[carlos, marta, lucas]]);
-    expect(Object.fromEntries(st.rows.map((r) => [r.id, r.status]))).toEqual({ [carlos]: 'alive', [marta]: 'alive', [lucas]: 'dead' });
+    await flowsAt(db.pool, TICK0, { seed: 'p', rates: resolvePopulationRates({ mortality: all50 }), dtYears: 1, protectSlice: false });
+    const ids = [carlos, marta, lucas, ...others];
+    const st = await db.pool.query(`SELECT id, status FROM citizens WHERE id = ANY($1::uuid[])`, [ids]);
+    const status = Object.fromEntries(st.rows.map((r) => [r.id, r.status]));
+    expect(status).toEqual({
+      [carlos]: 'alive',
+      [marta]: 'alive',
+      [lucas]: 'dead',
+      [accepted]: 'alive',
+      [enRoute]: 'alive',
+      [arrived]: 'alive',
+      [materialized]: 'alive',
+      [commanded]: 'alive',
+    });
+    // Nenhuma tarefa aberta ficou com dono morto.
+    const zombie = await db.pool.query(
+      `SELECT 1 FROM tasks t JOIN citizens c ON c.id = t.assignee_citizen_id
+        WHERE c.status = 'dead' AND t.status NOT IN ('completed', 'failed', 'cancelled')`,
+    );
+    expect(zombie.rowCount).toBe(0);
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
+
+  it('protagonistas do slice não morrem nem têm filho pelo fluxo (LW_POP_PROTECT_SLICE e trava slice_protagonist)', async () => {
+    const db = await mvpDb('flw_slice');
+    const { carlos, marta, lucas } = SEED_IDS.citizens;
+    // Um individualizado gerado com a trava do #44, e a família dele.
+    const locked = (
+      await db.pool.query<{ id: string; household_id: string }>(
+        `SELECT c.id, m.household_id FROM citizens c JOIN household_members m ON m.citizen_id = c.id AND m.left_at IS NULL
+          WHERE c.kind = 'npc' AND c.sex = 'f' AND c.birth_date > '1985-01-01' AND c.birth_date < '2005-01-01'
+            AND m.household_id <> $1
+            AND EXISTS (SELECT 1 FROM household_members o JOIN citizens a ON a.id = o.citizen_id
+                         WHERE o.household_id = m.household_id AND o.left_at IS NULL AND a.id <> c.id AND a.birth_date < '2008-01-01')
+            AND NOT EXISTS (SELECT 1 FROM household_members o JOIN citizens k ON k.id = o.citizen_id
+                             WHERE o.household_id = m.household_id AND o.left_at IS NULL AND k.birth_date > '2025-11-01')
+          ORDER BY c.id LIMIT 1`,
+        [SEED_IDS.household],
+      )
+    ).rows[0]!;
+    await db.pool.query(`UPDATE citizens SET demotion_locked_reason = 'slice_protagonist' WHERE id = $1`, [locked.id]);
+    const all50 = Object.fromEntries(['15_24', '25_34', '35_44', '45_54'].map((b) => [b, 50]));
+    const rates = resolvePopulationRates({ fertility: all50 });
+    // Primeiro só nascimentos (mortalidade padrão, quase nula em 1 dia), depois só óbitos.
+    const births = await flowsAt(db.pool, TICK0, { seed: 's', rates, dtYears: 1 });
+    expect(births.familyBirths).toBeGreaterThan(0);
+    const babiesIn = async (hh: string) =>
+      (
+        await db.pool.query(
+          `SELECT 1 FROM demographic_events WHERE type = 'birth' AND idempotency_key LIKE '%:birth:hh:' || $1`,
+          [hh],
+        )
+      ).rowCount;
+    expect(await babiesIn(SEED_IDS.household)).toBe(0);
+    expect(await babiesIn(locked.household_id)).toBe(0);
+    const allMort = Object.fromEntries(['0_4', '5_14', '15_24', '25_34', '35_44', '45_54', '55_64', '65_plus'].map((b) => [b, 50]));
+    const deaths = await flowsAt(db.pool, TICK0 + 1n, { seed: 's', rates: resolvePopulationRates({ mortality: allMort }), dtYears: 1 });
+    expect(deaths.individualDeaths).toBeGreaterThan(0);
+    const st = await db.pool.query(`SELECT id, status FROM citizens WHERE id = ANY($1::uuid[])`, [[carlos, marta, lucas, locked.id]]);
+    expect(st.rows.every((r) => r.status === 'alive')).toBe(true);
+    expect(st.rows).toHaveLength(4);
     expect((await computeReconciliation(db.pool)).ok).toBe(true);
   });
 
@@ -307,7 +392,7 @@ describe('individualizados', () => {
     const db = await mvpDb('flw_fam_birth');
     const rates = resolvePopulationRates({ fertility: { '15_24': 50, '25_34': 50, '35_44': 50, '45_54': 50 }, mortality: { '0_4': 0 } });
     const totalBefore = await stateTotal(db.pool);
-    const r1 = await flowsAt(db.pool, TICK0, { seed: 'b', rates, dtYears: 1 });
+    const r1 = await flowsAt(db.pool, TICK0, { seed: 'b', rates, dtYears: 1, protectSlice: false });
     expect(r1.familyBirths).toBeGreaterThan(0);
     const kid = await db.pool.query(
       `SELECT c.id, c.first_name, c.last_name, c.birth_date::text AS birth_date, c.region, c.population_tier, c.logical_position, m.role
@@ -326,10 +411,93 @@ describe('individualizados', () => {
     );
     expect(ev.rows).toEqual([{ type: 'birth', caused_by: `tick:demographic:${TICK0}`, delta: 1, region_code: 'los_santos' }]);
     // Mesmo tick de novo e tick seguinte: o bebê de menos de 1 ano bloqueia outro nascimento na casa.
-    expect((await flowsAt(db.pool, TICK0, { seed: 'b', rates, dtYears: 1 })).familyBirths).toBe(0);
-    expect((await flowsAt(db.pool, TICK0 + 1n, { seed: 'b', rates, dtYears: 1 })).familyBirths).toBe(0);
+    expect((await flowsAt(db.pool, TICK0, { seed: 'b', rates, dtYears: 1, protectSlice: false })).familyBirths).toBe(0);
+    expect((await flowsAt(db.pool, TICK0 + 1n, { seed: 'b', rates, dtYears: 1, protectSlice: false })).familyBirths).toBe(0);
     const sums = await sumByType(db.pool);
     expect(await stateTotal(db.pool)).toBe(totalBefore + (sums.birth ?? 0) + (sums.death ?? 0));
+    expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
+});
+
+describe('morte e emprego', () => {
+  it('a morte encerra o contrato (death), cancela a cobrança não entregue e a já entregue segue; a folha não cobra mais', async () => {
+    const db = await freshDb('flw_contract');
+    await seedCarlos(db.pool);
+    const carlos = SEED_IDS.citizens.carlos;
+    const player = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO citizens (kind, first_name, last_name, qbox_citizenid, phone_number) VALUES ('player', 'Joana', 'Silva', 'QBX00001', '4155550001') RETURNING id`,
+      )
+    ).rows[0]!.id;
+    const T0 = VT;
+    const at = (days: number) => new Date(T0.getTime() + days * DAY_S * 1000);
+    const { offer } = await createJobOffer(db.pool, {
+      idempotency_key: 'flw-hire',
+      npc_citizen_id: carlos,
+      employer_citizen_id: player,
+      wage_cents: 30_000,
+      pay_period: 'daily',
+      ttl_minutes: 30,
+      caused_by: 'decision:flw',
+      virtual_time: T0,
+    });
+    const hired = await confirmJobOffer(
+      db.pool,
+      { offer_id: offer.id, employer_citizen_id: player, caused_by: 'event:hire', virtual_time: at(0.001) },
+      { decideHire: () => ({ outcome: 'accept' }) },
+    );
+    if (hired.outcome !== 'hired') throw new Error(hired.outcome);
+    const occ = hired.contract.occupation_id;
+    const sent: string[] = [];
+    const payroll = (tickNo: bigint, when: Date) =>
+      withTransaction(db.pool, async (client) => {
+        const deferred = new DeferredCommands();
+        const ctx: TickContext = {
+          client,
+          kind: 'slow',
+          tickNo,
+          virtualTime: when,
+          causedBy: `tick:slow:${tickNo}`,
+          enqueueCommand: (input) => {
+            sent.push(input.type);
+            deferred.add(input);
+          },
+          log: logger,
+        };
+        const r = await runPayrollTick(ctx);
+        await deferred.flush(client);
+        return r;
+      });
+    await payroll(1n, at(2.01)); // períodos 0 e 1 vencidos → 2 cobranças
+    expect(sent).toEqual(['money.charge_player', 'money.charge_player']);
+    // A cobrança do período 0 já foi entregue à ponte; a do período 1 não.
+    await db.pool.query(
+      `UPDATE bridge_commands SET delivered_at = now(), delivery_count = 1 WHERE idempotency_key = $1`,
+      [`salary:${occ}:0:a1`],
+    );
+    await markCitizenDead(db.pool, { citizenId: carlos, causedBy: 'event:acidente', virtualTime: at(2.5) });
+
+    const contract = await db.pool.query(`SELECT ended_reason, ended_caused_by, valid_to FROM occupations WHERE id = $1`, [occ]);
+    expect(contract.rows[0]).toMatchObject({ ended_reason: 'death', ended_caused_by: 'event:acidente', valid_to: at(2.5) });
+    const periods = await db.pool.query(
+      `SELECT p.period_no, p.status, mr.status AS mr_status, mr.failure_reason, b.status AS cmd_status, b.result->>'detail' AS cmd_detail
+         FROM contract_pay_periods p JOIN money_requests mr ON mr.id = p.money_request_id
+         JOIN bridge_commands b ON b.idempotency_key = 'salary:' || p.occupation_id || ':' || p.period_no || ':a1'
+        WHERE p.occupation_id = $1 ORDER BY p.period_no`,
+      [occ],
+    );
+    expect(periods.rows).toEqual([
+      { period_no: 0, status: 'requested', mr_status: 'requested', failure_reason: null, cmd_status: 'pending', cmd_detail: null },
+      { period_no: 1, status: 'failed', mr_status: 'failed', failure_reason: 'cancelled: morte do NPC', cmd_status: 'failed', cmd_detail: 'citizen_dead' },
+    ]);
+    // A ocupação autônoma não oferece mais o morto.
+    expect((await db.pool.query(`SELECT available_for_hire FROM occupations WHERE id = $1`, [SEED_IDS.carlosOccupation])).rows[0].available_for_hire).toBe(false);
+
+    // Folha seguinte (dias depois): nenhuma cobrança nova.
+    sent.length = 0;
+    await payroll(2n, at(6));
+    expect(sent.filter((t) => t === 'money.charge_player')).toEqual([]);
+    expect((await db.pool.query(`SELECT count(*)::int AS n FROM contract_pay_periods WHERE occupation_id = $1`, [occ])).rows[0].n).toBe(2);
     expect((await computeReconciliation(db.pool)).ok).toBe(true);
   });
 });

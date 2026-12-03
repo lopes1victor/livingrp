@@ -1,5 +1,6 @@
 import type { TickContext } from '../../clock/scheduler.js';
 import type { PoolClient } from '../../db.js';
+import { SEED_IDS } from '../../seed/carlos.js';
 import { markCitizenDeadTx } from '../citizens/repository.js';
 import { FIRST_F, FIRST_M, lockRegion } from './generator.js';
 import { ensureCell, moveCell, moveCitizen, openEvent, type AgeBand, type CellKey, type IncomeBand, type Sex, type WorkStatus } from './ledger.js';
@@ -23,12 +24,19 @@ import { DEFAULT_POPULATION_RATES, type PopulationRates } from './rates.js';
  *
  * Individualizados:
  *  - óbito com a mesma tabela de mortalidade pela idade (birth_date), via markCitizenDeadTx, que
- *    grava o evento 'death' por episódio (death:<id>:<n>). Fica de fora quem está em deslocamento
- *    ou tem tarefa pendente/em andamento (o corpo e a tarefa seriam decididos pela camada física);
+ *    grava o evento 'death' por episódio (death:<id>:<n>) e encerra contratos e cobranças não
+ *    entregues (employment/death.ts). Fica de fora quem está em deslocamento, tem tarefa não
+ *    terminal (pending, accepted, en_route, arrived, in_progress) ou está materializado (último
+ *    npc.entity.state diferente de dematerialized, ou comando físico npc.* pendente): o corpo e a
+ *    tarefa seriam decididos pela camada física;
  *  - nascimento em família individualizada (documento §6.1): mulher viva de 15 a 54 anos, com
  *    outro adulto no domicílio e sem bebê de menos de 1 ano na casa, tem a chance da fecundidade
  *    da faixa; o recém-nascido é um cidadão individual novo, no domicílio (papel 'child'), com
- *    evento 'birth' (+1 na região). Regra simples, sem LLM.
+ *    evento 'birth' (+1 na região). Regra simples, sem LLM. Simplificação (ADR 0006 §9.1): o
+ *    "outro adulto" não precisa ser parceiro;
+ *  - protagonistas do slice nunca morrem nem têm filho pelo fluxo: quem tem
+ *    demotion_locked_reason = 'slice_protagonist' (#44) e, com `protectSlice` (padrão true,
+ *    LW_POP_PROTECT_SLICE), os cidadãos do seed do Carlos e os domicílios deles.
  *
  * Exatamente uma vez: o tick roda uma vez por N (CAS em world_ticks) e as chaves dos eventos são
  * `tick:demographic:<N>:<tipo>:<cohort_id>` e `tick:demographic:<N>:birth:hh:<household_id>`;
@@ -47,6 +55,15 @@ export interface FlowOptions {
   rates: PopulationRates;
   /** Δt em anos; padrão: intervalo do tick `demographic` em world_ticks. */
   dtYears?: number;
+  /** Exclui o seed do Carlos (cidadãos e domicílios) de óbitos e nascimentos (padrão true). */
+  protectSlice?: boolean;
+}
+
+/** Cidadãos e domicílios fora do fluxo automático de individualizados. */
+function sliceIds(opts: FlowOptions): { citizens: string[]; households: string[] } {
+  return opts.protectSlice === false
+    ? { citizens: [], households: [] }
+    : { citizens: Object.values(SEED_IDS.citizens), households: [SEED_IDS.household] };
 }
 
 export interface FlowReport {
@@ -193,14 +210,24 @@ const probability = (annualRate: number, dt: number) => 1 - Math.exp(-annualRate
 // ---------------------------------------------------------------------------
 
 async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, report: FlowReport): Promise<void> {
+  const slice = sliceIds(opts);
   const { rows } = await ctx.client.query<{ id: string; age: number | null }>(
     `SELECT c.id, extract(year FROM age($1::timestamptz, c.birth_date::timestamptz))::int AS age
        FROM citizens c
       WHERE c.kind = 'npc' AND c.population_tier = 'individual' AND c.status = 'alive'
+        AND coalesce(c.demotion_locked_reason, '') <> 'slice_protagonist'
+        AND NOT (c.id = ANY($2::uuid[]))
         AND coalesce(c.logical_position->>'kind', '') <> 'in_transit'
-        AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.assignee_citizen_id = c.id AND t.status IN ('pending', 'in_progress'))
+        AND NOT EXISTS (SELECT 1 FROM tasks t
+                         WHERE t.assignee_citizen_id = c.id AND t.status NOT IN ('completed', 'failed', 'cancelled'))
+        -- materializado: comando físico pendente ou último npc.entity.state ≠ dematerialized
+        AND NOT EXISTS (SELECT 1 FROM bridge_commands b
+                         WHERE b.status = 'pending' AND b.type LIKE 'npc.%' AND b.payload->>'citizen_id' = c.id::text)
+        AND coalesce((SELECT w.payload->>'state' FROM world_events w
+                       WHERE w.type = 'npc.entity.state' AND w.payload->>'citizen_id' = c.id::text
+                       ORDER BY w.ingest_seq DESC LIMIT 1), 'dematerialized') = 'dematerialized'
       ORDER BY c.id`,
-    [ctx.virtualTime],
+    [ctx.virtualTime, slice.citizens],
   );
   for (const r of rows) {
     const band = ageBandOf(r.age ?? 40);
@@ -218,6 +245,7 @@ async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, rep
 }
 
 async function familyBirths(ctx: FlowCtx, opts: FlowOptions, dt: number, report: FlowReport): Promise<void> {
+  const slice = sliceIds(opts);
   const { rows } = await ctx.client.query<{
     id: string;
     last_name: string;
@@ -234,6 +262,12 @@ async function familyBirths(ctx: FlowCtx, opts: FlowOptions, dt: number, report:
        JOIN households h ON h.id = m.household_id
       WHERE c.kind = 'npc' AND c.population_tier = 'individual' AND c.status = 'alive' AND c.sex = 'f'
         AND c.birth_date IS NOT NULL
+        AND NOT (m.household_id = ANY($3::uuid[]))
+        -- domicílio com protagonista (trava do #44 ou seed do Carlos) fica de fora inteiro
+        AND NOT EXISTS (
+          SELECT 1 FROM household_members pm JOIN citizens pc ON pc.id = pm.citizen_id
+           WHERE pm.household_id = m.household_id AND pm.left_at IS NULL
+             AND (pc.demotion_locked_reason = 'slice_protagonist' OR pc.id = ANY($2::uuid[])))
         AND c.birth_date <= ($1::timestamptz - interval '15 years')::date
         AND c.birth_date >  ($1::timestamptz - interval '55 years')::date
         AND EXISTS (
@@ -245,7 +279,7 @@ async function familyBirths(ctx: FlowCtx, opts: FlowOptions, dt: number, report:
            WHERE b.household_id = m.household_id AND b.left_at IS NULL
              AND k.birth_date > ($1::timestamptz - interval '1 year')::date)
       ORDER BY m.household_id, c.id`,
-    [ctx.virtualTime],
+    [ctx.virtualTime, slice.citizens, slice.households],
   );
   const seen = new Set<string>();
   for (const mother of rows) {

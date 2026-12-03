@@ -106,7 +106,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     demotionRecentDays: config.LW_POP_DEMOTION_RECENT_DAYS,
   });
   registerPopulation(tickRegistry, {
-    flows: { seed: config.LW_POP_SEED, rates: resolvePopulationRates(config.LW_POP_RATES) },
+    flows: {
+      seed: config.LW_POP_SEED,
+      rates: resolvePopulationRates(config.LW_POP_RATES),
+      protectSlice: config.LW_POP_PROTECT_SLICE,
+    },
   });
 
   // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
