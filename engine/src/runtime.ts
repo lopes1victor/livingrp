@@ -8,7 +8,7 @@ import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
-import { GovTreasuryWorker, govOptions, registerGovernmentEvents, resolveCohortWage } from './domain/government/index.js';
+import { GovTreasuryWorker, govOptions, resolveCohortWage } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -37,7 +37,7 @@ import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
-import { PhysicalDensity } from './tasks/density.js';
+import { PhysicalDensity, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
 export interface Engine {
@@ -104,9 +104,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const eventRegistry = new EventHandlerRegistry();
   registerLoggingHandlers(eventRegistry, EVENT_TYPES);
   // Handlers reexecutáveis (replay): mesma função que a ferramenta npm run replay usa.
-  registerReplayableHandlers(eventRegistry);
-  // Governo (ADR 0011 §3.5): vínculo do jogador ao mandato reservado no primeiro player.loaded.
-  if (config.LW_GOV_ENABLED) registerGovernmentEvents(eventRegistry, { playerCitizenId: config.LW_GOV_PLAYER_CITIZENID });
+  // Inclui o governo (ADR 0011 §3.5): vínculo do jogador ao mandato reservado no primeiro
+  // player.loaded, só com LW_GOV_ENABLED.
+  registerReplayableHandlers(eventRegistry, { gov: { enabled: config.LW_GOV_ENABLED, playerCitizenId: config.LW_GOV_PLAYER_CITIZENID } });
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
   const activityCfg = loadActivityConfig(process.env);
@@ -179,7 +179,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     {
       clock,
       logger,
-      density: new PhysicalDensity({ maxPerRegion: config.LW_PHYS_MAX_PER_REGION, fullAlertMin: config.LW_PHYS_FULL_ALERT_MIN }),
+      density: new PhysicalDensity({
+        maxPerRegion: config.LW_PHYS_MAX_PER_REGION,
+        fullAlertMin: config.LW_PHYS_FULL_ALERT_MIN,
+        // Paleto Bay tem teto próprio só depois do seed do governo (a região existe em `regions`).
+        regionOf: regionOfFor(new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code))),
+      }),
     },
     { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
   );

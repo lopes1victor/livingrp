@@ -1,7 +1,7 @@
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { cohortConsumptionTotals, type CohortCellSize } from '../economy/cohorts.js';
 import { configVersion } from '../economy/prices.js';
-import { weekOf } from '../economy/weeks.js';
+import { nextWeek, weekOf } from '../economy/weeks.js';
 import { ensureOwnerAccount } from '../ledger/index.js';
 import { promoteInTx, requestPromotion, seedPopulationMvp, worldVirtualTime } from '../population/index.js';
 import { applyBps, baseApproval, dhondt, opinionFiscalMilli, plurality, splitVotes, approvalOf, type FiscalSnapshot } from './math.js';
@@ -38,6 +38,8 @@ import {
 
 /** Paleto Bay (§3.1): população inicial das coortes (padrão desta implementação, revisável). */
 export const PALETO_BAY_POPULATION = 150;
+/** Residências de Paleto Bay (catálogo ilustrativo, como as das outras regiões): o gerador de individualizados usa. */
+export const PALETO_BAY_RESIDENCES = 15;
 
 /** Voto para governador por região, em bps (§3.5). */
 export const GOVERNOR_VOTE_BPS: Record<Municipality, Record<PartyCode, number>> = {
@@ -236,7 +238,7 @@ async function electNpc(client: PoolClient, office: { code: string; title: strin
 export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeedReport> {
   // Paleto Bay: região e coortes (evento demográfico `seed`, chave seed:gov_paleto_bay:<célula>).
   await pool.query(`INSERT INTO regions (code, name) VALUES ('paleto_bay', 'Paleto Bay') ON CONFLICT (code) DO NOTHING`);
-  await seedPopulationMvp(pool, { cells: { paleto_bay: PALETO_BAY_POPULATION }, residences: {}, key: 'gov_paleto_bay' });
+  await seedPopulationMvp(pool, { cells: { paleto_bay: PALETO_BAY_POPULATION }, residences: { paleto_bay: PALETO_BAY_RESIDENCES }, key: 'gov_paleto_bay' });
 
   return withTransaction(pool, async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:seed'))`);
@@ -261,6 +263,9 @@ export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeed
     const termEnd = new Date(vt.getTime() + o.termDays * DAY);
     const electionVt = new Date(vt.getTime() - DAY);
     const week0 = weekOf(vt).period;
+    // O tesouro começa na semana seguinte à do seed, como o consumo das coortes (que pula a
+    // semana parcial): a semana do seed não tem receita e não pode ter gasto.
+    const treasuryWeek1 = nextWeek(weekOf(vt)).period;
     const rulesVersion = await ensureGovRulesVersion(client, o);
     const offices = new Map(
       (await client.query<{ code: string; title: string }>('SELECT code, title FROM offices ORDER BY code')).rows.map((r) => [r.code, r]),
@@ -357,7 +362,7 @@ export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeed
     // 6. Secretários: nomeados pela chapa vencedora (sem prazo).
     for (const a of AREAS) await elect(`state.secretary.${a}`, 'los_santos', GOVERNOR_PARTY);
 
-    // 7. Parâmetros fiscais da semana 0: gasto_seed = a cohort_tax que as coortes do seed pagariam
+    // 7. Parâmetros fiscais (valem da semana seguinte ao seed): gasto_seed = a cohort_tax que as coortes do seed pagariam
     //    numa semana (§6.2), com as células depois das promoções.
     let spendingSeed = 0;
     for (const r of MUNICIPALITIES) {
@@ -367,7 +372,7 @@ export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeed
     await client.query(
       `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
        VALUES ($1, $2, $3, $4, $5::jsonb, 'seed:gov:fiscal')`,
-      [week0, SEED_INCOME_TAX_BPS, SEED_CONSUMPTION_TAX_BPS, spendingSeed, JSON.stringify(SEED_SHARES_BPS)],
+      [treasuryWeek1, SEED_INCOME_TAX_BPS, SEED_CONSUMPTION_TAX_BPS, spendingSeed, JSON.stringify(SEED_SHARES_BPS)],
     );
     // Tesouro com saldo 0: a conta existe, nenhum lançamento (a E6 recusa linha fora das famílias).
     await treasuryAccountId(client);
@@ -394,7 +399,7 @@ export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeed
 
     await client.query(`UPDATE elections SET detail = $2::jsonb WHERE id = $1`, [
       electionId,
-      JSON.stringify({ electorate, valid, pop_seed: popSeed, spending_seed_cents: spendingSeed, rules_version: rulesVersion, week0, term_end: termEnd }),
+      JSON.stringify({ electorate, valid, pop_seed: popSeed, spending_seed_cents: spendingSeed, rules_version: rulesVersion, week0, treasury_from_week: treasuryWeek1, term_end: termEnd }),
     ]);
     return { already: false, election_id: electionId, governor_mandate_id: governorMandate, npc_mandates: npcMandates, spending_seed_cents: spendingSeed, rules_version: rulesVersion };
   });

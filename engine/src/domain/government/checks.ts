@@ -1,8 +1,8 @@
 import type { Logger } from 'pino';
-import type { Pool, PoolClient } from '../../db.js';
-import { AREAS, type GovOptions } from './options.js';
+import { withTransaction, type Pool, type PoolClient } from '../../db.js';
+import { AREAS } from './options.js';
 import { stateJurisdictionId } from './seed.js';
-import { cohortTaxOf, fiscalParamsFor, spendOf } from './treasury.js';
+import { cohortTaxOf, fiscalParamsFor, spendFor } from './treasury.js';
 
 /**
  * E6, conferência do tesouro (ADR 0011 §6.4): exata, por semana de atribuição (a semana vem na
@@ -12,10 +12,12 @@ import { cohortTaxOf, fiscalParamsFor, spendOf } from './treasury.js';
  *  - famílias fechadas: TODA linha da conta do tesouro tem chave de uma das quatro famílias, com
  *    semana válida (`admin:`, seed ou transferência manual quebram a E6);
  *  - `gov:cohort_tax:` de cada região em W = min(parte, teto) de cada parte, recalculado de
- *    gov_cohort_tax_bases com o fiscal_params vigente em W, e o lançamento existe se e só se o
- *    valor > 0;
+ *    gov_cohort_tax_bases com o fiscal_params vigente em W e com as constantes de teto GRAVADAS
+ *    na semana (mudar a config depois não quebra a E6 de semanas antigas), e o lançamento existe
+ *    se e só se o valor > 0;
  *  - `gov:spend:` de cada área em W = floor100(gasto semanal × fatia / 10000) da linha vigente em
- *    W, exatamente um por área com valor > 0, e nenhum outro;
+ *    W se a receita gravada de W é > 0 (senão, zero), exatamente um por área com valor > 0, e
+ *    nenhum outro;
  *  - `gov:tax:income:` / `gov:tax:consumption:`: a retenção no fechamento do domicílio ainda não
  *    existe nesta versão (parte seguinte do ADR 0011); qualquer linha dessas famílias é divergência
  *    até o verificador da fonte (econ:wage:/econ:expense:) entrar com ela.
@@ -45,7 +47,7 @@ async function treasuryAccount(client: Pick<PoolClient, 'query'>): Promise<strin
 }
 
 /** Calcula a E6 da semana `week` num retrato aberto pelo chamador (REPEATABLE READ READ ONLY). */
-export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, week: string, o: GovOptions): Promise<TreasuryCheck> {
+export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, week: string): Promise<TreasuryCheck> {
   const detail: TreasuryCheck['detail'] = { week, bad_family: [], cohort_tax: [], spend: [], tax_unsupported: [], balance_week: 0 };
   const account = await treasuryAccount(client);
   if (!account) return { ok: true, detail };
@@ -85,10 +87,14 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
       amount_cents: string;
       people: number;
       workers: number;
+      cap_consumption_per_capita_cents: string;
+      cap_wage_per_worker_cents: string;
     }>('SELECT * FROM gov_cohort_tax_bases WHERE week = $1 ORDER BY region_code', [week])
   ).rows;
   const seen = new Set<string>();
+  let revenue = 0;
   for (const b of bases) {
+    revenue += Number(b.amount_cents);
     const key = `gov:cohort_tax:${week}:${b.region_code}`;
     seen.add(key);
     const stored = Number(b.amount_cents);
@@ -99,7 +105,7 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
       const t = cohortTaxOf(
         { consumption: Number(b.consumption_cents), income: Number(b.income_cents), people: b.people, workers: b.workers },
         fiscal,
-        { consumptionPerCapita: o.capConsumptionPerCapita, wagePerWorker: o.capWagePerWorker },
+        { consumptionPerCapita: Number(b.cap_consumption_per_capita_cents), wagePerWorker: Number(b.cap_wage_per_worker_cents) },
       );
       if (b.consumption_tax_bps !== fiscal.consumption_tax_bps || b.income_tax_bps !== fiscal.income_tax_bps) reason = 'rates';
       else if (Number(b.cap_consumption_cents) !== t.cap_consumption_cents || Number(b.cap_income_cents) !== t.cap_income_cents) reason = 'cap';
@@ -116,8 +122,8 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
     }
   }
 
-  // Gasto: exatamente um por área com valor > 0, com o valor da linha vigente em W.
-  const expected = fiscal ? spendOf(fiscal) : null;
+  // Gasto: exatamente um por área com valor > 0, com o valor da linha vigente em W (zero sem receita).
+  const expected = fiscal ? spendFor(fiscal, revenue) : null;
   const spendKeys = new Set<string>();
   for (const a of AREAS) {
     const key = `gov:spend:${week}:${a}`;
@@ -140,20 +146,31 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
  * gravado depois da última E6 (um lançamento atrasado reabre a E6 da semana dele).
  */
 export async function treasuryWeeksToCheck(client: Pick<PoolClient, 'query'>): Promise<string[]> {
+  const account = await treasuryAccount(client);
+  // Só as linhas da conta do tesouro (índice ledger_entries_account_idx), agrupadas pela semana de
+  // atribuição da chave, uma vez por chamada: o custo não cresce com o resto do ledger.
   const { rows } = await client.query<{ week: string }>(
-    `SELECT t.week FROM gov_treasury_weeks t
+    `WITH late AS (
+       SELECT substring(x.idempotency_key FROM '^gov:(?:cohort_tax|spend|tax:income|tax:consumption):([0-9]{4}-W[0-9]{2}):') AS week,
+              max(x.created_at) AS at
+         FROM ledger_entries e JOIN ledger_transactions x ON x.id = e.transaction_id
+        WHERE e.account_id = $1
+        GROUP BY 1
+     ),
+     last AS (SELECT week, max(created_at) AS at FROM gov_treasury_checks GROUP BY week)
+     SELECT t.week FROM gov_treasury_weeks t
+       LEFT JOIN last l ON l.week = t.week
+       LEFT JOIN late x ON x.week = t.week
       WHERE EXISTS (SELECT 1 FROM economy_checks c WHERE c.period = t.week)
-        AND (NOT EXISTS (SELECT 1 FROM gov_treasury_checks k WHERE k.week = t.week)
-             OR EXISTS (SELECT 1 FROM ledger_transactions x
-                         WHERE x.idempotency_key ~ ('^gov:[a-z_:]+:' || t.week || ':')
-                           AND x.created_at > (SELECT max(k.created_at) FROM gov_treasury_checks k WHERE k.week = t.week)))
+        AND (l.week IS NULL OR x.at > l.at)
       ORDER BY t.week`,
+    [account],
   );
   return rows.map((r) => r.week);
 }
 
 /** Roda e grava a E6 das semanas prontas. Devolve quantas conferências gravou. */
-export async function runTreasuryChecks(pool: Pool, o: GovOptions, logger?: Pick<Logger, 'error'>): Promise<number> {
+export async function runTreasuryChecks(pool: Pool, logger?: Pick<Logger, 'error'>): Promise<number> {
   const weeks = await treasuryWeeksToCheck(pool);
   let done = 0;
   for (const week of weeks) {
@@ -161,7 +178,7 @@ export async function runTreasuryChecks(pool: Pool, o: GovOptions, logger?: Pick
     let result: TreasuryCheck;
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      result = await computeTreasuryCheck(client, week, o);
+      result = await computeTreasuryCheck(client, week);
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => undefined);
@@ -170,11 +187,15 @@ export async function runTreasuryChecks(pool: Pool, o: GovOptions, logger?: Pick
     } finally {
       client.release();
     }
-    await pool.query(
-      `INSERT INTO gov_treasury_checks (week, seq, ok, detail)
-       SELECT $1, coalesce(max(seq), 0) + 1, $2, $3::jsonb FROM gov_treasury_checks WHERE week = $1`,
-      [week, result.ok, JSON.stringify(result.detail)],
-    );
+    // Numeração segura com mais de uma instância: trava por semana, e o seq sai sob a trava.
+    await withTransaction(pool, async (c) => {
+      await c.query(`SELECT pg_advisory_xact_lock(hashtext('gov:treasury_check:' || $1))`, [week]);
+      await c.query(
+        `INSERT INTO gov_treasury_checks (week, seq, ok, detail)
+         SELECT $1, coalesce(max(seq), 0) + 1, $2, $3::jsonb FROM gov_treasury_checks WHERE week = $1`,
+        [week, result.ok, JSON.stringify(result.detail)],
+      );
+    });
     done++;
     if (!result.ok) {
       await pool

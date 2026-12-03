@@ -17,7 +17,7 @@ export type BindOutcome =
 
 export async function bindPlayerGovernor(
   client: PoolClient,
-  input: { citizenid: string; name?: string; eventId: string; virtualTime: Date },
+  input: { citizenid: string; eventId: string; virtualTime: Date },
   opts: { playerCitizenId?: string | undefined } = {},
 ): Promise<BindOutcome> {
   if (opts.playerCitizenId && opts.playerCitizenId !== input.citizenid) return { outcome: 'not_allowed' };
@@ -29,10 +29,11 @@ export async function bindPlayerGovernor(
     const bound = await client.query<{ id: string }>(`SELECT id FROM mandates WHERE reserved_for = 'player' AND status <> 'ended' ORDER BY id LIMIT 1`);
     return bound.rows[0] ? { outcome: 'already_bound', mandate_id: bound.rows[0].id } : { outcome: 'no_reserved_mandate' };
   }
-  // Cidadão do jogador: a linha mínima, se o registro completo ainda não existe (como o DecisionCommitter).
+  // Cidadão do jogador: a linha mínima, se o registro completo ainda não existe, com o mesmo nome
+  // genérico do DecisionCommitter ('Jogador'): o nome do personagem não entra no banco (privacidade).
   await client.query(
-    `INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', $2, $1) ON CONFLICT (qbox_citizenid) DO NOTHING`,
-    [input.citizenid, (input.name ?? '').trim().slice(0, 100) || 'Jogador'],
+    `INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Jogador', $1) ON CONFLICT (qbox_citizenid) DO NOTHING`,
+    [input.citizenid],
   );
   const who = await client.query<{ id: string; kind: string }>('SELECT id, kind FROM citizens WHERE qbox_citizenid = $1 FOR UPDATE', [input.citizenid]);
   const citizen = who.rows[0];
@@ -54,14 +55,17 @@ export async function bindPlayerGovernor(
   return { outcome: 'bound', mandate_id: upd.rows[0].id, citizen_id: citizen.id };
 }
 
-/** Handler do `player.loaded` (só com LW_GOV_ENABLED). Recalcula estado: roda também no replay. */
+/**
+ * Handler do `player.loaded` (só com LW_GOV_ENABLED). Recalcula estado: roda também no replay. Quem
+ * registra é registerReplayableHandlers (events/replay-check.ts), no runtime e no `npm run replay`.
+ */
 export function registerGovernmentEvents(registry: EventHandlerRegistry, opts: { playerCitizenId?: string | undefined } = {}): void {
   registry.on(
     'player.loaded',
     'government.bind_player',
     async (event: StoredEvent<'player.loaded'>, ctx) => {
       const vt = event.virtual_time ?? (await ctx.client.query<{ v: Date }>('SELECT virtual_time AS v FROM world_clock WHERE id')).rows[0]!.v;
-      const r = await bindPlayerGovernor(ctx.client, { citizenid: event.payload.citizenid, name: event.payload.name, eventId: event.id, virtualTime: vt }, opts);
+      const r = await bindPlayerGovernor(ctx.client, { citizenid: event.payload.citizenid, eventId: event.id, virtualTime: vt }, opts);
       if (r.outcome === 'bound') ctx.log.info({ mandate_id: r.mandate_id, caused_by: ctx.causedBy }, 'governo: jogador vinculado ao mandato de governador');
     },
     { replay: true },

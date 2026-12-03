@@ -43,7 +43,8 @@ prazo padrão de compromisso `LW_COMMITMENT_DEFAULT_DEADLINE_H` (72).
 
 ```bash
 npm run migrate   # aplica engine/migrations/NNNN_*.sql pendentes (reexecutável)
-npm run seed      # Carlos + família Ramos (idempotente; rode depois do migrate)
+npm run seed      # Carlos + família Ramos e população do MVP (idempotente; rode depois do migrate)
+npm run seed -- --gov   # idem + governo do estado (ADR 0011); automático com LW_GOV_ENABLED=true
 npm run dev       # tsx watch
 # ou
 npm run build && npm start

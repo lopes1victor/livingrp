@@ -13,10 +13,13 @@ import { cohortBases, treasuryAccountId } from './seed.js';
  *     tesouro), por região em ordem de código, gravando gov_cohort_tax_bases (bases, alíquotas,
  *     tetos e valor, para a E6 recalcular);
  *  2. `gov:spend:<semana>:<área>`: gasto por área (tesouro → sys:world), na ordem security, health,
- *     education, infrastructure;
+ *     education, infrastructure, SÓ se a semana teve receita (soma da cohort_tax de W > 0): semana
+ *     sem receita não gasta, e o governo não nasce endividado;
  *  3. o marcador da semana.
  *
- * A semana W é devida quando terminou (fim ≤ agora virtual) e todas as regiões com coortes antes
+ * A primeira semana do tesouro é a da primeira linha de `fiscal_params`, que o seed grava como a
+ * semana SEGUINTE à do seed (como as coortes, que pulam a semana parcial: closeCohortWeek). A
+ * semana W é devida quando terminou (fim ≤ agora virtual) e todas as regiões com coortes antes
  * de W já fecharam W no consumo das coortes (cohort_consumption, ADR 0008 §8). Região sem consumo
  * gravado em W (coortes criadas durante W) não paga cohort_tax em W.
  *
@@ -101,6 +104,12 @@ export function spendOf(f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps
   return Object.fromEntries(AREAS.map((a) => [a, applyBps(f.spending_weekly_cents, f.shares_bps[a])])) as Record<Area, number>;
 }
 
+/** Gasto de W dada a receita das coortes de W: zero em todas as áreas se nada foi arrecadado. */
+export function spendFor(f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps'>, revenueCents: number): Record<Area, number> {
+  if (revenueCents > 0) return spendOf(f);
+  return Object.fromEntries(AREAS.map((a) => [a, 0])) as Record<Area, number>;
+}
+
 /** Próxima semana do tesouro: a seguinte à última fechada, ou a da primeira linha de fiscal_params. */
 export async function nextTreasuryWeek(client: Pick<PoolClient, 'query'>): Promise<Week | null> {
   const last = (await client.query<{ w: string | null }>('SELECT max(week) AS w FROM gov_treasury_weeks')).rows[0]?.w ?? null;
@@ -154,6 +163,7 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
       [w.period],
     )
   ).rows;
+  let revenue = 0;
   for (const r of regions) {
     const cells = await cohortCellsAt(client, r.region_code, w.end);
     const b = cohortBases(r.region_code, cells, o);
@@ -162,13 +172,17 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
       fiscal,
       { consumptionPerCapita: o.capConsumptionPerCapita, wagePerWorker: o.capWagePerWorker },
     );
+    // As constantes de teto usadas ficam gravadas: a E6 recalcula com elas, não com a config atual.
     await client.query(
       `INSERT INTO gov_cohort_tax_bases (region_code, week, consumption_cents, income_cents, consumption_tax_bps, income_tax_bps,
-                                         cap_consumption_cents, cap_income_cents, amount_cents, people, workers)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                                         cap_consumption_cents, cap_income_cents, amount_cents, people, workers,
+                                         cap_consumption_per_capita_cents, cap_wage_per_worker_cents)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
       [r.region_code, w.period, tax.consumption_cents, tax.income_cents, fiscal.consumption_tax_bps, fiscal.income_tax_bps,
-        tax.cap_consumption_cents, tax.cap_income_cents, tax.amount_cents, tax.people, tax.workers],
+        tax.cap_consumption_cents, tax.cap_income_cents, tax.amount_cents, tax.people, tax.workers,
+        o.capConsumptionPerCapita, o.capWagePerWorker],
     );
+    revenue += tax.amount_cents;
     summary.cohort_tax[r.region_code] = tax.amount_cents;
     for (const part of tax.exceeded) {
       summary.cap_exceeded.push({ region: r.region_code, part });
@@ -186,7 +200,9 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
     }
   }
 
-  // 2. Gasto por área (tesouro → mundo). O tesouro pode ficar negativo: dívida pública.
+  // 2. Gasto por área (tesouro → mundo), só em semana com receita. O tesouro pode ficar negativo
+  //    (dívida pública), mas não por gasto numa semana em que nada foi arrecadado.
+  summary.spend = spendFor(fiscal, revenue);
   for (const a of AREAS) {
     const amount = summary.spend[a];
     if (amount <= 0) continue;

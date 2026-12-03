@@ -21,12 +21,13 @@ import {
   dhondt,
   fiscalParamsFor,
   GOVERNOR_VOTE_BPS,
+  nextTreasuryWeek,
+  PALETO_BAY_RESIDENCES,
   govOptions,
   LEGISLATIVE_VOTE_BPS,
   opinionFiscalMilli,
   PALETO_BAY_POPULATION,
   recomputeOfficeLock,
-  registerGovernmentEvents,
   runTreasuryChecks,
   seedGovernment,
   splitVotes,
@@ -36,7 +37,10 @@ import {
   type GovOptions,
 } from '../src/domain/government/index.js';
 import { ensureCitizenAccount, getBalance, issueFromWorld, LedgerValidationError, postTransaction, sinkToWorld } from '../src/domain/ledger/index.js';
-import { demotionLocks, seedPopulationMvp } from '../src/domain/population/index.js';
+import { demotionLocks, REGIONS, seedPopulationMvp } from '../src/domain/population/index.js';
+import { DEFAULT_ECONOMY_PRICES } from '../src/domain/economy/prices.js';
+import { registerReplayableHandlers } from '../src/events/replay-check.js';
+import { defaultRegionOf, regionOfFor } from '../src/tasks/density.js';
 import { EventHandlerRegistry, type StoredEvent } from '../src/events/registry.js';
 import { runMigrations } from '../src/migrate.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
@@ -208,7 +212,8 @@ describe('seed do governo (§3.5)', () => {
     // O resultado do governador aponta para o mandato, não para um cidadão.
     expect(await count(`SELECT count(*) AS n FROM election_results WHERE office_code = 'state.governor' AND candidate_ref LIKE 'mandate:%'`)).toBe(3);
 
-    // Tesouro com saldo 0 e nenhuma linha; primeira linha de fiscal_params com gasto_seed.
+    // Tesouro com saldo 0 e nenhuma linha; primeira linha de fiscal_params com gasto_seed, valendo da
+    // semana SEGUINTE à do seed (B1 da revisão do #80: a semana do seed não tem receita nem gasto).
     const treasury = await treasuryAccountId(pool);
     expect(await getBalance(pool, { account_id: treasury })).toMatchObject({ balance_cents: 0 });
     expect(await count('SELECT count(*) AS n FROM ledger_entries WHERE account_id = $1', [treasury])).toBe(0);
@@ -224,7 +229,7 @@ describe('seed do governo (§3.5)', () => {
       const b = cohortBases(region, cells, GOV);
       spendingSeed += applyBps(b.consumption, 800) + applyBps(b.income, 1000);
     }
-    expect(fiscal.rows).toEqual([{ valid_from_week: P(0), income_tax_bps: 1000, consumption_tax_bps: 800, s: String(spendingSeed), caused_by: 'seed:gov:fiscal' }]);
+    expect(fiscal.rows).toEqual([{ valid_from_week: P(1), income_tax_bps: 1000, consumption_tax_bps: 800, s: String(spendingSeed), caused_by: 'seed:gov:fiscal' }]);
     expect(spendingSeed).toBeGreaterThan(0);
 
     // Pesquisa da semana 0: ≥ 5 em todas as regiões e faixas (LS +9, SS +15, PB +15).
@@ -242,6 +247,23 @@ describe('seed do governo (§3.5)', () => {
     // Paleto Bay: região nova com coortes pelo livro demográfico (menos os eleitos promovidos de lá).
     const pb = await pool.query<{ total: string }>(`SELECT total FROM population_totals WHERE region_code = 'paleto_bay'`);
     expect(Number(pb.rows[0]!.total)).toBe(PALETO_BAY_POPULATION);
+  });
+
+  it('Paleto Bay integrada: lista de regiões, residências e chegada, região do mapa e aluguel próprio', async () => {
+    expect(REGIONS).toContain('paleto_bay');
+    expect(await count(`SELECT count(*) AS n FROM places WHERE region = 'paleto_bay' AND kind = 'residence'`)).toBe(PALETO_BAY_RESIDENCES);
+    expect(await count(`SELECT count(*) AS n FROM places WHERE code = 'arrival:paleto_bay' AND kind = 'landmark'`)).toBe(1);
+    // Densidade: com a região no mundo, o norte do mapa é Paleto Bay; sem ela, continua Sandy Shores.
+    const regions = new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code));
+    expect(regionOfFor(regions)({ x: -150, y: 6400 })).toBe('paleto_bay');
+    expect(regionOfFor(regions)({ x: 1850, y: 3700 })).toBe('sandy_shores');
+    expect(regionOfFor(regions)({ x: -265, y: -963 })).toBe('los_santos');
+    expect(regionOfFor(new Set(['los_santos', 'sandy_shores']))({ x: -150, y: 6400 })).toBe('sandy_shores');
+    expect(defaultRegionOf({ x: -150, y: 6400 })).toBe('sandy_shores');
+    // Aluguel próprio, mais barato que o de Los Santos em todo tamanho de domicílio.
+    const pbRent = DEFAULT_ECONOMY_PRICES.rent.paleto_bay!;
+    expect(pbRent).toHaveLength(4);
+    pbRent.forEach((v, i) => expect(v).toBeLessThan(DEFAULT_ECONOMY_PRICES.rent.los_santos![i]!));
   });
 
   it('GOV-01 (idempotência): rodar o seed de novo não muda nada', async () => {
@@ -267,9 +289,15 @@ describe('seed do governo (§3.5)', () => {
     expect(denied.outcome).toBe('not_allowed');
     expect(await count(`SELECT count(*) AS n FROM mandates WHERE office_code = 'state.governor' AND holder_citizen_id IS NOT NULL`)).toBe(0);
 
-    // Pelo handler registrado (como o motor faz com LW_GOV_ENABLED).
+    // Pelo handler registrado em registerReplayableHandlers (o runtime e o npm run replay chamam a mesma
+    // função): sem LW_GOV_ENABLED não registra; com ele, roda também no replay.
+    const off = new EventHandlerRegistry();
+    registerReplayableHandlers(off);
+    registerReplayableHandlers(off, { gov: { enabled: false } });
+    expect(off.handlersFor('player.loaded', 'replay').map((h) => h.name)).toEqual([]);
     const registry = new EventHandlerRegistry();
-    registerGovernmentEvents(registry, { playerCitizenId: 'QBXGOV' });
+    registerReplayableHandlers(registry, { gov: { enabled: true, playerCitizenId: 'QBXGOV' } });
+    expect(registry.handlersFor('player.loaded', 'replay').map((h) => h.name)).toEqual(['government.bind_player']);
     const dispatch = (id: string, citizenid: string) =>
       withTransaction(pool, (client) =>
         registry.dispatch(
@@ -279,12 +307,14 @@ describe('seed do governo (§3.5)', () => {
       );
     const first = '00000000-0000-4000-8000-000000000001';
     await dispatch(first, 'QBXGOV');
-    const bound = await pool.query<{ holder: string; lock: string; kind: string; mid: string }>(
-      `SELECT m.holder_citizen_id AS holder, c.demotion_locked_reason AS lock, c.kind, m.id AS mid
+    const bound = await pool.query<{ holder: string; lock: string; kind: string; mid: string; first_name: string }>(
+      `SELECT m.holder_citizen_id AS holder, c.demotion_locked_reason AS lock, c.kind, m.id AS mid, c.first_name
          FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id WHERE m.office_code = 'state.governor'`,
     );
     expect(bound.rows).toHaveLength(1);
     expect(bound.rows[0]!.kind).toBe('player');
+    // O nome do personagem do payload não é gravado (privacidade): o mesmo 'Jogador' do DecisionCommitter.
+    expect(bound.rows[0]!.first_name).toBe('Jogador');
     expect(bound.rows[0]!.lock).toMatch(/^office:/);
     const ev = await pool.query(`SELECT kind, caused_by FROM mandate_events WHERE mandate_id = $1 AND kind = 'holder_bound'`, [bound.rows[0]!.mid]);
     expect(ev.rows).toEqual([{ kind: 'holder_bound', caused_by: `event:${first}` }]);
@@ -353,15 +383,21 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
   };
 
   it('espera as coortes; fecha as semanas em ordem com cohort_tax por região e spend por área; reprocessar não duplica', async () => {
-    // W0 não tem consumo das coortes (criadas durante W0): só o gasto. W1 espera as coortes.
-    const w0 = await withTransaction(pool, (c) => closeTreasuryWeek(c, now, GOV));
-    expect(w0).toMatchObject({ week: P(0), cohort_tax: {} });
+    // B1: o tesouro começa na semana seguinte ao seed, como as coortes (W0 é parcial): W0 não fecha,
+    // não tem linha nenhuma e o governo não nasce endividado. W1 espera as coortes.
+    expect((await nextTreasuryWeek(pool))!.period).toBe(P(1));
     expect(await withTransaction(pool, (c) => closeTreasuryWeek(c, now, GOV))).toBeNull();
+    const treasury0 = await treasuryAccountId(pool);
+    expect(await count(`SELECT count(*) AS n FROM ledger_transactions WHERE idempotency_key LIKE $1`, [`gov:%:${P(0)}:%`])).toBe(0);
+    expect(await getBalance(pool, { account_id: treasury0 })).toMatchObject({ balance_cents: 0 });
+    expect(await count(`SELECT count(*) AS n FROM gov_treasury_weeks WHERE week = $1`, [P(0)])).toBe(0);
     await closeCohorts();
     const w1 = await withTransaction(pool, (c) => closeTreasuryWeek(c, now, GOV));
     expect(w1!.week).toBe(P(1));
     expect(Object.keys(w1!.cohort_tax)).toEqual(['los_santos', 'paleto_bay', 'sandy_shores']);
     expect(w1!.cap_exceeded).toEqual([]);
+    // Primeira semana com receita: o tesouro não fica negativo (gasto_seed = receita do seed).
+    expect(Number((await getBalance(pool, { account_id: treasury0 })).balance_cents)).toBeGreaterThanOrEqual(0);
 
     // Valor recalculado: consumo das coortes de W1 e células no fim de W1, alíquotas do seed.
     const treasury = await treasuryAccountId(pool);
@@ -412,17 +448,18 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
   it('GOV-14 (E6): só roda depois que todas as unidades fecharam W; fecha exata; lançamento atrasado reabre; linha admin: quebra', async () => {
     expect(await treasuryWeeksToCheck(pool)).toEqual([]);
     for (const w of [0, 1, 2]) await pool.query(`INSERT INTO economy_checks (period, ok, detail) VALUES ($1, true, '{}')`, [P(w)]);
-    expect(await treasuryWeeksToCheck(pool)).toEqual([P(0), P(1), P(2)]);
-    expect(await runTreasuryChecks(pool, GOV)).toBe(3);
+    // W0 não é semana do tesouro (B1): só W1 e W2.
+    expect(await treasuryWeeksToCheck(pool)).toEqual([P(1), P(2)]);
+    expect(await runTreasuryChecks(pool)).toBe(2);
     const oks = await pool.query(`SELECT week, seq, ok FROM gov_treasury_checks ORDER BY week`);
-    expect(oks.rows).toEqual([P(0), P(1), P(2)].map((week) => ({ week, seq: 1, ok: true })));
-    expect(await runTreasuryChecks(pool, GOV)).toBe(0);
+    expect(oks.rows).toEqual([P(1), P(2)].map((week) => ({ week, seq: 1, ok: true })));
+    expect(await runTreasuryChecks(pool)).toBe(0);
 
     // Um lançamento atribuído a W1 gravado depois da E6 reabre a E6 de W1 (e aqui ela falha: gasto fora da conta).
     const treasury = await treasuryAccountId(pool);
     await sinkToWorld(pool, { idempotency_key: `gov:spend:${P(1)}:extra`, description: 'x', caused_by: 'task:x', virtual_time: at(1), account: { account_id: treasury }, amount_cents: 100 });
     expect(await treasuryWeeksToCheck(pool)).toEqual([P(1)]);
-    expect(await runTreasuryChecks(pool, GOV)).toBe(1);
+    expect(await runTreasuryChecks(pool)).toBe(1);
     const w1 = await pool.query(`SELECT seq, ok, detail->'spend' AS spend FROM gov_treasury_checks WHERE week = $1 ORDER BY seq`, [P(1)]);
     expect(w1.rows.map((r) => [r.seq, r.ok])).toEqual([[1, true], [2, false]]);
     expect(w1.rows[1].spend).toEqual([{ key: `gov:spend:${P(1)}:extra`, expected: 0, ledger: 100 }]);
@@ -430,7 +467,7 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
 
     // Uma linha admin: no tesouro quebra a E6 (famílias fechadas).
     await issueFromWorld(pool, { idempotency_key: 'admin:ajuste:1', description: 'x', caused_by: 'admin:t', virtual_time: at(2), account: { account_id: treasury }, amount_cents: 500 });
-    const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(2), GOV));
+    const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(2)));
     expect(e6.ok).toBe(false);
     expect(e6.detail.bad_family).toEqual(['admin:ajuste:1']);
     expect(e6.detail.cohort_tax).toEqual([]);
@@ -448,8 +485,11 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
     for (const b of bases.rows) expect(Number(b.amount_cents)).toBeLessThanOrEqual(Number(b.cap_consumption_cents) + Number(b.cap_income_cents));
     const alerts = await pool.query(`SELECT detail FROM system_alerts WHERE kind = 'gov.cohort_tax_cap_exceeded'`);
     expect(alerts.rows.map((r) => r.detail.part)).toEqual(w3!.cap_exceeded.map(() => 'income'));
-    // A E6 recalcula com as mesmas constantes: a cohort_tax e o gasto batem (só a linha admin: do teste anterior diverge).
-    const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(3), high));
+    // A E6 recalcula com as constantes de teto GRAVADAS na semana (M2), sem a config atual: a
+    // cohort_tax e o gasto batem (só a linha admin: do teste anterior diverge).
+    const stored = await pool.query(`SELECT DISTINCT cap_consumption_per_capita_cents::bigint AS c, cap_wage_per_worker_cents::bigint AS w FROM gov_cohort_tax_bases WHERE week = $1`, [P(3)]);
+    expect(stored.rows).toEqual([{ c: String(high.capConsumptionPerCapita), w: String(high.capWagePerWorker) }]);
+    const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(3)));
     expect(e6.detail).toMatchObject({ cohort_tax: [], spend: [], bad_family: ['admin:ajuste:1'] });
   });
 
@@ -471,8 +511,31 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
     });
     const e5 = (await withTransaction(pool, (c) => computeEconomyCheck(c, P(5), ECON))).detail.e5;
     expect(e5).toMatchObject({ issued: 10_000, taxes: 1_000, delta: 9_000, other: 0 });
-    const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(5), GOV));
+    const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(5)));
     expect(e6.detail.tax_unsupported).toEqual([`gov:tax:income:${P(5)}:teste:0`]);
+  });
+
+  it('B1: semana sem receita (alíquotas 0 a partir de W6) não lança gasto, e a E6 espera gasto 0', async () => {
+    await pool.query(
+      `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
+       SELECT $1, 0, 0, spending_weekly_cents, shares_bps, 'decree:teste_zero' FROM fiscal_params ORDER BY id LIMIT 1`,
+      [P(6)],
+    );
+    await closeCohortsUntil(at(7));
+    const closed: Array<{ week: string; spend: Record<string, number>; tax: number }> = [];
+    for (;;) {
+      const s = await withTransaction(pool, (c) => closeTreasuryWeek(c, at(7), GOV));
+      if (!s) break;
+      closed.push({ week: s.week, spend: s.spend, tax: Object.values(s.cohort_tax).reduce((a, b) => a + b, 0) });
+    }
+    expect(closed.map((x) => x.week)).toEqual([P(4), P(5), P(6)]);
+    expect(closed[2]).toEqual({ week: P(6), tax: 0, spend: { security: 0, health: 0, education: 0, infrastructure: 0 } });
+    expect(closed[1]!.tax).toBeGreaterThan(0);
+    expect(Object.values(closed[1]!.spend).every((v) => v > 0)).toBe(true);
+    expect(await count(`SELECT count(*) AS n FROM ledger_transactions WHERE idempotency_key LIKE $1`, [`gov:spend:${P(6)}:%`])).toBe(0);
+    expect(await count(`SELECT count(*) AS n FROM gov_treasury_weeks WHERE week = $1`, [P(6)])).toBe(1);
+    const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(6)));
+    expect(e6.detail).toMatchObject({ cohort_tax: [], spend: [] });
   });
 
   async function closeCohortsUntil(t: Date): Promise<void> {
@@ -521,7 +584,9 @@ describe('fiscal_params (§6.2)', () => {
         [P(9), inc, shares, cause],
       );
     }
-    expect((await fiscalParamsFor(pool, P(8)))!.caused_by).toBe('seed:gov:fiscal');
+    expect((await fiscalParamsFor(pool, P(5)))!.caused_by).toBe('seed:gov:fiscal');
+    expect((await fiscalParamsFor(pool, P(8)))!.caused_by).toBe('decree:teste_zero');
+    expect(await fiscalParamsFor(pool, P(0))).toBeNull();
     expect(await fiscalParamsFor(pool, P(9))).toMatchObject({ caused_by: 'decree:c', income_tax_bps: 800 });
     expect(await fiscalParamsFor(pool, P(12))).toMatchObject({ caused_by: 'decree:c' });
   });

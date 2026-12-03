@@ -14,8 +14,9 @@
 -- Depende de 0001 (citizens, accounts), 0004/0023 (lw_ledger_check_restricted e
 -- lw_world_tick_issue_key_allowed) e 0017 (regions, lw_caused_by_ok). Não insere NPC nem região
 -- (Paleto Bay e os eleitos vêm do seed do governo, com evento demográfico: regra 7). Só cria
--- objetos novos e troca uma função que nenhuma outra migração pendente toca (a 0026 do ADR 0009
--- não mexe em lw_world_tick_issue_key_allowed): mesmo resultado em qualquer ordem relativa a ela.
+-- objetos novos e troca duas funções que nenhuma outra migração pendente toca (a 0026 do ADR 0009
+-- não mexe em lw_world_tick_issue_key_allowed nem em lw_ledger_check_restricted): mesmo resultado
+-- em qualquer ordem relativa a ela.
 
 -- ===========================================================================
 -- 1. Emissão com causa tick: ganha a família gov:cohort_tax: (ADR 0011 §6.3)
@@ -25,6 +26,51 @@
 CREATE OR REPLACE FUNCTION lw_world_tick_issue_key_allowed(p_key text) RETURNS boolean
 LANGUAGE sql IMMUTABLE AS $$
   SELECT p_key ~ '^econ:(wage|endow):\S' OR p_key ~ '^gov:cohort_tax:\S'
+$$;
+
+-- Mesma função da 0023, só com a mensagem da lista fechada atualizada (o serviço do ledger já
+-- diz o mesmo). Nenhuma migração pendente troca esta função.
+CREATE OR REPLACE FUNCTION lw_ledger_check_restricted() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_code      text;
+  v_key       text;
+  v_caused_by text;
+BEGIN
+  IF TG_TABLE_NAME = 'ledger_transactions' THEN
+    IF NEW.idempotency_key LIKE 'money_request:%' AND NOT EXISTS (
+         SELECT 1 FROM money_requests
+          WHERE ledger_transaction_id = NEW.id
+            AND status = 'confirmed'
+            AND NEW.idempotency_key = 'money_request:' || id::text) THEN
+      RAISE EXCEPTION 'ledger: a chave % é reservada à liquidação do pedido de dinheiro', NEW.idempotency_key
+        USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NULL;
+  END IF;
+
+  SELECT code INTO v_code FROM accounts WHERE id = NEW.account_id;
+  IF v_code = 'ext:qbox' THEN
+    IF NOT EXISTS (SELECT 1 FROM money_requests
+                    WHERE ledger_transaction_id = NEW.transaction_id AND lw_money_settlement_matches(id)) THEN
+      RAISE EXCEPTION 'ledger: lançamento em ext:qbox só pela liquidação exata de um pedido de dinheiro confirmado'
+        USING ERRCODE = 'check_violation';
+    END IF;
+  ELSIF v_code = 'sys:world' AND NEW.amount_cents < 0 THEN
+    SELECT idempotency_key, caused_by INTO v_key, v_caused_by
+      FROM ledger_transactions WHERE id = NEW.transaction_id;
+    IF NOT lw_world_issue_allowed(v_caused_by) THEN
+      RAISE EXCEPTION 'ledger: emissão em sys:world exige caused_by seed:/tick:/admin: (recebido %)', v_caused_by
+        USING ERRCODE = 'check_violation';
+    END IF;
+    -- ADR 0008 §2.1 e ADR 0011 §6.3: com tick:, só a lista fechada de lw_world_tick_issue_key_allowed.
+    IF v_caused_by LIKE 'tick:%' AND NOT lw_world_tick_issue_key_allowed(v_key) THEN
+      RAISE EXCEPTION 'ledger: emissão com tick: só para as famílias econ:wage:/econ:endow:/gov:cohort_tax: (chave %)', v_key
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+  RETURN NULL;
+END;
 $$;
 
 CREATE FUNCTION lw_gov_append_only() RETURNS trigger
@@ -261,7 +307,8 @@ CREATE TABLE gov_treasury_weeks (
 CREATE TRIGGER gov_treasury_weeks_append_only BEFORE UPDATE OR DELETE ON gov_treasury_weeks
   FOR EACH ROW EXECUTE FUNCTION lw_gov_append_only();
 
--- Bases da receita das coortes, alíquotas e tetos de W (§6.3): a E6 recalcula daqui.
+-- Bases da receita das coortes, alíquotas e tetos de W (§6.3): a E6 recalcula daqui, com as
+-- constantes de teto gravadas na semana (mudar a config depois não muda a conta de W).
 CREATE TABLE gov_cohort_tax_bases (
   region_code           text NOT NULL REFERENCES regions (code),
   week                  text NOT NULL CHECK (week ~ '^\d{4}-W\d{2}$'),
@@ -271,6 +318,8 @@ CREATE TABLE gov_cohort_tax_bases (
   income_tax_bps        integer NOT NULL CHECK (income_tax_bps BETWEEN 0 AND 10000),
   cap_consumption_cents bigint NOT NULL CHECK (cap_consumption_cents >= 0),
   cap_income_cents      bigint NOT NULL CHECK (cap_income_cents >= 0),
+  cap_consumption_per_capita_cents bigint NOT NULL CHECK (cap_consumption_per_capita_cents >= 0),
+  cap_wage_per_worker_cents        bigint NOT NULL CHECK (cap_wage_per_worker_cents >= 0),
   amount_cents          bigint NOT NULL CHECK (amount_cents >= 0 AND amount_cents % 100 = 0),
   people                integer NOT NULL CHECK (people >= 0),
   workers               integer NOT NULL CHECK (workers >= 0),

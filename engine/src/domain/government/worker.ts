@@ -34,7 +34,7 @@ export async function runTreasuryPass(
       break;
     }
   }
-  report.checks = await runTreasuryChecks(pool, o, opts.logger);
+  report.checks = await runTreasuryChecks(pool, opts.logger);
   return report;
 }
 
