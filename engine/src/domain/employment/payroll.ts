@@ -84,6 +84,10 @@ async function processContract(ctx: TickContext, contract: Contract, opts: Resol
   const client = ctx.client;
   const now = ctx.virtualTime;
   const npc = await lockNpcForEmployment(client, contract.npc_citizen_id);
+  // A lista de contratos foi lida antes da trava: se, enquanto esperávamos o NPC, o contrato foi
+  // encerrado (óbito, demissão, admin), quem encerrou já cobrou ou cancelou o devido. Nada a fazer.
+  const still = await client.query(`SELECT 1 FROM occupations WHERE id = $1 AND valid_to IS NULL`, [contract.occupation_id]);
+  if (npc.status === 'dead' || still.rowCount === 0) return;
   const employer = await employerContact(client, contract.employer_citizen_id);
   const enqueue: Enqueue = (input) => ctx.enqueueCommand(input);
   const say = (text: string) => {

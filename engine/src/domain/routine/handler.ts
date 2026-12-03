@@ -258,10 +258,14 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
 
 export const ROUTINE_ARRIVALS_HANDLER_NAME = 'routine:arrivals';
 
+/** Trajetos que o tick rápido fecha no ETA: os da rotina e as viagens da migração interna. */
+const ARRIVAL_CAUSES = ['tick:medium:', 'demographic:'] as const;
+
 /**
  * Tick rápido: fecha as chegadas da rotina cujo ETA já passou, sem esperar o próximo tick
  * médio (um trajeto de 3 min não fica 15 min "na rua"). Só trajetos da própria rotina
- * (causa tick:medium:*), sob a trava do cidadão e com as mesmas guardas. Devolve quantos
+ * (causa tick:medium:*) e viagens abstratas da migração interna (causa demographic:*, que
+ * não têm agenda nem tarefa para fechá-las), sob a trava do cidadão e com as mesmas guardas. Devolve quantos
  * chegaram. Erro num cidadão é isolado (alerta) e o tick segue.
  */
 export async function runRoutineArrivals(ctx: TickContext, opts: RoutineOptions = {}): Promise<number> {
@@ -271,7 +275,7 @@ export async function runRoutineArrivals(ctx: TickContext, opts: RoutineOptions 
     `SELECT id FROM citizens
       WHERE kind = 'npc' AND status = 'alive'
         AND logical_position ->> 'kind' = 'in_transit'
-        AND position_caused_by LIKE 'tick:medium:%'
+        AND (position_caused_by LIKE 'tick:medium:%' OR position_caused_by LIKE 'demographic:%')
         AND (logical_position ->> 'eta_virtual')::timestamptz <= $1
       ORDER BY id`,
     [ctx.virtualTime],
@@ -286,7 +290,7 @@ export async function runRoutineArrivals(ctx: TickContext, opts: RoutineOptions 
         const pos = c?.logical_position;
         if (
           pos?.kind === 'in_transit' &&
-          c!.position_caused_by?.startsWith('tick:medium:') &&
+          ARRIVAL_CAUSES.some((prefix) => c!.position_caused_by?.startsWith(prefix)) &&
           Date.parse(pos.eta_virtual) <= ctx.virtualTime.getTime()
         ) {
           const arrival: LogicalPosition =
