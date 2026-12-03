@@ -177,7 +177,11 @@ const MIGRATION_ELIGIBLE = `c.kind = 'npc' AND c.population_tier = 'individual' 
                          WHERE o.job_offer_id IS NOT NULL AND o.valid_to IS NULL
                            AND (o.citizen_id = c.id OR o.employer_citizen_id = c.id))
         AND NOT EXISTS (SELECT 1 FROM job_offers j
-                         WHERE j.status = 'pending' AND (j.npc_citizen_id = c.id OR j.employer_citizen_id = c.id))`;
+                         WHERE j.status = 'pending' AND (j.npc_citizen_id = c.id OR j.employer_citizen_id = c.id))
+        AND NOT EXISTS (SELECT 1 FROM custody k
+                         WHERE k.citizen_id = c.id AND k.status IN ('booking', 'remand', 'serving', 'escaped'))
+        AND NOT EXISTS (SELECT 1 FROM custody_arrests a WHERE a.citizen_id = c.id AND a.custody_id IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM police_operations po WHERE po.target_citizen_id = c.id AND po.state <> 'closed')`;
 
 /** Emprego vigente na hora virtual $1 (sobre `c`). */
 const WORKING = `EXISTS (SELECT 1 FROM occupations o

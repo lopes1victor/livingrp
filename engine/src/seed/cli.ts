@@ -5,6 +5,8 @@ import { loadDotEnv } from '../env.js';
 import { createLogger } from '../logger.js';
 import { seedCarlos } from './carlos.js';
 import { seedSlicePlaces } from './slice-places.js';
+import { seedJusticeFacilities } from '../domain/justice/facilities.js';
+import { loadJusticeRules } from '../domain/justice/rules.js';
 import { generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
 import { resolveEconomyPrices } from '../domain/economy/index.js';
 import { govOptions, resolveCohortWage, seedGovernment } from '../domain/government/index.js';
@@ -47,6 +49,9 @@ async function main(): Promise<void> {
     const report = await seedCarlos(pool);
     logger.info(report, 'seed do Carlos concluído');
     logger.info(await seedSlicePlaces(pool), 'lugares do slice e apelidos semeados');
+    // Delegacia e penitenciária com os slots da custódia (ADR 0009 §6.3); valida o raio de gatilho.
+    const triggerRadiusM = loadJusticeRules(process.env).custody.triggerRadiusM;
+    logger.info(await seedJusticeFacilities(pool, { triggerRadiusM }), 'instalações da custódia semeadas');
     // População do MVP (ADR 0006): 1.000 no estado = individualizados vivos + coortes. Idempotente.
     logger.info(await seedPopulationMvp(pool), 'coortes e residências do MVP semeadas');
     if (withGov) {

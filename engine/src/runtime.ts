@@ -8,6 +8,7 @@ import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
+import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { GovTreasuryWorker, govOptions, resolveCohortWage } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
@@ -140,6 +141,13 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       protectSlice: config.LW_POP_PROTECT_SLICE,
     },
   });
+
+  // Justiça (ADR 0009, etapa 2): o tick médio só enfileira; o JusticeWorker executa. Só com
+  // LW_JUSTICE_ENABLED (desligada por padrão). Regras lidas do ambiente; semente do mundo = LW_POP_SEED.
+  const justiceOpts: JusticeOptions | null = config.LW_JUSTICE_ENABLED
+    ? { rules: loadJusticeRules(process.env), worldSeed: config.LW_POP_SEED }
+    : null;
+  if (justiceOpts) registerJusticeTicks(tickRegistry, justiceOpts);
 
   // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
   // reserva e o commit) fecham pelo estimado no tick lento. Quem chamar a IA usa esta instância.
@@ -292,6 +300,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       )
     : null;
   economy?.start();
+  const justice = justiceOpts ? new JusticeWorker(pool, justiceOpts, logger) : null;
+  justice?.start();
   // Governo (ADR 0011): job do tesouro e vínculo do jogador. Só com LW_GOV_ENABLED (desligado por
   // padrão); o tesouro precisa do consumo das coortes, que vem da economia (LW_ECON_ENABLED).
   if (config.LW_GOV_ENABLED && !config.LW_ECON_ENABLED) {
@@ -356,6 +366,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
       await economy?.stop();
+      await justice?.stop();
       await govTreasury?.stop();
       await promotions.stop();
       await relationsConsumer.stop();

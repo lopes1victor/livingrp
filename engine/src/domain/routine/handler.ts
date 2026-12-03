@@ -67,6 +67,19 @@ export async function usableCarHere(client: PoolClient, citizen: Citizen): Promi
 }
 
 /**
+ * Preso (ADR 0009 §6.4): custódia `booking`/`remand`/`serving` ou prisão registrada ainda sem
+ * custódia (condução até a delegacia). A justiça manda na posição; a agenda civil não roda.
+ */
+async function inCustody(client: PoolClient, citizenId: string): Promise<boolean> {
+  const { rows } = await client.query(
+    `SELECT 1 FROM custody WHERE citizen_id = $1 AND status IN ('booking', 'remand', 'serving')
+     UNION ALL SELECT 1 FROM custody_arrests WHERE citizen_id = $1 AND custody_id IS NULL LIMIT 1`,
+    [citizenId],
+  );
+  return rows.length > 0;
+}
+
+/**
  * Trava o cidadão e confere de novo, SOB A TRAVA, se ele não ganhou tarefa de deslocamento
  * nem foi materializado depois da varredura do tick. O turno do agente (C3) trava a mesma
  * linha antes de criar a tarefa, então a checagem sob a trava fecha a corrida.
@@ -84,6 +97,10 @@ async function lockIfFree(
   }
   if ((await guards.materialized(client, [citizenId])).size > 0) {
     stats.skippedMaterialized++;
+    return false;
+  }
+  if (await inCustody(client, citizenId)) {
+    stats.skippedBusy++;
     return false;
   }
   return true;

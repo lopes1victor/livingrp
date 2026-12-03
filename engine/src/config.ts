@@ -136,6 +136,13 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('true')
       .transform((v) => v === 'true' || v === '1'),
+    // Justiça (ADR 0009, etapa 2): tick que enfileira captura, custódia e expiração de mandados, e o
+    // worker que executa os jobs. DESLIGADA por padrão até a etapa 3 (presença física) e a
+    // calibração das regras (LW_CAPTURE_*, LW_CUSTODY_*, LW_PRISON_*, lidas em domain/justice/rules).
+    LW_JUSTICE_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Economia dos NPCs (ADR 0008 §10). DESLIGADA por padrão até a calibração de preços, salários
     // e renda mínima (decisão de produto no #58): sem ela, os domicílios sem renda são despejados
     // em poucas semanas. Valores ilustrativos; tabela de preços em JSON parcial.

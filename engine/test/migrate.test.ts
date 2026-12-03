@@ -20,6 +20,7 @@ const EXPECTED_TABLES = [
   'ai_usage',
   'bridge_commands',
   'business_successions',
+  'capture_attempts',
   'case_evidence',
   'citizen_activity',
   'citizen_activity_log',
@@ -31,6 +32,9 @@ const EXPECTED_TABLES = [
   'commitments',
   'contract_pay_periods',
   'council_seats',
+  'custody',
+  'custody_arrests',
+  'custody_slots',
   'demographic_events',
   'demographic_moves',
   'economy_checks',
@@ -52,6 +56,7 @@ const EXPECTED_TABLES = [
   'job_offers',
   'job_vacancies',
   'jurisdictions',
+  'justice_jobs',
   'justice_rules',
   'karma_entries',
   'ledger_entries',
@@ -72,8 +77,11 @@ const EXPECTED_TABLES = [
   'place_aliases',
   'places',
   'player_down_episodes',
+  'police_operation_members',
+  'police_operations',
   'population_cohorts',
   'population_reconciliations',
+  'prison_visits',
   'promotion_requests',
   'regions',
   'rel_rules_versions',
@@ -82,6 +90,7 @@ const EXPECTED_TABLES = [
   'schema_migrations',
   'social_acts',
   'system_alerts',
+  'target_sightings',
   'task_signals',
   'task_transitions',
   'tasks',
@@ -175,18 +184,20 @@ describe('runner de migrações', () => {
   });
 
   it('0026 fora de ordem (regra 3): aplicada depois da 0032 dá o mesmo esquema da ordem normal', async () => {
-    // Banco existente com tudo até a 0032, menos a 0026 (que entra depois, pelo runner).
+    // Banco existente com tudo até a 0032, menos a 0026 (que entra depois, pelo runner). A 0034
+    // depende da 0026 (flagrante_records, justice_rules), então sai junto e entra depois dela.
     const late = await createTestDatabase('migrate_0026');
     const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
     try {
       await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
       await rm(join(dir, '0026_justica_base_legal.sql'));
+      await rm(join(dir, '0034_justica_operacao_custodia.sql'));
       await runMigrations(late.pool, { dir });
       await late.pool.query(
         `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
       );
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0026_justica_base_legal.sql']);
+      expect(second.applied).toEqual(['0026_justica_base_legal.sql', '0034_justica_operacao_custodia.sql']);
       const shape = async (pool: TestDatabase['pool']) =>
         (
           await pool.query<{ t: string }>(
@@ -208,12 +219,45 @@ describe('runner de migrações', () => {
     }
   });
 
+  it('0034 fora de ordem (regra 3): aplicada por último (por exemplo, depois da 0033) dá o mesmo esquema', async () => {
+    const late = await createTestDatabase('migrate_0034');
+    const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
+    try {
+      await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
+      await rm(join(dir, '0034_justica_operacao_custodia.sql'));
+      await runMigrations(late.pool, { dir });
+      const second = await runMigrations(late.pool);
+      expect(second.applied).toEqual(['0034_justica_operacao_custodia.sql']);
+      const tables = ['places', 'flagrante_records', 'tasks', 'police_operations', 'police_operation_members', 'target_sightings', 'capture_attempts',
+        'custody_slots', 'custody', 'custody_arrests', 'prison_visits', 'justice_jobs'];
+      const shape = async (pool: TestDatabase['pool']) =>
+        (
+          await pool.query<{ t: string }>(
+            `SELECT string_agg(x, E'
+' ORDER BY x) AS t FROM (
+               SELECT r.relname || ':' || c.conname || ':' || pg_get_constraintdef(c.oid) AS x
+                 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid WHERE r.relname = ANY($1)
+               UNION ALL
+               SELECT tablename || ':' || indexname || ':' || indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename = ANY($1)
+               UNION ALL
+               SELECT event_object_table || ':' || trigger_name || ':' || action_timing || ' ' || event_manipulation
+                 FROM information_schema.triggers WHERE event_object_table = ANY($1)
+               UNION ALL
+               SELECT table_name || '.' || column_name || ':' || data_type || ':' || is_nullable || ':' || coalesce(column_default, '')
+                 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ANY($1)) s`,
+            [tables],
+          )
+        ).rows[0]!.t;
+      expect(await shape(late.pool)).toBe(await shape(db.pool));
+      expect(await shape(db.pool)).toMatch(/tasks_movement_types.*POLICE_ESCORT/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await late.drop();
+    }
+  });
+
   it('0035 (AGR-02) em qualquer ordem relativa à 0033 e à 0034 (regra 3): o mesmo esquema', async () => {
-    // A 0033 (governo, #80) é a real; a 0034 (justiça, etapa 2) ainda não existe: uma substituta que
-    // mexe em objetos alheios à 0035, na posição em que ela chegará.
-    const standIn34 = `CREATE TABLE standin_0034 (id uuid PRIMARY KEY DEFAULT gen_random_uuid());
-ALTER TABLE tasks ADD COLUMN standin_0034 text;
-`;
+    // A 0033 (governo, #80) e a 0034 (justiça, etapa 2) são as reais.
     const shape = async (pool: TestDatabase['pool']) =>
       (
         await pool.query<{ t: string }>(
@@ -241,27 +285,27 @@ ALTER TABLE tasks ADD COLUMN standin_0034 text;
         for (const [name, sql] of Object.entries(files)) await writeFile(join(dir, name), sql);
         return dir;
       };
-      const standIns = { '0034_standin.sql': standIn34 };
+      const no34 = '0034_justica_operacao_custodia.sql';
       const no35 = '0035_agressao_regras_briga.sql';
       const no33 = '0033_governo_nucleo.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
-      await runMigrations(normal.pool, { dir: await mk(standIns, []) });
-      const full = await mk(standIns, []);
+      await runMigrations(normal.pool, { dir: await mk({}, []) });
+      const full = await mk({}, []);
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, '0034_standin.sql']);
+      expect(second.applied).toEqual([no33, no34]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
       dbs.push(mid);
-      await runMigrations(mid.pool, { dir: await mk({}, []) });
+      await runMigrations(mid.pool, { dir: await mk({}, [no34]) });
       const last = await runMigrations(mid.pool, { dir: full });
-      expect(last.applied).toEqual(['0034_standin.sql']);
+      expect(last.applied).toEqual([no34]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
       expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'/);
     } finally {
