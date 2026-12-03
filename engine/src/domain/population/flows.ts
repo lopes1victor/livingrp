@@ -362,9 +362,11 @@ async function familyBirths(ctx: FlowCtx, opts: FlowOptions, dt: number, report:
         ],
       );
       const child = c.rows[0]!.id;
-      await ctx.client.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'child')`, [
+      // joined_virtual_at: entrada na hora virtual do nascimento (0032).
+      await ctx.client.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, 'child', $3)`, [
         mother.household_id,
         child,
+        ctx.virtualTime,
       ]);
       await moveCitizen(ctx.client, ev, child, mother.region, 1);
       report.familyBirths++;

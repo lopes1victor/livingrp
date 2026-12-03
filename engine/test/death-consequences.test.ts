@@ -451,6 +451,42 @@ describe('reprocessamento', () => {
     }
   });
 
+  it('migração 0032: a entrada no domicílio ganha a hora virtual do evento do livro gravado junto; sem evento fica sem', async () => {
+    const db = await createTestDatabase('join_mig32');
+    dbs.push(db);
+    const dir = await mkdtemp(join(tmpdir(), 'lw-mig32-'));
+    try {
+      for (const f of (await readdir(DEFAULT_MIGRATIONS_DIR)).filter((n) => n.endsWith('.sql') && n < '0032')) {
+        await copyFile(join(DEFAULT_MIGRATIONS_DIR, f), join(dir, f));
+      }
+      await runMigrations(db.pool, { dir });
+      // Seed num esquema sem a 0032: o vínculo é gravado sem joined_virtual_at, na mesma transação dos eventos seed:carlos.
+      await seedCarlos(db.pool);
+      const seedVt = (
+        await db.pool.query<{ t: Date }>(`SELECT e.virtual_time AS t FROM demographic_events e WHERE e.idempotency_key = $1`, [`seed:carlos:${CARLOS}`])
+      ).rows[0]!.t;
+      // Vínculo gravado fora do livro (jogador, sem movimento): fica sem hora virtual de entrada.
+      const outside = (
+        await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Fora', 'OUT0032') RETURNING id`)
+      ).rows[0]!.id;
+      const hh = (await db.pool.query<{ id: string }>(`INSERT INTO households (address, region) VALUES ('Rua Teste', 'los_santos') RETURNING id`)).rows[0]!.id;
+      await db.pool.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'head')`, [hh, outside]);
+
+      expect(await runMigrations(db.pool)).toMatchObject({ applied: expect.arrayContaining(['0032_entrada_domicilio_tempo_virtual.sql']) });
+      const rows = await db.pool.query<{ citizen_id: string; joined_virtual_at: Date | null }>(
+        `SELECT citizen_id, joined_virtual_at FROM household_members WHERE citizen_id = ANY($1::uuid[])`,
+        [[CARLOS, MARTA, LUCAS, outside]],
+      );
+      const by = Object.fromEntries(rows.rows.map((r) => [r.citizen_id, r.joined_virtual_at]));
+      expect(by[CARLOS]).toEqual(seedVt);
+      expect(by[MARTA]).toEqual(seedVt);
+      expect(by[LUCAS]).toEqual(seedVt);
+      expect(by[outside]).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('migração 0024: quem já estava morto sai do domicílio com a causa do óbito', async () => {
     const db = await createTestDatabase('death_mig');
     dbs.push(db);

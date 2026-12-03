@@ -321,13 +321,26 @@ export async function seedCarlos(pool: Pool): Promise<SeedReport> {
       ],
     );
 
+    // joined_virtual_at: hora do mundo no seed (0032), a mesma dos eventos seed:carlos. Os testes de
+    // migração rodam o seed num esquema anterior à 0032; aí a coluna não existe e fica de fora.
+    const joinedVirtual = (
+      await client.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'household_members' AND column_name = 'joined_virtual_at'`,
+      )
+    ).rowCount === 1;
+    const joinedAt = joinedVirtual ? await worldVirtualTime(client) : null;
     for (const c of SEED_CITIZENS) {
       report.inserted.household_members += await insertCount(
         client,
-        `INSERT INTO household_members (household_id, citizen_id, role)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (household_id, citizen_id) DO NOTHING`,
-        [SEED_IDS.household, c.id, c.role],
+        joinedVirtual
+          ? `INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (household_id, citizen_id) DO NOTHING`
+          : `INSERT INTO household_members (household_id, citizen_id, role)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (household_id, citizen_id) DO NOTHING`,
+        joinedVirtual ? [SEED_IDS.household, c.id, c.role, joinedAt] : [SEED_IDS.household, c.id, c.role],
       );
     }
 

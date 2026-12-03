@@ -238,10 +238,12 @@ async function generateHousehold(pool: Pool, opts: GeneratorOptions, ratio: numb
         [first, surname, birthDate(cell.age_band, opts.virtualTime, rnd), cell.sex, opts.region, JSON.stringify({ kind: 'at_place', place_id: place.id }), cause, stableUuid(`gen|${opts.seed}|${opts.region}|${n}|${i}`)],
       );
       const citizenId = c.rows[0]!.id;
-      await client.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, $3)`, [
+      // joined_virtual_at: entrada na hora virtual da geração (0032), a mesma do evento do livro.
+      await client.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, $3, $4)`, [
         hh.rows[0]!.id,
         citizenId,
         role,
+        opts.virtualTime,
       ]);
       if (cell.work_status === 'employed') {
         const jobs = JOBS[cell.income_band];
