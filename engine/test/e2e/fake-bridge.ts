@@ -250,6 +250,14 @@ export class FakeBridge {
   static phoneInbound(p: { from_citizenid: string; from_number: string; to_number: string; text: string }) {
     return { has_embed: false, ...p };
   }
+  static phoneCall(p: {
+    from_citizenid: string;
+    from_number: string;
+    to_number: string;
+    outcome: 'auto_declined' | 'voice_requested';
+  }) {
+    return { ...p };
+  }
   /** npc.entity.state com state_seq crescente por citizen_id (como a ponte). */
   npcState(p: {
     citizen_id: string;

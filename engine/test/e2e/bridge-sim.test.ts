@@ -247,6 +247,7 @@ describe('E2E: ponte cai com comando físico em execução', () => {
           citizen_id: randomUUID(),
           task_id: randomUUID(),
           ped_model: 'a_m_m_business_01',
+          relevant_citizenid: PLAYER,
           coords: { x: 10, y: 20, z: 30 },
           heading: 0,
         },
@@ -297,6 +298,7 @@ describe('E2E: ganchos do Carlos (C3)', () => {
           citizen_id: citizenId,
           task_id: taskId,
           ped_model: 'a_m_m_business_01',
+          relevant_citizenid: PLAYER,
           vehicle: { model: 'asea', plate: 'LW 001' },
           coords: { x: 100, y: 200, z: 30 },
           heading: 90,
@@ -316,4 +318,64 @@ describe('E2E: ganchos do Carlos (C3)', () => {
   it.todo('Carlos: pedido do jogador → decisão → tarefas → npc.materialize/drive_to/wait_for_player (C3)');
   it.todo('Carlos: no_hidden_spawn / stuck → motor replaneja (C4)');
   it.todo('Carlos: corrida cobrada no fim (money.charge_player ligado à tarefa)');
+});
+
+describe('E2E: contrato v0.2 (antes bloqueado pelo esquema v0 do motor)', () => {
+  it('npc.entity.state v0.2: left_relevance, state_seq crescente, stuck recover:3 com jump', async () => {
+    const bridge = newBridge();
+    const citizenId = randomUUID();
+    const taskId = randomUUID();
+    const s1 = bridge.event('npc.entity.state', bridge.npcState({ citizen_id: citizenId, task_id: taskId, state: 'left_relevance' }));
+    const s2 = bridge.event(
+      'npc.entity.state',
+      bridge.npcState({
+        citizen_id: citizenId,
+        task_id: taskId,
+        state: 'stuck',
+        detail: 'recover:3',
+        extra: { jump: { from: { x: 0, y: 0, z: 30 }, to: { x: 0, y: 60, z: 30 }, distance_m: 60 }, speed_mps: 0 },
+      }),
+    );
+    const res = await bridge.sendEvents([s1, s2]);
+    expect(res.accepted).toEqual([s1.id, s2.id]);
+    expect(res.rejected).toEqual([]);
+    const { rows } = await world.db.pool.query(
+      `SELECT payload FROM world_events WHERE payload->>'citizen_id' = $1 ORDER BY ingest_seq`,
+      [citizenId],
+    );
+    expect(rows.map((r) => r.payload.state)).toEqual(['left_relevance', 'stuck']);
+    expect(rows[1].payload.state_seq).toBeGreaterThan(rows[0].payload.state_seq);
+    expect(rows[1].payload.jump).toMatchObject({ distance_m: 60 });
+  });
+
+  it('phone.call.inbound (auto_declined e voice_requested) e SMS só com anexo (has_embed)', async () => {
+    const bridge = newBridge();
+    const call = { from_citizenid: PLAYER, from_number: '5551234567', to_number: '5550100001' } as const;
+    const declined = bridge.event('phone.call.inbound', FakeBridge.phoneCall({ ...call, outcome: 'auto_declined' }));
+    const voice = bridge.event('phone.call.inbound', FakeBridge.phoneCall({ ...call, outcome: 'voice_requested' }));
+    const photo = bridge.event(
+      'phone.message.inbound',
+      { ...FakeBridge.phoneInbound({ ...call, text: '' }), has_embed: true, npwd_conversation_id: 7 },
+    );
+    const noText = bridge.event('phone.message.inbound', FakeBridge.phoneInbound({ ...call, text: '' }));
+    const res = await bridge.sendEvents([declined, voice, photo, noText]);
+    expect(res.accepted).toEqual([declined.id, voice.id, photo.id]);
+    expect(res.rejected.map((r) => r.id)).toEqual([noText.id]);
+  });
+
+  it('phone.suggest_contact: o motor enfileira, a ponte responde {shown:true}', async () => {
+    const bridge = newBridge();
+    bridge.script('phone.suggest_contact', () => ({ result: { status: 'ok', data: { shown: true } } }));
+    bridge.start();
+    const cmd = await withTransaction(world.db.pool, (client) =>
+      enqueueCommand(client, {
+        type: 'phone.suggest_contact',
+        payload: { to_citizenid: PLAYER, number: '5550100001', display_name: 'Carlos (motorista)' },
+        causedBy: 'test:e2e-contato',
+      }),
+    );
+    await expect.poll(async () => (await commandRow(cmd.id))?.status, { timeout: 10_000 }).toBe('ok');
+    expect(bridge.received.find((c) => c.id === cmd.id)?.payload).toMatchObject({ number: '5550100001' });
+    expect((await commandRow(cmd.id)).result).toMatchObject({ status: 'ok', data: { shown: true } });
+  });
 });
