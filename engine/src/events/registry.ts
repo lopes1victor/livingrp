@@ -26,6 +26,11 @@ export interface EventHandlerContext {
    * todos os handlers), para segurar o lock de seq o mínimo possível. Proibido no replay.
    */
   enqueueCommand: <T extends CommandType>(input: EnqueueInput<T>) => void;
+  /**
+   * Agenda uma função para DEPOIS do COMMIT do evento (ex.: acordar um worker que lê o que esta
+   * transação gravou). Não roda se a transação reverter. Proibido no replay.
+   */
+  afterCommit: (fn: () => void) => void;
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
 }
 

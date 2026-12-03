@@ -77,6 +77,9 @@ export async function replayEvents(pool: Pool, registry: EventHandlerRegistry, o
         enqueueCommand: () => {
           throw new Error('enqueueCommand não é permitido no replay (efeito externo)');
         },
+        afterCommit: () => {
+          throw new Error('afterCommit não é permitido no replay (efeito externo)');
+        },
         log: opts.logger.child({ event_id: event.id, replay: true }),
       });
       last = event.ingest_seq;

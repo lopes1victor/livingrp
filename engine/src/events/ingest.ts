@@ -95,7 +95,9 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
       caused_by: `event:${event.id}`,
       ...correlationFromPayload(event.payload),
     });
+    let afterCommit: (() => void)[] = [];
     const inserted = await withTransaction(deps.pool, async (client) => {
+      afterCommit = []; // withTransaction pode refazer a transação (40P01/40001)
       const virtualTime = deps.clock ? await deps.clock.peek(client) : null;
       const { rows } = await client.query<{ ingest_seq: string }>(
         `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time)
@@ -113,6 +115,7 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
         causedBy: `event:${event.id}`,
         replay: false,
         enqueueCommand: (input) => deferred.add(input),
+        afterCommit: (fn) => afterCommit.push(fn),
         log,
       });
       // Relógio ANTES dos comandos (ordem de locks única: world_clock → advisory do seq).
@@ -123,8 +126,16 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
       else log.info(fields, 'evento aceito');
       return true;
     });
-    if (inserted) result.accepted.push(event.id);
-    else {
+    if (inserted) {
+      result.accepted.push(event.id);
+      for (const fn of afterCommit) {
+        try {
+          fn();
+        } catch (err) {
+          log.error({ err }, 'afterCommit do evento falhou');
+        }
+      }
+    } else {
       result.duplicates.push(event.id);
       log.debug('evento duplicado (já gravado)');
     }
