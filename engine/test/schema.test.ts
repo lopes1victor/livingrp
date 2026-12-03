@@ -291,10 +291,10 @@ describe('cidadãos', () => {
   });
 
   it('phone_number é único quando presente e opcional', async () => {
-    await pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'A', '555-0100')`);
+    await pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'A', '5550100100')`);
     await pool.query(`INSERT INTO citizens (kind, first_name) VALUES ('npc', 'B'), ('npc', 'C')`);
     await expect(
-      pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'D', '555-0100')`),
+      pool.query(`INSERT INTO citizens (kind, first_name, phone_number) VALUES ('npc', 'D', '5550100100')`),
     ).rejects.toMatchObject({ code: '23505' });
   });
 

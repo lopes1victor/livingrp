@@ -13,6 +13,7 @@
     "dev": "tsx watch src/main.ts",
     "migrate": "tsx src/cli/migrate.ts",
     "migrate:dist": "node dist/cli/migrate.js",
+    "seed": "tsx src/seed/cli.ts",
     "test": "vitest run",
     "lint": "tsc -p tsconfig.json --noEmit"
   },
