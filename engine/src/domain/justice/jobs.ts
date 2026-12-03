@@ -190,17 +190,30 @@ export async function runJusticeJobs(
       if (!claimed) throw err;
       const job = claimed;
       const dead = job.attempts + 1 >= MAX_ATTEMPTS;
-      await pool.query(
-        `UPDATE justice_jobs SET attempts = attempts + 1, last_error = $2,
-                status = CASE WHEN $3 THEN 'dead' ELSE status END,
-                finished_at = CASE WHEN $3 THEN now() ELSE NULL END,
-                not_before = now() + make_interval(secs => 5 * power(2, attempts))
-          WHERE id = $1 AND status = 'pending'`,
-        [job.id, errorCode(err), dead],
-      );
+      const code = errorCode(err);
+      await withTransaction(pool, async (client) => {
+        const upd = await client.query(
+          `UPDATE justice_jobs SET attempts = attempts + 1, last_error = $2,
+                  status = CASE WHEN $3 THEN 'dead' ELSE status END,
+                  finished_at = CASE WHEN $3 THEN now() ELSE NULL END,
+                  not_before = now() + make_interval(secs => 5 * power(2, attempts))
+            WHERE id = $1 AND status = 'pending'`,
+          [job.id, code, dead],
+        );
+        // Job morto vira alerta do painel (como nos outros workers), na mesma transação da marcação.
+        if (dead && (upd.rowCount ?? 0) > 0) {
+          await client.query(`INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('justice.job_dead', 'critical', $1, $2::jsonb)`, [
+            `justice_job:${job.id}`,
+            JSON.stringify({ job_id: job.id, kind: job.kind, dedupe_key: job.dedupe_key, attempts: job.attempts + 1, code }),
+          ]);
+        }
+      });
       if (dead) report.dead++;
       else report.failed++;
-      args.logger?.warn({ job_id: job.id, kind: job.kind, code: errorCode(err), caused_by: `justice_job:${job.id}` }, 'justiça: job falhou');
+      args.logger?.[dead ? 'error' : 'warn'](
+        { job_id: job.id, kind: job.kind, code, caused_by: `justice_job:${job.id}`, alert: dead ? 'justice.job_dead' : undefined },
+        dead ? 'ALERTA justiça: job morto após tentativas' : 'justiça: job falhou',
+      );
     }
   }
   return report;

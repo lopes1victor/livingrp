@@ -7,6 +7,12 @@
 // custódia → base legal (mandado/flagrante) → cidadãos (por id) → tarefas. Nenhum caminho trava a
 // operação ou a tentativa segurando um cidadão. O tick só enfileira (jobs.ts).
 //
+// Exceções nominais, sem risco de deadlock porque a operação é NOVA (ninguém espera por ela):
+// - openOperation trava a base legal e o alvo antes do INSERT da operação, para que a base e o tier
+//   do alvo valham até o commit (um warrant_expire ou um rebaixamento concorrente esperam);
+// - drawCustodyEscape trava a custódia antes de criar a operação de recaptura.
+// A única operação viva por alvo (índice da 0034) garante que outra transação não segura a mesma.
+//
 // Privacidade (§8): eventos com ids, estados e códigos; nenhum nome, citizenid, coordenada ou
 // crime por pessoa. A posição real do alvo entra só em `truth` (tabela, nunca evento).
 import type { PoolClient } from '../../db.js';
@@ -35,7 +41,7 @@ import {
   type Sighting,
   type SightingSource,
 } from './capture.js';
-import { emitJusticeEvent, ensureJusticeRules, evaluateArrestOrder, recordIncident, recordPerception } from './repository.js';
+import { emitJusticeEvent, ensureJusticeRules, evaluateArrestOrder, justiceRulesOf, recordIncident, recordPerception } from './repository.js';
 import { DEFAULT_JUSTICE_RULES, type ArrestOrderDecision, type Crime, type JusticeRules, type LegalBasis, type Vec3 } from './rules.js';
 
 const HOUR = 3_600_000;
@@ -154,9 +160,36 @@ export interface OpenOperationInput {
   caused_by: string;
 }
 
-export interface OpenOperationResult {
-  operation_id: string;
-  created: boolean;
+export type OpenOperationResult =
+  | { operation_id: string; created: boolean }
+  /** Base legal que caiu antes do commit, ou alvo que não é mais individualizado (rebaixado). */
+  | { operation_id: null; created: false; refused: 'basis_invalid' | 'target_not_individual' };
+
+/**
+ * Trava a base legal (FOR UPDATE) e confere que ela ainda vale em `at`: mandado concedido e
+ * vigente, flagrante aberto na janela, custódia foragida, sempre do mesmo alvo.
+ */
+async function lockedBasisValid(client: PoolClient, basis: LegalBasis, target: string, at: Date): Promise<boolean> {
+  if (basis.kind === 'warrant') {
+    const w = (
+      await client.query<{ target_citizen_id: string; status: string; expires_at_virtual: Date | null }>(
+        'SELECT target_citizen_id, status, expires_at_virtual FROM warrants WHERE id = $1 FOR UPDATE',
+        [basis.id],
+      )
+    ).rows[0];
+    return !!w && w.target_citizen_id === target && w.status === 'granted' && w.expires_at_virtual !== null && w.expires_at_virtual > at;
+  }
+  if (basis.kind === 'flagrante') {
+    const f = (
+      await client.query<{ target_citizen_id: string; status: string; window_ends_at_virtual: Date }>(
+        'SELECT target_citizen_id, status, window_ends_at_virtual FROM flagrante_records WHERE id = $1 FOR UPDATE',
+        [basis.id],
+      )
+    ).rows[0];
+    return !!f && f.target_citizen_id === target && f.status === 'open' && at <= f.window_ends_at_virtual;
+  }
+  const c = (await client.query<{ citizen_id: string; status: string }>('SELECT citizen_id, status FROM custody WHERE id = $1 FOR UPDATE', [basis.id])).rows[0];
+  return !!c && c.citizen_id === target && c.status === 'escaped';
 }
 
 /**
@@ -176,9 +209,21 @@ export async function openOperation(client: PoolClient, input: OpenOperationInpu
   const existing = await client.query<{ id: string }>('SELECT id FROM police_operations WHERE idempotency_key = $1', [key]);
   if (existing.rows[0]) return { operation_id: existing.rows[0].id, created: false };
 
-  const caseId = await caseOfBasis(client, input.basis);
-  const target = (await client.query<{ region: string | null }>('SELECT region FROM citizens WHERE id = $1', [input.target_citizen_id])).rows[0];
+  // Base legal e alvo travados até o commit (revisão do #85): um warrant_expire concorrente espera e,
+  // se já gravou `expired`, a operação não nasce; um rebaixamento concorrente também espera, e um
+  // alvo já rebaixado é recusado (a operação nunca nasce para um cidadão agregado).
+  if (!(await lockedBasisValid(client, input.basis, input.target_citizen_id, input.at))) {
+    return { operation_id: null, created: false, refused: 'basis_invalid' };
+  }
+  const target = (
+    await client.query<{ region: string | null; kind: string; population_tier: string | null }>(
+      'SELECT region, kind, population_tier FROM citizens WHERE id = $1 FOR UPDATE',
+      [input.target_citizen_id],
+    )
+  ).rows[0];
   if (!target) throw new Error('justice: alvo inexistente');
+  if (target.kind !== 'npc' || target.population_tier !== 'individual') return { operation_id: null, created: false, refused: 'target_not_individual' };
+  const caseId = await caseOfBasis(client, input.basis);
   const station = await stationFor(client, target.region);
   const officers = await availableOfficers(client, input.target_citizen_id, input.requester_citizen_id, rules.capture.maxOfficers);
   const version = await ensureJusticeRules(client, rules);
@@ -396,6 +441,7 @@ async function createAttempt(client: PoolClient, operationId: string, attemptNo:
 export type ResolveResult =
   | { status: 'noop'; reason: 'not_due' | 'closed' }
   | { status: 'suspended' }
+  | { status: 'cancelled'; detail: 'basis_expired' }
   | { status: 'resolved'; outcome: CaptureOutcome; next_attempt_id: string | null; paused: boolean };
 
 /** O alvo está na cena (materializado ou com tarefa de deslocamento ativa): a abstrata não resolve. */
@@ -422,7 +468,6 @@ async function lastDematerializedAt(client: PoolClient, citizenId: string): Prom
  * instante da saída (`effective_resolve_at_virtual`).
  */
 export async function resolveAttempt(client: PoolClient, attemptId: string, now: Date, cause: string, opts: JusticeOptions = {}): Promise<ResolveResult> {
-  const rules = rulesOf(opts);
   const opId = (await client.query<{ operation_id: string }>('SELECT operation_id FROM capture_attempts WHERE id = $1', [attemptId])).rows[0]?.operation_id;
   if (!opId) throw new Error('justice: tentativa inexistente');
   const op = (
@@ -439,10 +484,19 @@ export async function resolveAttempt(client: PoolClient, attemptId: string, now:
   ).rows[0]!;
   if (op.state === 'closed' || (a.status !== 'pending' && a.status !== 'suspended') || a.mode !== 'abstract') return { status: 'noop', reason: 'closed' };
   if (now < a.resolve_at_virtual) return { status: 'noop', reason: 'not_due' };
+  // Regras CONGELADAS na criação da tentativa (§5.1/§5.2): uma mudança de env ou de constante depois
+  // da criação, ou o replay, não muda o desfecho.
+  const rules = await justiceRulesOf(client, a.inputs.rules_version);
 
   const target = op.target_citizen_id;
-  // Ordem global: a base legal antes do cidadão (a prisão grava `served` no mandado).
-  if (op.basis_kind === 'warrant') await client.query('SELECT 1 FROM warrants WHERE id = $1 FOR UPDATE', [op.basis_id]);
+  // Ordem global: a base legal antes do cidadão (a prisão grava `served` no mandado). O mandado é
+  // conferido de novo aqui (revisão do #85): se caiu (expired, revogado) a tentativa é cancelada e a
+  // operação fecha `aborted`, mesmo que o warrant_expire não a tenha visto.
+  const warrant =
+    op.basis_kind === 'warrant'
+      ? (await client.query<{ status: string; expires_at_virtual: Date | null }>('SELECT status, expires_at_virtual FROM warrants WHERE id = $1 FOR UPDATE', [op.basis_id]))
+          .rows[0]
+      : undefined;
   const citizen = (
     await client.query<{ status: string; logical_position: unknown }>('SELECT status, logical_position FROM citizens WHERE id = $1 FOR UPDATE', [target])
   ).rows[0]!;
@@ -458,6 +512,12 @@ export async function resolveAttempt(client: PoolClient, attemptId: string, now:
   if (a.status === 'suspended') {
     const left = (await lastDematerializedAt(client, target)) ?? now;
     effective = new Date(Math.min(now.getTime(), Math.max(a.resolve_at_virtual.getTime(), left.getTime())));
+  }
+  if (op.basis_kind === 'warrant' && (!warrant || warrant.status !== 'granted' || warrant.expires_at_virtual === null || warrant.expires_at_virtual <= effective)) {
+    await client.query(`UPDATE capture_attempts SET status = 'cancelled', resolved_by = $2 WHERE id = $1 AND status IN ('pending', 'suspended')`, [attemptId, cause]);
+    await emitJusticeEvent(client, `attempt_cancelled:${attemptId}`, 'police.capture_attempt_cancelled', { operation_id: op.id, attempt_id: attemptId, detail: 'basis_expired' }, now, cause);
+    await closeOperation(client, op.id, 'aborted', now, cause);
+    return { status: 'cancelled', detail: 'basis_expired' };
   }
   const parsed = logicalPositionSchema.safeParse(citizen.logical_position);
   const coords = parsed.success ? await positionXyzAt(client, parsed.data, effective) : null;
@@ -576,6 +636,12 @@ export async function recordArrest(client: PoolClient, input: ArrestInput, opts:
   const travelS = travelSeconds(from, station, 'car', opts.travel ?? DEFAULT_TRAVEL);
   const arrival = new Date(input.at.getTime() + travelS * 1000);
   const key = `arrest:${input.operation_id}`;
+  // Sem base legal, sem prisão: o mandado é travado e conferido ANTES do desfecho único.
+  if (op.basis_kind === 'warrant') {
+    const w = (await client.query<{ status: string }>('SELECT status FROM warrants WHERE id = $1 FOR UPDATE', [op.basis_id])).rows[0];
+    // Mandado que caiu (ou já cumprido por esta mesma prisão, reentregue): nenhuma prisão nova.
+    if (w?.status !== 'granted') return false;
+  }
   const ins = await client.query(
     `INSERT INTO custody_arrests (arrest_key, operation_id, attempt_id, citizen_id, mode, station_place_id, arrested_at_virtual, arrival_at_virtual, caused_by)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING`,
@@ -590,9 +656,9 @@ export async function recordArrest(client: PoolClient, input: ArrestInput, opts:
   );
   if (op.basis_kind === 'warrant') {
     const w = await client.query(`UPDATE warrants SET status = 'served' WHERE id = $1 AND status = 'granted'`, [op.basis_id]);
-    if ((w.rowCount ?? 0) > 0) {
-      await emitJusticeEvent(client, `warrant_served:${op.basis_id}`, 'justice.warrant_served', { warrant_id: op.basis_id, operation_id: input.operation_id }, input.at, input.caused_by);
-    }
+    // O mandado está travado desde a conferência acima: 0 linhas aqui é bug, e a transação desfaz a prisão.
+    if ((w.rowCount ?? 0) === 0) throw new Error('justice: prisão sem mandado concedido');
+    await emitJusticeEvent(client, `warrant_served:${op.basis_id}`, 'justice.warrant_served', { warrant_id: op.basis_id, operation_id: input.operation_id }, input.at, input.caused_by);
   }
   await client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [target]);
   if (pos.success) await startTransit(client, target, pos.data, stationId, input.at, arrival, input.now, input.caused_by);
@@ -984,16 +1050,24 @@ async function homePlace(client: PoolClient, citizenId: string): Promise<string 
 
 export type EscapeResult = { status: 'noop' } | { status: 'postponed' } | { status: 'stayed'; draw: number } | { status: 'escaped'; operation_id: string };
 
-/** Algum jogador com posição recente a até `radius` do lugar. */
-async function playerNear(client: PoolClient, placeId: string, radiusM: number): Promise<boolean> {
+/** Janela (min VIRTUAIS) em que a última posição gravada de um jogador ainda conta como presença. */
+const PLAYER_NEAR_WINDOW_MIN = 30;
+
+/**
+ * Algum jogador com posição gravada a até `radius` do lugar, nos últimos 30 min VIRTUAIS até `at`
+ * (índice world_events_player_position_vt_idx). O relógio de parede não entra: o replay vê o mesmo.
+ */
+async function playerNear(client: PoolClient, placeId: string, radiusM: number, at: Date): Promise<boolean> {
   const { rows } = await client.query(
     `SELECT 1 FROM places pl
       WHERE pl.id = $1 AND EXISTS (
         SELECT 1 FROM (SELECT DISTINCT ON (payload->>'citizenid') (payload->'coords'->>'x')::float8 AS x, (payload->'coords'->>'y')::float8 AS y
-                         FROM world_events WHERE type = 'player.position' AND received_at > now() - interval '30 minutes'
-                        ORDER BY payload->>'citizenid', ingest_seq DESC) p
+                         FROM world_events
+                        WHERE type = 'player.position'
+                          AND virtual_time > $3::timestamptz - make_interval(mins => $4) AND virtual_time <= $3::timestamptz
+                        ORDER BY payload->>'citizenid', virtual_time DESC, ingest_seq DESC) p
          WHERE sqrt((p.x - pl.x) ^ 2 + (p.y - pl.y) ^ 2) <= $2)`,
-    [placeId, radiusM],
+    [placeId, radiusM, at, PLAYER_NEAR_WINDOW_MIN],
   );
   return rows.length > 0;
 }
@@ -1006,18 +1080,50 @@ async function playerNear(client: PoolClient, placeId: string, radiusM: number):
  * verdade do mundo, não conhecimento da polícia.
  */
 export async function drawCustodyEscape(client: PoolClient, custodyId: string, day: string, now: Date, cause: string, opts: JusticeOptions = {}): Promise<EscapeResult> {
-  const rules = rulesOf(opts);
-  const c = (await client.query<CustodyRow>(`SELECT ${CUSTODY_COLS} FROM custody WHERE id = $1 FOR UPDATE`, [custodyId])).rows[0];
+  const c = (
+    await client.query<CustodyRow & { rules_version: number }>(`SELECT ${CUSTODY_COLS}, rules_version FROM custody WHERE id = $1 FOR UPDATE`, [custodyId])
+  ).rows[0];
   if (!c || (c.status !== 'remand' && c.status !== 'serving')) return { status: 'noop' };
-  if (await playerNear(client, c.facility_place_id, rules.custody.triggerRadiusM)) return { status: 'postponed' };
+  // Regras congeladas na custódia (§5.1/§6.6), não as de agora.
+  const rules = await justiceRulesOf(client, c.rules_version);
+  // O sorteio do dia fica gravado (evento com chave do dia), com o desfecho e a versão das regras:
+  // adiado (jogador no raio), ficou ou fugiu. O replay lê o que aconteceu: o dia já sorteado devolve
+  // o desfecho gravado, sem sortear de novo (o adiado espera o sorteio do dia seguinte).
+  const recorded = (
+    await client.query<{ payload: { result: 'postponed' | 'stayed' | 'escaped'; draw?: number } }>(
+      `SELECT payload FROM world_events WHERE id = $1 AND type = 'justice.custody_escape_draw'`,
+      [stableUuid(`justice:custody_escape_draw:${custodyId}:${day}`)],
+    )
+  ).rows[0]?.payload;
+  if (recorded?.result === 'postponed') return { status: 'postponed' };
+  if (recorded?.result === 'stayed') return { status: 'stayed', draw: recorded.draw ?? 0 };
+  if (recorded?.result === 'escaped') return { status: 'noop' }; // já fugiu neste dia (e foi recapturado)
+  const drawn =(result: 'postponed' | 'stayed' | 'escaped', extra: Record<string, unknown>) =>
+    emitJusticeEvent(
+      client,
+      `custody_escape_draw:${custodyId}:${day}`,
+      'justice.custody_escape_draw',
+      { custody_id: custodyId, day, result, rules_version: c.rules_version, ...extra },
+      now,
+      cause,
+    );
+  if (await playerNear(client, c.facility_place_id, rules.custody.triggerRadiusM, now)) {
+    await drawn('postponed', {});
+    return { status: 'postponed' };
+  }
   const temper = await temperOf(client, c.citizen_id);
   const d = drawEscape(rules.custody, `custody_escape:${opts.worldSeed ?? 'mvp'}:${custodyId}:${day}`, temper);
-  if (!d.escaped) return { status: 'stayed', draw: d.draw };
+  const drawInfo = { draw: Math.round(d.draw * 1e6) / 1e6, p: d.p };
+  if (!d.escaped) {
+    await drawn('stayed', drawInfo);
+    return { status: 'stayed', draw: d.draw };
+  }
+  await drawn('escaped', drawInfo);
 
   const facility = await placeXyz(client, c.facility_place_id);
   await client.query(
     `UPDATE custody SET status = 'escaped', status_at_virtual = $2, decision_inputs = decision_inputs || $3::jsonb, updated_by = $4 WHERE id = $1`,
-    [custodyId, now, JSON.stringify({ escaped_from: c.status, escape_draw: { day, draw: Math.round(d.draw * 1e6) / 1e6, p: d.p } }), cause],
+    [custodyId, now, JSON.stringify({ escaped_from: c.status, escape_draw: { day, ...drawInfo, rules_version: c.rules_version } }), cause],
   );
   await emitJusticeEvent(client, `custody_escaped:${custodyId}:${day}`, 'justice.custody_escaped', { custody_id: custodyId }, now, cause);
   const inc = await recordIncident(client, {
@@ -1038,6 +1144,8 @@ export async function drawCustodyEscape(client: PoolClient, custodyId: string, d
     );
   }
   const op = await openOperation(client, { basis: { kind: 'custody_order', id: custodyId }, target_citizen_id: c.citizen_id, at: now, caused_by: cause }, opts);
+  // O preso é individualizado (fora do rebaixamento) e a custódia acabou de virar `escaped`.
+  if (op.operation_id === null) throw new Error(`justice: recaptura recusada (${op.refused})`);
   // Esconderijo por regra: a casa do domicílio; sem casa, fica onde está (lugar da custódia).
   const citizen = (await client.query<{ logical_position: unknown }>('SELECT logical_position FROM citizens WHERE id = $1 FOR UPDATE', [c.citizen_id])).rows[0];
   const pos = logicalPositionSchema.safeParse(citizen?.logical_position);

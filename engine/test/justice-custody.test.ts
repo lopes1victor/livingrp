@@ -20,6 +20,8 @@ import {
   enqueueJusticeDue,
   expireWarrant,
   isHeld,
+  openOperation,
+  checkLegalBasis,
   JUSTICE_FACILITIES,
   orderArrest,
   planSearch,
@@ -199,10 +201,12 @@ async function arrestedAndBooked(op: string, opts = OPTS): Promise<{ custody_id:
   return { custody_id: r.custody_id, arrival: arrest.arrival_at_virtual };
 }
 
-async function playerAt(citizenid: string, x: number, y: number): Promise<void> {
-  await db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, 'player.position', $2, now(), now())`, [
+/** Posição do jogador gravada na hora VIRTUAL `at` (a presença perto da penitenciária lê o tempo virtual). */
+async function playerAt(citizenid: string, x: number, y: number, at: Date): Promise<void> {
+  await db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, 'player.position', $2, now(), $3)`, [
     randomUUID(),
     JSON.stringify({ citizenid, coords: { x, y, z: 45 }, heading: 0 }),
+    at,
   ]);
 }
 
@@ -521,15 +525,37 @@ describe('fuga e recaptura da mesma custódia (§6.6; teste 26)', () => {
     const prisonId = (await custodyRow(custody_id)).facility_place_id;
 
     const cid = `LW${randomUUID().slice(0, 8).toUpperCase()}`;
-    await playerAt(cid, PRISON.x + 50, PRISON.y);
     const day = plus(due, DAY);
     await clockTo(day);
     const dayKey = day.toISOString().slice(0, 10);
+    // posição no relógio de parede, fora da janela virtual: não conta (o replay vê o mesmo)
+    await db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, 'player.position', $2, now(), $3)`, [
+      randomUUID(),
+      JSON.stringify({ citizenid: cid, coords: { x: PRISON.x + 50, y: PRISON.y, z: 45 }, heading: 0 }),
+      plus(day, -2 * HOUR),
+    ]);
+    await playerAt(cid, PRISON.x + 50, PRISON.y, plus(day, -10 * MIN));
     expect(await tx((c) => drawCustodyEscape(c, custody_id, dayKey, day, 'test:escape', ESCAPE_OPTS))).toEqual({ status: 'postponed' });
     expect((await custodyRow(custody_id)).status).toBe('remand');
+    // o adiamento fica gravado com a versão das regras da custódia; o mesmo dia não sorteia de novo
+    const drawsOf = async () =>
+      (
+        await db.pool.query<{ payload: Record<string, unknown> }>(
+          `SELECT payload FROM world_events WHERE type = 'justice.custody_escape_draw' AND payload->>'custody_id' = $1 ORDER BY virtual_time, ingest_seq`,
+          [custody_id],
+        )
+      ).rows.map((r) => r.payload);
+    const rulesVersion = (await custodyRow(custody_id)).rules_version;
+    expect(await drawsOf()).toEqual([{ custody_id, day: dayKey, result: 'postponed', rules_version: rulesVersion }]);
+    await playerAt(cid, PRISON.x + 3000, PRISON.y, day); // o jogador foi embora
+    expect(await tx((c) => drawCustodyEscape(c, custody_id, dayKey, day, 'test:escape', ESCAPE_OPTS))).toEqual({ status: 'postponed' });
 
-    await playerAt(cid, PRISON.x + 3000, PRISON.y); // o jogador foi embora
-    const esc = await tx((c) => drawCustodyEscape(c, custody_id, dayKey, day, 'test:escape', ESCAPE_OPTS));
+    // dia seguinte, sem jogador no raio: foge. A regra é a congelada na custódia, não a de agora.
+    const day2 = plus(day, DAY);
+    await clockTo(day2);
+    const day2Key = day2.toISOString().slice(0, 10);
+    const esc = await tx((c) => drawCustodyEscape(c, custody_id, day2Key, day2, 'test:escape', { ...ESCAPE_OPTS, rules: ARREST }));
+    expect((await drawsOf()).map((p) => p.result)).toEqual(['postponed', 'escaped']);
     expect(esc.status).toBe('escaped');
     const recapture = (esc as { operation_id: string }).operation_id;
     expect(await custodyRow(custody_id)).toMatchObject({ status: 'escaped', decision_inputs: expect.objectContaining({ escaped_from: 'remand' }) });
@@ -545,9 +571,9 @@ describe('fuga e recaptura da mesma custódia (§6.6; teste 26)', () => {
     });
     // foragido não migra nem é rebaixado (27), e continua vivo e na região (28)
     await expect(
-      tx((c) => migrateIndividuals(c, { citizenIds: [t.id], toRegion: 'sandy_shores', idempotencyKey: `mig:${t.id}`, causedBy: 'admin:teste', virtualTime: day })),
+      tx((c) => migrateIndividuals(c, { citizenIds: [t.id], toRegion: 'sandy_shores', idempotencyKey: `mig:${t.id}`, causedBy: 'admin:teste', virtualTime: day2 })),
     ).rejects.toThrow(/custódia/);
-    const dem = await tx((c) => demoteInTx(c, { citizenId: t.id, source: `admin:${randomUUID()}`, causedBy: 'admin:teste', virtualTime: day }));
+    const dem = await tx((c) => demoteInTx(c, { citizenId: t.id, source: `admin:${randomUUID()}`, causedBy: 'admin:teste', virtualTime: day2 }));
     expect(dem.outcome).toBe('locked');
     expect((dem as { locks: Record<string, string[]> }).locks[t.id]).toContain('in_custody');
     expect((await db.pool.query('SELECT status, region, population_tier FROM citizens WHERE id = $1', [t.id])).rows[0]).toEqual({
@@ -674,6 +700,101 @@ describe('mandado: vencimento e cumprimento', () => {
     await resolveUntilArrested(o2.operation_id!);
     expect((await db.pool.query('SELECT status FROM warrants WHERE id = $1', [w2])).rows[0]).toEqual({ status: 'served' });
   });
+
+  it('mandado que caiu sem o warrant_expire ver a operação: a resolução cancela, fecha aborted e não prende', async () => {
+    const base = plus(T0, 12 * HOUR);
+    const t = await target();
+    const w = await grantedWarrant(t.id, base);
+    await police();
+    const order = await tx((c) => orderArrest(c, { key: randomUUID(), target_citizen_id: t.id, at: plus(base, 10 * MIN), caused_by: 'test:arrest_order' }, OPTS));
+    expect(order.operation_id).not.toBeNull();
+    // corrida perdida: o mandado vira expired por fora, e a operação continua viva
+    await db.pool.query(`UPDATE warrants SET status = 'expired' WHERE id = $1`, [w]);
+    const [a1] = await attempts(order.operation_id!);
+    const now = plus(a1!.resolve_at_virtual, MIN);
+    await clockTo(now);
+    expect(await tx((c) => resolveAttempt(c, a1!.id, now, 'test:resolve', OPTS))).toEqual({ status: 'cancelled', detail: 'basis_expired' });
+    expect((await attempts(order.operation_id!))[0]).toMatchObject({ status: 'cancelled', outcome: null });
+    expect((await db.pool.query('SELECT state, outcome FROM police_operations WHERE id = $1', [order.operation_id])).rows[0]).toEqual({
+      state: 'closed',
+      outcome: 'aborted',
+    });
+    expect(await arrestOf(order.operation_id!)).toBeUndefined();
+    await tx(async (c) => expect(await isHeld(c, t.id)).toBe(false));
+    // a reentrega não faz nada
+    expect(await tx((c) => resolveAttempt(c, a1!.id, now, 'test:resolve', OPTS))).toEqual({ status: 'noop', reason: 'closed' });
+    // e a operação não reabre sobre a base caída (trava e confere a base antes do INSERT)
+    expect(
+      await tx((c) => openOperation(c, { basis: { kind: 'warrant', id: w }, target_citizen_id: t.id, at: now, caused_by: 'test:reopen' }, OPTS)),
+    ).toEqual({ operation_id: null, created: false, refused: 'basis_invalid' });
+  });
+});
+
+describe('alvo rebaixado (corrida com o rebaixamento)', () => {
+  it('a ordem de prisão recusa (target_absent) e a operação não nasce para um cidadão agregado', async () => {
+    const id = await insertNpc(db.pool, { first_name: `Rebaixado${randomUUID().slice(0, 6)}`, last_name: 'Teste' });
+    const base = plus(T0, 13 * HOUR);
+    // rebaixado antes de qualquer memória sobre ele (sem travas): agora o alvo é agregado
+    await clockTo(base);
+    const dem = await tx((c) => demoteInTx(c, { citizenId: id, source: `admin:${randomUUID()}`, causedBy: 'admin:teste', virtualTime: base }));
+    expect(dem.outcome).toBe('demoted');
+    const inc = await tx((c) =>
+      recordIncident(c, { key: `incident:${randomUUID()}`, crime: 'robbery', perpetrator_citizen_id: id, coords: PLACE, at: base, caused_by: 'test:incident' }),
+    );
+    const officer = await police();
+    const p = await tx((c) =>
+      recordPerception(c, {
+        key: `perception:${randomUUID()}`,
+        incident_id: inc.id,
+        observer_citizen_id: officer,
+        channel: 'witnessed',
+        identified_citizen_id: id,
+        confidence: 95,
+        at: plus(base, MIN),
+        caused_by: 'test:perception',
+      }),
+    );
+    const flagrante = p.report!.flagrante_id!;
+    const r = await tx((c) => orderArrest(c, { key: randomUUID(), target_citizen_id: id, at: plus(base, 5 * MIN), caused_by: 'test:arrest_order' }, OPTS));
+    expect(r).toEqual({ decision: { outcome: 'decline', reasons: [], detail: 'target_absent' }, operation_id: null });
+    expect(
+      await tx((c) => openOperation(c, { basis: { kind: 'flagrante', id: flagrante }, target_citizen_id: id, at: plus(base, 5 * MIN), caused_by: 'test:open' }, OPTS)),
+    ).toEqual({ operation_id: null, created: false, refused: 'target_not_individual' });
+    expect(await count('SELECT 1 FROM police_operations WHERE target_citizen_id = $1', [id])).toBe(0);
+  });
+
+  it('regra pura: NPC agregado não tem base legal que valha (target_absent)', () => {
+    const id = randomUUID();
+    expect(
+      checkLegalBasis(
+        { target: { citizen_id: id, kind: 'npc', status: 'alive', population_tier: 'aggregated' }, warrants: [], flagrantes: [], escaped_custody_ids: [randomUUID()] },
+        T0,
+      ),
+    ).toEqual({ outcome: 'decline', reasons: [], detail: 'target_absent' });
+  });
+});
+
+describe('regras congeladas na tentativa (§5.1/§5.2)', () => {
+  it('a resolução usa a versão das regras gravada nas entradas, não a configuração de agora', async () => {
+    const t = await target();
+    const o = await flagranteOrder(t.id, plus(T0, 14 * HOUR));
+    const [a1] = await attempts(o.operation_id);
+    const now = plus(a1!.resolve_at_virtual, MIN);
+    await clockTo(now);
+    // regras de agora: ninguém é achado nunca
+    const never: JusticeRules = { ...ARREST, capture: { ...ARREST.capture, findCovered: 0, findPerOfficer: 0, findUncovered: 0 } };
+    await tx((c) => resolveAttempt(c, a1!.id, now, 'test:resolve', { ...OPTS, rules: never }));
+    const row = (await attempts(o.operation_id))[0]!;
+    const truth = row.truth as { at: string; alive: boolean; in_custody: boolean; coords: { x: number; y: number; z: number } | null; covered: boolean };
+    const frozen = resolveCapture(ARREST.capture, row.seed, row.inputs, {
+      at: truth.at,
+      alive: truth.alive,
+      in_custody: truth.in_custody,
+      coords: truth.coords,
+      covered: truth.covered,
+    });
+    expect(row.outcome).toBe(frozen.outcome);
+  });
 });
 
 describe('fila da justiça (tick enfileira, worker executa)', () => {
@@ -696,5 +817,25 @@ describe('fila da justiça (tick enfileira, worker executa)', () => {
     expect(after[0]!.status).toBe('resolved');
     await runJusticeJobs(db.pool, { now, ...OPTS });
     expect(await attempts(o.operation_id)).toEqual(after);
+  });
+
+  it('job que falha 5 vezes fica dead e vira alerta do painel (justice.job_dead), uma vez', async () => {
+    const ghost = randomUUID(); // tentativa inexistente: o corpo do job lança
+    const id = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO justice_jobs (dedupe_key, kind, ref_id, virtual_time, caused_by, attempts) VALUES ($1, 'capture_resolve', $2, $3, 'tick:teste', 4) RETURNING id::text`,
+        [`capture_resolve:${ghost}`, ghost, T0],
+      )
+    ).rows[0]!.id;
+    const report = await runJusticeJobs(db.pool, { now: T0, limit: 200, ...OPTS });
+    expect(report.dead).toBeGreaterThanOrEqual(1);
+    expect((await db.pool.query('SELECT status, attempts FROM justice_jobs WHERE id = $1', [id])).rows[0]).toEqual({ status: 'dead', attempts: 5 });
+    const alerts = await db.pool.query<{ severity: string; detail: Record<string, unknown> }>(
+      `SELECT severity, detail FROM system_alerts WHERE kind = 'justice.job_dead' AND caused_by = $1`,
+      [`justice_job:${id}`],
+    );
+    expect(alerts.rows).toEqual([{ severity: 'critical', detail: expect.objectContaining({ job_id: id, kind: 'capture_resolve', attempts: 5 }) }]);
+    await runJusticeJobs(db.pool, { now: T0, limit: 200, ...OPTS });
+    expect(await count(`SELECT 1 FROM system_alerts WHERE kind = 'justice.job_dead' AND caused_by = $1`, [`justice_job:${id}`])).toBe(1);
   });
 });

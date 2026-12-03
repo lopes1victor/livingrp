@@ -340,6 +340,8 @@ CREATE TABLE custody_arrests (
   CHECK (arrival_at_virtual > arrested_at_virtual)
 );
 CREATE INDEX custody_arrests_pending_arrival_idx ON custody_arrests (arrival_at_virtual) WHERE custody_id IS NULL;
+-- "Está sendo conduzido?" (rotina, snapshot, mensagem recebida, rebaixamento): por cidadão.
+CREATE INDEX custody_arrests_in_transit_citizen_idx ON custody_arrests (citizen_id) WHERE custody_id IS NULL;
 
 CREATE FUNCTION lw_custody_arrest_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$

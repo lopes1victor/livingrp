@@ -614,19 +614,28 @@ export async function evaluateArrestOrder(
   };
   const previous = await stored();
   if (previous) return previous;
-  const target = await citizenOf(client, input.target_citizen_id);
+  // Base legal e alvo lidos COM TRAVA (ordem global: base legal → cidadão), para que a decisão e a
+  // abertura da operação na mesma transação (orderArrest) vejam o mesmo estado: um warrant_expire
+  // concorrente espera esta transação, e um que já gravou `expired` é visto aqui (revisão do #85).
   const warrants = await client.query<{ id: string; target_citizen_id: string; status: string; expires_at_virtual: Date | null }>(
-    `SELECT id, target_citizen_id, status, expires_at_virtual FROM warrants WHERE target_citizen_id = $1 AND status = 'granted'`,
+    `SELECT id, target_citizen_id, status, expires_at_virtual FROM warrants WHERE target_citizen_id = $1 AND status = 'granted' ORDER BY id FOR UPDATE`,
     [input.target_citizen_id],
   );
   const flagrantes = await client.query<{ id: string; target_citizen_id: string; status: string; window_ends_at_virtual: Date }>(
-    `SELECT id, target_citizen_id, status, window_ends_at_virtual FROM flagrante_records WHERE target_citizen_id = $1 AND status = 'open'`,
+    `SELECT id, target_citizen_id, status, window_ends_at_virtual FROM flagrante_records WHERE target_citizen_id = $1 AND status = 'open' ORDER BY id FOR UPDATE`,
     [input.target_citizen_id],
   );
+  const target = (
+    await client.query<CitizenRow & { population_tier: string | null }>(
+      'SELECT kind, status, qbox_citizenid, population_tier FROM citizens WHERE id = $1 FOR UPDATE',
+      [input.target_citizen_id],
+    )
+  ).rows[0];
+  if (!target) throw new Error('justice: cidadão inexistente');
   const escaped = await client.query<{ id: string }>(`SELECT id FROM custody WHERE citizen_id = $1 AND status = 'escaped'`, [input.target_citizen_id]);
   const decision = checkLegalBasis(
     {
-      target: { citizen_id: input.target_citizen_id, kind: target.kind, status: target.status },
+      target: { citizen_id: input.target_citizen_id, kind: target.kind, status: target.status, population_tier: target.population_tier },
       warrants: warrants.rows,
       flagrantes: flagrantes.rows,
       escaped_custody_ids: escaped.rows.map((r) => r.id),

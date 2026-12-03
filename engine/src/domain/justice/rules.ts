@@ -327,7 +327,7 @@ export function playerWasPresent(
 // ---------------------------------------------------------------------------
 
 export interface LegalBasisSnapshot {
-  target: { citizen_id: string; kind: 'npc' | 'player'; status: 'alive' | 'dead' | 'missing' | 'emigrated' };
+  target: { citizen_id: string; kind: 'npc' | 'player'; status: 'alive' | 'dead' | 'missing' | 'emigrated'; population_tier?: string | null };
   warrants: { id: string; target_citizen_id: string; status: string; expires_at_virtual: Date | null }[];
   flagrantes: { id: string; target_citizen_id: string; status: string; window_ends_at_virtual: Date }[];
   /** Custódia `escaped` do alvo (ordem de recaptura, etapa 2). */
@@ -350,6 +350,10 @@ export function checkLegalBasis(s: LegalBasisSnapshot, now: Date): ArrestOrderDe
   if (s.target.status === 'dead') return { outcome: 'decline', reasons: [], detail: 'citizen_dead' };
   // Emigrado ou desaparecido não está no mundo: nenhuma base vale contra ele.
   if (s.target.status !== 'alive') return { outcome: 'decline', reasons: [], detail: 'target_absent' };
+  // NPC rebaixado para a coorte (ADR 0006) não existe como indivíduo: não há quem prender.
+  if (s.target.kind === 'npc' && s.target.population_tier !== undefined && s.target.population_tier !== 'individual') {
+    return { outcome: 'decline', reasons: [], detail: 'target_absent' };
+  }
   const t = s.target.citizen_id;
   const w = s.warrants
     .filter((x) => x.target_citizen_id === t && x.status === 'granted' && x.expires_at_virtual !== null && x.expires_at_virtual > now)
