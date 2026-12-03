@@ -1,9 +1,9 @@
 # ADR 0006 — População híbrida: coortes, individualizados, reconciliação e promoção por importância
 
 - Status: **proposto** (spike para F3-01, F3-02, F3-05 e F3-06; Fase 3)
-- Data: 2026-12-03 (revisão 2, após a revisão independente do PR #13)
+- Data: 2026-12-03 (revisão 3, após a re-revisão do PR #13: P1 chave de promoção por episódio, P2 ordem da migração)
 - Contexto no plano: PLAN.md §3 (persistência, idempotência, causalidade), §4 ("Depois: Fase 3"); documento §5 (10% individualizados / 90% estatísticos), §5.4 (promoção sem duplicar; "não apagar personagens com histórias relevantes"), §6 (demografia; §6.3 individualizados migrantes levam vínculos e histórico), §13.5 ("evitar duplicidade na migração de coortes para cidadãos individuais"), §14 (`population_cohorts`, `demographic_events`, `regions`), §16 (teste "soma das coortes + individualizados fecha com a população total"), §17 Fase 3 ("promoção dinâmica de NPCs conforme importância").
-- Esquema de partida (no `main`): `0001_esquema_base.sql` e `0003_cidadaos_lugares_veiculos.sql` (#7). Encaixe no agendador do PR #10 (`engine/src/clock/scheduler.ts`, `world_ticks` da 0002, tick `demographic`). Convenções de causa copiadas da 0004 do PR do ledger (`^[a-z][a-z0-9_]*:\S`, `admin:` para correção manual). **Só propõe deltas**; migração com placeholder `000X`.
+- Esquema de partida (no `main`): `0001_esquema_base.sql` e `0003_cidadaos_lugares_veiculos.sql` (#7). Encaixe no agendador do PR #10 (`engine/src/clock/scheduler.ts`, `world_ticks` da 0002, tick `demographic`). Convenções de causa copiadas da `0004` do ledger, já no `main` (#9) (`^[a-z][a-z0-9_]*:\S`, `admin:` para correção manual). **Só propõe deltas**; migração com placeholder `000X`.
 
 ## 1. Contexto
 
@@ -51,7 +51,19 @@ Nascimento, morte, envelhecimento e migração (F3-03/F3-04) ficam para outro AD
 
 ## 4. Deltas de esquema (migração `000X_populacao_hibrida.sql`)
 
-Placeholder: 0002, 0004 e 0005 já estão reservadas. SQL ilustrativo.
+Placeholder: 0002 (PR #10) e 0005 (complemento do F1-10) estão reservadas; a 0004 é o ledger, já no `main`. SQL ilustrativo.
+
+**Ordem obrigatória dentro da migração** (ela roda sobre um banco que já tem a 0001, a 0003, a 0004 e o seed do Carlos aplicados):
+
+| Passo | O que | Por quê nessa ordem |
+|---|---|---|
+| 1 | `lw_caused_by_ok`, `regions`, FKs de região, `population_cohorts`, `demographic_events`, `demographic_moves` (§4.1, §4.2), **sem** guardas nem triggers | o backfill precisa das tabelas |
+| 2 | `ALTER TABLE citizens ADD COLUMN` (`sex`, `population_tier`, `aggregated_in_cohort`, `demotion_locked_reason`), sem `CHECK` | colunas novas nascem NULL |
+| 3 | Backfill (§4.1): `sex` dos npc do seed, `population_tier = 'individual'`, eventos `seed:backfill` com os movimentos | com os guardas já criados, o próprio backfill seria recusado por falta de `lw.demographic_event` |
+| 4 | `CHECK`s de `citizens` (inclusive `region NOT NULL` para npc) | só valem depois do backfill |
+| 5 | Guardas `BEFORE` e constraint triggers de R2/R3 e de soma (§4.3), trigger de default de `population_tier` | daqui em diante, nada muda contagem sem evento |
+
+Tudo numa transação só: se qualquer passo falha, a migração inteira volta. Teste MIG-01 (§11).
 
 ### 4.1 `regions`, `population_cohorts`, `citizens`
 
@@ -96,17 +108,55 @@ ALTER TABLE citizens
   ADD COLUMN aggregated_in_cohort uuid REFERENCES population_cohorts (id),
   ADD COLUMN demotion_locked_reason text;
 
--- Backfill (Carlos, Marta, Lucas) ANTES das CHECKs: sexo do seed e tier 'individual'.
-UPDATE citizens SET population_tier = 'individual' WHERE kind = 'npc';
--- sexo: definido por id no seed (o seed do F1-10 passa a gravar a coluna).
+-- ===== Passo 3: backfill (ainda sem CHECKs, sem guardas, sem constraint triggers) =====
 
+-- 3a) sexo dos npc do seed do F1-10 (engine/src/seed/carlos.ts, SEED_IDS).
+UPDATE citizens SET sex = 'm' WHERE id = '10000000-0000-4000-8000-000000000001' AND sex IS NULL;  -- Carlos
+UPDATE citizens SET sex = 'f' WHERE id = '10000000-0000-4000-8000-000000000002' AND sex IS NULL;  -- Marta
+UPDATE citizens SET sex = 'm' WHERE id = '10000000-0000-4000-8000-000000000003' AND sex IS NULL;  -- Lucas
+
+-- 3b) Qualquer outro npc sem sexo ou sem região: a migração para com mensagem clara,
+--     em vez de cair mais adiante num CHECK genérico.
+DO $$
+DECLARE bad text;
+BEGIN
+  SELECT string_agg(id::text || ' (' || first_name || ' ' || last_name || ')', ', ') INTO bad
+    FROM citizens WHERE kind = 'npc' AND (sex IS NULL OR region IS NULL);
+  IF bad IS NOT NULL THEN
+    RAISE EXCEPTION '000X_populacao_hibrida: npc sem sex ou sem region: %. Preencha (sex f|m, region em regions) e rode de novo.', bad;
+  END IF;
+END $$;
+
+-- 3c) tier
+UPDATE citizens SET population_tier = 'individual' WHERE kind = 'npc' AND population_tier IS NULL;
+
+-- 3d) Livro: um evento 'seed' por npc vivo, +1 na região dele (R3 fecha desde a migração).
+--     npc 'dead'/'emigrated' não ganha movimento (R3 espera 0 para eles).
+WITH ev AS (
+  INSERT INTO demographic_events (idempotency_key, type, caused_by, virtual_time)
+  SELECT 'seed:backfill:' || c.id, 'seed', 'seed:backfill_000X', (SELECT virtual_time FROM world_clock)
+    FROM citizens c
+   WHERE c.kind = 'npc' AND c.status IN ('alive','missing')
+  ON CONFLICT (idempotency_key) DO NOTHING
+  RETURNING id, idempotency_key
+)
+INSERT INTO demographic_moves (event_id, region_code, citizen_id, delta)
+SELECT ev.id, c.region, c.id, 1
+  FROM ev JOIN citizens c ON ev.idempotency_key = 'seed:backfill:' || c.id;
+
+-- ===== Passo 4: CHECKs =====
 ALTER TABLE citizens
   ADD CONSTRAINT citizens_population_tier_kind CHECK ((kind = 'player') = (population_tier IS NULL)),
   ADD CONSTRAINT citizens_npc_has_sex CHECK (kind = 'player' OR sex IS NOT NULL),
+  ADD CONSTRAINT citizens_npc_has_region CHECK (kind = 'player' OR region IS NOT NULL),
   ADD CONSTRAINT citizens_aggregated_has_cohort CHECK ((population_tier = 'aggregated') = (aggregated_in_cohort IS NOT NULL));
--- Default para novos npc: trigger BEFORE INSERT põe population_tier = 'individual' quando kind = 'npc'
--- e o valor veio NULL. A conferência R3 no COMMIT (§4.3) exige o evento correspondente.
+
+-- ===== Passo 5: guardas e constraint triggers (§4.3) =====
+-- Só agora. Inclui o default para novos npc: trigger BEFORE INSERT põe population_tier = 'individual'
+-- quando kind = 'npc' e o valor veio NULL. A conferência R3 no COMMIT exige o evento correspondente.
 ```
+
+Colunas (`first_name`, `last_name`, `region`) e valores de `status` são os da 0001. Os `SEED_IDS` ficam escritos na migração porque ela é um retrato do banco no momento em que roda; o seed (§4.4) passa a gravar `sex` daqui em diante.
 
 ### 4.2 Livro demográfico
 
@@ -151,8 +201,9 @@ Prefixos de `caused_by` por origem:
 |---|---|---|
 | Seed inicial | `seed:population_mvp`, `seed:carlos` | `seed:<nome>:<cohort_id \| citizen_id>` |
 | Gerador | `gen:<seed>` | `gen:<seed>:<region>:<n>` |
-| Promoção por importância | o gatilho: `event:<uuid>`, `task:<uuid>`, `contract:<uuid>` | `promote:<subject_key>` |
-| Rebaixamento | `tick:demographic:<N>` ou `admin:<usuário>` | `demote:<citizen_id>:<N>` |
+| Promoção por importância | o gatilho: `event:<uuid>`, `task:<uuid>`, `contract:<uuid>` | `promote:<subject_key>:<id do pedido que cruzou o limiar>` (episódio, §7.2) |
+| Rebaixamento pelo tick | `tick:demographic:<N>` | `demote:<household_id>:tick:<N>` |
+| Rebaixamento por admin | `admin:<usuário>` + `reason` | `demote:<household_id>:admin:<request_id>` |
 | Fluxos do tick | `tick:demographic:<N>` (`ctx.causedBy`) | `tick:demographic:<N>:<tipo>:<cohort_id>` |
 | Ajuste | `admin:<usuário>` + `reason` | livre, única |
 
@@ -173,7 +224,7 @@ Prefixos de `caused_by` por origem:
 |---|---|
 | `AFTER INSERT ON demographic_moves` | soma do evento por tipo (tabela abaixo) |
 | `AFTER INSERT OR UPDATE OF size ON population_cohorts` | **R2** da célula: `size = Σ delta(célula)` |
-| `AFTER INSERT OR UPDATE OF population_tier, status, region, kind ON citizens` | **R3** do cidadão (por região) |
+| `AFTER INSERT OR UPDATE OF population_tier, status, region, kind ON citizens` | **R3** do cidadão por região. Num `UPDATE OF region`, confere a região **antiga** (`OLD.region`, espera Σ = 0) **e a nova** (`NEW.region`, espera Σ = 1 se `individual` vivo); sem isso, mudar a região sem o movimento de saída passaria |
 | `AFTER INSERT ON demographic_moves` (com `citizen_id`) | **R3** do cidadão (por região) |
 
 | Tipo | Soma no estado | Soma por região |
@@ -186,7 +237,7 @@ Prefixos de `caused_by` por origem:
 
 ### 4.4 Seed e repositório de cidadãos
 
-- A migração insere, para cada `npc` existente, um evento `seed` (`caused_by = 'seed:backfill_000X'`, chave `seed:backfill:<citizen_id>`) com +1 na região dele. Assim R3 fecha desde a migração.
+- A migração (passo 3, §4.1) insere, para cada `npc` vivo existente, um evento `seed` (`caused_by = 'seed:backfill_000X'`, chave `seed:backfill:<citizen_id>`) com +1 na região dele, antes de criar os guardas. Assim R3 fecha desde a migração.
 - `engine/src/seed/carlos.ts` e o repositório de cidadãos passam a criar npc **só** junto de um evento (`seed:carlos` / `promotion`), gravando `sex`. Um `INSERT` de npc sem evento falha no COMMIT por R3. **Isso muda o seed do F1-10**; a implementação de F3-01 faz essa alteração e os testes do seed passam a conferir o evento.
 
 ## 5. Reconciliação (F3-05)
@@ -292,8 +343,10 @@ CREATE INDEX promotion_requests_subject_idx ON promotion_requests (subject_key, 
 
 Executada por um worker, na hora (pedido obrigatório) ou no tick (`deferred`):
 
-1. `INSERT INTO demographic_events (idempotency_key = 'promote:<subject_key>', type = 'promotion', caused_by = <caused_by do pedido que cruzou o limiar>) ON CONFLICT DO NOTHING RETURNING id`.
-   - **Sem linha** ⇒ outro worker já promoveu este `subject_key`: busca o cidadão pelos movimentos desse evento e devolve (marca os pedidos como `promoted` com esse `citizen_id`). Nada novo é criado. Como a chave única serializa os concorrentes, não há cidadão órfão.
+0. **Episódio.** Entre os pedidos `open`/`deferred` do `subject_key` dentro da janela, ordenados por `(virtual_time, id)`, o **pedido que cruzou o limiar** é o primeiro em que a soma acumulada de pontos chega a `LW_POP_PROMOTION_THRESHOLD`. A escolha é determinística: dois workers lendo os mesmos pedidos chegam ao mesmo `request_id`, e um pedido que chega depois não muda qual foi o primeiro a cruzar. Pedidos já `promoted` não entram na conta, então um novo episódio (depois de um rebaixamento) só começa com pedidos novos.
+1. `INSERT INTO demographic_events (idempotency_key = 'promote:<subject_key>:<request_id>', type = 'promotion', caused_by = <caused_by desse pedido>) ON CONFLICT DO NOTHING RETURNING id`.
+   - **Sem linha** ⇒ outro worker já promoveu **este episódio**: busca o cidadão pelos movimentos desse evento e devolve (marca os pedidos como `promoted` com esse `citizen_id`). Nada novo é criado. Como a chave única serializa os concorrentes do mesmo episódio, não há cidadão órfão (PRO-05).
+   - Um episódio novo do mesmo `subject_key` tem outro `request_id`, logo outra chave: a re-promoção do §7.3 gera evento novo e não cai no `ON CONFLICT` (PRO-07).
 2. `set_config('lw.demographic_event', <id>, true)`.
 3. Escolhe a célula (filtro do pedido, `size > 0`, proporcional, `FOR UPDATE` em ordem de `id`). Nenhuma ⇒ rollback inteiro; pedidos `failed` com `no_cohort_member` e `system_alerts` `warning`.
 4. Materializa o cidadão (§6 passo 5), `population_tier = 'individual'`.
@@ -303,7 +356,7 @@ Executada por um worker, na hora (pedido obrigatório) ou no tick (`deferred`):
 
 ### 7.3 Re-promoção da mesma pessoa
 
-Se o `subject_key` aponta para alguém já rebaixado (ex.: `hire:<contract>` de um NPC que já foi individual), promove **o mesmo `citizen_id`**: calcula a célula atual dele (idade, sexo, renda, situação), tira 1 dela; se `size = 0`, tenta `aggregated_in_cohort`, depois vizinhas (mesma região, faixa e sexo). A célula efetivamente debitada fica no movimento (`cohort_id`); se não for a dele, a ocupação do cidadão é ajustada para ficar coerente com a célula debitada (evento `status_change` no mesmo COMMIT) ou a promoção falha — nunca fica incoerente.
+Se o `subject_key` aponta para alguém já rebaixado (ex.: `hire:<contract>` de um NPC que já foi individual), promove **o mesmo `citizen_id`**, com o evento do novo episódio (`promote:<subject_key>:<request_id novo>`, §7.2): calcula a célula atual dele (idade, sexo, renda, situação), tira 1 dela; se `size = 0`, tenta `aggregated_in_cohort`, depois vizinhas (mesma região, faixa e sexo). A célula efetivamente debitada fica no movimento (`cohort_id`); se não for a dele, a ocupação do cidadão é ajustada para ficar coerente com a célula debitada (evento `status_change` no mesmo COMMIT) ou a promoção falha — nunca fica incoerente.
 
 ## 8. Rebaixamento (suporte ao §5.4, dentro de F3-06)
 
@@ -317,7 +370,9 @@ Proteções (qualquer uma impede):
 - `demotion_locked_reason` preenchido;
 - domicílio com outro membro `individual` que não esteja sendo rebaixado junto (rebaixa-se o domicílio inteiro num evento só, ou ninguém).
 
-Transação: evento `demotion` (`demote:<citizen_id>:<N>`) → `set_config` → para cada membro: cidadão −1, célula atual +1, `population_tier = 'aggregated'`, `aggregated_in_cohort`. O cidadão guarda nome, família, memórias, contas e histórico; sai das camadas de atividade.
+Chave do evento: `demote:<household_id>:tick:<N>` quando vem do tick `demographic` N, ou `demote:<household_id>:admin:<request_id>` quando vem de `POST /v1/admin/population/demotions` (§10; `request_id` é um UUID gerado pelo cliente, e repetir o mesmo pedido não rebaixa duas vezes). Cidadão sem domicílio usa `citizen:<citizen_id>` no lugar de `<household_id>`. Um segundo rebaixamento do mesmo domicílio, depois de uma re-promoção, vem de outro tick ou de outro pedido de admin e tem chave nova.
+
+Transação: evento `demotion` (chave acima; `caused_by` = `tick:demographic:<N>` ou `admin:<usuário>` com `reason`) → `set_config` → para cada membro: cidadão −1, célula atual +1, `population_tier = 'aggregated'`, `aggregated_in_cohort`. O cidadão guarda nome, família, memórias, contas e histórico; sai das camadas de atividade.
 
 ## 9. Ticks (encaixe no PR #10)
 
@@ -330,6 +385,7 @@ registry.register('demographic', 'population.demotions', demotions);   // enfile
 registry.register('demographic', 'population.reconcile', reconcile);   // INSERT population_reconciliations ('pending')
 ```
 
+- `population.flows` nunca deixa `size` negativo dentro do tick: cada débito é limitado ao que a célula tem (`LEAST(débito, size)`, e o crédito correspondente usa o mesmo valor limitado, para o evento continuar fechando). A diferença não aplicada fica em `carry` e entra na métrica `population_flow_clamped_total`. Fluxo que precisasse de mais que isso (ex.: rebalanceamento entre muitas células) vai para o worker. Um `CHECK (size >= 0)` violado abortaria a transação do tick e travaria o relógio.
 - Instante e causa: sempre `ctx.virtualTime` e `ctx.causedBy` (`tick:demographic:<N>`), nunca `world_clock.virtual_time` (correto na recuperação de ticks atrasados).
 - Exatamente uma vez: o `UPDATE world_ticks ... WHERE last_tick_no = N-1` do PR #10 **mais** a chave única `tick:demographic:<N>:<tipo>:<cohort_id>` (fluxos) ou `UNIQUE (requested_by)` (reconciliação). Reexecutar o tick não duplica.
 - Promoções e rebaixamentos que tocam muitas linhas rodam no **worker** (uma transação por pedido/domicílio), não no tick; o handler só seleciona e enfileira.
@@ -339,11 +395,16 @@ registry.register('demographic', 'population.reconcile', reconcile);   // INSERT
 
 - `GET /v1/admin/population/summary?region=` → totais, individualizados, coortes, última reconciliação, pedidos abertos.
 - `POST /v1/admin/population/adjustments` → `adjustment` com `admin:<usuário>` e `reason` obrigatórios.
+- `POST /v1/admin/population/demotions` → `{ request_id, household_id | citizen_id, reason }`; rebaixa com a chave `demote:<household_id>:admin:<request_id>` e respeita as proteções do §8.
 - Métricas: `population_total{region}`, `population_individuals{region}`, `population_ratio{region}`, `population_reconciliation_ok`, `population_promotions_total{trigger}`, `population_promotion_deferred`.
 
 ## 11. Casos de teste (Given / When / Then)
 
 Vitest contra o Postgres do docker-compose, PRNG semeado.
+
+### Migração
+- **MIG-01** (P2) Given um banco com a 0001, a 0003 e a 0004 aplicadas e o seed do Carlos rodado (Carlos, Marta e Lucas sem `sex`, mais um jogador). When a `000X_populacao_hibrida` roda. Then a migração passa; os três têm `sex` (`m`, `f`, `m`) e `population_tier = 'individual'`; existem três eventos `seed` com chave `seed:backfill:<id>` e um movimento +1 em `los_santos` cada; `population_totals` = 3; R1–R3 valem; o jogador tem `population_tier` NULL e nenhum movimento. When o seed do Carlos roda de novo depois da migração (ele é idempotente). Then nenhum cidadão, evento ou movimento novo.
+- **MIG-02** (P2) Given um npc extra criado fora do seed, sem `sex` (ou sem `region`). When a migração roda. Then ela falha com a mensagem `npc sem sex ou sem region: <id> (<nome>)` e nada da migração fica aplicado.
 
 ### Coortes e livro
 - **COH-01** Given migração aplicada (Carlos, Marta e Lucas com evento `seed:backfill`). When seed de 997 pessoas nas células. Then `population_totals` = 1.000 e R1–R3 valem.
@@ -366,6 +427,7 @@ Vitest contra o Postgres do docker-compose, PRNG semeado.
 - **REC-07** (B1) Given Carlos individual em `los_santos`. When `internal_migration` para `sandy_shores` (movimentos −1/+1 e `region` atualizada). Then total do estado igual, Los Santos −1, Sandy +1, R1 e R3 nas duas regiões; Carlos mantém família, memórias e contas.
 - **REC-08** (B1) Given o mesmo, mas só `UPDATE citizens SET region` com evento e sem os movimentos. Then COMMIT recusa por R3.
 - **REC-09** Given um jogador (`kind = 'player'`). Then não aparece em nenhum total, célula ou R3, e `population_tier` é NULL.
+- **REC-10** Given Carlos individual em `los_santos`. When `UPDATE citizens SET region = 'sandy_shores'` com evento e só o movimento `+1` em Sandy Shores (sem o `−1` em Los Santos). Then COMMIT recusa por R3 na região antiga.
 
 ### Gerador
 - **GEN-01** Given coortes de COH-01, semente `s`. When gerador. Then 97 promovidos, todos com casa, região, `sex` e idade da célula de origem.
@@ -383,6 +445,7 @@ Vitest contra o Postgres do docker-compose, PRNG semeado.
 - **PRO-04** Given filtro sem célula com `size > 0`. Then `failed` `no_cohort_member`, alerta, nada criado.
 - **PRO-05** (B3) Given dois workers promovendo o mesmo `subject_key` ao mesmo tempo. Then um único cidadão; o segundo devolve o mesmo `citizen_id`; nenhum órfão em `citizens`.
 - **PRO-06** (B3) Given `INSERT` de npc `individual` sem evento. Then COMMIT recusa por R3.
+- **PRO-07** (P1) Given `hire:<contrato>` promoveu Ana (episódio 1) e Ana foi rebaixada. When chega um pedido novo de 100 pontos para o mesmo `subject_key`. Then um evento `promotion` **novo**, com chave `promote:hire:<contrato>:<id do pedido novo>`; Ana volta a `individual` com o mesmo `citizen_id`; os pedidos novos ficam `promoted`. When o worker do episódio 2 é repetido. Then cai no `ON CONFLICT` e devolve Ana, sem criar nada.
 
 ### Rebaixamento
 - **DEM-01** Given individual sem proteções e região acima da meta. When tick `demographic`. Then `aggregated`, célula atual +1, total inalterado, memórias e contas intactas.
@@ -393,10 +456,12 @@ Vitest contra o Postgres do docker-compose, PRNG semeado.
 - **DEM-06** Given individual. When promover de novo sem rebaixar. Then R3 recusa.
 - **DEM-07** Given rebaixamento e re-promoção concorrentes. Then um vence; R1–R3 valem.
 - **DEM-08** Given cidadão rebaixado e depois re-promovido. When `DELETE FROM citizens` nele. Then erro; memórias, ledger e domicílio intactos.
+- **DEM-09** (P1) Given um domicílio sem proteções. When `POST /v1/admin/population/demotions` com o mesmo `request_id` duas vezes. Then um único evento `demotion` com chave `demote:<household_id>:admin:<request_id>` e `caused_by = 'admin:<usuário>'`. When, depois de uma re-promoção, outro `request_id`. Then um segundo rebaixamento, com evento novo.
 
 ### Ticks e persistência
 - **TCK-01** (I1) Given tick `demographic` N executado. When o mesmo tick é reexecutado (falha simulada em outro handler e retry) ou recuperado após reinício. Then nenhum evento de fluxo, pedido ou reconciliação duplicado (chaves `tick:demographic:<N>:...`).
 - **TCK-02** (I1) Given divergência injetada. When o tick roda e o worker reconcilia. Then o tick N termina, `world_ticks.last_tick_no = N`, a reconciliação fica `ok = false` com alerta, e o tick N+1 roda normalmente.
+- **TCK-03** Given uma célula com `size = 2` e um fluxo de morte que pediria 3. When o tick `demographic` roda. Then a célula fica em 0, o evento fecha com −2, a sobra fica em `carry`, `population_flow_clamped_total` sobe e o tick termina.
 - **PER-01** Given estado após REC-01. When reiniciar o motor. Then totais, células, camadas e pedidos iguais; reconciliação ok.
 
 ## 12. Riscos
