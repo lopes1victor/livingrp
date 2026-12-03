@@ -54,7 +54,8 @@ beforeAll(async () => {
   );
   playerId = rows[0]!.id;
   clock = await VirtualClock.resume(db.pool, { scale: 60, realNow: () => real.t });
-  engine = new TaskEngine({ clock, logger }, { materializeRadiusM: RADIUS });
+  // Histerese de 5 s reais (o relógio real falso anda 1 s por tick rápido) e virtuais.
+  engine = new TaskEngine({ clock, logger }, { materializeRadiusM: RADIUS, rematerializeMinIntervalS: 5, realNowMs: () => real.t });
   events = new EventHandlerRegistry();
   outbox = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
   engine.register({ events, outbox, ticks: new TickRegistry() });
@@ -466,4 +467,82 @@ describe('ponte reiniciada (pendência do #35)', () => {
     expect(rows[0]).toEqual({ status: 'en_route', attempts: 1, physical: 'dematerialized' });
     expect((await getCitizen(db.pool, npc))!.logical_position).toMatchObject({ kind: 'in_transit', to: CITY_HALL.place_id });
   });
+});
+
+describe('re-revisão do #30: uma queda da ponte = um episódio; posição com um dono só', () => {
+  async function setup() {
+    const { npc } = await npcAt({ x: CITY_HALL.coords.x + 80, y: CITY_HALL.coords.y, z: CITY_HALL.coords.z });
+    await playerAt(CITY_HALL.coords);
+    const task = await acceptPickup(npc);
+    await materializedOk(task);
+    const drive = (
+      await db.pool.query<{ id: string }>(`SELECT id FROM bridge_commands WHERE task_id = $1 AND type = 'npc.drive_to'`, [task])
+    ).rows[0]!.id;
+    return { npc, task, drive };
+  }
+  const state = async (task: string) =>
+    (await db.pool.query(`SELECT status, attempts, params->>'physical' AS physical FROM tasks WHERE id = $1`, [task])).rows[0];
+  const taskMoves = async (npc: string, task: string) =>
+    (await db.pool.query<{ to_position: { kind: string } }>(
+      `SELECT to_position FROM citizen_position_log WHERE citizen_id = $1 AND caused_by = $2 ORDER BY id`,
+      [npc, `task:${task}`],
+    )).rows;
+
+  for (const order of ['evento → resultado', 'resultado → evento'] as const) {
+    it(`queda da ponte (${order}): evento dematerialized{bridge_restart} e failed bridge_restart contam 1 tentativa`, async () => {
+      const { npc, task, drive } = await setup();
+      const lost = { x: CITY_HALL.coords.x + 70, y: CITY_HALL.coords.y, z: CITY_HALL.coords.z };
+      const event = async () => {
+        const r = await ingestEvents({ pool: db.pool, registry: events, logger, clock }, [
+          {
+            id: randomUUID(),
+            type: 'npc.entity.state',
+            occurred_at: new Date().toISOString(),
+            payload: { citizen_id: npc, task_id: task, state: 'dematerialized', coords: lost, heading: 0, detail: 'bridge_restart' },
+          },
+        ]);
+        expect(r.rejected).toEqual([]);
+      };
+      const result = () => outbox.report(drive, { status: 'failed', detail: 'bridge_restart', data: {} });
+      if (order === 'evento → resultado') {
+        await event();
+        await result();
+      } else {
+        await result();
+        await event();
+      }
+      expect(await state(task)).toMatchObject({ status: 'en_route', attempts: 1, physical: 'dematerialized' });
+      expect((await getCitizen(db.pool, npc))!.logical_position).toMatchObject({ kind: 'in_transit', to: CITY_HALL.place_id });
+    });
+
+    it(`fim do episódio de left_relevance (${order}): uma escrita de posição e o in_transit retomado preservado`, async () => {
+      const { npc, task } = await setup();
+      await entity(npc, task, 'left_relevance');
+      await supersedeDrive(task);
+      advanceMinutes(2);
+      const before = (await taskMoves(npc, task)).length;
+      const lost = { x: CITY_HALL.coords.x + 70, y: CITY_HALL.coords.y, z: CITY_HALL.coords.z };
+      const dm = (
+        await db.pool.query<{ id: string }>(
+          `SELECT id FROM bridge_commands WHERE task_id = $1 AND type = 'npc.dematerialize' ORDER BY seq DESC LIMIT 1`,
+          [task],
+        )
+      ).rows[0]!.id;
+      // O resultado traz outras coords (ex.: onde o carro parou de fato): não pode sobrescrever.
+      const result = () => outbox.report(dm, { status: 'ok', data: { coords: { x: 1, y: 1, z: 1 }, heading: 0, hidden: true } });
+      if (order === 'evento → resultado') {
+        await entity(npc, task, 'dematerialized', lost);
+        await result();
+      } else {
+        await result();
+        await entity(npc, task, 'dematerialized', lost);
+      }
+      const moves = (await taskMoves(npc, task)).slice(before).map((m) => m.to_position.kind);
+      // Um único dono: sync (coords) + partida (in_transit), sem segunda gravação do outro sinal.
+      expect(moves).toEqual(['coords', 'in_transit']);
+      const pos = (await getCitizen(db.pool, npc))!.logical_position;
+      expect(pos).toMatchObject({ kind: 'in_transit', to: CITY_HALL.place_id });
+      expect(await state(task)).toMatchObject({ status: 'en_route', attempts: 1, physical: 'dematerialized' });
+    });
+  }
 });

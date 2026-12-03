@@ -140,6 +140,11 @@ function notify(seq: number, contact: 'npc' | 'player', over: Partial<PlannedTas
 
 async function insertPlan(npc: string, plan: PlannedTask[]): Promise<string[]> {
   const decision = randomUUID();
+  // Posição fresca do jogador na Prefeitura (sem ela o PICKUP não materializa, #30).
+  await db.pool.query(
+    `INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'player.position', $2::jsonb, now())`,
+    [randomUUID(), JSON.stringify({ citizenid: 'ABC123', coords: CITY_HALL.coords, heading: 0 })],
+  );
   return withTransaction(db.pool, (client) =>
     engine.insertPlan(client, {
       npc_citizen_id: npc,
@@ -596,7 +601,8 @@ describe('pendências do C3', () => {
       [npc, `task:${d}`],
     );
     expect(log.rows.map((r) => r.kind)).toEqual(['in_transit', 'at_place']);
-    // a ponte apagou a entidade um pouco adiante: essa é a posição final
+    // a ponte apagou a entidade um pouco adiante: essa é a posição final (plausível: 10 min depois do materialize)
+    advanceMinutes(10);
     await outbox.report((await lastCommand(d!, 'npc.dematerialize')).id, {
       status: 'ok',
       data: { coords: { x: 320, y: -610, z: 43 }, heading: 0, hidden: true },

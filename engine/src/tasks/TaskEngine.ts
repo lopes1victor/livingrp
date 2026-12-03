@@ -62,8 +62,16 @@ export interface TaskEngineConfig {
   materializeRadiusM: number;
   /** Depois de perder a entidade (left_relevance, ponte reiniciada): raio × este fator (histerese). */
   rematerializeHysteresis: number;
-  /** Intervalo mínimo (s virtuais) entre perder a entidade e a próxima materialização. */
+  /**
+   * Intervalo mínimo entre perder a entidade e a próxima materialização: vale em tempo REAL e
+   * em tempo virtual (os dois precisam passar), para não virar 2 s com escala 60.
+   */
   rematerializeMinIntervalS: number;
+  /** Relógio real (ms) para a histerese; injetável nos testes. */
+  realNowMs: () => number;
+  /** Grava a posição interpolada só se andou ≥ isto (m) ou a cada `travelWriteEveryS` virtuais. */
+  travelWriteMinM: number;
+  travelWriteEveryS: number;
   /** LW_PLAYER_POSITION_TTL_S: player.position mais velho que isto (s reais) não conta. */
   playerPositionTtlS: number;
   /** Folga do salto aceitável vindo da ponte: distância ≤ carro × tempo × fator + margem. */
@@ -81,6 +89,9 @@ export const DEFAULT_TASK_ENGINE_CONFIG: TaskEngineConfig = {
   materializeRadiusM: 300,
   rematerializeHysteresis: 0.7,
   rematerializeMinIntervalS: 120,
+  realNowMs: () => Date.now(),
+  travelWriteMinM: 25,
+  travelWriteEveryS: 300,
   playerPositionTtlS: 30,
   jumpSpeedFactor: 1.5,
   jumpMarginM: 250,
@@ -115,8 +126,9 @@ export interface TaskParams {
   /** Último npc.materialize: âncora e hora virtual (base do limite de salto ao desmaterializar). */
   materialize_anchor?: Xyz;
   materialized_at_virtual?: string;
-  /** Depois de perder a entidade: não rematerializa antes disto e exige histerese no raio. */
+  /** Depois de perder a entidade: não rematerializa antes disto (virtual e real, ms) e exige histerese. */
   rematerialize_not_before?: string;
+  rematerialize_not_before_real_ms?: number;
   /** "Cheguei, cadê você?" já enviado (uma vez por tarefa). */
   waiting_notice_sent?: boolean;
 }
@@ -269,7 +281,13 @@ export class TaskEngine {
       );
       if (at.success && !back.rowCount) {
         const citizenId = (ctx.command.payload as { citizen_id: string }).citizen_id;
-        await this.recordEndPosition(ctx.client, citizenId, taskId, { xyz: at.data }, await this.deps.clock.peek(ctx.client));
+        const vt = await this.deps.clock.peek(ctx.client);
+        // Mesma checagem de salto implausível do #30 (âncora do materialize da tarefa).
+        const tr = await ctx.client.query<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1`, [taskId]);
+        const point = tr.rows[0]
+          ? await this.plausibleBridgePoint(new Unit(ctx.client, vt), tr.rows[0], at.data, `command:${ctx.command.id}`)
+          : at.data;
+        await this.recordEndPosition(ctx.client, citizenId, taskId, { xyz: point }, vt);
       }
       const vc = vehicleConditionSchema.safeParse(ctx.result.data.vehicle_condition);
       if (vc.success && Object.keys(vc.data).length > 0) {
@@ -510,8 +528,14 @@ export class TaskEngine {
           .logical_position!;
         arrivedNow = true;
       } else {
-        pos = (await advanceTransitTx(u.client, { citizenId: citizen.id, at: now, causedBy: cause, expectedFrom: pos })).citizen
-          .logical_position!;
+        // Grava o ponto só se andou o bastante (ou passou tempo): o raio usa a interpolação pura.
+        const anchor = await endpointXyz(u.client, pos.from);
+        const here = await positionXyzAt(u.client, pos, now);
+        const sinceS = (now.getTime() - Date.parse(pos.departed_at_virtual)) / 1000;
+        if (distanceM(anchor, here) >= this.cfg.travelWriteMinM || sinceS >= this.cfg.travelWriteEveryS) {
+          pos = (await advanceTransitTx(u.client, { citizenId: citizen.id, at: now, causedBy: cause, expectedFrom: pos })).citizen
+            .logical_position!;
+        }
       }
     }
     const here = await positionXyzAt(u.client, pos, now);
@@ -545,6 +569,8 @@ export class TaskEngine {
   private async canMaterialize(client: PoolClient, task: TaskRow, npc: Xyz, now: Date): Promise<boolean> {
     const hold = task.params.rematerialize_not_before;
     if (hold && now.getTime() < Date.parse(hold)) return false;
+    const holdReal = task.params.rematerialize_not_before_real_ms;
+    if (holdReal !== undefined && this.cfg.realNowMs() < holdReal) return false;
     const radius = this.cfg.materializeRadiusM * (hold ? this.cfg.rematerializeHysteresis : 1);
     const player = await this.requesterXyz(client, task);
     return player !== null && distanceM(npc, player) <= radius;
@@ -552,7 +578,8 @@ export class TaskEngine {
 
   /**
    * Ponto do jogador solicitante: último player.position recebido há no máximo
-   * LW_PLAYER_POSITION_TTL_S (s reais); sem ele (ou velho demais), o ponto de embarque.
+   * LW_PLAYER_POSITION_TTL_S (s reais). Sem posição fresca, null: o NPC não materializa (a
+   * ponte não teria o jogador no escopo e a tentativa se perderia) e espera abstrato.
    */
   private async requesterXyz(client: PoolClient, task: TaskRow): Promise<Xyz | null> {
     const cid = await this.qboxId(client, task.requester_citizen_id);
@@ -567,7 +594,7 @@ export class TaskEngine {
       );
       if (rows[0]) return rows[0];
     }
-    return this.target(task.params)?.coords ?? null;
+    return null;
   }
 
   /**
@@ -767,10 +794,13 @@ export class TaskEngine {
     );
     for (const s of rows) {
       // O sucessor herda a situação física (o NPC já está materializado com o jogador).
-      await u.client.query(`UPDATE tasks SET params = params || jsonb_build_object('physical', $2::text) WHERE id = $1`, [
-        s.id,
-        physical,
-      ]);
+      // ...e a âncora do materialize (base do limite de salto no fim do episódio).
+      await u.client.query(
+        `UPDATE tasks SET params = params || jsonb_build_object('physical', $2::text)
+                || jsonb_strip_nulls(jsonb_build_object('materialize_anchor', $3::jsonb, 'materialized_at_virtual', $4::text))
+          WHERE id = $1`,
+        [s.id, physical, pred.params.materialize_anchor ? JSON.stringify(pred.params.materialize_anchor) : null, pred.params.materialized_at_virtual ?? null],
+      );
       await this.process(u, s.id, { kind: 'activate' }, `task:${pred.id}:${reached}`);
     }
   }
@@ -806,6 +836,7 @@ export class TaskEngine {
       case 'hold_rematerialize':
         await this.patchParams(u, task, {
           rematerialize_not_before: new Date(u.vt.getTime() + this.cfg.rematerializeMinIntervalS * 1000).toISOString(),
+          rematerialize_not_before_real_ms: this.cfg.realNowMs() + this.cfg.rematerializeMinIntervalS * 1000,
         });
         return physical;
       case 'materialize': {

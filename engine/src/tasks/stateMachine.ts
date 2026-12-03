@@ -236,8 +236,13 @@ function commandFailure(t: TaskView, s: CommandResultSignal, cfg?: StateMachineC
   if (s.detail === 'deadline') return fail(t, 'command_deadline');
   if (s.detail === 'bridge_restart') {
     // Ponte reiniciada: a entidade não existe mais. PICKUP a caminho volta ao deslocamento
-    // abstrato (com limite de tentativas); o resto falha.
-    if (cfg && abstractCapable(t)) return lostEntity(t, cfg, 'bridge_restart');
+    // abstrato (com limite de tentativas); o resto falha. Uma queda gera DOIS sinais do mesmo
+    // episódio (evento dematerialized{bridge_restart} no start e este resultado na reentrega):
+    // se o evento já fechou o episódio (physical 'dematerialized'), este é ignorado.
+    if (cfg && abstractCapable(t)) {
+      if (t.physical === 'dematerialized' || t.physical === 'none') return { ignored: 'bridge_restart: episódio físico já encerrado' };
+      return lostEntity(t, cfg, 'bridge_restart');
+    }
     return fail(t, 'bridge_restart');
   }
   if (cfg && s.detail && STUCK_DETAILS.has(s.detail)) return stuckFailure(t, cfg);
