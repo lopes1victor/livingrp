@@ -233,11 +233,13 @@ describe('ledger de dupla entrada', () => {
 });
 
 describe('tarefas', () => {
+  // Migração 0010 (ADR 0004 §7.1): 'pending' = aguardando (não ocupa o cidadão); ativos são
+  // accepted/en_route/arrived/in_progress. Tarefas do agente abertas exigem deadline_virtual.
   async function newTask(citizenId: string, opts: { movement: boolean; status?: string }): Promise<string> {
     const finished = ['completed', 'failed', 'cancelled'].includes(opts.status ?? 'pending');
     const { rows } = await pool.query<{ id: string }>(
-      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by, finished_at)
-       VALUES ($1, $2, $3, $4, 'test:schema', $5) RETURNING id`,
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by, finished_at, deadline_virtual)
+       VALUES ($1, $2, $3, $4, 'test:schema', $5, now() + interval '1 hour') RETURNING id`,
       [opts.movement ? 'DRIVE_TO' : 'SMALL_TALK', opts.movement, citizenId, opts.status ?? 'pending', finished ? new Date() : null],
     );
     return rows[0]!.id;
@@ -245,12 +247,42 @@ describe('tarefas', () => {
 
   it('rejeita segunda tarefa de deslocamento ativa para o mesmo cidadão', async () => {
     const carlos = await newNpc();
-    await newTask(carlos, { movement: true });
-    await expect(newTask(carlos, { movement: true })).rejects.toMatchObject({
+    await newTask(carlos, { movement: true, status: 'accepted' });
+    await expect(newTask(carlos, { movement: true, status: 'accepted' })).rejects.toMatchObject({
       code: '23505',
       constraint: 'tasks_one_active_movement_per_citizen',
     });
     await expect(newTask(carlos, { movement: true, status: 'in_progress' })).rejects.toMatchObject({ code: '23505' });
+  });
+
+  it('pending não é ativo: dois deslocamentos pending do mesmo cidadão coexistem com um ativo', async () => {
+    const npc = await newNpc('Pendente');
+    await newTask(npc, { movement: true, status: 'in_progress' });
+    await expect(newTask(npc, { movement: true })).resolves.toBeTypeOf('string');
+    await expect(newTask(npc, { movement: true })).resolves.toBeTypeOf('string');
+  });
+
+  it('CON-07: ativar o DRIVE_TO pending sem completar o PICKUP viola; completar e ativar na mesma transação passa', async () => {
+    const npc = await newNpc('Encadeado');
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO tasks (type, is_movement, assignee_citizen_id, status, caused_by, deadline_virtual)
+       VALUES ('PICKUP_PLAYER', true, $1, 'in_progress', 'test:schema', now() + interval '1 hour') RETURNING id`,
+      [npc],
+    );
+    const pickup = rows[0]!.id;
+    const drive = await newTask(npc, { movement: true });
+    await expect(pool.query(`UPDATE tasks SET status = 'accepted' WHERE id = $1`, [drive])).rejects.toMatchObject({
+      code: '23505',
+      constraint: 'tasks_one_active_movement_per_citizen',
+    });
+    await withTransaction(pool, async (c) => {
+      await c.query(`UPDATE tasks SET status = 'completed', finished_at = now() WHERE id = $1`, [pickup]);
+      await c.query(`UPDATE tasks SET status = 'accepted' WHERE id = $1`, [drive]);
+    });
+    const idx = await pool.query(
+      `SELECT count(*)::int AS n FROM pg_indexes WHERE tablename = 'tasks' AND indexdef ILIKE '%is_movement%'`,
+    );
+    expect(idx.rows[0].n).toBe(1);
   });
 
   it('permite novo deslocamento depois que o anterior terminou, e tarefas não-deslocamento em paralelo', async () => {
@@ -259,21 +291,38 @@ describe('tarefas', () => {
     await newTask(npc, { movement: false });
     await newTask(npc, { movement: false });
     await pool.query(`UPDATE tasks SET status = 'completed', finished_at = now() WHERE id = $1`, [first]);
-    await expect(newTask(npc, { movement: true })).resolves.toBeTypeOf('string');
+    await expect(newTask(npc, { movement: true, status: 'accepted' })).resolves.toBeTypeOf('string');
     // Outro cidadão não é afetado.
     const other = await newNpc('Outro');
-    await expect(newTask(other, { movement: true })).resolves.toBeTypeOf('string');
+    await expect(newTask(other, { movement: true, status: 'accepted' })).resolves.toBeTypeOf('string');
   });
 
-  it('status inválido é rejeitado pelo CHECK', async () => {
+  it('status inválido é rejeitado pelo CHECK; os estados novos do agente são aceitos', async () => {
     const npc = await newNpc('Status');
     await expect(newTask(npc, { movement: false, status: 'inventado' })).rejects.toMatchObject({ code: '23514' });
+    for (const st of ['accepted', 'en_route', 'arrived']) {
+      await expect(newTask(npc, { movement: false, status: st })).resolves.toBeTypeOf('string');
+    }
+  });
+
+  it('tarefa do agente aberta exige deadline_virtual; deslocamento do agente exige is_movement', async () => {
+    const npc = await newNpc('Prazo');
+    await expect(
+      pool.query(`INSERT INTO tasks (type, is_movement, assignee_citizen_id, caused_by) VALUES ('NOTIFY_CONTACT', false, $1, 'test:x')`, [npc]),
+    ).rejects.toMatchObject({ code: '23514', constraint: 'tasks_active_has_deadline' });
+    await expect(
+      pool.query(
+        `INSERT INTO tasks (type, is_movement, assignee_citizen_id, caused_by, deadline_virtual)
+         VALUES ('DRIVE_TO', false, $1, 'test:x', now())`,
+        [npc],
+      ),
+    ).rejects.toMatchObject({ code: '23514', constraint: 'tasks_movement_types' });
   });
 
   it('tarefa exige caused_by', async () => {
     const npc = await newNpc('Causa');
     await expect(
-      pool.query(`INSERT INTO tasks (type, assignee_citizen_id, caused_by) VALUES ('DRIVE_TO', $1, '')`, [npc]),
+      pool.query(`INSERT INTO tasks (type, assignee_citizen_id, caused_by) VALUES ('SMALL_TALK', $1, '')`, [npc]),
     ).rejects.toMatchObject({ code: '23514' });
   });
 });

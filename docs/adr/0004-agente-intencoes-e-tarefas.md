@@ -712,24 +712,23 @@ ALTER TABLE tasks
 
 -- Regras só para as tarefas do AGENTE (tipos do slice). Outros produtores de `tasks`
 -- (rotina C4, testes de esquema, futuros) não são afetados.
--- Criadas NOT VALID (não varrem linhas antigas), seguidas de backfill e VALIDATE,
--- para a migração não falhar num banco já usado.
-ALTER TABLE tasks
-  ADD CONSTRAINT tasks_movement_types
-    CHECK (type NOT IN ('PICKUP_PLAYER','DRIVE_TO') OR is_movement) NOT VALID,
-  ADD CONSTRAINT tasks_active_has_deadline
-    CHECK (type NOT IN ('PICKUP_PLAYER','DRIVE_TO','NOTIFY_CONTACT')
-           OR status IN ('completed','failed','cancelled')
-           OR deadline_virtual IS NOT NULL) NOT VALID;
--- Backfill: tarefas do agente abertas e sem prazo recebem um prazo conservador,
--- que o watchdog resolve no primeiro tick lento.
+-- Backfill PRIMEIRO, constraints DEPOIS (já validadas). Com NOT VALID antes do backfill,
+-- cada linha tocada pelo UPDATE seria checada e a migração falharia num banco já usado
+-- (corrigido na revisão do PR #26). Tarefas do agente abertas e sem prazo recebem um prazo
+-- conservador; tarefas de deslocamento 'pending' antigas viram "aguardando" sem condição e
+-- só o watchdog as encerra.
 UPDATE tasks SET is_movement = true
  WHERE type IN ('PICKUP_PLAYER','DRIVE_TO') AND NOT is_movement;
 UPDATE tasks SET deadline_virtual = coalesce(virtual_created_at, created_at) + interval '2 hours'
  WHERE type IN ('PICKUP_PLAYER','DRIVE_TO','NOTIFY_CONTACT')
    AND status NOT IN ('completed','failed','cancelled') AND deadline_virtual IS NULL;
-ALTER TABLE tasks VALIDATE CONSTRAINT tasks_movement_types;
-ALTER TABLE tasks VALIDATE CONSTRAINT tasks_active_has_deadline;
+ALTER TABLE tasks
+  ADD CONSTRAINT tasks_movement_types
+    CHECK (type NOT IN ('PICKUP_PLAYER','DRIVE_TO') OR is_movement),
+  ADD CONSTRAINT tasks_active_has_deadline
+    CHECK (type NOT IN ('PICKUP_PLAYER','DRIVE_TO','NOTIFY_CONTACT')
+           OR status IN ('completed','failed','cancelled')
+           OR deadline_virtual IS NOT NULL);
 CREATE INDEX tasks_chain_idx ON tasks (chain_id, chain_seq);
 CREATE INDEX tasks_open_deadline_idx ON tasks (deadline_virtual)
   WHERE status NOT IN ('completed','failed','cancelled');            -- watchdog
@@ -1076,7 +1075,7 @@ Todas as mudanças de esquema são **deltas sobre a 0001** (§7.1 e §9.1). Nenh
 
 - F2-03: migração `000Y_memoria.sql` (delta de §9.1), `MemoryWriter`, `MemoryRetriever`, `Summarizer` por template.
 - F2-04: `intent.ts`, `RuleBasedIntentParser` + corpus, `LlmIntentParser` + wire, `ContextAssembler`, `ReplyComposer`/`ReplyGuard`/`GistGuard`.
-- F2-05: migração `000X_agente_tarefas.sql` (delta de §7.1: `agent_decisions`, CHECK de status, colunas de `tasks`, substituição de `tasks_one_active_movement_per_citizen`, `task_transitions` com `step`, `bridge_commands.idempotency_key`/`task_id` com extensão do guard, `CHECK`s das tarefas do agente com `NOT VALID` + backfill + `VALIDATE`, `place_aliases` sobre a `places` da 0003 com apelidos para os lugares do PR #7 — `home:ramos_family`, `city_hall`, `workplace:downtown_cab_co` — e seed de linhas novas de `places` para os que faltam: hospital, delegacia, aeroporto, com `source` da coordenada; a "garagem" do Carlos é o place da casa dele), atualização de `engine/test/schema.test.ts` (`pending` = aguardando), `Validator`, `DecisionCommitter`, `TaskEngine` com a tabela de §7.3.
+- F2-05: migração `000X_agente_tarefas.sql` (delta de §7.1: `agent_decisions`, CHECK de status, colunas de `tasks`, substituição de `tasks_one_active_movement_per_citizen`, `task_transitions` com `step`, `bridge_commands.idempotency_key`/`task_id` com extensão do guard, `CHECK`s das tarefas do agente criados depois do backfill, `place_aliases` sobre a `places` da 0003 com apelidos para os lugares do PR #7 — `home:ramos_family`, `city_hall`, `workplace:downtown_cab_co` — e seed de linhas novas de `places` para os que faltam: hospital, delegacia, aeroporto, com `source` da coordenada; a "garagem" do Carlos é o place da casa dele), atualização de `engine/test/schema.test.ts` (`pending` = aguardando), `Validator`, `DecisionCommitter`, `TaskEngine` com a tabela de §7.3.
 - F2-11: `start_condition`, ativação encadeada, `NOTIFY_CONTACT` jogador/NPC com templates por `NotifyTopic`.
 - F2-12: `ai_usage`, `ai_budget_counters` (com `cap_*` e upsert do escopo), `AiBudget`, métricas, variáveis no `.env.example`.
 - Contrato: nenhuma mudança obrigatória no v0. Propostas para um PR do `CONTRACT.md`: (1) fixar se o timeout de `npc.wait_for_player` volta como `ok {entered:false}` ou como `failed` (hoje o motor trata os dois); (2) `eta_s` opcional em `npc.entity.state`.
