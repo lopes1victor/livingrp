@@ -235,6 +235,8 @@ export interface ReplyFacts {
   contact_label?: string;
   shift_ends_at?: string;
   status_text?: string;
+  /** Pergunta meta do jogador (ADR 0013 §3.2): o template responde que a pessoa não entendeu. */
+  deflect?: boolean;
 }
 
 export type JobAction =

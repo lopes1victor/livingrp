@@ -111,7 +111,7 @@ export const Intent = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('SMALL_TALK'),
-      topic: z.enum(['greeting', 'thanks', 'smalltalk', 'complaint', 'compliment']).default('smalltalk'),
+      topic: z.enum(['greeting', 'thanks', 'smalltalk', 'complaint', 'compliment', 'meta']).default('smalltalk'),
       ...base,
     })
     .strict(),

@@ -32,6 +32,7 @@ export class EngineMetrics {
   private readonly ticks = new Map<string, TickStats & { totalMs: number }>();
   private readonly ingest: IngestStats = { accepted: 0, duplicates: 0, rejected: 0, batches: 0 };
   private readonly now: () => Date;
+  private readonly immersion = new Map<string, number>();
 
   constructor(opts: { now?: () => Date } = {}) {
     this.now = opts.now ?? (() => new Date());
@@ -71,6 +72,11 @@ export class EngineMetrics {
     s.last_run_at = this.now().toISOString();
   }
 
+  /** immersion_guard_rejections_total{surface}: só a contagem, nunca o texto (ADR 0013 §3.3). */
+  recordImmersionRejection(surface: string): void {
+    this.immersion.set(surface, (this.immersion.get(surface) ?? 0) + 1);
+  }
+
   recordIngest(accepted: number, duplicates: number, rejected: number): void {
     this.ingest.accepted += accepted;
     this.ingest.duplicates += duplicates;
@@ -78,7 +84,7 @@ export class EngineMetrics {
     this.ingest.batches += 1;
   }
 
-  snapshot(): { started_at: string; uptime_s: number; ticks: Record<string, TickStats>; ingest: IngestStats } {
+  snapshot(): { started_at: string; uptime_s: number; ticks: Record<string, TickStats>; ingest: IngestStats; immersion_guard_rejections_total: Record<string, number> } {
     const ticks: Record<string, TickStats> = {};
     for (const [kind, { totalMs: _t, ...s }] of this.ticks) ticks[kind] = { ...s };
     return {
@@ -86,6 +92,7 @@ export class EngineMetrics {
       uptime_s: Math.round((this.now().getTime() - this.startedAt.getTime()) / 1000),
       ticks,
       ingest: { ...this.ingest },
+      immersion_guard_rejections_total: Object.fromEntries(this.immersion),
     };
   }
 }

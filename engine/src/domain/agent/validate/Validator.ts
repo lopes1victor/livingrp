@@ -101,6 +101,10 @@ export interface TurnInput {
   inbound_event_id?: string;
 }
 
+function isMeta(r: ResolvedIntent): boolean {
+  return r.intent.kind === 'SMALL_TALK' && r.intent.topic === 'meta';
+}
+
 export function validate(
   intents: ResolvedIntent[],
   snap: NpcSnapshot,
@@ -140,7 +144,7 @@ export function validate(
   }
   // Com oferta viva e um turno só de conversa fiada ("valeu"), lembra a proposta em aberto em
   // vez de "precisa de alguma coisa?": o jogador não pode achar que fechou.
-  if (live && !confirm && intents.every((r) => r.intent.kind === 'SMALL_TALK')) {
+  if (live && !confirm && intents.every((r) => r.intent.kind === 'SMALL_TALK') && !intents.some(isMeta)) {
     return {
       outcome: 'reply_only',
       reasons: [],
@@ -241,6 +245,8 @@ class TurnValidator {
       delete f.eta_minutes;
       delete f.place_label;
     }
+    // ADR 0013 §3.2: pergunta meta ('você é um NPC?') = SMALL_TALK que o template deflete.
+    if (outcome === 'reply_only' && this.a.intents.length === 1 && this.a.intents.every(isMeta)) f.deflect = true;
     if (this.verdicts.some((v) => v.reason === 'R03_OFF_SHIFT') && this.a.snap.shift_ends_at) {
       f.shift_ends_at = this.a.snap.shift_ends_at;
     }

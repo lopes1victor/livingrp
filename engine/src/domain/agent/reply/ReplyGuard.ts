@@ -1,11 +1,12 @@
 // ReplyGuard (ADR 0004 §6): roda SEMPRE, inclusive sobre texto de LLM. Se qualquer checagem
 // falhar, quem chama usa o template (e conta a métrica reply_guard_rejections).
 import { normalizeText } from '../parser/rules/normalize.js';
+import { isImmersionOk } from './ImmersionGuard.js';
 import type { Decision } from '../validate/types.js';
 
 export const MAX_REPLY_CHARS = 280;
 
-export type ReplyViolation = 'too_long' | 'empty' | 'unknown_number' | 'url' | 'markup' | 'accept_language' | 'decline_language';
+export type ReplyViolation = 'too_long' | 'empty' | 'unknown_number' | 'url' | 'markup' | 'accept_language' | 'decline_language' | 'immersion';
 
 const ACCEPT_RE =
   /\b(?:estou indo|estou saindo|ja estou indo|chego em|chego ai|vou (?:te )?buscar|ja estou a caminho|estou a caminho|indo ai|saindo agora)\b/;
@@ -52,6 +53,8 @@ export function checkReply(text: string, d: Decision): ReplyViolation[] {
   const norm = normalizeText(trimmed);
   if ((d.outcome === 'decline' || d.outcome === 'clarify') && ACCEPT_RE.test(norm)) v.push('accept_language');
   if (d.outcome === 'accept' && DECLINE_RE.test(norm)) v.push('decline_language');
+  // 5ª checagem (ADR 0013 §3.3): a pessoa nunca quebra a imersão.
+  if (!isImmersionOk(trimmed, 'output')) v.push('immersion');
   return v;
 }
 
