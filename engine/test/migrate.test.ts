@@ -85,6 +85,19 @@ describe('runner de migrações', () => {
     expect(clock.rowCount).toBe(1);
   });
 
+  it('cria os dois índices de player.position: o da 0009 e o por virtual_time da 0029', async () => {
+    const { rows } = await db.pool.query<{ indexname: string; indexdef: string }>(
+      `SELECT indexname, indexdef FROM pg_indexes
+        WHERE schemaname = 'public' AND tablename = 'world_events' AND indexdef LIKE '%player.position%'
+        ORDER BY indexname`,
+    );
+    expect(rows.map((r) => r.indexname)).toEqual(['world_events_player_position_idx', 'world_events_player_position_vt_idx']);
+    // 0009: última posição por jogador (não muda).
+    expect(rows[0]!.indexdef).toMatch(/\(\(payload ->> 'citizenid'::text\)\), ingest_seq DESC\) WHERE \(type = 'player\.position'::text\)$/);
+    // 0029: o que a 0022 queria (janela por virtual_time).
+    expect(rows[1]!.indexdef).toMatch(/USING btree \(virtual_time\) WHERE \(type = 'player\.position'::text\)$/);
+  });
+
   it('é reexecutável sem efeito', async () => {
     const before = await db.pool.query('SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version');
     const second = await runMigrations(db.pool);
