@@ -240,3 +240,29 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
 - Não move quem tem tarefa de deslocamento ativa (`accepted`/`en_route`/`arrived`/
   `in_progress`, ADR 0004) nem quem está materializado (último `npc.entity.state` ≠
   `dematerialized`). Ganchos em `RoutineGuards` (`guards.ts`) para C3/C6 trocarem a consulta.
+
+## Emprego jogador ↔ NPC (C5)
+
+- `src/domain/employment/` + migração `0008`. Contratação em **dois turnos**: o NPC propõe
+  e o DecisionCommitter (C3) grava a oferta (`createJobOffer`: `job_offers` `pending` com
+  valor em centavos, unidade `daily`/`weekly`, expiração em hora virtual e
+  `idempotency_key`); o jogador confirma (`confirmJobOffer`), que consome a oferta e cria o
+  contrato em `occupations` (empregado do jogador) com o valor **da oferta**. Oferta vencida,
+  substituída ou recusada não vira contrato; confirmar de novo devolve o mesmo contrato.
+- Quem decide aceitar na confirmação é um `HireDecider` (o Validator do #17 entra aqui);
+  regras duras (NPC vivo, disponível, sem contrato) valem sempre.
+- **Vários contratantes:** um NPC autônomo pode ter até 3 contratos abertos (um por jogador;
+  índice `occupations_one_open_contract_per_pair`); "um deslocamento por vez" evita conflito
+  físico (ADR 0004 CON-01). Ao lotar sai de `available_for_hire`; ao sair um, volta.
+- Folha (`payroll`, **tick lento**): cada período vencido vira `requestChargePlayer`
+  (`salary:<ocupação>:<n>`) + `money.charge_player` pelo enqueue adiado do tick; o dinheiro só
+  entra na conta do NPC quando a ponte confirma. Falha → aviso do NPC por mensagem; 2 períodos
+  resolvidos seguidos com falha → demissão por regra (`nonpayment`), cobrando antes o devido.
+- **Regra do jogador offline:** cobrança que não chega ao jogador (player_offline, reentregas do
+  B3 e até 3 envios da folha esgotados) vira falta 3 dias virtuais após o vencimento. Logo, um
+  contratante diário offline por ~4–5 dias é demitido por falta de pagamento sem ter recusado; o
+  NPC avisa com "não consegui te cobrar" (diferente de "não caiu").
+- `endContract` (demissão pelo empregador, pedido do NPC, falta de pagamento, admin): cobra os
+  períodos completos vencidos e o parcial pró-rata por dia completo (arredondado para baixo em
+  dólares); o NPC perde a renda desse contrato e volta a `available_for_hire`.
+- Ordem de travas: NPC → oferta/contrato.
