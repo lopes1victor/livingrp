@@ -2,6 +2,7 @@
 
 - Status: **proposto** (spike da Fase 5). Só o ADR; a implementação vem em PRs separados (§13).
 - Data: 2026-12-03
+- Emenda 1 (03/12/2026): o §7 foi decidido pelo usuário (pena curta do jogador na cela, vice assume, nunca inelegível).
 - Migração da implementação: **0026** (reservada em `docs/MIGRATIONS.md`; depende de 0003, 0010, 0017, 0022 e 0023).
 - Contexto no plano:
   - documento §7.5 (o NPC só sabe o que plausivelmente sabe), §10.1 (Judiciário, Ministério Público, polícia e imprensa são instituições separadas), §10.3 (investigação não é automática), §10.4 (impeachment e cassação), §11 (motor de justiça: ocorrência → testemunhas → evidências → registro → investigação → acusação → defesa → decisão), §16 (10–20 NPCs físicos por região);
@@ -55,7 +56,7 @@ Não existe crime, testemunha, evidência, caso, mandado, polícia, prisão nem 
 11. **A custódia é estado persistente do cidadão, num lugar real:** delegacia na triagem, depois a penitenciária, numa cela ou no pátio, com rotina da camada A. O preso materializa num ponto de entrada escondido antes de o jogador ver o lugar e caminha até a cela, o pátio ou a sala de visita. O jogador pode visitá-lo e conversar com ele.
 12. **A captura abstrata também termina com o preso alocado fisicamente,** numa vaga de cela da penitenciária, igual à captura física. **A condução até a delegacia é abstrata no MVP:** com o jogador vendo, o policial algema e leva o preso a pé até a viatura, e os dois desmaterializam fora da visão, sem NPC como passageiro. A custódia começa na chegada abstrata, contando o tempo de viagem.
 13. **Pena, soltura e fuga são regras com semente,** em tempo virtual e com `caused_by`. A fuga só é resolvida sem o jogador por perto.
-14. **Governador como alvo: questão aberta** para o usuário decidir (§7). Até a decisão, o jogador nunca é alvo de operação física.
+14. **Governador condenado cumpre pena curta na cela (§7, Emenda 1):** alguns minutos reais com timer, o mundo no ritmo normal, o vice assume e o jogador nunca fica inelegível. O jogador continua sem ser alvo de operação policial física.
 15. **Privacidade:** nome, `citizenid`, coordenadas, crime e evidência de mandados e custódias ficam mascarados no painel. Ficam fora de `/metrics` e dos logs, que só levam ids e códigos.
 16. **O preso não atende o telefone:** mensagens para o número dele ficam gravadas e sem resposta durante a custódia. Depois da soltura, ele responde o que ainda fizer sentido (§6.2).
 17. **Rebaixamento e migração leem a custódia ativa direto,** sem depender da trava de texto, que é só informativa (§6.2).
@@ -377,7 +378,7 @@ A decisão de custódia provisória (`custody_review`) leva o preso para `remand
 - **Recaptura:** é igual à captura. O desfecho `arrested` reabre o mesmo registro: a custódia volta para `remand` ou `serving`, com `release_reason = 'recaptured'` no evento. O registro continua o mesmo e não nasce uma custódia nova. A pena por fuga é acrescida por regra.
 - **Morte em custódia:** o fluxo de morte do F3-03, com custódia `died`, sem soltura.
 
-## 7. Governador investigado (questão aberta, para o usuário decidir)
+## 7. Governador investigado (decidido na Emenda 1)
 
 O MP pode abrir caso contra o governador (`abuse_of_power`, `corruption`) pelo mesmo fluxo de evidência do §3. A dúvida é o que acontece se o alvo é o único jogador.
 
@@ -390,6 +391,65 @@ O MP pode abrir caso contra o governador (`abuse_of_power`, `corruption`) pelo m
 **Recomendação:** A no MVP da Fase 5, porque o processo político já está no plano e não trava o jogo. B pode entrar depois como agravante para crime comum grave. C só se o usuário quiser a experiência de cárcere jogável.
 
 **Até a decisão:** `ARREST_ORDER` e operações com `target_citizen_id` de jogador são recusadas com `target_is_player`, um código da lista fechada.
+
+### Emenda 1 (03/12/2026): pena curta do jogador, cumprida na cela
+
+**Decisão do usuário:** se o governador for condenado, ele vai preso e cumpre uma pena curta "estilo RP": alguns minutos reais na cela, com um timer, enquanto o mundo segue no ritmo normal. No fim do timer ele sai solto e pode seguir a vida, inclusive para ser eleito de novo. **Ele nunca fica inelegível.** Isso substitui as opções A, B e C da tabela acima. Não há aceleração nem salto de tempo: o relógio virtual continua em `LW_TIME_SCALE`.
+
+**Caminho até a cela (MVP):**
+
+- O caso contra o jogador segue o fluxo do §3 até o julgamento (§3.8), sem prisão antes da sentença e sem operação policial contra ele. `ARREST_ORDER` com alvo jogador continua recusado com `target_is_player`.
+- Na condenação com trânsito em julgado (no MVP, a própria sentença, porque ainda não há recurso), o motor abre a custódia do jogador em `serving`, com `release_mode = 'player_timer'`, e emite o comando de ponte `player.jail` (contrato v0.3, proposta). A ponte escurece a tela, põe o jogador numa cela da penitenciária e mostra o timer. A soltura usa `player.release`, que o leva ao portão.
+- Com o jogador offline na condenação, a custódia nasce do mesmo jeito, e o `player.jail` sai no próximo `player.loaded`.
+- Na cela, a ponte só confina e mostra o timer. Quem conta o tempo e decide a soltura é o motor. Não há sorteio de fuga para o jogador.
+
+**Conversão da pena em minutos reais (determinística):**
+
+```
+real_minutes = clamp(ceil(sentence_days / 30 × LW_PLAYER_JAIL_MIN_PER_MONTH),
+                     LW_PLAYER_JAIL_MIN_MINUTES, LW_PLAYER_JAIL_MAX_MINUTES)
+```
+
+- `sentence_days` é a pena da sentença (§3.8). Com os padrões, 1 mês dá 5 min (piso), 1 ano dá 13 min e 4 anos dão 30 min (teto).
+- O valor é calculado uma vez, na abertura da custódia, e gravado com a versão da regra (`decision_inputs`, `rules_version`). Mudar a configuração depois não altera uma pena em curso.
+
+| Variável | Padrão | Faixa | Uso |
+|---|---|---|---|
+| `LW_PLAYER_JAIL_MIN_PER_MONTH` | 1 | 0.1–10 | minutos reais por mês de pena |
+| `LW_PLAYER_JAIL_MIN_MINUTES` | 5 | 1–30 | piso |
+| `LW_PLAYER_JAIL_MAX_MINUTES` | 30 | piso–120 | teto |
+
+**Timer que sobrevive a reinício:**
+
+- A custódia guarda `jail_remaining_s`. O motor desconta o tempo real entre batimentos de presença do jogador (`player.loaded`, `player.position`) e grava o saldo no Postgres a cada batimento, na mesma transação da custódia.
+- O timer só corre com o jogador online. Com `player.dropped`, ele para. No `player.loaded` seguinte, a ponte recoloca o jogador na cela e o timer continua do saldo gravado.
+- Um reinício do motor ou da ponte perde no máximo um intervalo de batimento, a favor do jogador. Nenhum reinício zera nem recomeça o timer.
+- Com `jail_remaining_s ≤ 0`, o motor enfileira `custody_release:<custody_id>`, o mesmo job do §6.6, com `release_reason = 'sentence_served'`.
+
+**Soltura idempotente:** a soltura é o evento `custody_release`, com dedupe por `custody_id`. Reentregar o job ou o resultado do `player.release` não solta duas vezes nem gera um segundo evento. Se a ponte não confirmar o `player.release`, o motor o reemite no próximo `player.loaded`, porque a custódia já está `released`.
+
+**Cargo (padrão do guardião, revisável pelo usuário):**
+
+- Até o trânsito em julgado, o governador continua no cargo.
+- Com o trânsito em julgado, o motor registra o afastamento (`office_removed`, motivo `criminal_conviction`, `caused_by` = a sentença) e a posse do vice (`office_succession`) no mesmo COMMIT. O mandato segue com o vice até a data original.
+- O jogador não volta ao cargo ao sair da cela. Ele pode disputar a próxima eleição normalmente.
+- Se o jogador já não tiver cargo na condenação, nada muda no governo.
+
+**Elegibilidade nunca bloqueada (regra E1):**
+
+- A candidatura do jogador não lê condenação, custódia, ficha nem carma, e não existe `ReasonCode` de inelegibilidade para ele. Impeachment e cassação (Fase 5) tiram o cargo, mas não o tornam inelegível.
+- A condenação pesa pela percepção (notícias, memória dos NPCs, aprovação e carma), nunca como barreira no registro.
+- Inelegibilidade de NPC fica para o ADR da Fase 5 que tratar de eleições.
+
+**Fora do escopo:** pular a pena inteira com a simulação avançando pelo tempo da pena. Precisa de um avanço rápido da simulação e ficou como item futuro do BACKLOG.
+
+**Testes de aceitação da emenda:**
+
+32. **Conversão:** Then: com os padrões, `sentence_days` 30, 365 e 1460 dão 5, 13 e 30 minutos. O valor gravado não muda quando a configuração muda depois.
+33. **Cargo:** Given: o governador condenado com trânsito em julgado. Then: `office_removed` e `office_succession` no mesmo COMMIT, o vice é o titular e o mandato termina na data original. Reprocessar a sentença não gera um segundo afastamento.
+34. **Timer e reinício:** Given: 10 minutos de pena, 4 cumpridos, e o motor reiniciado. Then: o saldo é de 6 minutos, com erro de no máximo um intervalo de batimento a favor do jogador, e ele volta à cela no `player.loaded`. Com o jogador desconectado, o saldo não cai.
+35. **Soltura idempotente:** Then: `custody_release` reentregue gera um só evento e um só `player.release`, e a custódia fica `released` com `sentence_served`.
+36. **Elegibilidade (E1):** Given: o jogador com condenação, ficha e cassação registradas. Then: o registro de candidatura na eleição seguinte é aceito, sem código de recusa.
 
 ## 8. Privacidade
 
@@ -599,7 +659,7 @@ Todas as tabelas de fato (`incidents`, `perceptions`, `case_evidence`, `target_s
 | Polícia "onisciente" por vazamento de código | média | módulo do plano sem acesso às tabelas de posição; teste 12 e teste 13 |
 | Corrida entre resolução abstrata e passagem | média | ordem global operação → tentativa → cidadãos e regra pelo instante (§4.3, §5.4); testes 10 e 18 |
 | Escândalo que nunca acontece (vazamento raro demais) ou sempre (comum demais) | média | taxas versionadas em `justice_rules`; calibrar por observação, sem IA |
-| Prender o único jogador trava o jogo | — | jogador nunca é alvo até a decisão do §7 (`target_is_player`) |
+| Prender o único jogador trava o jogo | — | pena curta com teto em minutos reais (§7, Emenda 1); jogador nunca é alvo de operação física (`target_is_player`) |
 | Penitenciária lotada | baixa | alerta `custody.no_cell_available`; o preso fica na delegacia |
 | Tabela de atos políticos da Fase 5 ainda não existe | média | `pressure_arrest` vai para os eventos internos com o mesmo formato e migra quando o F5 criar a tabela |
 | Conflito com recursos de terceiros (`qbx_police`, algemas do jogador) | média | a ponte usa nativos e `ox_lib` em recurso próprio, e os peds policiais são do LivingWorld; nada de editar `qbx_police` |
@@ -619,4 +679,4 @@ Todas as tabelas de fato (`incidents`, `perceptions`, `case_evidence`, `target_s
 - **Atendimento do telefone (C3):** o `InboundRouter` ganha o motivo `recipient_in_custody` e a revisão das mensagens na soltura (§6.2).
 - **Contrato v0.4 (futuro):** `npc.transport_prisoner` e `npc.dismount`, para a condução física e a dupla por viatura.
 - **F3-08:** ganha a admissão em grupo, que reserva N vagas de uma vez com a mesma trava da região.
-- **Fase 5:** o processo político (impeachment, cassação) consome os casos de `abuse_of_power` e `corruption`. A tabela de atos políticos recebe o `pressure_arrest`. O §7 espera a decisão do usuário.
+- **Fase 5:** o processo político (impeachment, cassação) consome os casos de `abuse_of_power` e `corruption`. A tabela de atos políticos recebe o `pressure_arrest`. O §7 (Emenda 1) dá ao F5 o afastamento com posse do vice e a regra E1 de elegibilidade.
