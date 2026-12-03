@@ -130,10 +130,13 @@ describe('VirtualClock', () => {
       const res = await app.inject({ method: 'GET', url: '/v1/health' });
       const shown = new Date(T0.getTime() + 7_200_000).toISOString();
       expect(res.json()).toMatchObject({ ok: true, virtual_time: shown });
-      // A hora mostrada já está persistida: uma queda logo depois não a faz recuar.
-      expect((await persisted()).toISOString()).toBe(shown);
-      const afterCrash = await VirtualClock.resume(db.pool, { scale: 3600, realNow: fakeReal(42).now });
-      expect(afterCrash.nowMs()).toBeGreaterThanOrEqual(Date.parse(shown));
+      // health não escreve no banco (rota pública): o checkpoint é só do relógio.
+      expect((await persisted()).toISOString()).toBe(T0.toISOString());
+      // se o persistido estiver à frente do relógio em memória, health mostra o persistido
+      const ahead = new Date(T0.getTime() + 9_000_000);
+      await setPersisted(ahead);
+      const res2 = await app.inject({ method: 'GET', url: '/v1/health' });
+      expect(res2.json().virtual_time).toBe(ahead.toISOString());
     } finally {
       await app.close();
     }

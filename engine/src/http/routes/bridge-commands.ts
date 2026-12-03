@@ -57,11 +57,19 @@ export async function bridgeCommandsRoutes(app: FastifyInstance, opts: BridgeCom
         return reply.code(409).send({ error: 'result_conflict', status: r.status });
       case 'duplicate':
         return { ok: true, status: r.status, duplicate: true };
+      // Falha de handler de domínio não vira 500 (a ponte reenviaria para sempre): o
+      // resultado foi gravado e o erro ficou em handler_error para conciliação.
       case 'recorded':
-        return { ok: true, status: r.status, duplicate: false };
+        return { ok: true, status: r.status, duplicate: false, ...(r.handlerError ? { warning: 'handler_error' } : {}) };
       case 'reconciled':
         // Resultado real depois de um final incerto do motor (contrato §2): aceito.
-        return { ok: true, status: r.status, duplicate: false, reconciled: true };
+        return {
+          ok: true,
+          status: r.status,
+          duplicate: false,
+          reconciled: true,
+          ...(r.handlerError ? { warning: 'handler_error' } : {}),
+        };
     }
   });
 }

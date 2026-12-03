@@ -8,6 +8,7 @@ import {
   CommandOutbox,
   enqueueCommand,
   InvalidCommandError,
+  MAX_FINALIZE_FAILURES,
   type CommandResultContext,
 } from '../src/commands/outbox.js';
 import { withTransaction } from '../src/db.js';
@@ -503,5 +504,91 @@ describe('entrega, teto de execução e reconciliação (deadline = prazo para c
     await expect(
       db.pool.query(`INSERT INTO bridge_commands (type, payload, caused_by) VALUES ('npc.dematerialize', '[]', 'test:x')`),
     ).rejects.toMatchObject({ code: '23514' });
+  });
+});
+
+describe('falha de handler de resultado não trava nada', () => {
+  it('POST /result com handler que lança: grava o resultado, marca handler_error e responde 200 com aviso', async () => {
+    const o = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
+    const effects: string[] = [];
+    o.onResult('npc.dematerialize', 'quebrado', async (ctx) => {
+      await ctx.client.query(`SELECT 1/0`); // erro SQL dentro do handler (transação abortaria sem savepoint)
+    });
+    o.onResult('npc.dematerialize', 'ok', async (ctx) => {
+      effects.push(ctx.command.id);
+    });
+    const app2 = await buildApp({ config: { LW_BRIDGE_TOKEN: TOKEN }, pool: db.pool, logger, outbox: o });
+    try {
+      const cmd = await o.enqueue(dematerialize());
+      const res = await app2.inject({
+        method: 'POST',
+        url: `/v1/bridge/commands/${cmd.id}/result`,
+        headers: auth,
+        payload: { status: 'ok', data: {} },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual({ ok: true, status: 'ok', duplicate: false, warning: 'handler_error' });
+      const row = (await db.pool.query('SELECT status, handler_error FROM bridge_commands WHERE id = $1', [cmd.id])).rows[0];
+      expect(row.status).toBe('ok');
+      expect(row.handler_error).toMatch(/quebrado: .*division by zero/);
+      expect(effects).toEqual([cmd.id]); // os outros handlers rodaram
+      // reenvio da ponte: duplicate normal
+      const again = await app2.inject({
+        method: 'POST',
+        url: `/v1/bridge/commands/${cmd.id}/result`,
+        headers: auth,
+        payload: { status: 'ok', data: {} },
+      });
+      expect(again.json()).toMatchObject({ duplicate: true });
+    } finally {
+      await app2.close();
+    }
+  });
+
+  it('cenário do revisor: comando de menor seq com handler que lança não impede a expiração dos seguintes', async () => {
+    const o = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
+    o.onResult('npc.dematerialize', 'quebrado', async () => {
+      throw new Error('bug de domínio');
+    });
+    const poisoned = await o.enqueue({ ...dematerialize(), deadline: new Date(Date.now() - 1000) });
+    const normal = await o.enqueue({
+      type: 'phone.send_message',
+      payload: { from_number: '555-0199', to_citizenid: 'ABC123', text: 'oi' },
+      causedBy: 'task:t',
+      deadline: new Date(Date.now() - 1000),
+    });
+    const expired = await o.expireOverdue();
+    expect(expired).toEqual(expect.arrayContaining([poisoned.id, normal.id]));
+    const rows = (
+      await db.pool.query('SELECT id, status, handler_error FROM bridge_commands WHERE id = ANY($1)', [[poisoned.id, normal.id]])
+    ).rows;
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+    expect(byId[poisoned.id]).toMatchObject({ status: 'failed', handler_error: expect.stringMatching(/bug de domínio/) });
+    expect(byId[normal.id]).toMatchObject({ status: 'failed', handler_error: null });
+  });
+
+  it('falha que derruba a finalização inteira: pula o comando na passada e, após N passadas, finaliza como handler_error incerto', async () => {
+    const o = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
+    // 40P01 refaz a transação inteira (não é isolado pelo savepoint) → simula falha persistente
+    o.onResult('npc.wait_for_player', 'deadlock', async () => {
+      throw Object.assign(new Error('deadlock simulado'), { code: '40P01' });
+    });
+    const bad = await o.enqueue({
+      type: 'npc.wait_for_player',
+      payload: { citizen_id: randomUUID(), task_id: randomUUID(), citizenid: 'ABC123', timeout_s: 10 },
+      causedBy: 'task:x',
+      deadline: new Date(Date.now() - 1000),
+    });
+    const after = await o.enqueue({ ...dematerialize(), deadline: new Date(Date.now() - 1000) });
+    const first = await o.expireOverdue();
+    expect(first).toContain(after.id); // o seguinte não ficou travado
+    expect(first).not.toContain(bad.id);
+    for (let i = 1; i < MAX_FINALIZE_FAILURES; i++) await o.expireOverdue();
+    const row = (await db.pool.query('SELECT status, result, handler_error, finalize_failures FROM bridge_commands WHERE id = $1', [bad.id]))
+      .rows[0];
+    expect(row.finalize_failures).toBe(MAX_FINALIZE_FAILURES);
+    expect(row.status).toBe('failed');
+    expect(row.result).toMatchObject({ detail: 'handler_error', data: { uncertain: true }, source: 'engine' });
+    expect(row.handler_error).toMatch(/deadlock simulado/);
   });
 });

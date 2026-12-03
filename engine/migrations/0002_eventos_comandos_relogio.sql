@@ -92,7 +92,17 @@ ALTER TABLE bridge_commands
   ADD COLUMN delivery_count integer NOT NULL DEFAULT 0 CHECK (delivery_count >= 0),
   -- Resultado real da ponte que chegou depois de um final incerto (ex.: execution_timeout).
   ADD COLUMN reconciliation jsonb,
-  ADD CONSTRAINT bridge_commands_delivered_consistent CHECK ((delivered_at IS NULL) = (delivery_count = 0));
+  ADD CONSTRAINT bridge_commands_delivered_consistent CHECK ((delivered_at IS NULL) = (delivery_count = 0)),
+  -- Não entregar antes disso (ex.: reentrega com backoff após player_offline).
+  ADD COLUMN not_before     timestamptz,
+  -- Alerta: um handler de resultado (domínio) falhou; o resultado ficou gravado mesmo
+  -- assim e o efeito de domínio precisa de conciliação manual.
+  ADD COLUMN handler_error  text,
+  ADD COLUMN handler_error_at timestamptz,
+  -- Falhas seguidas ao finalizar pelo motor; no limite o comando é finalizado sem handlers.
+  ADD COLUMN finalize_failures integer NOT NULL DEFAULT 0 CHECK (finalize_failures >= 0);
+
+CREATE INDEX bridge_commands_handler_error_idx ON bridge_commands (handler_error_at) WHERE handler_error IS NOT NULL;
 
 -- reconciliation: só uma vez, só sobre resultado final incerto, nunca reescrita.
 -- delivered_at/delivery_count: só mudam enquanto pendente; delivered_at não muda depois de setado.

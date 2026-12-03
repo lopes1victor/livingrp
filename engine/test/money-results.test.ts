@@ -74,6 +74,10 @@ describe('resultado de money.* → ledger', () => {
     const { rows } = await db.pool.query('SELECT status, payload, caused_by FROM bridge_commands WHERE id = $1', [r!.command_id]);
     expect(rows[0]).toMatchObject({ status: 'pending', caused_by: `command:${c.commandId}` });
     expect(rows[0].payload.idempotency_key).toBe(c.key);
+    // reentrega com espera (not_before ~5 s): ainda não é entregue
+    const nb = (await db.pool.query('SELECT not_before FROM bridge_commands WHERE id = $1', [r!.command_id])).rows[0].not_before;
+    expect(nb.getTime() - Date.now()).toBeGreaterThan(3_000);
+    expect((await outbox.pending(0n)).map((x) => x.id)).not.toContain(r!.command_id);
     // o novo comando confirma normalmente
     await outbox.report(r!.command_id!, { status: 'ok', data: { charged: true } });
     expect((await getMoneyRequest(db.pool, { request_id: c.requestId }))?.status).toBe('confirmed');
@@ -121,5 +125,36 @@ describe('resultado de money.* → ledger', () => {
       causedBy: 'test:avulso',
     });
     expect(await outbox.report(cmd.id, { status: 'ok', data: { paid: true } })).toMatchObject({ outcome: 'recorded' });
+  });
+});
+
+describe('cenário do revisor: resultado que o ledger recusa', () => {
+  it('comando money.* não ligado ao pedido (mesma chave): resultado gravado, pedido intacto e a expiração segue', async () => {
+    const c = await newCharge();
+    // bug de domínio: outro comando com a MESMA idempotency_key, sem ligar ao pedido
+    const stray = await outbox.enqueue({
+      type: 'money.charge_player',
+      payload: { citizenid: 'ABC123', account: 'bank', amount_cents: 2500 * 100, reason: 'Corrida', idempotency_key: c.key },
+      causedBy: 'test:bug',
+    });
+    expect(await outbox.report(stray.id, { status: 'ok', data: { charged: true } })).toMatchObject({ outcome: 'recorded' });
+    expect((await getMoneyRequest(db.pool, { request_id: c.requestId }))?.status).toBe('requested');
+
+    // um comando comum vencido depois dele continua sendo finalizado
+    const stray2 = await outbox.enqueue({
+      type: 'money.charge_player',
+      payload: { citizenid: 'ABC123', account: 'bank', amount_cents: 2500 * 100, reason: 'Corrida', idempotency_key: c.key },
+      causedBy: 'test:bug2',
+    });
+    await outbox.pending(0n); // entregue → teto de execução de 0,1 s
+    const normal = await outbox.enqueue({
+      type: 'npc.dematerialize',
+      payload: { citizen_id: randomUUID(), task_id: randomUUID() },
+      causedBy: 'task:n',
+      deadline: new Date(Date.now() - 1000),
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    const expired = await outbox.expireOverdue();
+    expect(expired).toEqual(expect.arrayContaining([stray2.id, normal.id]));
   });
 });

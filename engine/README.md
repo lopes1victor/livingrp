@@ -61,7 +61,12 @@ npm run build && npm start
   de execução (`timeout_s` do payload, senão padrão por tipo / `LW_COMMAND_EXEC_TIMEOUTS`) e
   termina `failed`/`execution_timeout` com `data.uncertain = true`; um resultado da ponte que
   chegue depois de um final incerto é gravado em `reconciliation` (200) e chama `onResult` com
-  `reconciliation: true`. Dinheiro: entregue até a retenção mesmo com deadline vencido; nunca
+  `reconciliation: true`. Handler de resultado que lança erro roda isolado num SAVEPOINT: o
+  resultado fica gravado, o erro vai para `handler_error` (alerta; `POST /result` responde 200 com
+  `warning`) e a varredura de prazos segue para os próximos comandos; um comando cuja finalização
+  falha `MAX_FINALIZE_FAILURES` vezes vira `failed`/`handler_error` incerto. Resultados `money.*`
+  vão para o ledger (`src/commands/money-results.ts`); `player_offline` é reentregue com a mesma
+  chave após espera de 5 s, 30 s e 120 s (`not_before`). Dinheiro: entregue até a retenção mesmo com deadline vencido; nunca
   entregue e mais velho que isso → `failed`/`money_retention` incerto.
   **Enfileire sempre no fim da transação** (o INSERT segura o lock de seq até o COMMIT); em
   handlers de evento/tick use `ctx.enqueueCommand`, que adia o INSERT para o fim.
@@ -71,7 +76,7 @@ npm run build && npm start
   e payload objeto.
 - **Relógio** (`src/clock/`): `VirtualClock` (monotônico, escala `LW_TIME_SCALE`) persiste em
   `world_clock` por checkpoint; ao religar retoma do maior instante já gravado, sem contar o tempo
-  desligado. O health faz checkpoint e devolve a hora persistida (nunca recua após queda).
+  desligado. O health só lê: devolve o maior entre o relógio e o último checkpoint.
   `TickScheduler` roda os ticks `fast/medium/slow/demographic` exatamente uma vez por
   número (`world_ticks`, mesma transação dos handlers de `TickRegistry`; linhas semeadas pela
   migração). Um `pg_try_advisory_lock` numa conexão dedicada (`PgLeaderLock`) elege o agendador
@@ -101,6 +106,10 @@ O Redis dos testes pode ser trocado com `LW_TEST_REDIS_URL`.
   seu registro em `schema_migrations` (versão, nome, checksum SHA-256).
 - Um advisory lock impede dois processos migrando ao mesmo tempo.
 - **Nunca edite uma migração já aplicada**: o runner recusa checksum diferente. Crie outra.
+- A 0002 pode ser aplicada depois da 0003/0004 (ordem de merge). Ela cria CHECKs em
+  `bridge_commands` (tipo do contrato e payload objeto): num banco de dev com linhas fora do
+  padrão nessa tabela a migração falha — recrie o banco (`DROP/CREATE DATABASE` dentro do
+  container, nunca `docker compose down -v`) ou corrija as linhas antes.
 
 ## Invariantes garantidos pelo banco
 

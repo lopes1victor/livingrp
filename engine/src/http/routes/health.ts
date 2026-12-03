@@ -6,24 +6,22 @@ import { ENGINE_VERSION } from '../../version.js';
 /**
  * GET /v1/health — público (sem token), usado pela ponte no start. Contrato §3.
  *
- * Com relógio em execução, faz um checkpoint e devolve o valor PERSISTIDO: a hora que
- * alguém viu no health já está gravada, então após uma queda o relógio retoma dali ou
- * depois — nunca mostra a hora andando para trás. Sem relógio, devolve world_clock.
- * O banco é sempre consultado (health falha se o PG cair).
+ * Só LÊ o banco (rota pública não pode gerar escrita amplificável): devolve o maior entre
+ * a hora do relógio em execução e o último checkpoint em world_clock. O checkpoint é do
+ * relógio/agendador (LW_CLOCK_CHECKPOINT_MS); após uma queda, a hora mostrada aqui pode
+ * recuar no máximo LW_CLOCK_CHECKPOINT_MS × LW_TIME_SCALE (nunca para trás de tick ou
+ * evento gravado). O banco é sempre consultado (health falha se o PG cair).
  */
 export async function healthRoutes(app: FastifyInstance, opts: { pool: Pool; clock?: VirtualClock }): Promise<void> {
   app.get('/v1/health', async (request, reply) => {
     try {
-      let virtualTime: Date | undefined;
-      if (opts.clock) {
-        virtualTime = await opts.clock.checkpoint(opts.pool);
-      } else {
-        const { rows } = await opts.pool.query<{ virtual_time: Date }>('SELECT virtual_time FROM world_clock WHERE id');
-        virtualTime = rows[0]?.virtual_time;
-      }
-      if (!virtualTime) {
+      const { rows } = await opts.pool.query<{ virtual_time: Date }>('SELECT virtual_time FROM world_clock WHERE id');
+      const persisted = rows[0]?.virtual_time;
+      if (!persisted) {
         return reply.code(503).send({ ok: false, version: ENGINE_VERSION, error: 'world_clock ausente' });
       }
+      const now = opts.clock?.nowMs();
+      const virtualTime = now !== undefined && now > persisted.getTime() ? new Date(now) : persisted;
       return { ok: true, version: ENGINE_VERSION, virtual_time: virtualTime.toISOString() };
     } catch (error) {
       request.log.error({ err: error }, 'health: banco indisponível');

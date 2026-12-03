@@ -9,7 +9,7 @@ import {
   type CommandResultStatus,
   type CommandType,
 } from '../bridge/contract.js';
-import { withTransaction, type Pool, type PoolClient } from '../db.js';
+import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from '../db.js';
 import type { PgCommandNotifier } from './notifier.js';
 
 export class InvalidCommandError extends Error {
@@ -26,6 +26,8 @@ export interface EnqueueInput<T extends CommandType = CommandType> {
    * null/undefined. Não é prazo de término (ver teto de execução no CommandOutbox).
    */
   deadline?: Date | null;
+  /** Não entregar antes deste instante real (ex.: reentrega com backoff). */
+  notBefore?: Date | null;
 }
 
 export interface EnqueuedCommand {
@@ -60,9 +62,9 @@ export async function enqueueCommand<T extends CommandType>(
 ): Promise<EnqueuedCommand> {
   const payload = validateInput(input);
   const { rows } = await db.query<{ seq: string; id: string }>(
-    `INSERT INTO bridge_commands (type, payload, caused_by, deadline)
-     VALUES ($1, $2, $3, $4) RETURNING seq, id`,
-    [input.type, JSON.stringify(payload), input.causedBy, input.deadline ?? null],
+    `INSERT INTO bridge_commands (type, payload, caused_by, deadline, not_before)
+     VALUES ($1, $2, $3, $4, $5) RETURNING seq, id`,
+    [input.type, JSON.stringify(payload), input.causedBy, input.deadline ?? null, input.notBefore ?? null],
   );
   const row = rows[0]!;
   return { seq: BigInt(row.seq), id: row.id };
@@ -163,8 +165,8 @@ export interface CommandResultContext {
 export type CommandResultHandler = (ctx: CommandResultContext) => Promise<void>;
 
 export type ReportOutcome =
-  | { outcome: 'recorded'; status: CommandResultStatus }
-  | { outcome: 'reconciled'; status: CommandResultStatus }
+  | { outcome: 'recorded'; status: CommandResultStatus; handlerError?: string }
+  | { outcome: 'reconciled'; status: CommandResultStatus; handlerError?: string }
   | { outcome: 'duplicate'; status: CommandResultStatus }
   | { outcome: 'conflict'; status: CommandResultStatus }
   | { outcome: 'not_found' };
@@ -175,6 +177,9 @@ function sameResult(a: StoredResult, b: StoredResult): boolean {
 }
 
 const MONEY_TYPES: readonly string[] = MONEY_COMMAND_TYPES;
+
+/** Falhas seguidas ao finalizar um comando pelo motor antes de desistir (handler_error). */
+export const MAX_FINALIZE_FAILURES = 3;
 
 /** Teto de execução padrão (s) por tipo, contado a partir da 1ª entrega. */
 export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
@@ -259,22 +264,30 @@ export class CommandOutbox {
    * como entregue e termina, no pior caso, incerto (nunca "não executado" por engano).
    */
   async pending(after: bigint): Promise<WireCommand[]> {
-    const { rows } = await this.deps.pool.query<CommandRow>(
-      `UPDATE bridge_commands c
-          SET delivered_at = coalesce(c.delivered_at, now()), delivery_count = c.delivery_count + 1
-        WHERE c.id IN (
-          SELECT id FROM bridge_commands
-           WHERE status = 'pending' AND seq > $1
-             AND CASE WHEN type = ANY($3::text[])
-                      THEN issued_at > now() - make_interval(days => $4)
-                      ELSE delivered_at IS NOT NULL OR deadline IS NULL
-                           OR deadline + make_interval(secs => $5) > now() END
-           ORDER BY seq
-           LIMIT $2)
-          AND c.status = 'pending'
-        RETURNING c.seq, c.id, c.type, c.issued_at, c.deadline, c.payload, c.caused_by`,
-      [after.toString(), this.pageSize, MONEY_TYPES, this.moneyRetentionDays, this.graceS],
-    );
+    // Trava em ordem de seq com SKIP LOCKED (dois long-polls simultâneos não se
+    // bloqueiam nem fazem deadlock) e retry de 40P01/40001 via withTransaction.
+    const rows = await withTransaction(this.deps.pool, async (client) => {
+      const r = await client.query<CommandRow>(
+        `WITH picked AS (
+           SELECT id FROM bridge_commands
+            WHERE status = 'pending' AND seq > $1
+              AND (not_before IS NULL OR not_before <= now())
+              AND CASE WHEN type = ANY($3::text[])
+                       THEN issued_at > now() - make_interval(days => $4)
+                       ELSE delivered_at IS NOT NULL OR deadline IS NULL
+                            OR deadline + make_interval(secs => $5) > now() END
+            ORDER BY seq
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED)
+         UPDATE bridge_commands c
+            SET delivered_at = coalesce(c.delivered_at, now()), delivery_count = c.delivery_count + 1
+           FROM picked
+          WHERE c.id = picked.id
+          RETURNING c.seq, c.id, c.type, c.issued_at, c.deadline, c.payload, c.caused_by`,
+        [after.toString(), this.pageSize, MONEY_TYPES, this.moneyRetentionDays, this.graceS],
+      );
+      return r.rows;
+    });
     return rows.sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1)).map(toWire);
   }
 
@@ -329,8 +342,8 @@ export class CommandOutbox {
       const row = rows[0];
       if (!row) return { outcome: 'not_found' } as const;
       if (row.status === 'pending') {
-        await this.finalize(client, row, result);
-        return { outcome: 'recorded', status: result.status } as const;
+        const handlerError = await this.finalize(client, row, result);
+        return { outcome: 'recorded', status: result.status, ...(handlerError ? { handlerError } : {}) } as const;
       }
       const previous = row.result as StoredResult;
       if (sameResult(previous, result)) return { outcome: 'duplicate', status: previous.status } as const;
@@ -343,8 +356,8 @@ export class CommandOutbox {
             { command_id: row.id, command_type: row.type, previous, reported: result },
             'resultado da ponte reconcilia final incerto',
           );
-          await this.runHandlers(client, row, result, true);
-          return { outcome: 'reconciled', status: result.status } as const;
+          const handlerError = await this.runHandlers(client, row, result, true);
+          return { outcome: 'reconciled', status: result.status, ...(handlerError ? { handlerError } : {}) } as const;
         }
       }
       // Não sobrescreve (triggers de imutabilidade), mas deixa rastro.
@@ -356,15 +369,33 @@ export class CommandOutbox {
     });
   }
 
-  private async finalize(client: PoolClient, row: CommandRow, result: StoredResult): Promise<void> {
+  /** Grava o resultado final e roda os handlers. Devolve a mensagem de erro de handler, se houve. */
+  private async finalize(
+    client: PoolClient,
+    row: CommandRow,
+    result: StoredResult,
+    opts: { handlers?: boolean } = {},
+  ): Promise<string | undefined> {
     await client.query(
       `UPDATE bridge_commands SET status = $2, result = $3, completed_at = now() WHERE id = $1`,
       [row.id, result.status, JSON.stringify(result)],
     );
-    await this.runHandlers(client, row, result, false);
+    return opts.handlers === false ? undefined : this.runHandlers(client, row, result, false);
   }
 
-  private async runHandlers(client: PoolClient, row: CommandRow, result: StoredResult, reconciliation: boolean): Promise<void> {
+  /**
+   * Roda os handlers de resultado, cada um num SAVEPOINT. Se um handler falhar (erro que
+   * não seja 40P01/40001, que refaz a transação inteira), só o que ELE fez é desfeito: o
+   * resultado continua gravado, o erro vai para bridge_commands.handler_error (alerta
+   * para conciliação manual) e os demais handlers seguem. Assim um bug de domínio nunca
+   * deixa um resultado da ponte sem gravação nem trava a expiração dos outros comandos.
+   */
+  private async runHandlers(
+    client: PoolClient,
+    row: CommandRow,
+    result: StoredResult,
+    reconciliation: boolean,
+  ): Promise<string | undefined> {
     const ctx: CommandResultContext = {
       client,
       command: {
@@ -380,9 +411,30 @@ export class CommandOutbox {
       reconciliation,
       log: this.deps.logger.child({ command_id: row.id, command_type: row.type }),
     };
+    const errors: string[] = [];
     for (const h of this.resultHandlers.get(row.type) ?? []) {
-      await h.fn(ctx);
+      await client.query('SAVEPOINT lw_result_handler');
+      try {
+        await h.fn(ctx);
+        await client.query('RELEASE SAVEPOINT lw_result_handler');
+      } catch (err) {
+        if (isRetryableTxError(err)) throw err;
+        await client.query('ROLLBACK TO SAVEPOINT lw_result_handler');
+        await client.query('RELEASE SAVEPOINT lw_result_handler');
+        const message = `${h.name}: ${(err as Error).message ?? String(err)}`.slice(0, 1000);
+        errors.push(message);
+        ctx.log.error({ err, handler: h.name, reconciliation }, 'ALERTA: handler de resultado falhou; conciliar manualmente');
+      }
     }
+    if (errors.length === 0) return undefined;
+    const message = errors.join(' | ');
+    await client.query(
+      `UPDATE bridge_commands
+          SET handler_error = left(coalesce(handler_error || ' | ', '') || $2, 4000), handler_error_at = now()
+        WHERE id = $1`,
+      [row.id, message],
+    );
+    return message;
   }
 
   /**
@@ -399,43 +451,87 @@ export class CommandOutbox {
    */
   async expireOverdue(limit = 100): Promise<string[]> {
     const expired: string[] = [];
+    // Ids que falharam nesta passada: ficam de fora e a varredura segue com os próximos.
+    const skipped: string[] = [];
     for (let i = 0; i < limit; i++) {
-      const id = await withTransaction(this.deps.pool, async (client) => {
-        const { rows } = await client.query<CommandRow & { reason: string }>(
-          `SELECT seq, id, type, issued_at, deadline, payload, caused_by, reason FROM (
-             SELECT *,
-               CASE
-                 WHEN delivered_at IS NOT NULL THEN
-                   CASE WHEN delivered_at + make_interval(secs => coalesce(
-                          CASE WHEN jsonb_typeof(payload -> 'timeout_s') = 'number'
-                               THEN (payload ->> 'timeout_s')::double precision END,
-                          ($4::jsonb ->> type)::double precision, 600) + $3) <= now()
-                        THEN 'execution_timeout' END
-                 WHEN type = ANY($1::text[]) THEN
-                   CASE WHEN issued_at <= now() - make_interval(days => $2) THEN 'money_retention' END
-                 WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $3) <= now() THEN 'deadline'
-               END AS reason
-             FROM bridge_commands
-             WHERE status = 'pending'
-           ) c
-           WHERE reason IS NOT NULL
-           ORDER BY seq
-           LIMIT 1
-           FOR UPDATE SKIP LOCKED`,
-          [MONEY_TYPES, this.moneyRetentionDays, this.graceS, this.execTimeouts],
-        );
-        const row = rows[0];
-        if (!row) return undefined;
-        const result =
-          row.reason === 'deadline' ? engineResult('deadline', {}) : engineResult(row.reason, { uncertain: true });
-        await this.finalize(client, row, result);
-        return row.id;
-      });
+      let current: (CommandRow & { reason: string }) | undefined;
+      let id: string | undefined;
+      try {
+        id = await withTransaction(this.deps.pool, async (client) => {
+          const { rows } = await client.query<CommandRow & { reason: string }>(
+            `SELECT seq, id, type, issued_at, deadline, payload, caused_by, reason FROM (
+               SELECT *,
+                 CASE
+                   WHEN delivered_at IS NOT NULL THEN
+                     CASE WHEN delivered_at + make_interval(secs => coalesce(
+                            CASE WHEN jsonb_typeof(payload -> 'timeout_s') = 'number'
+                                 THEN (payload ->> 'timeout_s')::double precision END,
+                            ($4::jsonb ->> type)::double precision, 600) + $3) <= now()
+                          THEN 'execution_timeout' END
+                   WHEN type = ANY($1::text[]) THEN
+                     CASE WHEN issued_at <= now() - make_interval(days => $2) THEN 'money_retention' END
+                   WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $3) <= now() THEN 'deadline'
+                 END AS reason
+               FROM bridge_commands
+               WHERE status = 'pending' AND id <> ALL($5::uuid[])
+             ) c
+             WHERE reason IS NOT NULL
+             ORDER BY seq
+             LIMIT 1
+             FOR UPDATE SKIP LOCKED`,
+            [MONEY_TYPES, this.moneyRetentionDays, this.graceS, this.execTimeouts, skipped],
+          );
+          const row = rows[0];
+          current = row;
+          if (!row) return undefined;
+          const result =
+            row.reason === 'deadline' ? engineResult('deadline', {}) : engineResult(row.reason, { uncertain: true });
+          await this.finalize(client, row, result);
+          return row.id;
+        });
+      } catch (err) {
+        if (!current) throw err; // falha antes de escolher um comando (ex.: banco fora)
+        skipped.push(current.id);
+        await this.recordFinalizeFailure(current, err);
+        continue;
+      }
       if (!id) break;
       expired.push(id);
     }
     if (expired.length > 0) this.deps.logger.info({ count: expired.length }, 'comandos finalizados pelo motor');
     return expired;
+  }
+
+  /**
+   * Conta uma falha ao finalizar o comando pelo motor. No limite (MAX_FINALIZE_FAILURES)
+   * finaliza SEM handlers como `failed`/`handler_error` com `data.uncertain = true` e
+   * grava o alerta em handler_error — o comando deixa de ser reprocessado para sempre.
+   */
+  private async recordFinalizeFailure(row: CommandRow & { reason: string }, err: unknown): Promise<void> {
+    const message = `finalize(${row.reason}): ${(err as Error)?.message ?? String(err)}`.slice(0, 1000);
+    this.deps.logger.error({ err, command_id: row.id, command_type: row.type }, 'falha ao finalizar comando pelo motor');
+    try {
+      await withTransaction(this.deps.pool, async (client) => {
+        const { rows } = await client.query<{ finalize_failures: number; status: string }>(
+          `UPDATE bridge_commands SET finalize_failures = finalize_failures + 1
+            WHERE id = $1 RETURNING finalize_failures, status`,
+          [row.id],
+        );
+        const r = rows[0];
+        if (!r || r.status !== 'pending' || r.finalize_failures < MAX_FINALIZE_FAILURES) return;
+        await this.finalize(client, row, engineResult('handler_error', { uncertain: true }), { handlers: false });
+        await client.query(
+          'UPDATE bridge_commands SET handler_error = $2, handler_error_at = now() WHERE id = $1',
+          [row.id, message],
+        );
+        this.deps.logger.error(
+          { command_id: row.id, command_type: row.type },
+          'ALERTA: comando finalizado como handler_error (incerto) após falhas seguidas; conciliar manualmente',
+        );
+      });
+    } catch (e) {
+      this.deps.logger.error({ err: e, command_id: row.id }, 'falha ao registrar falha de finalização');
+    }
   }
 
   /** Varre prazos vencidos periodicamente (timer real; não depende do relógio virtual). */
