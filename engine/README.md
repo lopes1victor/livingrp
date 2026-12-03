@@ -615,4 +615,16 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
     inteiro e não grava `left_at`.
 - `reprocessDeathConsequences` refaz tudo para quem já está morto, sem duplicar (chaves únicas). A
   migração 0024 tira do domicílio quem já estava morto.
+- **Óbitos anteriores ao #52** (`src/domain/citizens/deathReprocess.ts`): no boot, antes do
+  agendador, `reprocessPendingDeaths` acha os mortos com consequência pendente (ocupação aberta,
+  posto sem vaga, negócio sem sucessão, empregados sem sucessão `employer`, vínculo de domicílio
+  aberto) e os reprocessa, um por transação. Cada um que mudou ganha um evento
+  `citizen.death_reprocessed` (ids e contagens, sem nome; `caused_by` = `boot:death_reprocess`).
+  Rodar de novo não acha pendência e não grava nada.
+- **Hora da saída do domicílio**: `left_at` continua em hora real (como `joined_at`), e
+  `left_virtual_at` (0030) guarda a hora virtual do óbito ou da migração interna, o mesmo relógio da
+  vaga e da sucessão.
+- **Ordem de travas**: cidadão → ocupações → cobranças/comandos → domicílio. Exceção: o óbito de um
+  empregador trava as ocupações dos empregados sem travar esses cidadãos antes (sem ciclo hoje;
+  ver `src/domain/citizens/death.ts`).
 - Fora daqui: herança (ADR 0008, #48), preencher vagas e resolver sucessões.

@@ -199,6 +199,9 @@ describe('migração interna: viagem abstrata até a casa nova', () => {
       migrateIndividuals(c, { citizenIds: [LUCAS], toRegion: 'sandy_shores', idempotencyKey: 'mig:lucas', causedBy: 'test:mig', virtualTime: VT }),
     );
     expect(r).toMatchObject({ membersLeft: [LUCAS], travelers: [LUCAS], unplaced: [] });
+    // Saída do domicílio com a hora virtual da migração (0030); left_at segue em hora real.
+    const left = await db.pool.query(`SELECT left_virtual_at, left_at IS NOT NULL AS left FROM household_members WHERE citizen_id = $1`, [LUCAS]);
+    expect(left.rows).toEqual([{ left_virtual_at: VT, left: true }]);
     const arrival = (
       await db.pool.query<{ id: string; kind: string }>(
         `SELECT id, kind FROM places WHERE code = 'arrival:sandy_shores' AND region = 'sandy_shores'`,

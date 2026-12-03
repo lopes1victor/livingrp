@@ -8,7 +8,14 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { TickContext } from '../src/clock/scheduler.js';
 import { DeferredCommands } from '../src/commands/outbox.js';
 import { withTransaction, type Pool } from '../src/db.js';
-import { getCurrentHousehold, markCitizenDead, reprocessDeathConsequences } from '../src/domain/citizens/index.js';
+import {
+  DEATH_REPROCESSED_EVENT,
+  findDeathsPendingConsequences,
+  getCurrentHousehold,
+  markCitizenDead,
+  reprocessDeathConsequences,
+  reprocessPendingDeaths,
+} from '../src/domain/citizens/index.js';
 import { confirmJobOffer, createJobOffer, runPayrollTick } from '../src/domain/employment/index.js';
 import { computeReconciliation, moveCitizen, openEvent, resolvePopulationRates, runDemographicFlows } from '../src/domain/population/index.js';
 import { DEFAULT_MIGRATIONS_DIR, runMigrations } from '../src/migrate.js';
@@ -109,6 +116,9 @@ describe('saída do domicílio', () => {
     expect(await membership(db.pool, CARLOS)).toEqual([
       { household_id: SEED_IDS.household, left: true, left_reason: 'death', left_caused_by: 'event:acidente' },
     ]);
+    // Hora virtual do óbito na saída (0030; revisão do #52): o mesmo relógio da vaga e da sucessão.
+    const lv = await db.pool.query(`SELECT left_virtual_at FROM household_members WHERE citizen_id = $1`, [CARLOS]);
+    expect(lv.rows).toEqual([{ left_virtual_at: at(1) }]);
     expect(await getCurrentHousehold(db.pool, CARLOS)).toBeNull();
     const home = await getCurrentHousehold(db.pool, MARTA);
     expect(home?.members.map((m) => m.citizen_id).sort()).toEqual([MARTA, LUCAS].sort());
@@ -217,7 +227,7 @@ describe('reprocessamento', () => {
     expect(again).toMatchObject({ contractsEnded: [], occupationsEnded: [], vacanciesOpened: [], successionsOpened: [], householdsLeft: [], chargesCancelled: 0 });
     expect(await count()).toEqual(before);
     // Simula um óbito anterior a esta mudança: o vínculo ficou aberto.
-    await db.pool.query(`UPDATE household_members SET left_at = NULL, left_reason = NULL, left_caused_by = NULL WHERE citizen_id = $1`, [CARLOS]);
+    await db.pool.query(`UPDATE household_members SET left_at = NULL, left_virtual_at = NULL, left_reason = NULL, left_caused_by = NULL WHERE citizen_id = $1`, [CARLOS]);
     const fixed = await reprocessDeathConsequences(db.pool, { citizenId: CARLOS });
     expect(fixed.householdsLeft).toEqual([SEED_IDS.household]);
     expect(await membership(db.pool, CARLOS)).toEqual([
@@ -225,6 +235,127 @@ describe('reprocessamento', () => {
     ]);
     expect(await count()).toEqual(before);
     await expect(reprocessDeathConsequences(db.pool, { citizenId: MARTA })).rejects.toThrow(/não está morto/);
+  });
+
+  /** Óbito como era antes do #52: status dead e evento demográfico, sem nenhuma consequência. */
+  async function oldDeath(pool: Pool, citizenId: string, cause: string, vt: Date): Promise<void> {
+    await withTransaction(pool, async (c) => {
+      const ev = await openEvent(c, { idempotency_key: `death:${citizenId}:1`, type: 'death', caused_by: cause, virtual_time: vt });
+      await moveCitizen(c, ev!, citizenId, 'los_santos', -1);
+      await c.query(`SELECT lw_set_cause('status_cause', $1)`, [cause]);
+      await c.query(`UPDATE citizens SET status = 'dead' WHERE id = $1`, [citizenId]);
+    });
+  }
+
+  /** Tudo o que o reprocessamento pode criar ou mudar. */
+  async function snapshot(pool: Pool) {
+    const q = async (sql: string) => (await pool.query(sql)).rows;
+    return {
+      vacancies: await q(`SELECT id, vacated_occupation_id, caused_by FROM job_vacancies ORDER BY id`),
+      successions: await q(`SELECT id, kind, deceased_citizen_id, occupation_id, employee_occupation_ids FROM business_successions ORDER BY id`),
+      occupations: await q(`SELECT id, valid_to, ended_reason, ended_caused_by, available_for_hire FROM occupations ORDER BY id`),
+      households: await q(`SELECT citizen_id, household_id, left_at, left_virtual_at, left_reason, left_caused_by FROM household_members ORDER BY citizen_id`),
+      audit: await q(`SELECT id, payload, caused_by FROM world_events WHERE type = '${DEATH_REPROCESSED_EVENT}' ORDER BY id`),
+      events: await q(`SELECT count(*)::int AS n FROM world_events`),
+    };
+  }
+
+  it('boot: mortes anteriores ao #52 são reprocessadas com auditoria; rodar duas vezes não cria nada', async () => {
+    const db = await world('death_boot');
+    await db.pool.query(`UPDATE citizens SET demotion_locked_reason = NULL`);
+    const player = await newPlayer(db.pool, 4);
+    const contract = await hireCarlos(db.pool, player);
+    const boss = await insertNpc(db.pool, { first_name: 'Patrão', last_name: 'Antigo', birth_date: '1970-01-01' });
+    const helper = await insertNpc(db.pool, { first_name: 'Ajudante', last_name: 'Vivo', birth_date: '1995-01-01' });
+    const helperOcc = (
+      await db.pool.query<{ id: string }>(
+        `INSERT INTO occupations (citizen_id, employer_citizen_id, title, salary_cents, pay_period, valid_from, caused_by)
+         VALUES ($1, $2, 'Ajudante de oficina', 40000, 'weekly', $3, 'seed:teste') RETURNING id`,
+        [helper, boss, at(-30)],
+      )
+    ).rows[0]!.id;
+    // Antes do #52: Carlos e o patrão morreram sem consequência nenhuma.
+    await oldDeath(db.pool, CARLOS, 'event:antigo', at(1));
+    await oldDeath(db.pool, boss, 'event:infarto_antigo', at(1));
+    // Já com o #52: a Marta morre com as consequências no mesmo COMMIT (nada pendente).
+    await markCitizenDead(db.pool, { citizenId: MARTA, causedBy: 'event:novo', virtualTime: at(2) });
+    expect((await findDeathsPendingConsequences(db.pool)).sort()).toEqual([CARLOS, boss].sort());
+
+    const first = await reprocessPendingDeaths(db.pool, { logger });
+    expect(first).toMatchObject({ found: 2, failed: [] });
+    expect(first.reprocessed.sort()).toEqual([CARLOS, boss].sort());
+    // Carlos: contrato e negócio próprio encerrados com a causa do óbito, vaga, sucessão, domicílio.
+    const occs = await db.pool.query(`SELECT ended_reason, ended_caused_by FROM occupations WHERE citizen_id = $1`, [CARLOS]);
+    expect(occs.rows.length).toBeGreaterThan(1);
+    for (const o of occs.rows) expect(o).toEqual({ ended_reason: 'death', ended_caused_by: 'event:antigo' });
+    expect((await db.pool.query(`SELECT vacated_occupation_id FROM job_vacancies`)).rows).toEqual([{ vacated_occupation_id: contract }]);
+    const succ = await db.pool.query(`SELECT kind, deceased_citizen_id, employee_occupation_ids FROM business_successions ORDER BY kind`);
+    expect(succ.rows).toEqual([
+      { kind: 'employer', deceased_citizen_id: boss, employee_occupation_ids: [helperOcc] },
+      { kind: 'self_employment', deceased_citizen_id: CARLOS, employee_occupation_ids: [] },
+    ]);
+    expect(await membership(db.pool, CARLOS)).toEqual([
+      { household_id: SEED_IDS.household, left: true, left_reason: 'death', left_caused_by: 'event:antigo' },
+    ]);
+    // Auditoria: um evento por morto reprocessado, sem nome, com a causa do passo.
+    const audit = await db.pool.query<{ payload: Record<string, unknown>; caused_by: string }>(
+      `SELECT payload, caused_by FROM world_events WHERE type = $1`,
+      [DEATH_REPROCESSED_EVENT],
+    );
+    expect(audit.rows).toHaveLength(2);
+    const carlosAudit = audit.rows.find((r) => r.payload.citizen_id === CARLOS)!;
+    expect(carlosAudit.caused_by).toBe('boot:death_reprocess');
+    expect(carlosAudit.payload).toMatchObject({
+      contracts_ended: [contract],
+      occupations_ended: [SEED_IDS.carlosOccupation],
+      households_left: [SEED_IDS.household],
+      vacancies_opened: [expect.any(String)],
+      successions_opened: [expect.any(String)],
+    });
+    expect(JSON.stringify(audit.rows)).not.toMatch(/Carlos|Ramos|Patrão|Antigo/);
+    // O ajudante segue com a ocupação aberta até a herança.
+    expect((await db.pool.query(`SELECT valid_to FROM occupations WHERE id = $1`, [helperOcc])).rows[0].valid_to).toBeNull();
+
+    // Segunda execução (outro boot): nada pendente, nada criado nem mudado.
+    const before = await snapshot(db.pool);
+    const second = await reprocessPendingDeaths(db.pool, { logger });
+    expect(second).toEqual({ found: 0, reprocessed: [], failed: [] });
+    expect(await snapshot(db.pool)).toEqual(before);
+    // Nem chamando o reprocessamento à força para cada morto.
+    for (const id of [CARLOS, boss, MARTA]) await reprocessDeathConsequences(db.pool, { citizenId: id });
+    expect(await snapshot(db.pool)).toEqual(before);
+    await ok(db.pool);
+  });
+
+  it('migração 0030: a saída por morte já gravada ganha a hora virtual do óbito; as outras ficam sem', async () => {
+    const db = await createTestDatabase('death_mig30');
+    dbs.push(db);
+    const dir = await mkdtemp(join(tmpdir(), 'lw-mig30-'));
+    try {
+      for (const f of (await readdir(DEFAULT_MIGRATIONS_DIR)).filter((n) => n.endsWith('.sql') && n < '0030')) {
+        await copyFile(join(DEFAULT_MIGRATIONS_DIR, f), join(dir, f));
+      }
+      await runMigrations(db.pool, { dir });
+      await seedCarlos(db.pool);
+      await oldDeath(db.pool, LUCAS, 'event:antigo', VT);
+      await db.pool.query(
+        `UPDATE household_members SET left_at = now(), left_reason = 'death', left_caused_by = 'event:antigo' WHERE citizen_id = $1`,
+        [LUCAS],
+      );
+      await db.pool.query(`UPDATE household_members SET left_at = now() WHERE citizen_id = $1`, [MARTA]); // saída sem motivo
+      expect(await runMigrations(db.pool)).toMatchObject({ applied: expect.arrayContaining(['0030_saida_domicilio_tempo_virtual.sql']) });
+      const rows = await db.pool.query(
+        `SELECT citizen_id, left_virtual_at FROM household_members WHERE citizen_id = ANY($1::uuid[]) ORDER BY citizen_id`,
+        [[LUCAS, MARTA, CARLOS]],
+      );
+      const by = Object.fromEntries(rows.rows.map((r) => [r.citizen_id, r.left_virtual_at]));
+      expect(by[LUCAS]).toEqual(VT);
+      expect(by[MARTA]).toBeNull();
+      expect(by[CARLOS]).toBeNull();
+      await expect(db.pool.query(`UPDATE household_members SET left_virtual_at = now() WHERE citizen_id = $1`, [CARLOS])).rejects.toThrow(/left_virtual_needs_left/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('migração 0024: quem já estava morto sai do domicílio com a causa do óbito', async () => {
@@ -255,30 +386,59 @@ describe('reprocessamento', () => {
 });
 
 describe('corrida com a folha do C5', () => {
-  it('folha e óbito ao mesmo tempo: sem deadlock, uma vaga só, nenhuma cobrança depois da morte', async () => {
-    for (let round = 0; round < 6; round++) {
+  /** Deadlocks detectados no banco (pg_stat_database; a estatística sai com atraso de até ~1 s). */
+  const deadlocks = async (pool: Pool) =>
+    (await pool.query<{ n: string }>(`SELECT deadlocks AS n FROM pg_stat_database WHERE datname = current_database()`)).rows[0]!.n;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('folha e óbito ao mesmo tempo, com atrasos variados: os dois terminam, sem deadlock, uma vaga só, nenhuma cobrança depois da morte', async () => {
+    // Revisão do #52: conferir a folha também (não só o óbito) e variar o atraso entre as rodadas,
+    // ora o óbito depois, ora a folha depois. O withTransaction repete 40P01 em silêncio, então o
+    // contador de deadlocks do banco é conferido no fim.
+    const rounds: Array<{ deathDelayMs: number; payrollDelayMs: number }> = [
+      { deathDelayMs: 0, payrollDelayMs: 0 },
+      { deathDelayMs: 1, payrollDelayMs: 0 },
+      { deathDelayMs: 3, payrollDelayMs: 0 },
+      { deathDelayMs: 6, payrollDelayMs: 0 },
+      { deathDelayMs: 10, payrollDelayMs: 0 },
+      { deathDelayMs: 0, payrollDelayMs: 1 },
+      { deathDelayMs: 0, payrollDelayMs: 3 },
+      { deathDelayMs: 0, payrollDelayMs: 6 },
+    ];
+    const watched: Array<{ pool: Pool; before: string }> = [];
+    for (const [round, d] of rounds.entries()) {
       const db = await world(`death_payroll_${round}`);
       const player = await newPlayer(db.pool, 3);
       const occ = await hireCarlos(db.pool, player);
-      const [, dead] = await Promise.allSettled([
-        payroll(db.pool, 1n, at(2.01)),
-        markCitizenDead(db.pool, { citizenId: CARLOS, causedBy: 'event:acidente', virtualTime: at(2) }),
+      watched.push({ pool: db.pool, before: await deadlocks(db.pool) });
+      const [pr, dead] = await Promise.allSettled([
+        sleep(d.payrollDelayMs).then(() => payroll(db.pool, 1n, at(2.01))),
+        sleep(d.deathDelayMs).then(() => markCitizenDead(db.pool, { citizenId: CARLOS, causedBy: 'event:acidente', virtualTime: at(2) })),
       ]);
-      expect(dead.status).toBe('fulfilled');
-      expect((await db.pool.query(`SELECT ended_reason FROM occupations WHERE id = $1`, [occ])).rows[0].ended_reason).toBe('death');
-      expect((await db.pool.query(`SELECT count(*)::int AS n FROM job_vacancies WHERE vacated_occupation_id = $1`, [occ])).rows[0].n).toBe(1);
-      // Toda cobrança criada pela folha ou foi cancelada pela morte ou ficou para a ponte; nenhuma nova depois.
-      const open = await db.pool.query(
+      const label = JSON.stringify({ round, ...d });
+      expect(dead.status, label).toBe('fulfilled');
+      expect(pr.status, `${label} ${pr.status === 'rejected' ? String(pr.reason) : ''}`).toBe('fulfilled');
+      expect((await db.pool.query(`SELECT ended_reason FROM occupations WHERE id = $1`, [occ])).rows[0].ended_reason, label).toBe('death');
+      expect((await db.pool.query(`SELECT count(*)::int AS n FROM job_vacancies WHERE vacated_occupation_id = $1`, [occ])).rows[0].n, label).toBe(1);
+      // A folha: todo período que ela criou foi cancelado pela morte (nada chegou à ponte), e
+      // nenhuma cobrança ficou aberta no ledger.
+      const periods = await db.pool.query(
         `SELECT p.status, mr.status AS mr_status FROM contract_pay_periods p JOIN money_requests mr ON mr.id = p.money_request_id
           WHERE p.occupation_id = $1`,
         [occ],
       );
-      for (const p of open.rows) expect(['failed', 'requested']).toContain(p.status);
-      expect(open.rows.filter((p) => p.status === 'requested')).toEqual([]); // nada foi entregue à ponte
+      for (const p of periods.rows) expect(p, label).toEqual({ status: 'failed', mr_status: 'failed' });
+      const pending = await db.pool.query(
+        `SELECT count(*)::int AS n FROM bridge_commands WHERE type = 'money.charge_player' AND status = 'pending'`,
+      );
+      expect(pending.rows[0].n, label).toBe(0);
+      // A folha seguinte não cobra nada do morto.
       const sent: string[] = [];
       await payroll(db.pool, 2n, at(6), sent);
-      expect(sent.filter((t) => t === 'money.charge_player')).toEqual([]);
+      expect(sent.filter((t) => t === 'money.charge_player'), label).toEqual([]);
       await ok(db.pool);
     }
+    await sleep(1500);
+    for (const [round, w] of watched.entries()) expect(await deadlocks(w.pool), `rodada ${round}`).toBe(w.before);
   });
 });

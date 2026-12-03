@@ -13,6 +13,7 @@ import { resolveMigrationRates } from './domain/population/migration-rates.js';
 import { resolvePopulationRates } from './domain/population/rates.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { createPgRoutineGuards } from './domain/routine/guards.js';
+import { reprocessPendingDeaths } from './domain/citizens/deathReprocess.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
 import { CommandOutbox } from './commands/outbox.js';
@@ -209,6 +210,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   );
   agentWorker.register(eventRegistry);
   await agentWorker.start();
+
+  // Óbitos anteriores ao #52: fecha o que ficou aberto (ocupações, vagas, sucessões, domicílio),
+  // com auditoria, antes de o agendador rodar a folha e os fluxos. Idempotente: sem pendência, não
+  // grava nada. Falha num cidadão não impede o boot (fica no log).
+  await reprocessPendingDeaths(pool, { logger });
 
   const scheduler = new TickScheduler({
     pool,

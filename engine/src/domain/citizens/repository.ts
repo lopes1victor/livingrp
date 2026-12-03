@@ -828,7 +828,15 @@ export async function reprocessDeathConsequences(
   pool: Pool,
   input: { citizenId: string; causedBy?: string },
 ): Promise<DeathConsequences> {
-  return withTransaction(pool, async (client) => {
+  return withTransaction(pool, (client) => reprocessDeathConsequencesTx(client, input));
+}
+
+/** Igual a reprocessDeathConsequences, na transação do chamador (trava o cidadão). */
+export async function reprocessDeathConsequencesTx(
+  client: PoolClient,
+  input: { citizenId: string; causedBy?: string },
+): Promise<DeathConsequences> {
+  {
     const { rows } = await client.query<{ status: string; status_caused_by: string | null }>(
       'SELECT status, status_caused_by FROM citizens WHERE id = $1 FOR UPDATE',
       [input.citizenId],
@@ -839,7 +847,7 @@ export async function reprocessDeathConsequences(
     const causedBy = causedBySchema.safeParse(input.causedBy ?? c.status_caused_by ?? '');
     if (!causedBy.success) throw new CitizenInvariantError('invalid_input', 'caused_by inválido para o reprocessamento');
     return applyDeathConsequencesTx(client, { citizenId: input.citizenId, causedBy: causedBy.data, virtualTime: await worldVirtualTime(client) });
-  });
+  }
 }
 
 /** Evento 'death' (−1 na região) para npc individual contado; nada para os demais. */

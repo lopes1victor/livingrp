@@ -33,8 +33,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0027 | Índices parciais da densidade física (F3-08): `tasks_physical_open_idx`, `tasks_physical_recent_idx` (contagem de ocupantes) e `tasks_materialize_deferred_idx` (fila dos adiados) | #55 | 0010 | em revisão |
 | 0028 | Temperamento, relações e carma (ADR 0010): `relationship_entries` e `karma_entries` (só acréscimo), `relationship_state` (cache reconstruível), `social_acts`, `commitments`/`commitment_events`, `memories.moral_weight`, `rel_rules_versions`, `relationship.reveal` em `admin_actions` | F4-05/F4-06 (ADR no PR deste documento) | 0001, 0003, 0010, 0011, 0015, 0017, 0025 | reservada |
 | 0029 | Índice `world_events_player_position_vt_idx` (`virtual_time`, só `player.position`) que a 0022 nunca criou: o nome que ela usou já era do índice da 0009, e o `IF NOT EXISTS` pulou. O índice da 0009 não muda | fix/0029-indice-posicao-virtual | 0009, 0022 | em revisão |
+| 0030 | Hora virtual da saída do domicílio: `household_members.left_virtual_at` (óbito e migração interna; backfill das saídas por morte pela hora do evento `death`) | fix/F3-mortes-reprocessar | 0017, 0024 | em revisão |
 
-Próximo livre: 0030.
+Próximo livre: 0031.
 
 ## Regras
 
