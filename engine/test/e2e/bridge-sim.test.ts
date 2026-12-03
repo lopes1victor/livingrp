@@ -603,6 +603,17 @@ describe('E2E: PICKUP_PLAYER pelo motor de tarefas contra a FSM da ponte', () =>
       }),
     );
 
+    // #30: o NPC está em casa, longe da Prefeitura — parte em viagem abstrata, sem comando físico.
+    expect(
+      (await world.db.pool.query(`SELECT count(*)::int AS n FROM bridge_commands WHERE task_id = $1 AND type LIKE 'npc.%'`, [pickupTask])).rows[0].n,
+    ).toBe(0);
+    const pos = (await world.db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position;
+    expect(pos).toMatchObject({ kind: 'in_transit', to: SEED_IDS.places.cityHall });
+    // Tick rápido 15 min virtuais depois: chegou ao embarque (no raio) → npc.materialize.
+    await withTransaction(world.db.pool, (client) =>
+      tasks.advanceTravel(client, new Date(engine.clock.nowMs() + 15 * 60_000), `tick:fast:e2e-${randomUUID()}`),
+    );
+
     // o drive_to do PICKUP é respondido pela ponte...
     const drive = await bridge.waitFor(async () => {
       const { rows } = await world.db.pool.query(

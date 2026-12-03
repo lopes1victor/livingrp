@@ -144,10 +144,13 @@ describe('turno do agente', () => {
     const tasks = await tasksOf(npc);
     expect(tasks).toMatchObject([{ type: 'PICKUP_PLAYER', status: 'en_route' }]);
     const cmds = await commandsOf(npc);
-    // encadeamento físico (#35): só o materialize sai no aceite; o drive_to vem com a entidade criada
-    expect(cmds.map((c) => c.type)).toEqual(['npc.materialize', 'phone.send_message']);
-    expect(cmds[1]!.payload).toMatchObject({ to_citizenid: boss.citizenid });
-    expect(String(cmds[1]!.payload.text)).not.toMatch(/João|Silva/); // nunca o nome Qbox
+    // #30: o NPC está longe da Prefeitura — parte em viagem abstrata; o npc.materialize só sai
+    // no raio do jogador (tick rápido). No aceite, só a resposta.
+    expect(cmds.map((c) => c.type)).toEqual(['phone.send_message']);
+    expect(cmds[0]!.payload).toMatchObject({ to_citizenid: boss.citizenid });
+    expect(String(cmds[0]!.payload.text)).not.toMatch(/João|Silva/); // nunca o nome Qbox
+    const pos = await db.pool.query('SELECT logical_position, position_caused_by FROM citizens WHERE id = $1', [npc.id]);
+    expect(pos.rows[0]).toMatchObject({ logical_position: { kind: 'in_transit' }, position_caused_by: `task:${tasks[0]!.id}` });
   });
 
   it('CAU-01: fora do expediente → decline R03, 0 tarefas, só 1 phone.send_message sem aceite, memórias da mensagem e da recusa', async () => {

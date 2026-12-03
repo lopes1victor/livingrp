@@ -60,7 +60,10 @@ export type CommandResultSignal = {
 export type Signal =
   | { kind: 'activate' }
   | { kind: 'start' }
-  | { kind: 'entity'; state: EntityState; detail?: unknown }
+  /** coords: onde a ponte viu a entidade (ao desmaterializar, origem da volta à viagem abstrata). */
+  | { kind: 'entity'; state: EntityState; detail?: unknown; coords?: { x: number; y: number; z: number } }
+  /** Tick rápido: a posição lógica (abstrata) do NPC entrou no raio de materialização do jogador. */
+  | { kind: 'approach' }
   | CommandResultSignal
   | { kind: 'requester_dropped' }
   | { kind: 'npc_unavailable' }
@@ -69,9 +72,15 @@ export type Signal =
   /** O comando físico em voo do cidadão terminou: a materialização enfileirada pode sair. */
   | { kind: 'physical_free' };
 
-export type NoticeKind = 'pickup_arrived' | 'destination_arrived' | 'no_show' | 'stuck_failed' | 'delayed';
+export type NoticeKind = 'pickup_arrived' | 'pickup_waiting' | 'destination_arrived' | 'no_show' | 'stuck_failed' | 'delayed';
 
 export type Effect =
+  /** PICKUP fora de cena: parte de onde está em in_transit até o embarque (C4); se já no raio, materializa. */
+  | { kind: 'travel' }
+  /** Episódio físico encerrado no caminho: volta à viagem abstrata (a partir de coords, se plausível). */
+  | { kind: 'resume_travel'; coords?: { x: number; y: number; z: number } }
+  /** Depois de perder a entidade: rematerializar só após intervalo mínimo e com histerese no raio. */
+  | { kind: 'hold_rematerialize' }
   | { kind: 'materialize' }
   | { kind: 'drive_to'; careful: boolean }
   | { kind: 'wait_for_player' }
@@ -113,12 +122,16 @@ function fail(t: TaskView, reason: FailureReason, extra: Effect[] = []): Transit
 function start(t: TaskView): TransitionResult {
   switch (t.type) {
     case 'PICKUP_PLAYER':
+      // Fora de cena: viagem abstrata da posição lógica até o embarque (C4); npc.materialize só
+      // quando entrar no raio do jogador (sinal 'approach' do tick rápido), e o drive_to depois
+      // do materialize ok (encadeamento por resultados).
+      if (t.physical !== 'materialized') return { steps: ['en_route'], effects: [{ kind: 'travel' }] };
+      return { steps: ['en_route'], effects: [{ kind: 'drive_to', careful: false }, { kind: 'set_eta' }] };
     case 'DRIVE_TO': {
       // Comandos físicos ENCADEADOS pelos resultados (a ponte decide cada comando pela FSM no
       // momento em que chega: drive_to só é aceito com a entidade utilizável). Sem entidade:
       // só materialize; o drive_to sai quando ela existir (onMaterialized). Com entidade
       // (herdada do PICKUP): drive_to direto.
-      // C4/#30 substituirão a materialização imediata por viagem abstrata até o raio.
       return physicallyPresent(t) && t.physical === 'materialized'
         ? { steps: ['en_route'], effects: [{ kind: 'drive_to', careful: false }, { kind: 'set_eta' }] }
         : { steps: ['en_route'], effects: [{ kind: 'materialize' }, { kind: 'set_eta' }] };
@@ -141,11 +154,40 @@ function onMaterialized(t: TaskView): TransitionResult {
   return { steps: [], effects: [{ kind: 'physical', state: 'materialized' }] };
 }
 
-/** Entidade apagada: com retry em curso, o próximo passo é materializar de novo. */
-function onDematerialized(t: TaskView): TransitionResult {
+/** PICKUP a caminho fora de cena (só ele volta à viagem abstrata). */
+const abstractCapable = (t: TaskView) => t.type === 'PICKUP_PLAYER' && t.status === 'en_route';
+
+/**
+ * Entidade perdida sem a gente pedir (ponte reiniciada, safety_ttl...): PICKUP a caminho volta à
+ * viagem abstrata contando tentativa; no limite, falha com o motivo dado.
+ */
+function lostEntity(t: TaskView, cfg: StateMachineConfig, reason: FailureReason, coords?: { x: number; y: number; z: number }): TransitionResult {
+  if (t.attempts + 1 >= cfg.maxAttempts) return fail({ ...t, physical: 'dematerialized' }, reason, [{ kind: 'attempt' }, { kind: 'physical', state: 'dematerialized' }]);
+  return {
+    steps: [],
+    effects: [
+      { kind: 'attempt' },
+      { kind: 'physical', state: 'dematerialized' },
+      { kind: 'hold_rematerialize' },
+      { kind: 'resume_travel', ...(coords ? { coords } : {}) },
+    ],
+  };
+}
+
+/**
+ * Entidade apagada: com retry em curso, o próximo passo é materializar de novo. PICKUP a caminho
+ * fora de retry volta à viagem abstrata. Deduplicado pelo episódio: só o primeiro sinal de fim
+ * (com physical 'dematerialize_sent') fecha o episódio; o engine descarta resultados antigos.
+ */
+function onDematerialized(t: TaskView, cfg: StateMachineConfig, coords?: { x: number; y: number; z: number }, via: 'event' | 'result' = 'event'): TransitionResult {
   if (t.retrying && t.physical === 'dematerialize_sent' && isMovement(t) && t.status === 'en_route') {
     return { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }, { kind: 'materialize' }] };
   }
+  if (abstractCapable(t) && t.physical === 'dematerialize_sent') {
+    return { steps: [], effects: [{ kind: 'physical', state: 'dematerialized' }, { kind: 'resume_travel', ...(coords ? { coords } : {}) }] };
+  }
+  // Sumiu sem pedirmos (só por evento: ponte reiniciada, safety_ttl): volta ao abstrato com limite.
+  if (abstractCapable(t) && t.physical === 'materialized' && via === 'event') return lostEntity(t, cfg, 'bridge_restart', coords);
   // Só marca "sem entidade" a partir de um estado com entidade ou pedido de apagar. Um
   // 'dematerialized' atrasado (do apagar anterior) não pode desfazer a materialização nova.
   if (t.physical === 'dematerialize_sent' || t.physical === 'materialized') {
@@ -192,7 +234,12 @@ function stuckFailure(t: TaskView, cfg: StateMachineConfig): TransitionResult {
 function commandFailure(t: TaskView, s: CommandResultSignal, cfg?: StateMachineConfig): TransitionResult {
   if (s.status === 'rejected') return fail(t, 'bridge_rejected');
   if (s.detail === 'deadline') return fail(t, 'command_deadline');
-  if (s.detail === 'bridge_restart') return fail(t, 'bridge_restart');
+  if (s.detail === 'bridge_restart') {
+    // Ponte reiniciada: a entidade não existe mais. PICKUP a caminho volta ao deslocamento
+    // abstrato (com limite de tentativas); o resto falha.
+    if (cfg && abstractCapable(t)) return lostEntity(t, cfg, 'bridge_restart');
+    return fail(t, 'bridge_restart');
+  }
   if (cfg && s.detail && STUCK_DETAILS.has(s.detail)) return stuckFailure(t, cfg);
   return fail(t, 'command_failed');
 }
@@ -217,7 +264,12 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
       return commandFailure(t, s);
     case 'npc.dematerialize':
       // Só um ok do comando corrente (o engine descarta os antigos) marca "sem entidade".
-      return s.status === 'ok' ? onDematerialized(t) : { ignored: `dematerialize ${s.status}` };
+      if (s.status !== 'ok') return { ignored: `dematerialize ${s.status}` };
+      {
+        const c = s.data.coords as { x?: unknown; y?: unknown; z?: unknown } | undefined;
+        const coords = c && typeof c.x === 'number' && typeof c.y === 'number' && typeof c.z === 'number' ? { x: c.x, y: c.y, z: c.z } : undefined;
+        return onDematerialized(t, cfg, coords, 'result');
+      }
     case 'phone.send_message':
       if (s.purpose === 'notify') {
         if (t.type !== 'NOTIFY_CONTACT' || t.status !== 'in_progress') return { ignored: `notify em ${t.status}` };
@@ -230,12 +282,12 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
   }
 }
 
-function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig, detail?: unknown): TransitionResult {
+function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig, detail?: unknown, coords?: { x: number; y: number; z: number }): TransitionResult {
   switch (state) {
     case 'materialized':
       return onMaterialized(t);
     case 'dematerialized':
-      return onDematerialized(t);
+      return onDematerialized(t, cfg, coords, 'event');
     case 'en_route':
       return t.status === 'accepted' && isMovement(t) ? { steps: ['en_route'], effects: [] } : { ignored: `en_route em ${t.status}` };
     case 'arrived':
@@ -263,9 +315,14 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig, detail
       return requesterGone(t);
     case 'left_relevance':
       // Contrato v0.2: a entidade saiu do escopo de todos os jogadores e fica CONGELADA na
-      // ponte; volta a andar quando um jogador se aproxima. O motor só registra (ignored →
-      // task.signal_ignored). Rematerializar/voltar à viagem abstrata fica para o #30.
-      return { ignored: `left_relevance (entidade congelada) em ${t.type}/${t.status}` };
+      // ponte. PICKUP a caminho: desmaterializa (encadeado: dematerialize ok → volta à viagem
+      // abstrata → no raio, materialize → materialized → drive_to), contando tentativa e com
+      // histerese; no limite, failed(materialize_failed). Nos outros estados só registra.
+      if (!abstractCapable(t) || (t.physical !== 'materialized' && t.physical !== 'materialize_sent')) {
+        return { ignored: `left_relevance (entidade congelada) em ${t.type}/${t.status}/${t.physical}` };
+      }
+      if (t.attempts + 1 >= cfg.maxAttempts) return fail(t, 'materialize_failed', [{ kind: 'attempt' }]);
+      return { steps: [], effects: [{ kind: 'attempt' }, { kind: 'dematerialize' }, { kind: 'hold_rematerialize' }] };
   }
 }
 
@@ -281,7 +338,7 @@ export function transition(t: TaskView, s: Signal, cfg: StateMachineConfig): Tra
     // Resultado físico atrasado ainda atualiza a situação física (sem transição).
     if ((s.kind === 'entity' && (s.state === 'dematerialized' || s.state === 'materialized')) ||
         (s.kind === 'command_result' && s.command === 'npc.dematerialize')) {
-      const r = s.kind === 'entity' ? entity(t, s.state, cfg) : commandResult(t, s, cfg);
+      const r = s.kind === 'entity' ? entity(t, s.state, cfg, s.detail, s.coords) : commandResult(t, s, cfg);
       return r;
     }
     return { ignored: `tarefa já terminal (${t.status})` };
@@ -296,7 +353,12 @@ export function transition(t: TaskView, s: Signal, cfg: StateMachineConfig): Tra
     case 'start':
       return t.status === 'accepted' ? start(t) : { ignored: `start em ${t.status}` };
     case 'entity':
-      return entity(t, s.state, cfg, s.detail);
+      return entity(t, s.state, cfg, s.detail, s.coords);
+    case 'approach':
+      if (!abstractCapable(t)) return { ignored: `approach em ${t.type}/${t.status}` };
+      if (t.physical !== 'none' && t.physical !== 'dematerialized') return { ignored: `approach com physical=${t.physical}` };
+      // Só o materialize: o drive_to sai no materialize ok (onMaterialized).
+      return { steps: [], effects: [{ kind: 'materialize' }] };
     case 'command_result':
       return commandResult(t, s, cfg);
     case 'requester_dropped':

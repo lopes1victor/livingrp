@@ -66,7 +66,8 @@ async function newNpc(): Promise<string> {
     `INSERT INTO citizens (id, kind, first_name, last_name, status, region, logical_position, position_caused_by,
                            position_updated_at, phone_number)
      VALUES ($1, 'npc', 'Carlos', 'Teste', 'alive', 'los_santos', $2, 'seed:teste', clock_timestamp(), $3)`,
-    [id, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.ramosHome }), phone],
+    // No ponto de embarque (Prefeitura): o PICKUP materializa na hora, sem viagem abstrata (#30).
+    [id, JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.cityHall }), phone],
   );
   await db.pool.query(
     `INSERT INTO vehicles (owner_citizen_id, model, plate, state) VALUES ($1, 'asea', $2, 'ok')`,
@@ -544,16 +545,14 @@ describe('ajustes da revisão do #26', () => {
 });
 
 describe('contrato v0.2', () => {
-  it('materialize leva relevant_citizenid; avisos levam to_number; left_relevance é ignorado (entidade congelada)', async () => {
+  it('materialize leva relevant_citizenid; avisos levam to_number; left_relevance no PICKUP a caminho desmaterializa (#30)', async () => {
     const npc = await newNpc();
     const [p] = await insertPlan(npc, [pickup()]);
     expect((await lastCommand(p!, 'npc.materialize')).payload).toMatchObject({ relevant_citizenid: 'ABC123' });
     await entity(npc, p!, 'materialized');
-    const ev = await entity(npc, p!, 'left_relevance');
-    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 0 });
-    expect((await commands(p!)).map((c) => c.type)).toEqual(['npc.materialize', 'npc.drive_to']);
-    const ig = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'task.signal_ignored' AND caused_by = $1`, [`event:${ev}`]);
-    expect(ig.rowCount).toBe(1);
+    await entity(npc, p!, 'left_relevance');
+    expect(await status(p!)).toMatchObject({ status: 'en_route', attempts: 1 });
+    expect((await commands(p!)).map((c) => c.type)).toEqual(['npc.materialize', 'npc.drive_to', 'npc.dematerialize']);
     // aviso ao solicitante com to_number
     const npc2 = await newNpc();
     const [p2] = await insertPlan(npc2, [pickup()]);

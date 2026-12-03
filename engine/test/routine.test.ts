@@ -343,7 +343,7 @@ describe('chegada no ETA pelo tick rápido', () => {
 });
 
 describe('NPC em trajeto da rotina pode atender (revisão do #19)', () => {
-  it('PICKUP aceito com o Carlos a caminho do ponto: materializa no ponto interpolado, sem no_logical_position', async () => {
+  it('PICKUP aceito com o Carlos a caminho do ponto: parte do ponto interpolado, sem no_logical_position', async () => {
     const db = await world(day('06:45'));
     await withTransaction(db.pool, (c) => runRoutineTick(tickCtx(c, day('06:45'))));
     expect((await carlosPos(db))?.kind).toBe('in_transit');
@@ -388,11 +388,13 @@ describe('NPC em trajeto da rotina pode atender (revisão do #19)', () => {
     );
     const t = await db.pool.query('SELECT status, failure_reason FROM tasks WHERE id = $1', [task]);
     expect(t.rows[0]).toEqual({ status: 'en_route', failure_reason: null });
-    const mat = await db.pool.query<{ payload: { coords: { x: number; y: number; z: number } } }>(
-      `SELECT payload FROM bridge_commands WHERE task_id = $1 AND type = 'npc.materialize'`,
-      [task],
-    );
-    const p = mat.rows[0]!.payload.coords;
+    // #30: longe da Prefeitura, o PICKUP interrompe o trajeto da rotina no ponto interpolado e
+    // parte dali em viagem abstrata (npc.materialize só no raio do jogador).
+    const hist = await getPositionHistory(db.pool, CARLOS);
+    const interrupt = hist.at(-2)!;
+    expect(interrupt).toMatchObject({ caused_by: `task:${task}`, to_position: { kind: 'coords' } });
+    expect(hist.at(-1)).toMatchObject({ caused_by: `task:${task}`, to_position: { kind: 'in_transit', to: SEED_IDS.places.cityHall } });
+    const p = interrupt.to_position as { x: number; y: number; z: number };
     // No segmento casa → ponto, já fora de casa (interpolado), não em (0,0,0).
     const total = distanceM(homeXyz, standXyz);
     expect(distanceM(homeXyz, p) + distanceM(p, standXyz)).toBeCloseTo(total, 0);

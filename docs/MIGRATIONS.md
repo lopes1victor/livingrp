@@ -12,7 +12,7 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0006 | Carimbo de hora virtual (`lw_world_clock_advance`) | #10 | 0001, 0004 | main |
 | 0007 | Auditoria do painel admin (`admin_actions`) | #20 | 0001 | em revisão |
 | 0008 | Contratos de emprego e folha (`job_offers`, `contract_pay_periods`) | #22 | 0003, 0004, 0006 | em revisão |
-| 0009 | Livre (reservado ao dev de cidadão/rotina) | — | — | — |
+| 0009 | Índices de world_events para o último `player.position` do jogador e o último `npc.entity.state` do NPC (viagem abstrata do PICKUP, gancho da rotina) | #30 | 0002 | em revisão |
 | 0010 | Delta de tarefas e decisões do agente (ADR 0004 §7) | #26 | 0001, 0002, 0003, 0006 (`lw_world_clock_advance`) | main |
 | 0011 | Delta de memórias (ADR 0004 §9) | #24 | 0001 | main |
 | 0012 | Orçamento de IA (`ai_usage`, `ai_budget_counters`; voz ADR 0005, `plan:global` ADR 0007) | #27 | 0001 | aprovado (aguarda merge) |

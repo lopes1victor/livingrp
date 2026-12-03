@@ -17,15 +17,21 @@ import { enqueueCommand, type CommandOutbox, type CommandResultContext, type Enq
 import type { PoolClient } from '../db.js';
 import { notifyText } from '../domain/agent/index.js';
 import {
+  advanceTransitTx,
   CitizenInvariantError,
   coordsSchema,
+  endpointXyz,
   getCitizen,
   moveCitizenTx,
   positionXyzAt,
+  syncFromPhysicalTx,
+  transitProgress,
   type LogicalPosition,
   type Xyz,
 } from '../domain/citizens/index.js';
 import { writeMemory } from '../domain/memory/index.js';
+import { usableCarHere } from '../domain/routine/handler.js';
+import { distanceM, DEFAULT_TRAVEL, travelSeconds, type TravelParams } from '../domain/routine/plan.js';
 import type { NotifyTopic, PlannedTask, ResolvedContact, ResolvedLocation } from '../domain/agent/index.js';
 import type { EventHandlerRegistry } from '../events/registry.js';
 import { noticeText } from './notices.js';
@@ -49,6 +55,22 @@ export interface TaskEngineConfig {
   arriveRadiusM: number;
   /** Modelo de ped quando citizens.traits.ped_model não existe. */
   defaultPedModel: string;
+  /**
+   * LW_MATERIALIZE_RADIUS_M: o PICKUP fora de cena só materializa quando a posição lógica
+   * (interpolada) do NPC está a esta distância do jogador.
+   */
+  materializeRadiusM: number;
+  /** Depois de perder a entidade (left_relevance, ponte reiniciada): raio × este fator (histerese). */
+  rematerializeHysteresis: number;
+  /** Intervalo mínimo (s virtuais) entre perder a entidade e a próxima materialização. */
+  rematerializeMinIntervalS: number;
+  /** LW_PLAYER_POSITION_TTL_S: player.position mais velho que isto (s reais) não conta. */
+  playerPositionTtlS: number;
+  /** Folga do salto aceitável vindo da ponte: distância ≤ carro × tempo × fator + margem. */
+  jumpSpeedFactor: number;
+  jumpMarginM: number;
+  /** Velocidades e fator de rota da viagem abstrata (mesmo cálculo da rotina, C4). */
+  travel: TravelParams;
 }
 
 export const DEFAULT_TASK_ENGINE_CONFIG: TaskEngineConfig = {
@@ -56,6 +78,13 @@ export const DEFAULT_TASK_ENGINE_CONFIG: TaskEngineConfig = {
   waitPlayerS: 300,
   arriveRadiusM: 15,
   defaultPedModel: 'a_m_y_business_01',
+  materializeRadiusM: 300,
+  rematerializeHysteresis: 0.7,
+  rematerializeMinIntervalS: 120,
+  playerPositionTtlS: 30,
+  jumpSpeedFactor: 1.5,
+  jumpMarginM: 250,
+  travel: DEFAULT_TRAVEL,
 };
 
 /** Condição de início gravada em tasks.start_condition (índices do plano já viraram ids). */
@@ -83,6 +112,13 @@ export interface TaskParams {
   retrying?: boolean;
   /** Condição do carro devolvida pelo último dematerialize ok (o retry não recria o carro inteiro). */
   vehicle_condition?: { fuel_pct?: number; engine_health?: number; body_health?: number };
+  /** Último npc.materialize: âncora e hora virtual (base do limite de salto ao desmaterializar). */
+  materialize_anchor?: Xyz;
+  materialized_at_virtual?: string;
+  /** Depois de perder a entidade: não rematerializa antes disto e exige histerese no raio. */
+  rematerialize_not_before?: string;
+  /** "Cheguei, cadê você?" já enviado (uma vez por tarefa). */
+  waiting_notice_sent?: boolean;
 }
 
 interface TaskRow {
@@ -152,6 +188,9 @@ export class TaskEngine {
     for (const type of ['npc.materialize', 'npc.drive_to', 'npc.wait_for_player', 'npc.dematerialize', 'phone.send_message'] as const) {
       opts.outbox.onResult(type, 'tasks', (ctx) => this.onCommandResult(ctx));
     }
+    opts.ticks.register('fast', 'tasks:travel', async (ctx) => {
+      await this.advanceTravel(ctx.client, ctx.virtualTime, ctx.causedBy);
+    });
     opts.ticks.register('fast', 'tasks:start_conditions', async (ctx) => {
       await this.evaluateStartConditions(ctx.client, ctx.virtualTime, ctx.causedBy);
     });
@@ -173,7 +212,7 @@ export class TaskEngine {
       });
       return null;
     }
-    return this.signal(client, p.task_id, { kind: 'entity', state: p.state, detail: p.detail }, `event:${eventId}`);
+    return this.signal(client, p.task_id, { kind: 'entity', state: p.state, detail: p.detail, coords: p.coords }, `event:${eventId}`);
   }
 
   async onPlayerDropped(client: PoolClient, eventId: string, citizenid: string): Promise<SignalOutcome[]> {
@@ -221,8 +260,14 @@ export class TaskEngine {
     // que aplica min(atual, pedido): o carro não volta com saúde cheia.
     if (ctx.command.type === 'npc.dematerialize' && ctx.result.status === 'ok') {
       // Onde a ponte apagou a entidade = posição lógica final (vence o destino planejado).
+      // Exceção (#30): PICKUP ainda a caminho volta à viagem abstrata, e quem grava a posição
+      // é o resume_travel (com o limite de plausibilidade) — sem gravar duas vezes.
       const at = coordsSchema.safeParse(ctx.result.data.coords);
-      if (at.success) {
+      const back = await ctx.client.query(
+        `SELECT 1 FROM tasks WHERE id = $1 AND type = 'PICKUP_PLAYER' AND status = 'en_route'`,
+        [taskId],
+      );
+      if (at.success && !back.rowCount) {
         const citizenId = (ctx.command.payload as { citizen_id: string }).citizen_id;
         await this.recordEndPosition(ctx.client, citizenId, taskId, { xyz: at.data }, await this.deps.clock.peek(ctx.client));
       }
@@ -408,6 +453,204 @@ export class TaskEngine {
     return failed;
   }
 
+  /**
+   * Tick rápido: viagem abstrata dos PICKUP a caminho que ainda não estão materializados.
+   * Para cada um (savepoint própria): avança a posição lógica ao longo do trajeto (ou
+   * registra a chegada ao ponto de embarque, com o ETA vencido), com causa `task:<id>`; se
+   * o ponto atual estiver no raio de materialização do jogador, sinal 'approach'
+   * (npc.materialize ancorado no ponto + npc.drive_to). Fora do raio, segue abstrato.
+   * Erro numa tarefa é isolado e vira alerta.
+   */
+  async advanceTravel(client: PoolClient, now: Date, causedBy: string): Promise<string[]> {
+    const { rows } = await client.query<{ id: string }>(
+      `SELECT id FROM tasks
+        WHERE type = 'PICKUP_PLAYER' AND status = 'en_route'
+          AND coalesce(params->>'physical', 'none') IN ('none', 'dematerialized')
+        ORDER BY created_at, id`,
+    );
+    const approached: string[] = [];
+    const unit = new Unit(client, now);
+    for (const r of rows) {
+      const mark = unit.commands.length;
+      await client.query('SAVEPOINT lw_task_travel');
+      try {
+        if (await this.travelStep(unit, r.id, now, causedBy)) approached.push(r.id);
+        await client.query('RELEASE SAVEPOINT lw_task_travel');
+      } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT lw_task_travel');
+        await client.query('RELEASE SAVEPOINT lw_task_travel');
+        unit.commands.length = mark;
+        this.deps.logger.error({ err, alert: 'task_travel_failed', task_id: r.id, caused_by: causedBy }, 'tarefas: falha na viagem abstrata');
+      }
+    }
+    await this.flush(unit);
+    return approached;
+  }
+
+  private async travelStep(u: Unit, taskId: string, now: Date, causedBy: string): Promise<boolean> {
+    // Ordem de travas do motor (#37): cidadão → tarefa.
+    const owner = await u.client.query<{ assignee_citizen_id: string }>('SELECT assignee_citizen_id FROM tasks WHERE id = $1', [taskId]);
+    if (!owner.rows[0]) return false;
+    await u.client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [owner.rows[0].assignee_citizen_id]);
+    const { rows } = await u.client.query<TaskRow>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE id = $1 FOR UPDATE`, [taskId]);
+    const task = rows[0];
+    const ph = task?.params.physical ?? 'none';
+    if (!task || task.status !== 'en_route' || (ph !== 'none' && ph !== 'dematerialized')) return false;
+    // Comando físico do cidadão ainda em voo (ex.: o dematerialize de outra tarefa): espera.
+    if (await this.physicalInFlight(u, task.assignee_citizen_id)) return false;
+    const citizen = await this.lockCitizen(u.client, task.assignee_citizen_id);
+    let pos = citizen?.logical_position ?? null;
+    if (!citizen || pos === null) return false;
+    const cause = `task:${task.id}`;
+    let arrivedNow = false;
+    if (pos.kind === 'in_transit' && citizen.position_caused_by === cause) {
+      if (transitProgress(pos, now) >= 1) {
+        const arrival: LogicalPosition = typeof pos.to === 'string' ? { kind: 'at_place', place_id: pos.to } : { kind: 'coords', ...pos.to };
+        pos = (await moveCitizenTx(u.client, { citizenId: citizen.id, to: arrival, causedBy: cause, expectedFrom: pos })).citizen
+          .logical_position!;
+        arrivedNow = true;
+      } else {
+        pos = (await advanceTransitTx(u.client, { citizenId: citizen.id, at: now, causedBy: cause, expectedFrom: pos })).citizen
+          .logical_position!;
+      }
+    }
+    const here = await positionXyzAt(u.client, pos, now);
+    if (!(await this.canMaterialize(u.client, task, here, now))) {
+      // Chegou ao embarque e o jogador não está: avisa uma vez por tarefa.
+      if (arrivedNow && task.params.waiting_notice_sent !== true) {
+        await this.applyEffect(u, task, { kind: 'notice', notice: 'pickup_waiting' }, causedBy, ph);
+        await this.patchParams(u, task, { waiting_notice_sent: true });
+      }
+      return false;
+    }
+    const res = await this.process(u, task.id, { kind: 'approach' }, causedBy);
+    return res.applied;
+  }
+
+  /** Trava a linha do cidadão (FOR UPDATE) antes de ler a posição: expectedFrom não conflita. */
+  private async lockCitizen(client: PoolClient, citizenId: string) {
+    await client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [citizenId]);
+    return getCitizen(client, citizenId);
+  }
+
+  private async patchParams(u: Unit, task: TaskRow, patch: Partial<TaskParams>): Promise<void> {
+    await u.client.query('UPDATE tasks SET params = params || $2::jsonb WHERE id = $1', [task.id, JSON.stringify(patch)]);
+    task.params = { ...task.params, ...patch };
+  }
+
+  /**
+   * Pode materializar agora? Ponto do NPC no raio do jogador; depois de um left_relevance, só
+   * após `rematerialize_not_before` e com o jogador bem dentro do raio (histerese).
+   */
+  private async canMaterialize(client: PoolClient, task: TaskRow, npc: Xyz, now: Date): Promise<boolean> {
+    const hold = task.params.rematerialize_not_before;
+    if (hold && now.getTime() < Date.parse(hold)) return false;
+    const radius = this.cfg.materializeRadiusM * (hold ? this.cfg.rematerializeHysteresis : 1);
+    const player = await this.requesterXyz(client, task);
+    return player !== null && distanceM(npc, player) <= radius;
+  }
+
+  /**
+   * Ponto do jogador solicitante: último player.position recebido há no máximo
+   * LW_PLAYER_POSITION_TTL_S (s reais); sem ele (ou velho demais), o ponto de embarque.
+   */
+  private async requesterXyz(client: PoolClient, task: TaskRow): Promise<Xyz | null> {
+    const cid = await this.qboxId(client, task.requester_citizen_id);
+    if (cid) {
+      const { rows } = await client.query<{ x: number; y: number; z: number }>(
+        `SELECT (payload->'coords'->>'x')::float8 AS x, (payload->'coords'->>'y')::float8 AS y, (payload->'coords'->>'z')::float8 AS z
+           FROM world_events
+          WHERE type = 'player.position' AND payload->>'citizenid' = $1
+            AND received_at >= now() - make_interval(secs => $2)
+          ORDER BY ingest_seq DESC LIMIT 1`,
+        [cid, this.cfg.playerPositionTtlS],
+      );
+      if (rows[0]) return rows[0];
+    }
+    return this.target(task.params)?.coords ?? null;
+  }
+
+  /**
+   * Início (ou retomada) da viagem abstrata do PICKUP: se o NPC já está no raio do jogador,
+   * materializa ali; senão parte de onde está (interrompendo um trajeto da rotina, se houver)
+   * em in_transit até o ponto de embarque, de carro próprio se ele estiver junto, com ETA =
+   * distância × fator de rota ÷ velocidade (mesmo cálculo da rotina) gravado em eta_virtual.
+   */
+  private async startTravel(u: Unit, task: TaskRow, causedBy: string, physical: PhysicalState): Promise<PhysicalState> {
+    const target = this.target(task.params);
+    if (!target) throw new Error(`tarefa ${task.id} sem ponto de embarque`);
+    const cause = `task:${task.id}`;
+    // Trava o cidadão antes de ler: uma rotina concorrente espera em vez de gerar position_conflict.
+    const citizen = await this.lockCitizen(u.client, task.assignee_citizen_id);
+    if (!citizen) throw new Error(`cidadão ${task.assignee_citizen_id} não encontrado`);
+    let pos = citizen.logical_position;
+    if (pos === null) throw new Error(`NPC ${citizen.id} sem posição lógica: não há de onde partir`);
+    const here = await positionXyzAt(u.client, pos, u.vt);
+
+    if (await this.canMaterialize(u.client, task, here, u.vt)) {
+      // Encadeamento por resultados (#35): só o materialize agora; o drive_to sai no materialize ok.
+      const ph = await this.applyEffect(u, task, { kind: 'materialize' }, causedBy, physical);
+      return this.applyEffect(u, task, { kind: 'set_eta' }, causedBy, ph);
+    }
+
+    // Em outro trajeto (rotina, ou o próprio trajeto antes de materializar): parte do ponto atual.
+    if (pos.kind === 'in_transit') {
+      const point: LogicalPosition = { kind: 'coords', ...here };
+      pos = (await moveCitizenTx(u.client, { citizenId: citizen.id, to: point, causedBy: cause, expectedFrom: pos })).citizen
+        .logical_position!;
+    }
+    const current = pos!;
+    const targetXyz = target.kind === 'place' ? await endpointXyz(u.client, target.place_id) : target.coords;
+    // Já no embarque (esperando o jogador ou a histerese): nada a percorrer.
+    if (distanceM(here, targetXyz) < 1) return physical;
+    const to = target.kind === 'place' ? target.place_id : { ...target.coords };
+    const carId = await usableCarHere(u.client, { ...citizen, logical_position: current });
+    const seconds = travelSeconds(here, targetXyz, carId !== undefined ? 'car' : 'walk', this.cfg.travel);
+    const eta = new Date(u.vt.getTime() + seconds * 1000);
+    await moveCitizenTx(u.client, {
+      citizenId: citizen.id,
+      to: {
+        kind: 'in_transit',
+        from: current.kind === 'at_place' ? current.place_id : here,
+        to,
+        departed_at_virtual: u.vt.toISOString(),
+        eta_virtual: eta.toISOString(),
+        ...(carId !== undefined ? { vehicle_id: carId } : {}),
+      },
+      causedBy: cause,
+      expectedFrom: current,
+    });
+    await u.client.query('UPDATE tasks SET eta_virtual = $2 WHERE id = $1', [task.id, eta]);
+    return physical;
+  }
+
+  /**
+   * Coords que a ponte reportou ao desmaterializar, limitadas pelo que o carro poderia ter
+   * andado desde o npc.materialize (velocidade × tempo × fator + margem). Fora disso, alerta
+   * 'position_jump' e usa a âncora do materialize (último ponto lógico plausível).
+   */
+  private async plausibleBridgePoint(u: Unit, task: TaskRow, coords: Xyz, causedBy: string): Promise<Xyz> {
+    const anchor = task.params.materialize_anchor;
+    const since = task.params.materialized_at_virtual;
+    if (!anchor || !since) return coords;
+    const elapsedS = Math.max(0, (u.vt.getTime() - Date.parse(since)) / 1000);
+    const allowed = this.cfg.travel.carSpeedMps * elapsedS * this.cfg.jumpSpeedFactor + this.cfg.jumpMarginM;
+    const jump = distanceM(anchor, coords);
+    if (jump <= allowed) return coords;
+    this.deps.logger.error(
+      { alert: 'position_jump', task_id: task.id, citizen_id: task.assignee_citizen_id, jump_m: Math.round(jump), allowed_m: Math.round(allowed) },
+      'tarefas: posição da ponte implausível; mantida a âncora lógica',
+    );
+    await this.recordEvent(u.client, u.vt, 'task.position_jump', causedBy, {
+      task_id: task.id,
+      reported: coords,
+      kept: anchor,
+      jump_m: Math.round(jump),
+      allowed_m: Math.round(allowed),
+    });
+    return anchor;
+  }
+
   // -------------------------------------------------------------------------
   // Núcleo
   // -------------------------------------------------------------------------
@@ -442,7 +685,7 @@ export class TaskEngine {
     };
     let r = transition(view, signal, { maxAttempts: this.cfg.maxAttempts });
     // Sem posição lógica não há materialização: nunca no ponto do jogador nem em (0,0,0).
-    if (!('ignored' in r) && r.effects.some((e) => e.kind === 'materialize')) {
+    if (!('ignored' in r) && r.effects.some((e) => e.kind === 'materialize' || e.kind === 'travel')) {
       const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
       if (!npc.coords) r = { steps: ['failed'], failure: 'no_logical_position', effects: [{ kind: 'cancel_successors' }] };
     }
@@ -549,6 +792,22 @@ export class TaskEngine {
     const key = (suffix: string) => `task:${task.id}:${causedBy}:${suffix}`;
     const params = task.params;
     switch (e.kind) {
+      case 'travel':
+        return this.startTravel(u, task, causedBy, physical);
+      case 'resume_travel': {
+        // Deduplicado na máquina de estados pelo episódio físico (dematerialize_sent / current_cmd).
+        if (e.coords) {
+          // Onde a ponte o deixou (se plausível): a posição lógica passa a ser essa (o carro vem junto).
+          const point = await this.plausibleBridgePoint(u, task, e.coords, causedBy);
+          await syncFromPhysicalTx(u.client, { citizenId: task.assignee_citizen_id, coords: point, causedBy: `task:${task.id}` });
+        }
+        return this.startTravel(u, task, causedBy, physical);
+      }
+      case 'hold_rematerialize':
+        await this.patchParams(u, task, {
+          rematerialize_not_before: new Date(u.vt.getTime() + this.cfg.rematerializeMinIntervalS * 1000).toISOString(),
+        });
+        return physical;
       case 'materialize': {
         // Um comando físico em voo por cidadão (regra da ponte): se ainda há um (ex.: o
         // dematerialize da tarefa anterior), espera o resultado dele (sinal physical_free).
@@ -577,6 +836,7 @@ export class TaskEngine {
           taskId: task.id,
         });
         task.params.current_cmd = key('npc.materialize');
+        await this.patchParams(u, task, { materialize_anchor: at, materialized_at_virtual: u.vt.toISOString() });
         return 'materialize_sent';
       }
       case 'drive_to': {

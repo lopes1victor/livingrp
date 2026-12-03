@@ -55,3 +55,7 @@ Ordem = prioridade. "Lote" agrupa o que pode rodar em paralelo.
 
 ## Depois do slice
 Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), na ordem e dependências da planilha.
+
+## Pendências registradas
+
+- **Custo do tick rápido da viagem abstrata (PR #30, revisão):** hoje cada PICKUP em viagem grava uma linha em `citizen_position_log` por tick rápido (re-ancora a origem) numa transação que segura tarefa e cidadão; ~13 ms por tarefa. Otimizar quando houver muitos NPCs em viagem: calcular o ponto por interpolação sem gravar e só escrever na aproximação/chegada; carregar tarefas, cidadãos e últimas posições em lote.
