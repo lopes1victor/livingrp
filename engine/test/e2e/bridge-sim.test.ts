@@ -55,12 +55,20 @@ beforeAll(async () => {
 });
 
 afterEach(async () => {
-  while (bridges.length) await bridges.pop()!.stop();
+  // Erro em tarefa de segundo plano da ponte (ex.: motor recusou um evento) falha o teste que o
+  // causou, em vez de aparecer solto como Unhandled Rejection no fim da suíte.
+  const errors: unknown[] = [];
+  while (bridges.length) {
+    const b = bridges.pop()!;
+    await b.dispose();
+    errors.push(...b.backgroundErrors);
+  }
+  if (errors.length > 0) throw new AggregateError(errors, `FakeBridge: ${errors.length} erro(s) em segundo plano`);
 });
 
 afterAll(async () => {
   // fecha tudo mesmo se algo falhar no meio: nenhum banco lw_test_e2e_* fica para trás
-  await Promise.allSettled(bridges.splice(0).map((b) => b.stop()));
+  await Promise.allSettled(bridges.splice(0).map((b) => b.dispose()));
   const closed = await Promise.allSettled([world?.close(), lateWorld?.close()]);
   const failed = closed.find((r): r is PromiseRejectedResult => r.status === 'rejected');
   if (failed) throw failed.reason;

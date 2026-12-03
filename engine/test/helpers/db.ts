@@ -42,7 +42,21 @@ export async function createTestDatabase(prefix: string): Promise<TestDatabase> 
     pool,
     drop: async () => {
       await pool.end();
-      await admin((c) => c.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`));
+      await admin(async (c) => {
+        // pool.end() resolve quando os clientes ociosos PEDEM para sair, não quando a conexão
+        // fecha. Um DROP ... WITH (FORCE) nesse intervalo derruba o backend e o cliente recebe
+        // FATAL 57P01 sem listener de erro (Unhandled Error na suíte). Espera as conexões deste
+        // banco sumirem (de qualquer pool que o teste já tenha encerrado) antes de forçar.
+        for (let i = 0; i < 50; i++) {
+          const { rows } = await c.query<{ n: number }>(
+            'SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()',
+            [name],
+          );
+          if (rows[0]!.n === 0) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        await c.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+      });
     },
   };
 }

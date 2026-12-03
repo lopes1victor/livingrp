@@ -137,6 +137,13 @@ export class FakeWallet {
   }
 }
 
+/** Tarefa em segundo plano de uma ponte já desligada (dispose): desiste em silêncio. */
+export class BridgeDisposedError extends Error {
+  constructor() {
+    super('ponte desligada (dispose)');
+  }
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class FakeBridge {
@@ -154,6 +161,13 @@ export class FakeBridge {
 
   private maxSeq = 0;
   private running = false;
+  /** dispose(): a ponte foi desligada de vez (fim do teste). Tarefas em segundo plano param de reenviar. */
+  private disposed = false;
+  /**
+   * Erros das tarefas em segundo plano (execução de comandos, eventos do mundo físico). Ficam
+   * registrados aqui em vez de virar Unhandled Rejection; um teste pode conferir que está vazio.
+   */
+  readonly backgroundErrors: unknown[] = [];
   private loop: Promise<void> | null = null;
   private abort: AbortController | null = null;
   private readonly scripts = new Map<string, Script>();
@@ -201,6 +215,16 @@ export class FakeBridge {
     return this;
   }
 
+  /**
+   * Desliga a ponte de vez (fim do teste): para o long-poll e faz as tarefas ainda em andamento
+   * (resultados e eventos com reenvio) desistirem em vez de insistir contra um motor que já pode
+   * ter sido encerrado. Use no afterEach/afterAll; para reinício use restart().
+   */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.stop();
+  }
+
   /** Para o long-poll. Com `drain`, espera os resultados em andamento terminarem. */
   async stop(opts: { drain?: boolean } = {}): Promise<void> {
     this.running = false;
@@ -236,8 +260,10 @@ export class FakeBridge {
 
   /** POST /v1/bridge/events; reenvia em erro de rede/5xx (como a fila da ponte). */
   async sendEvents(events: BridgeEvent[], opts: { attempts?: number } = {}): Promise<EventsResponse> {
-    const attempts = opts.attempts ?? 50;
+    // Padrão 300 × retryMs (30 s com 100 ms): cobre um reinício do motor sob carga.
+    const attempts = opts.attempts ?? 300;
     for (let i = 0; ; i++) {
+      if (this.disposed) throw new BridgeDisposedError();
       try {
         const res = await this.http('POST', '/v1/bridge/events', { events });
         if (res.status === 200) {
@@ -328,7 +354,13 @@ export class FakeBridge {
 
   private track(p: Promise<void>): void {
     this.tasks.add(p);
-    void p.finally(() => this.tasks.delete(p));
+    // O catch vem ANTES do finally: `p.finally(...)` cria outra promise que rejeitaria de novo sem
+    // ninguém observar (Unhandled Rejection, o "1 error" da suíte). Ponte desligada não é erro.
+    void p
+      .catch((err: unknown) => {
+        if (!(err instanceof BridgeDisposedError)) this.backgroundErrors.push(err);
+      })
+      .finally(() => this.tasks.delete(p));
   }
 
   /**
@@ -404,6 +436,7 @@ export class FakeBridge {
   async report(id: string, result: ResultBody, opts: { once?: boolean } = {}): Promise<ReportRecord> {
     const body = { ...result, reported_at: new Date().toISOString() };
     for (;;) {
+      if (this.disposed) return { id, body, http: 0, response: null }; // desligada: desiste sem registrar
       try {
         const res = await this.http('POST', `/v1/bridge/commands/${id}/result`, body);
         if (res.status < 500 || opts.once) {
