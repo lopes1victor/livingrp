@@ -478,53 +478,9 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
     if (jump.authorizedBy.trim() === '') throw new CitizenInvariantError('invalid_input', 'directJump.authorizedBy vazio');
   }
 
-  const result = await withTransaction(pool, async (client) => {
-    const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
-      input.citizenId,
-    ]);
-    const row = rows[0];
-    if (!row) throw new CitizenInvariantError('not_found', `cidadão ${input.citizenId} não existe`);
-    const citizen = toCitizen(row);
-    if (citizen.status !== 'alive') {
-      throw new CitizenInvariantError('not_alive', `cidadão ${citizen.id} não está vivo (${citizen.status})`);
-    }
-    if (input.expectedFrom !== undefined && !deepEqual(input.expectedFrom, citizen.logical_position)) {
-      throw new CitizenInvariantError('position_conflict', 'posição atual difere da esperada (expectedFrom)');
-    }
-    const current = citizen.logical_position;
-    if (deepEqual(current, target)) return { changed: false, citizen, vehicleMoved: null, from: current };
-
-    const placeIds = [...new Set(referencedPlaceIds(target))];
-    const places = new Map<string, Place>();
-    if (placeIds.length > 0) {
-      const found = await client.query<Place>(
-        'SELECT id, code, name, kind, region, x, y, z, heading, source FROM places WHERE id = ANY($1::uuid[])',
-        [placeIds],
-      );
-      for (const p of found.rows) places.set(p.id, p);
-      const missing = placeIds.filter((id) => !places.has(id));
-      if (missing.length > 0) throw new CitizenInvariantError('unknown_place', `lugar inexistente: ${missing.join(', ')}`);
-    }
-
-    checkTransition(current, target, places, jump !== undefined);
-
-    let vehicleMoved: string | null = null;
-    if (target.kind === 'in_transit' && target.vehicle_id !== undefined) {
-      await checkDepartureVehicle(client, citizen, target.vehicle_id);
-      vehicleMoved = target.vehicle_id;
-    } else if (current?.kind === 'in_transit' && current.vehicle_id !== undefined) {
-      vehicleMoved = await lockFollowingVehicle(client, current);
-    }
-
-    // Na chegada/interrupção, o trigger citizens_vehicle_follow move o veículo junto.
-    await writePosition(client, 'citizens', citizen.id, target, cause);
-    if (target.kind === 'in_transit' && vehicleMoved !== null) {
-      await writePosition(client, 'vehicles', vehicleMoved, target, cause);
-    }
-
-    const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
-    return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved, from: current };
-  });
+  const result = await withTransaction(pool, (client) =>
+    moveCitizenCore(client, input, target, cause, jump !== undefined),
+  );
 
   // Só depois de gravado (COMMIT): o log não registra salto que não aconteceu.
   if (jump !== undefined && result.changed) {
@@ -540,6 +496,78 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
     );
   }
   return { changed: result.changed, citizen: result.citizen, vehicleMoved: result.vehicleMoved };
+}
+
+/**
+ * Mesmo que moveCitizen, dentro de uma transação já aberta pelo chamador (ex.: o tick da
+ * rotina, que roda tudo na transação do tick). As mesmas regras e travas valem. Salto
+ * direto (`directJump`) não é aceito aqui: ele exige o log de auditoria depois do COMMIT,
+ * que só moveCitizen garante.
+ */
+export async function moveCitizenTx(client: PoolClient, input: MoveCitizenInput): Promise<MoveCitizenResult> {
+  if (input.directJump !== undefined) {
+    throw new CitizenInvariantError('invalid_input', 'salto direto só via moveCitizen (auditoria depois do COMMIT)');
+  }
+  const to = logicalPositionSchema.safeParse(input.to);
+  if (!to.success) throw new CitizenInvariantError('invalid_input', `posição inválida: ${to.error.message}`);
+  const causedBy = causedBySchema.safeParse(input.causedBy);
+  if (!causedBy.success) throw new CitizenInvariantError('invalid_input', causedBy.error.issues[0]?.message ?? 'caused_by inválido');
+  const r = await moveCitizenCore(client, input, to.data, causedBy.data, false);
+  return { changed: r.changed, citizen: r.citizen, vehicleMoved: r.vehicleMoved };
+}
+
+async function moveCitizenCore(
+  client: PoolClient,
+  input: MoveCitizenInput,
+  target: LogicalPosition,
+  cause: string,
+  directJump: boolean,
+): Promise<MoveCitizenResult & { from: LogicalPosition | null }> {
+  const { rows } = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1 FOR UPDATE`, [
+    input.citizenId,
+  ]);
+  const row = rows[0];
+  if (!row) throw new CitizenInvariantError('not_found', `cidadão ${input.citizenId} não existe`);
+  const citizen = toCitizen(row);
+  if (citizen.status !== 'alive') {
+    throw new CitizenInvariantError('not_alive', `cidadão ${citizen.id} não está vivo (${citizen.status})`);
+  }
+  if (input.expectedFrom !== undefined && !deepEqual(input.expectedFrom, citizen.logical_position)) {
+    throw new CitizenInvariantError('position_conflict', 'posição atual difere da esperada (expectedFrom)');
+  }
+  const current = citizen.logical_position;
+  if (deepEqual(current, target)) return { changed: false, citizen, vehicleMoved: null, from: current };
+
+  const placeIds = [...new Set(referencedPlaceIds(target))];
+  const places = new Map<string, Place>();
+  if (placeIds.length > 0) {
+    const found = await client.query<Place>(
+      'SELECT id, code, name, kind, region, x, y, z, heading, source FROM places WHERE id = ANY($1::uuid[])',
+      [placeIds],
+    );
+    for (const p of found.rows) places.set(p.id, p);
+    const missing = placeIds.filter((id) => !places.has(id));
+    if (missing.length > 0) throw new CitizenInvariantError('unknown_place', `lugar inexistente: ${missing.join(', ')}`);
+  }
+
+  checkTransition(current, target, places, directJump);
+
+  let vehicleMoved: string | null = null;
+  if (target.kind === 'in_transit' && target.vehicle_id !== undefined) {
+    await checkDepartureVehicle(client, citizen, target.vehicle_id);
+    vehicleMoved = target.vehicle_id;
+  } else if (current?.kind === 'in_transit' && current.vehicle_id !== undefined) {
+    vehicleMoved = await lockFollowingVehicle(client, current);
+  }
+
+  // Na chegada/interrupção, o trigger citizens_vehicle_follow move o veículo junto.
+  await writePosition(client, 'citizens', citizen.id, target, cause);
+  if (target.kind === 'in_transit' && vehicleMoved !== null) {
+    await writePosition(client, 'vehicles', vehicleMoved, target, cause);
+  }
+
+  const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
+  return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved, from: current };
 }
 
 /**

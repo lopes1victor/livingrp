@@ -206,3 +206,18 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   apagar).
 - `src/domain/agent/perception/`: `ContextAssembler` puro (só memórias do próprio NPC e com
   fonte, residência privada, limite de tokens).
+
+## Rotina fora de cena (C4)
+
+- `src/domain/routine/`: handler `routine` no **tick médio** (`registerRoutine`, ligado em
+  `runtime.ts`). Para cada NPC vivo com agenda: se o ETA do trajeto passou, chega; depois
+  decide o alvo pela agenda (`routineTargetAt`: bloco atual com lugar, ou o próximo bloco com
+  lugar durante deslocamento/almoço sem lugar) e, se não estiver lá, parte em `in_transit`.
+- ETA = distância em linha reta × 1,3 ÷ velocidade (carro próprio 11 m/s se estiver no mesmo
+  lugar e utilizável; senão a pé 1,4 m/s), mínimo 60 s (`DEFAULT_TRAVEL` em `plan.ts`).
+- Toda mudança usa `moveCitizenTx` (na transação do tick) com `expectedFrom` e causa
+  `tick:medium:<n>`. Reprocessar o mesmo tick não move de novo; erro num cidadão é isolado
+  (savepoint) e vira log `error` com `alert: 'routine_citizen_failed'`.
+- Não move quem tem tarefa de deslocamento ativa (`accepted`/`en_route`/`arrived`/
+  `in_progress`, ADR 0004) nem quem está materializado (último `npc.entity.state` ≠
+  `dematerialized`). Ganchos em `RoutineGuards` (`guards.ts`) para C3/C6 trocarem a consulta.

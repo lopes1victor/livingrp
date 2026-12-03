@@ -1,0 +1,216 @@
+import type { TickContext, TickHandler, TickRegistry } from '../../clock/scheduler.js';
+import type { PoolClient } from '../../db.js';
+import { getCitizen, getVehiclesOf, moveCitizenTx, type Citizen } from '../citizens/repository.js';
+import type { LogicalPosition } from '../citizens/schemas.js';
+import { pgRoutineGuards, type RoutineGuards } from './guards.js';
+import { DEFAULT_TRAVEL, routineTargetAt, travelSeconds, type TravelMode, type TravelParams, type Xyz } from './plan.js';
+
+/**
+ * Rotina fora de cena (C4 / F2-02), no tick médio.
+ *
+ * Para cada NPC vivo com agenda, numa savepoint própria dentro da transação do tick:
+ *  1. pula se já foi processado neste tick (position_caused_by = causa do tick), se tem
+ *     tarefa de deslocamento ativa ou se está materializado na ponte (RoutineGuards);
+ *  2. em deslocamento com ETA vencido → chega ao destino (no tick em que o ETA passou);
+ *  3. decide o alvo pela agenda (routineTargetAt, regra fixa, sem LLM) e, se não estiver
+ *     lá, parte em `in_transit` com ETA = distância × fator de rota ÷ velocidade, de carro
+ *     próprio se o carro estiver no mesmo lugar e utilizável, senão a pé.
+ * Toda mudança passa por moveCitizenTx com expectedFrom e causa `tick:medium:<n>`.
+ *
+ * Idempotência: o agendador roda cada tick uma vez (CAS em world_ticks), e reprocessar o
+ * mesmo tick não move ninguém de novo (passo 1 + decisões que só dependem do estado).
+ * Reinício: o trajeto e o ETA ficam na posição lógica; o primeiro tick depois do ETA chega.
+ * Erro num cidadão é isolado (ROLLBACK TO SAVEPOINT) e vira alerta no log; o tick segue.
+ */
+
+export const ROUTINE_HANDLER_NAME = 'routine';
+
+export interface RoutineOptions {
+  guards?: RoutineGuards;
+  travel?: TravelParams;
+}
+
+export interface RoutineStats {
+  considered: number;
+  departed: number;
+  arrived: number;
+  skippedBusy: number;
+  skippedMaterialized: number;
+  skippedAlreadyProcessed: number;
+  failed: number;
+}
+
+interface PlaceXyz extends Xyz {
+  id: string;
+}
+
+async function placesById(client: PoolClient, ids: string[]): Promise<Map<string, PlaceXyz>> {
+  const { rows } = await client.query<PlaceXyz>('SELECT id, x, y, z FROM places WHERE id = ANY($1::uuid[])', [ids]);
+  return new Map(rows.map((r) => [r.id, r]));
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  const ka = Object.keys(a).filter((k) => (a as Record<string, unknown>)[k] !== undefined);
+  const kb = Object.keys(b).filter((k) => (b as Record<string, unknown>)[k] !== undefined);
+  return ka.length === kb.length && ka.every((k) => sameJson((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+
+/** Carro próprio utilizável no mesmo lugar do cidadão (ou undefined: vai a pé). */
+async function usableCarHere(client: PoolClient, citizen: Citizen): Promise<string | undefined> {
+  const cars = await getVehiclesOf(client, citizen.id);
+  const car = cars.find(
+    (v) => (v.state === 'ok' || v.state === 'damaged') && sameJson(v.logical_position, citizen.logical_position),
+  );
+  return car?.id;
+}
+
+async function processCitizen(
+  client: PoolClient,
+  ctx: TickContext,
+  citizenId: string,
+  travel: TravelParams,
+  stats: RoutineStats,
+): Promise<void> {
+  let citizen = await getCitizen(client, citizenId);
+  if (!citizen || citizen.status !== 'alive' || citizen.schedule === null) return;
+  if (citizen.position_caused_by === ctx.causedBy) {
+    stats.skippedAlreadyProcessed++;
+    return;
+  }
+  let pos = citizen.logical_position;
+  if (pos === null) {
+    ctx.log.debug({ citizen_id: citizenId }, 'rotina: cidadão sem posição lógica; ignorado');
+    return;
+  }
+  const now = ctx.virtualTime;
+
+  // 1. Chegada: o ETA passou neste tick (ou antes, se o motor esteve parado).
+  if (pos.kind === 'in_transit') {
+    if (Date.parse(pos.eta_virtual) > now.getTime()) return;
+    const arrival: LogicalPosition =
+      typeof pos.to === 'string' ? { kind: 'at_place', place_id: pos.to } : { kind: 'coords', ...pos.to };
+    const r = await moveCitizenTx(client, { citizenId, to: arrival, causedBy: ctx.causedBy, expectedFrom: pos });
+    stats.arrived++;
+    citizen = r.citizen;
+    pos = arrival;
+  }
+
+  // 2. Partida para o alvo da agenda.
+  const target = routineTargetAt(citizen.schedule!, now);
+  if (target === null) return;
+  if (pos.kind === 'at_place' && pos.place_id === target.place_id) return;
+
+  const places = await placesById(client, pos.kind === 'at_place' ? [pos.place_id, target.place_id] : [target.place_id]);
+  const dest = places.get(target.place_id);
+  if (!dest) throw new Error(`lugar da agenda não existe: ${target.place_id}`);
+  let originXyz: Xyz;
+  let from: string | Xyz;
+  if (pos.kind === 'at_place') {
+    const origin = places.get(pos.place_id);
+    if (!origin) throw new Error(`lugar atual não existe: ${pos.place_id}`);
+    originXyz = origin;
+    from = pos.place_id;
+  } else if (pos.kind === 'coords') {
+    originXyz = { x: pos.x, y: pos.y, z: pos.z };
+    from = originXyz;
+  } else {
+    return; // ainda em trânsito (não deveria chegar aqui)
+  }
+
+  const carId = await usableCarHere(client, citizen);
+  const mode: TravelMode = carId !== undefined ? 'car' : 'walk';
+  const seconds = travelSeconds(originXyz, dest, mode, travel);
+  const transit: LogicalPosition = {
+    kind: 'in_transit',
+    from,
+    to: target.place_id,
+    departed_at_virtual: now.toISOString(),
+    eta_virtual: new Date(now.getTime() + seconds * 1000).toISOString(),
+    ...(carId !== undefined ? { vehicle_id: carId } : {}),
+  };
+  await moveCitizenTx(client, { citizenId, to: transit, causedBy: ctx.causedBy, expectedFrom: pos });
+  stats.departed++;
+  ctx.log.debug(
+    { citizen_id: citizenId, to: target.place_id, activity: target.entry.activity, mode, travel_s: seconds },
+    'rotina: partiu',
+  );
+}
+
+/** Executa a rotina para todos os NPCs elegíveis no tick dado. */
+export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}): Promise<RoutineStats> {
+  const guards = opts.guards ?? pgRoutineGuards;
+  const travel = opts.travel ?? DEFAULT_TRAVEL;
+  const client = ctx.client;
+  const stats: RoutineStats = {
+    considered: 0,
+    departed: 0,
+    arrived: 0,
+    skippedBusy: 0,
+    skippedMaterialized: 0,
+    skippedAlreadyProcessed: 0,
+    failed: 0,
+  };
+
+  let ids: string[];
+  let busy: Set<string>;
+  let physical: Set<string>;
+  await client.query('SAVEPOINT lw_routine_scan');
+  try {
+    const { rows } = await client.query<{ id: string }>(
+      `SELECT id FROM citizens
+        WHERE kind = 'npc' AND status = 'alive' AND schedule <> '{}'::jsonb
+        ORDER BY id`,
+    );
+    ids = rows.map((r) => r.id);
+    busy = await guards.withActiveMovementTask(client, ids);
+    physical = await guards.materialized(client, ids);
+    await client.query('RELEASE SAVEPOINT lw_routine_scan');
+  } catch (err) {
+    // Sem saber quem está ocupado, não move ninguém neste tick (e não derruba o tick).
+    await client.query('ROLLBACK TO SAVEPOINT lw_routine_scan');
+    await client.query('RELEASE SAVEPOINT lw_routine_scan');
+    stats.failed++;
+    ctx.log.error({ err, alert: 'routine_scan_failed', caused_by: ctx.causedBy }, 'rotina: falha na consulta inicial; tick segue');
+    return stats;
+  }
+
+  for (const id of ids) {
+    stats.considered++;
+    if (busy.has(id)) {
+      stats.skippedBusy++;
+      continue;
+    }
+    if (physical.has(id)) {
+      stats.skippedMaterialized++;
+      continue;
+    }
+    await client.query('SAVEPOINT lw_routine_citizen');
+    try {
+      await processCitizen(client, ctx, id, travel, stats);
+      await client.query('RELEASE SAVEPOINT lw_routine_citizen');
+    } catch (err) {
+      await client.query('ROLLBACK TO SAVEPOINT lw_routine_citizen');
+      await client.query('RELEASE SAVEPOINT lw_routine_citizen');
+      stats.failed++;
+      ctx.log.error(
+        { err, alert: 'routine_citizen_failed', citizen_id: id, caused_by: ctx.causedBy },
+        'rotina: falha ao processar cidadão (isolada; tick segue)',
+      );
+    }
+  }
+  if (stats.departed + stats.arrived + stats.failed > 0) ctx.log.info({ routine: stats }, 'rotina: tick processado');
+  return stats;
+}
+
+export function createRoutineTickHandler(opts: RoutineOptions = {}): TickHandler {
+  return async (ctx) => {
+    await runRoutineTick(ctx, opts);
+  };
+}
+
+/** Pluga a rotina no tick médio. */
+export function registerRoutine(registry: TickRegistry, opts: RoutineOptions = {}): void {
+  registry.register('medium', ROUTINE_HANDLER_NAME, createRoutineTickHandler(opts));
+}
