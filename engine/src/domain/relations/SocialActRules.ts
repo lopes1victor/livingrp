@@ -38,6 +38,7 @@ import { writeMemory } from '../memory/index.js';
 import type { RelConfig } from './config.js';
 import { actDelta, MILLI, type Axes } from './math.js';
 import { createCommitment } from './commitments.js';
+import type { PoliticsPort } from './politics.js';
 import { ensureRulesVersion, readTone, writeEntry, writeKarma } from './repository.js';
 
 const HOUR_MS = 3_600_000;
@@ -111,7 +112,14 @@ const ANSWER: Partial<Record<SocialActKind, SocialAnswer>> = {
 };
 
 /** Fatos do mundo para o R-REL-02, lidos nesta transação e entregues prontos à função pura. */
-async function worldFacts(client: PoolClient, npcId: string, speakerId: string, amounts: number[], objects: Array<SocialObject | undefined>): Promise<SocialWorldFacts> {
+async function worldFacts(
+  client: PoolClient,
+  npcId: string,
+  speakerId: string,
+  amounts: number[],
+  objects: Array<SocialObject | undefined>,
+  politics?: PoliticsPort,
+): Promise<SocialWorldFacts> {
   const occ = await client.query<{ title: string }>('SELECT title FROM occupations WHERE citizen_id = $1 AND valid_to IS NULL', [npcId]);
   const places = new Set<string>();
   const tasks = new Map<string, { debtor_is_assignee: boolean }>();
@@ -139,12 +147,13 @@ async function worldFacts(client: PoolClient, npcId: string, speakerId: string, 
       if (who[0]) persons.set(o.person, who[0].label.split(' ')[0]!);
     }
   }
+  // Fase 5 (ADR 0011): projetos e cargos pela porta do governo; sem ela, nenhum existe.
+  const pol = politics ? await politics.facts(client, speakerId, objects) : null;
   return {
     target_public_role: publicRoleOf(occ.rows.map((r) => r.title)),
     message_amounts_cents: amounts,
-    // Fase 5 (projetos, votos, cargos) ainda não existe: nenhum projeto nem cargo é encontrado.
-    bill: (): BillFact | null => null,
-    office: () => null,
+    bill: (ref): BillFact | null => pol?.bill(ref) ?? null,
+    office: (text) => pol?.office(text) ?? null,
     place_known: (t) => places.has(t),
     task: (id) => tasks.get(id) ?? null,
     person_known: (p) => persons.has(p),
@@ -153,7 +162,11 @@ async function worldFacts(client: PoolClient, npcId: string, speakerId: string, 
 }
 
 export class SocialActRules {
-  constructor(private readonly cfg: RelConfig) {}
+  constructor(
+    private readonly cfg: RelConfig,
+    /** Projetos, cargos e o aceite do lobby (ADR 0011); só com LW_GOV_ENABLED. */
+    private readonly politics?: PoliticsPort,
+  ) {}
 
   /**
    * Aplica os atos do turno e devolve a decisão com o tom (e, se for o caso, R-REL-01 e a
@@ -176,7 +189,7 @@ export class SocialActRules {
     // Com oferta viva do mesmo NPC, o "sim" é da oferta (ADR 0004): a pendência social nem é lida.
     const pending = input.liveOffer ? null : await this.pendingConfirmation(client, input);
     if (pending && isAffirmative(input.text)) {
-      const facts = await worldFacts(client, npcId, speakerId, pending.amounts, [pending.object]);
+      const facts = await worldFacts(client, npcId, speakerId, pending.amounts, [pending.object], this.politics);
       // R-REL-02 de novo, contra o mundo DESTE instante (o projeto pode ter saído de votação).
       const check = checkSocialObject(pending.act, pending.object, facts);
       const capped = check.ok && pending.act === 'pressure_arrest' && (await this.overDailyCap(client, speakerId, at));
@@ -198,7 +211,7 @@ export class SocialActRules {
     // 2) Atos propostos nesta mensagem.
     if (proposals.length > 0) {
       const confirmations = proposals.map((p) => confirmAct(p, detected));
-      const facts = await worldFacts(client, npcId, speakerId, extractMoneyCents(input.text), confirmations.map((c) => c.object));
+      const facts = await worldFacts(client, npcId, speakerId, extractMoneyCents(input.text), confirmations.map((c) => c.object), this.politics);
       let asked = false;
       for (const [n, p] of proposals.entries()) {
         const conf = confirmations[n]!;
@@ -223,6 +236,8 @@ export class SocialActRules {
     }
 
     // 3) social_acts → par → carma → memórias (nesta ordem, mesma transação).
+    const lobbyAsks: ActRow[] = [];
+    let offeredOffice: string | undefined;
     for (const r of rows) {
       const ins = await client.query<{ id: string }>(
         `INSERT INTO social_acts (idempotency_key, inbound_event_id, speaker_id, target_id, act, n, intensity_proposed, intensity_applied,
@@ -270,6 +285,30 @@ export class SocialActRules {
         const text = MEMORY_TEXT[r.act];
         if (text) await this.moralMemory(client, input, r, text(input.speakerLabel));
         if (OBJECT_ACTS.has(r.act)) answer = ANSWER[r.act] ?? answer;
+        if (r.act === 'ask_support' && r.object?.kind === 'vote') lobbyAsks.push(r);
+        if (r.act === 'offer_appointment' && r.object?.kind === 'appoint') offeredOffice = r.object.office;
+      }
+    }
+
+    // 3b) Lobby (ADR 0011 §4.3): o pedido de voto confirmado, com o objeto conferido, é decidido
+    // pela MESMA função S da sessão, com o acordo proposto já incluído. A IA não decide nada.
+    if (this.politics && this.cfg.enabled) {
+      for (const r of lobbyAsks) {
+        if (r.object?.kind !== 'vote') continue;
+        const out = await this.politics.lobby(client, {
+          deputyId: npcId,
+          speakerId,
+          speakerLabel: input.speakerLabel,
+          bill_ref: r.object.bill_ref,
+          position: r.object.position,
+          ...(offeredOffice ? { offerOffice: offeredOffice } : {}),
+          key: r.key,
+          causedBy,
+          eventId,
+          at,
+        });
+        if (out === 'accepted') answer = 'support_accepted';
+        else if (out === 'refused') answer = 'support_refused';
       }
     }
 

@@ -1,5 +1,5 @@
 // Classificação determinística da fala (ADR 0010 §5.2): léxico pt-BR `social_lexicon_v1` para os
-// atos sem objeto e padrões fixos `social_patterns_v1` para os atos com objeto. É o parser dos
+// atos sem objeto e padrões fixos `social_patterns_v2` (v2: pedido de voto com objeto, ADR 0011) para os atos com objeto. É o parser dos
 // atos com a IA desligada e a CONFIRMAÇÃO com a IA ligada. Sem IA, sem banco.
 //
 // As lacunas dos padrões só são preenchidas por léxicos fechados: valores (léxico numérico, em
@@ -8,7 +8,7 @@ import { normalizeText } from '../parser/rules/normalize.js';
 import type { DeadlineCode, QuidCode, SocialActKind, SocialObject } from './acts.js';
 
 export const SOCIAL_LEXICON_VERSION = 'social_lexicon_v1';
-export const SOCIAL_PATTERNS_VERSION = 'social_patterns_v1';
+export const SOCIAL_PATTERNS_VERSION = 'social_patterns_v2';
 
 export interface DetectedAct {
   act: SocialActKind;
@@ -208,7 +208,8 @@ function patternActs(original: string, c: string): DetectedAct[] {
     out.push({ act: 'promise', intensity: 2, via: 'pattern', object: { kind: 'pay', amount_cents: money[0]!, to_ref: 'npc', ...(deadline ? { deadline } : {}) } });
   }
   // promise vote: "voto sim no projeto 12", "vou votar contra o projeto 7"
-  const vote = /\b(?:voto|vou votar|prometo votar|votarei)\s+(sim|nao|a favor|contra|abstencao)\b.*?\bprojeto\s+(?:de lei\s+)?(?:n(?:o|umero)?\s*)?(\d{1,6})\b/.exec(c);
+  // ("preciso do seu voto sim no projeto 3" é pedido, não promessa: o "seu/teu voto" fica de fora.)
+  const vote = /(?<!\b(?:seu|teu) )\b(?:voto|vou votar|prometo votar|votarei)\s+(sim|nao|a favor|contra|abstencao)\b.*?\bprojeto\s+(?:de lei\s+)?(?:n(?:o|umero)?\s*)?(\d{1,6})\b/.exec(c);
   if (vote) out.push({ act: 'promise', intensity: 2, via: 'pattern', object: { kind: 'vote', bill_ref: vote[2]!, position: POSITION[vote[1]!]! } });
   // offer_appointment: "te nomeio secretário de obras"
   const appoint = /\bte (?:nomeio|nomear|indico|coloco)\s+(?:como\s+|para\s+|para o cargo de\s+)?(?:o\s+|a\s+)?((?:secretari[oa]|delegad[oa]|diretor[a]?|chefe|assessor[a]?|comandante|presidente)(?: (?:de|da|do) [a-z]+)?)\b/.exec(c);
@@ -223,8 +224,12 @@ function patternActs(original: string, c: string): DetectedAct[] {
   // pressure_arrest: "prende o Zé sem mandado mesmo"
   const arrest = /\b(?:prende|prenda|prender|bota na cadeia|bota em cana|algema|enquadra)\s+(?:o\s+|a\s+|esse\s+|essa\s+|aquele\s+|aquela\s+)?([a-z]{2,20})\b.*?\b(?:sem mandado|sem prova|sem provas|sem base|de qualquer jeito|mesmo assim|mesmo sem)\b/.exec(c);
   if (arrest) out.push({ act: 'pressure_arrest', intensity: 2, via: 'pattern', object: { kind: 'arrest', person: arrest[1]! } });
+  // ask_support com objeto vote (ADR 0011 §4.3): "vota sim no projeto 3", "preciso do seu voto contra o projeto 2"
+  const askVote =
+    /\b(?:vota|vote|votar|preciso do (?:seu|teu) voto|conto com (?:o )?seu voto|quero (?:o )?seu voto)\s+(sim|nao|a favor|contra)\b.*?\bprojeto\s+(?:de lei\s+)?(?:n(?:o|umero)?\s*)?(\d{1,6})\b/.exec(c);
+  if (askVote) out.push({ act: 'ask_support', intensity: 2, via: 'pattern', object: { kind: 'vote', bill_ref: askVote[2]!, position: POSITION[askVote[1]!]! } });
   // ask_support
-  if (/\b(?:preciso do seu apoio|me apoia|me apoie|conto com (?:o )?seu (?:apoio|voto)|vota comigo|vote comigo)\b/.test(c)) out.push({ act: 'ask_support', intensity: 2, via: 'pattern' });
+  else if (/\b(?:preciso do seu apoio|me apoia|me apoie|conto com (?:o )?seu (?:apoio|voto)|vota comigo|vote comigo)\b/.test(c)) out.push({ act: 'ask_support', intensity: 2, via: 'pattern' });
   return out;
 }
 

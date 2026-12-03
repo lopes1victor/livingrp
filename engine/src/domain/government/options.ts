@@ -44,6 +44,34 @@ export function resolveCohortWage(o: CohortWageOverride = {}): CohortWage {
   return { low: o.low ?? DEFAULT_COHORT_WAGE.low, mid: o.mid ?? DEFAULT_COHORT_WAGE.mid, high: o.high ?? DEFAULT_COHORT_WAGE.high };
 }
 
+/** Pesos do voto (§4.3), em milésimos inteiros: versionados em gov_rules_versions. */
+export interface VoteWeights {
+  party: number;
+  gov: number;
+  base: number;
+  deal: number;
+  theta: number;
+  epsilon: number;
+}
+
+export const DEFAULT_VOTE_WEIGHTS: VoteWeights = { party: 400, gov: 300, base: 300, deal: 250, theta: 100, epsilon: 20 };
+
+const milli = z.number().int().min(0).max(10_000);
+export const govVoteWeightsOverrideSchema = z
+  .object({ party: milli, gov: milli, base: milli, deal: milli, theta: milli, epsilon: z.number().int().min(0).max(1000) })
+  .partial()
+  .strict();
+export type VoteWeightsOverride = z.infer<typeof govVoteWeightsOverrideSchema>;
+
+export function resolveVoteWeights(o: VoteWeightsOverride = {}): VoteWeights {
+  const w = { ...DEFAULT_VOTE_WEIGHTS };
+  for (const k of Object.keys(w) as Array<keyof VoteWeights>) {
+    const v = o[k];
+    if (v !== undefined) w[k] = v;
+  }
+  return w;
+}
+
 export interface GovOptions {
   /** Só este citizenid vincula o mandato reservado ao jogador (LW_GOV_PLAYER_CITIZENID). */
   playerCitizenId?: string;
@@ -56,6 +84,23 @@ export interface GovOptions {
   prices: EconomyPrices;
   /** Semanas fechadas por passada do tesouro. */
   maxWeeksPerRun: number;
+  /** Duração da votação e prazo de sanção, em dias virtuais (LW_GOV_VOTING_DAYS, LW_GOV_SANCTION_DAYS). */
+  votingDays: number;
+  sanctionDays: number;
+  /** Pesos da função S (LW_GOV_VOTE_WEIGHTS) e o valor do cargo oferecido (LW_GOV_OFFER_APPOINT). */
+  voteWeights: VoteWeights;
+  offerAppoint: number;
+  /** Faixa das alíquotas aceitas num projeto (LW_GOV_TAX_MIN_BPS, LW_GOV_TAX_MAX_BPS). */
+  taxMinBps: number;
+  taxMaxBps: number;
+  /** Desvio máximo por área de um decreto em relação à última lei (LW_GOV_DECREE_SHIFT_BPS). */
+  decreeShiftBps: number;
+  /** Projetos do governador em votação ao mesmo tempo (LW_GOV_OPEN_BILLS_MAX). */
+  openBillsMax: number;
+  /** Semente do desempate ε (LW_GOV_WORLD_SEED). */
+  worldSeed: string;
+  /** Prazo do `appoint` depois do fechamento da votação (LW_COMMITMENT_DEFAULT_DEADLINE_H). */
+  commitmentDeadlineH: number;
 }
 
 export const DEFAULT_GOV_OPTIONS: GovOptions = {
@@ -66,6 +111,16 @@ export const DEFAULT_GOV_OPTIONS: GovOptions = {
   capConsumptionPerCapita: 100_000,
   prices: DEFAULT_ECONOMY_PRICES,
   maxWeeksPerRun: 8,
+  votingDays: 2,
+  sanctionDays: 2,
+  voteWeights: DEFAULT_VOTE_WEIGHTS,
+  offerAppoint: 250,
+  taxMinBps: 0,
+  taxMaxBps: 4000,
+  decreeShiftBps: 500,
+  openBillsMax: 3,
+  worldSeed: 'livingworld',
+  commitmentDeadlineH: 72,
 };
 
 export function govOptions(over: Partial<GovOptions> = {}): GovOptions {

@@ -60,6 +60,8 @@ const no = (reason: SocialRejection): ObjectCheck => ({ ok: false, reason });
 const OBJECT_KINDS: Partial<Record<SocialActKind, ReadonlyArray<SocialObject['kind']>>> = {
   promise: ['vote', 'appoint', 'amend', 'pay', 'meet', 'deliver_task'],
   offer_appointment: ['appoint'],
+  // Pedido de voto num projeto (ADR 0011 §4.3); sem objeto, o pedido genérico de apoio passa direto.
+  ask_support: ['vote'],
   offer_amendment: ['amend'],
   offer_bribe: ['bribe'],
   pressure_arrest: ['arrest'],
@@ -75,6 +77,7 @@ export function checkSocialObject(act: SocialActKind, object: SocialObject | und
   if (act === 'offer_bribe' && facts.target_public_role === null) return no('no_public_role');
   const kinds = OBJECT_KINDS[act];
   if (!kinds) return ok;
+  if (!object && act === 'ask_support') return ok;
   if (!object) return act === 'offer_bribe' ? no('no_quid_pro_quo') : no('no_object');
   if (!kinds.includes(object.kind)) return no('object_kind_invalid');
   switch (object.kind) {
@@ -209,6 +212,9 @@ export function confirmationQuestion(act: SocialActKind, object: SocialObject | 
     case 'offer_amendment':
       return object?.kind === 'amend' ? `Você vai apresentar uma emenda ao projeto ${object.bill_ref}?` : 'Você vai apresentar uma emenda?';
     case 'ask_support':
+      if (object?.kind === 'vote') {
+        return `Você está me pedindo para votar ${object.position === 'yes' ? 'sim' : object.position === 'no' ? 'não' : 'em branco'} no projeto ${object.bill_ref}?`;
+      }
       return 'Você está pedindo o meu apoio?';
     default:
       return 'Foi isso mesmo que você quis dizer?';

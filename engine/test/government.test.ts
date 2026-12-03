@@ -30,6 +30,8 @@ import {
   recomputeOfficeLock,
   runTreasuryChecks,
   seedGovernment,
+  spendFor,
+  spendOf,
   splitVotes,
   treasuryAccountId,
   treasuryWeeksToCheck,
@@ -515,7 +517,16 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
     expect(e6.detail.tax_unsupported).toEqual([`gov:tax:income:${P(5)}:teste:0`]);
   });
 
-  it('B1: semana sem receita (alíquotas 0 a partir de W6) não lança gasto, e a E6 espera gasto 0', async () => {
+  it('spendFor: só a semana inicial sem receita não gasta; fora dela, o gasto da lei', () => {
+    const f = { spending_weekly_cents: 100_000, shares_bps: { security: 3000, health: 2500, education: 2500, infrastructure: 2000 } };
+    const zero = { security: 0, health: 0, education: 0, infrastructure: 0 };
+    const law = { security: 30_000, health: 25_000, education: 25_000, infrastructure: 20_000 };
+    expect(spendFor(f, 0, true)).toEqual(zero);
+    expect(spendFor(f, 0, false)).toEqual(law);
+    expect(spendFor(f, 1, true)).toEqual(law);
+  });
+
+  it('decisão do guardião (parte 2): lei que zera as alíquotas a partir de W6 não zera o gasto; o tesouro pode ficar negativo, e a E6 espera o gasto da lei', async () => {
     await pool.query(
       `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
        SELECT $1, 0, 0, spending_weekly_cents, shares_bps, 'decree:teste_zero' FROM fiscal_params ORDER BY id LIMIT 1`,
@@ -523,19 +534,26 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
     );
     await closeCohortsUntil(at(7));
     const closed: Array<{ week: string; spend: Record<string, number>; tax: number }> = [];
+    while (await withTransaction(pool, (c) => closeTreasuryWeek(c, at(6), GOV)));
+    const treasury = await treasuryAccountId(pool);
+    const before = Number((await getBalance(pool, { account_id: treasury })).balance_cents);
     for (;;) {
       const s = await withTransaction(pool, (c) => closeTreasuryWeek(c, at(7), GOV));
       if (!s) break;
       closed.push({ week: s.week, spend: s.spend, tax: Object.values(s.cohort_tax).reduce((a, b) => a + b, 0) });
     }
-    expect(closed.map((x) => x.week)).toEqual([P(4), P(5), P(6)]);
-    expect(closed[2]).toEqual({ week: P(6), tax: 0, spend: { security: 0, health: 0, education: 0, infrastructure: 0 } });
-    expect(closed[1]!.tax).toBeGreaterThan(0);
-    expect(Object.values(closed[1]!.spend).every((v) => v > 0)).toBe(true);
-    expect(await count(`SELECT count(*) AS n FROM ledger_transactions WHERE idempotency_key LIKE $1`, [`gov:spend:${P(6)}:%`])).toBe(0);
+    expect(closed.map((x) => x.week)).toEqual([P(6)]);
+    const law = (await fiscalParamsFor(pool, P(6)))!;
+    expect(closed[0]).toEqual({ week: P(6), tax: 0, spend: spendOf(law) });
+    expect(Object.values(closed[0]!.spend).every((v) => v > 0)).toBe(true);
+    expect(await count(`SELECT count(*) AS n FROM ledger_transactions WHERE idempotency_key LIKE $1`, [`gov:spend:${P(6)}:%`])).toBe(4);
     expect(await count(`SELECT count(*) AS n FROM gov_treasury_weeks WHERE week = $1`, [P(6)])).toBe(1);
+    // Sem receita, o gasto sai do saldo: a dívida pública aparece no tesouro.
+    const after = Number((await getBalance(pool, { account_id: treasury })).balance_cents);
+    expect(after).toBe(before - Object.values(spendOf(law)).reduce((a, b) => a + b, 0));
+    expect(after).toBeLessThan(0);
     const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(6)));
-    expect(e6.detail).toMatchObject({ cohort_tax: [], spend: [] });
+    expect(e6.detail, JSON.stringify(e6.detail)).toMatchObject({ cohort_tax: [], spend: [] });
   });
 
   async function closeCohortsUntil(t: Date): Promise<void> {

@@ -236,6 +236,15 @@ export async function collectMetrics(
     ),
   ]);
 
+  // Governo (ADR 0011 §9): só contagens globais, sem id, nome, voto nominal nem valor. As tabelas
+  // são pequenas (projetos por semana, um voto por deputado e projeto). gov_actions_total{result}
+  // chega com o painel (parte 3).
+  const [govBills, govVotes, govCap] = await Promise.all([
+    q<{ status: string; n: string }>(`SELECT status, count(*) AS n FROM bills GROUP BY 1 ORDER BY 1`),
+    q<{ vote: string; n: string }>(`SELECT vote, count(*) AS n FROM bill_votes GROUP BY 1 ORDER BY 1`),
+    q<{ n: string }>(`SELECT count(*) AS n FROM system_alerts WHERE kind = 'gov.cohort_tax_cap_exceeded'`),
+  ]);
+
   const rate = eventRates[0]!;
   const proc = opts.metrics?.snapshot();
   const stuck = stuckRate[0]!;
@@ -336,6 +345,11 @@ export async function collectMetrics(
       // Aproximados (maior seq; a sequência pode ter buracos): para tendência, não para auditoria.
       social_acts_total_approx: num(totals[0]?.acts),
       relationship_entries_total_approx: num(totals[0]?.entries),
+    },
+    government: {
+      gov_bills_total: Object.fromEntries(govBills.map((r) => [r.status, num(r.n)])),
+      gov_votes_total: Object.fromEntries(govVotes.map((r) => [r.vote, num(r.n)])),
+      gov_cohort_tax_cap_exceeded_total: num(govCap[0]?.n),
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {

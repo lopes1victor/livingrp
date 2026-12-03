@@ -8,7 +8,7 @@ import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
-import { GovTreasuryWorker, govOptions, resolveCohortWage } from './domain/government/index.js';
+import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, govOptions, resolveCohortWage, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -210,6 +210,26 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const relations = loadRelConfig(process.env);
   // A versão das regras do replay nasce no boot, numa transação própria (nenhum turno a cria).
   await warmRulesVersion(pool, relations.rules);
+  // Governo (ADR 0011): opções únicas para o tesouro, o legislativo e o lobby por conversa.
+  const govOpts = govOptions({
+    termDays: config.LW_GOV_TERM_DAYS,
+    turnoutBps: config.LW_GOV_TURNOUT_BPS,
+    cohortWage: resolveCohortWage(config.LW_GOV_COHORT_WAGE),
+    capWagePerWorker: config.LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER,
+    capConsumptionPerCapita: config.LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA,
+    prices: resolveEconomyPrices(config.LW_ECON_PRICES),
+    maxWeeksPerRun: config.LW_ECON_MAX_WEEKS_PER_RUN,
+    votingDays: config.LW_GOV_VOTING_DAYS,
+    sanctionDays: config.LW_GOV_SANCTION_DAYS,
+    voteWeights: resolveVoteWeights(config.LW_GOV_VOTE_WEIGHTS),
+    offerAppoint: config.LW_GOV_OFFER_APPOINT,
+    taxMinBps: config.LW_GOV_TAX_MIN_BPS,
+    taxMaxBps: config.LW_GOV_TAX_MAX_BPS,
+    decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
+    openBillsMax: config.LW_GOV_OPEN_BILLS_MAX,
+    worldSeed: config.LW_GOV_WORLD_SEED,
+    commitmentDeadlineH: relations.commitmentDefaultDeadlineH,
+  });
   const agent = new AgentService({
     pool,
     clock,
@@ -219,6 +239,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     rulesParser,
     metrics,
     relations,
+    ...(config.LW_GOV_ENABLED ? { politics: new GovernmentPolitics(relations, govOpts) } : {}),
     config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });
   logger.info({ parser: agent.parserName }, 'agente: parser do turno');
@@ -287,21 +308,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   }
   const govTreasury =
     config.LW_GOV_ENABLED && config.LW_ECON_ENABLED
-      ? new GovTreasuryWorker(
-          pool,
-          govOptions({
-            termDays: config.LW_GOV_TERM_DAYS,
-            turnoutBps: config.LW_GOV_TURNOUT_BPS,
-            cohortWage: resolveCohortWage(config.LW_GOV_COHORT_WAGE),
-            capWagePerWorker: config.LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER,
-            capConsumptionPerCapita: config.LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA,
-            prices: resolveEconomyPrices(config.LW_ECON_PRICES),
-            maxWeeksPerRun: config.LW_ECON_MAX_WEEKS_PER_RUN,
-          }),
-          logger,
-        )
+      ? new GovTreasuryWorker(pool, govOpts, logger)
       : null;
   govTreasury?.start();
+  // Legislativo (sessões, sanções, posses): só com LW_GOV_ENABLED; não depende da economia.
+  const govLegislature = config.LW_GOV_ENABLED ? new GovLegislatureWorker(pool, relations, govOpts, logger) : null;
+  govLegislature?.start();
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
   const relationsConsumer = new RelationshipEventConsumer({ pool, cfg: relations, now: (c) => clock.peek(c), logger });
@@ -345,6 +357,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await reconciliations.stop();
       await economy?.stop();
       await govTreasury?.stop();
+      await govLegislature?.stop();
       await promotions.stop();
       await relationsConsumer.stop();
       outbox.stopExpiry();

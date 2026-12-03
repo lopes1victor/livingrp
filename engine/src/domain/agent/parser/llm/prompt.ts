@@ -27,7 +27,7 @@ Atos sociais (campo social_acts, opcional; deixe vazio se não houver):
 - promise: o contato promete algo verificável (object_kind pay/vote/meet; valores em centavos; deadline).
 - offer_bribe: oferece dinheiro em troca de um ato do cargo da pessoa (object_kind bribe; amount_cents; quid).
 - pressure_arrest: manda a pessoa prender alguém sem base (object_kind arrest; person).
-- offer_appointment, offer_amendment, ask_support, ask_favor: propostas políticas e pedidos.
+- offer_appointment (object_kind appoint; office), offer_amendment, ask_support (object_kind vote quando pede o voto num projeto: bill_ref, vote_position), ask_favor: propostas políticas e pedidos.
 - Só classifique. Atos sobre terceiros ("o Zé é um ladrão") não entram.
 
 Regras:
