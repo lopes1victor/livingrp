@@ -116,7 +116,7 @@ async function processCitizen(
     if (Date.parse(pos.eta_virtual) > now.getTime()) return;
     const arrival: LogicalPosition =
       typeof pos.to === 'string' ? { kind: 'at_place', place_id: pos.to } : { kind: 'coords', ...pos.to };
-    const r = await moveCitizenTx(client, { citizenId, to: arrival, causedBy: ctx.causedBy, expectedFrom: pos });
+    const r = await moveCitizenTx(client, { citizenId, to: arrival, causedBy: ctx.causedBy, expectedFrom: pos, at: now });
     stats.arrived++;
     citizen = r.citizen;
     pos = arrival;
@@ -264,7 +264,7 @@ export async function runRoutineArrivals(ctx: TickContext, opts: RoutineOptions 
         ) {
           const arrival: LogicalPosition =
             typeof pos.to === 'string' ? { kind: 'at_place', place_id: pos.to } : { kind: 'coords', ...pos.to };
-          await moveCitizenTx(client, { citizenId: id, to: arrival, causedBy: ctx.causedBy, expectedFrom: pos });
+          await moveCitizenTx(client, { citizenId: id, to: arrival, causedBy: ctx.causedBy, expectedFrom: pos, at: ctx.virtualTime });
           arrived++;
         }
       }

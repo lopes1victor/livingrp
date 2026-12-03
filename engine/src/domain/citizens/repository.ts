@@ -27,6 +27,7 @@ export type CitizenInvariantCode =
   | 'position_conflict'
   | 'invalid_transit_origin'
   | 'invalid_transit_end'
+  | 'invalid_transit_exit'
   | 'teleport_forbidden'
   | 'vehicle_not_owned'
   | 'vehicle_in_use'
@@ -284,6 +285,13 @@ export const PRIVILEGED_CAUSE_PREFIXES = ['admin:', 'seed:'] as const;
 /** Distância máxima (m) entre coords e um lugar para "entrar" nele a partir de coords. */
 export const ARRIVAL_RADIUS_M = 150;
 
+/**
+ * Tolerância para sair de um trajeto por coords: o ponto tem de estar a até essa distância do
+ * ponto interpolado do trajeto no instante do movimento (sem isso, in_transit → coords seria
+ * um salto para qualquer lugar). A posição que a camada física reporta usa syncFromPhysicalTx.
+ */
+export const TRANSIT_EXIT_TOLERANCE_M = ARRIVAL_RADIUS_M;
+
 export function isPrivilegedCause(causedBy: string): boolean {
   return PRIVILEGED_CAUSE_PREFIXES.some((p) => causedBy.startsWith(p));
 }
@@ -299,6 +307,12 @@ export interface MoveCitizenInput {
    * concorrentes que passam nas regras terminam com a última gravando por cima.
    */
   expectedFrom?: LogicalPosition | null;
+  /**
+   * Instante VIRTUAL do movimento. Usado para validar a saída de um trajeto por coords (o ponto
+   * tem de estar perto do interpolado nesse instante). Informe sempre ao interromper um
+   * trajeto; sem ele vale o relógio persistido (world_clock), que pode estar atrasado.
+   */
+  at?: Date;
   /**
    * Autorização explícita para salto direto (sair de um lugar sem in_transit, encerrar um
    * trajeto fora do destino, entrar num lugar longe dele). Quem pode usar: o seed, a CLI e o
@@ -564,6 +578,20 @@ async function moveCitizenCore(
   }
 
   checkTransition(current, target, places, directJump);
+  // Sair de um trajeto por coords só pelo ponto do trajeto naquele instante (todos os
+  // chamadores; o salto direto autorizado fica de fora). Fecha o in_transit → coords arbitrário.
+  if (!directJump && current?.kind === 'in_transit' && target.kind === 'coords') {
+    const at =
+      input.at ?? (await client.query<{ virtual_time: Date }>('SELECT virtual_time FROM world_clock WHERE id')).rows[0]?.virtual_time ?? new Date();
+    const expected = await positionXyzAt(client, current, at);
+    const off = distance(expected, target);
+    if (off > TRANSIT_EXIT_TOLERANCE_M) {
+      throw new CitizenInvariantError(
+        'invalid_transit_exit',
+        `saída do trajeto a ${Math.round(off)} m do ponto do trajeto em ${at.toISOString()} (máx. ${TRANSIT_EXIT_TOLERANCE_M} m)`,
+      );
+    }
+  }
 
   let vehicleMoved: string | null = null;
   if (target.kind === 'in_transit' && target.vehicle_id !== undefined) {

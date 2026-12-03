@@ -1,7 +1,7 @@
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { withTransaction, type Pool } from '../src/db.js';
-import {
+import { positionXyzAt,
   CitizenInvariantError,
   getCitizen,
   getCurrentHousehold,
@@ -256,9 +256,19 @@ describe('invariantes de posição do cidadão', () => {
       'invalid_transit_origin',
     );
 
-    // Interrupção no caminho (ex.: camada física reporta onde o ped está).
+    // Interrupção no caminho: só pelo ponto do trajeto naquele instante (com tolerância).
+    const mid = new Date('2026-12-03T11:13:30Z');
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: { kind: 'coords', x: 500, y: 500, z: 30 }, causedBy: 'event:salto', at: mid }),
+      'invalid_transit_exit',
+    );
+    // Mesmo ponto, mas num instante em que o trajeto ainda estava no começo: longe demais.
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: { kind: 'coords', x: -150, y: -1200, z: 30 }, causedBy: 'event:cedo', at: new Date('2026-12-03T11:00:00Z') }),
+      'invalid_transit_exit',
+    );
     const stuck: LogicalPosition = { kind: 'coords', x: -150, y: -1200, z: 30 };
-    await moveCitizen(pool, { citizenId: CARLOS, to: stuck, causedBy: 'event:stuck' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: stuck, causedBy: 'event:stuck', at: mid });
     await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'event:x' }), 'teleport_forbidden');
 
     const nearCityHall: LogicalPosition = { kind: 'coords', x: cityHallPlace.x + 20, y: cityHallPlace.y, z: cityHallPlace.z };
@@ -356,8 +366,10 @@ describe('invariantes do veículo no deslocamento', () => {
     expect(await carPosition()).toEqual(carlosPos);
 
     // Interrupção no caminho: o carro fica onde o Carlos ficou.
-    const stop: LogicalPosition = { kind: 'coords', x: 500, y: -500, z: 40 };
-    await moveCitizen(pool, { citizenId: CARLOS, to: stop, causedBy: 'event:vehicle_stuck' });
+    if (carlosPos?.kind !== 'in_transit') throw new Error('trajeto esperado');
+    const stopAt = new Date('2026-12-03T10:10:00Z');
+    const stop: LogicalPosition = { kind: 'coords', ...(await positionXyzAt(pool, carlosPos, stopAt)) };
+    await moveCitizen(pool, { citizenId: CARLOS, to: stop, causedBy: 'event:vehicle_stuck', at: stopAt });
     expect(await carPosition()).toEqual(stop);
     await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta', directJump: ADMIN });
     await adminSetVehiclePosition(AT_HOME);

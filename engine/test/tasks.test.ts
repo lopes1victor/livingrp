@@ -657,3 +657,95 @@ describe('pendências do C3', () => {
     }
   });
 });
+
+describe('follow-up do #37: trilha de posição', () => {
+  async function trail(npc: string, taskId: string) {
+    const { rows } = await db.pool.query<{ to_position: Record<string, unknown> }>(
+      'SELECT to_position FROM citizen_position_log WHERE citizen_id = $1 AND caused_by = $2 ORDER BY id',
+      [npc, `task:${taskId}`],
+    );
+    return rows.map((r) => r.to_position);
+  }
+  async function params(taskId: string) {
+    const { rows } = await db.pool.query('SELECT params FROM tasks WHERE id = $1', [taskId]);
+    return rows[0].params;
+  }
+
+  it('(1) duração real: o trecho parte no npc.materialize e chega na conclusão', async () => {
+    const npc = await newNpc();
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
+    const materializedAt = (await params(d!)).materialized_at_virtual as string;
+    advanceMinutes(12);
+    await entity(npc, d!, 'arrived');
+    await entity(npc, d!, 'player_left_vehicle');
+    const transit = (await trail(npc, d!)).find((p) => p.kind === 'in_transit')!;
+    expect(transit.departed_at_virtual).toBe(materializedAt);
+    const minutes = (Date.parse(transit.eta_virtual as string) - Date.parse(materializedAt)) / 60_000;
+    expect(minutes).toBeGreaterThanOrEqual(11.9);
+  });
+
+  it('(2) NPC em trajeto da rotina sai pelo ponto interpolado (a âncora do materialize), nunca direto para o destino', async () => {
+    const npc = await newNpc();
+    const vt = clock.now();
+    const routine = {
+      kind: 'in_transit',
+      from: SEED_IDS.places.cityHall,
+      to: SEED_IDS.places.taxiStand,
+      departed_at_virtual: new Date(vt.getTime() - 60_000).toISOString(),
+      eta_virtual: new Date(vt.getTime() + 600_000).toISOString(),
+    };
+    await withTransaction(db.pool, async (c) => {
+      await c.query(`SELECT lw_set_cause('position_cause', 'tick:routine:teste')`);
+      await c.query(`UPDATE citizens SET logical_position = $2 WHERE id = $1`, [npc, JSON.stringify(routine)]);
+    });
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
+    const anchor = (await params(d!)).materialize_anchor as { x: number; y: number; z: number };
+    advanceMinutes(5);
+    await entity(npc, d!, 'arrived');
+    await entity(npc, d!, 'player_left_vehicle');
+    const t = await trail(npc, d!);
+    expect(t.map((p) => p.kind)).toEqual(['coords', 'in_transit', 'at_place']);
+    expect(t[0]!.x as number).toBeCloseTo(anchor.x, 3);
+    expect(t[0]!.y as number).toBeCloseTo(anchor.y, 3);
+    expect(t[2]).toEqual({ kind: 'at_place', place_id: HOSPITAL.place_id });
+  });
+
+  it('(3) cancelado sem coords da ponte: usa o último npc.entity.state da tarefa', async () => {
+    const npc = await newNpc();
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
+    advanceMinutes(3);
+    const seen = { x: -230, y: -930, z: 31 };
+    await ingestEvents({ pool: db.pool, registry: events, logger, clock }, [
+      {
+        id: randomUUID(),
+        type: 'npc.entity.state',
+        occurred_at: new Date().toISOString(),
+        payload: { citizen_id: npc, task_id: d, state: 'stuck', detail: 'recover:1', coords: seen, heading: 0 },
+      },
+    ]);
+    await withTransaction(db.pool, (c) => engine.cancelTasks(c, [d!], 'requester_cancel', `decision:${randomUUID()}`));
+    await outbox.report((await lastCommand(d!, 'npc.dematerialize')).id, { status: 'ok', data: { hidden: true } });
+    expect((await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position).toEqual({
+      kind: 'coords',
+      ...seen,
+    });
+  });
+
+  it('(3) cancelado sem coords e sem npc.entity.state: usa a âncora do npc.materialize', async () => {
+    const npc = await newNpc();
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
+    const anchor = (await params(d!)).materialize_anchor as { x: number; y: number; z: number };
+    await withTransaction(db.pool, (c) => engine.cancelTasks(c, [d!], 'requester_cancel', `decision:${randomUUID()}`));
+    await outbox.report((await lastCommand(d!, 'npc.dematerialize')).id, { status: 'failed', detail: 'passenger_aboard', data: {} });
+    expect((await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position).toEqual({
+      kind: 'coords',
+      ...anchor,
+    });
+    const unknown = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'task.end_position_unknown' AND payload->>'task_id' = $1`, [d]);
+    expect(unknown.rowCount).toBe(0);
+  });
+});
