@@ -15,7 +15,12 @@ import { estimateReplyTokens, renderReplyPrompt } from './prompt.js';
 /** Teto de saída da resposta: 280 caracteres cabem com folga; o raciocínio, se houver, também conta. */
 export const REPLY_MAX_TOKENS = 1024;
 
-export const ReplyWire = z.object({ text: z.string() });
+/**
+ * Texto e a posição dele sobre ir até o contato. O stance é conferido contra a Decision e o plano
+ * (checkStance) antes do ReplyGuard: decline/clarify/conversa/contraproposta sem ida real não
+ * aceitam coming; aceite com tarefa de movimento não aceita not_coming.
+ */
+export const ReplyWire = z.object({ text: z.string(), stance: z.enum(['coming', 'not_coming', 'neutral']) });
 const zodFormat = zodOutputFormat(ReplyWire);
 
 type ReplyParseResult = { ok: true; value: z.infer<typeof ReplyWire> } | { ok: false; error: string };
@@ -66,6 +71,7 @@ export class LlmReplyComposer implements ReplyTextComposer {
     if (!reservation) return { ok: false, reason: 'budget_exhausted' };
 
     let committed = false;
+    let responded = false;
     try {
       const res = await this.client.messages.parse(
         {
@@ -80,18 +86,20 @@ export class LlmReplyComposer implements ReplyTextComposer {
         },
         { timeout: this.cfg.timeoutMs, maxRetries: this.cfg.maxRetries, ...(signal ? { signal } : {}) },
       );
+      responded = true;
       await this.budget.commit(reservation, res.usage);
       committed = true;
       if (res.stop_reason === 'refusal') return { ok: false, reason: 'refusal' };
       if (res.stop_reason === 'max_tokens' || !res.parsed_output) return { ok: false, reason: 'max_tokens' };
       if (!res.parsed_output.ok) return { ok: false, reason: 'schema_invalid' };
       this.breaker.success();
-      return { ok: true, text: res.parsed_output.value.text };
+      return { ok: true, text: res.parsed_output.value.text, stance: res.parsed_output.value.stance };
     } catch (err) {
       const reason: ReplyFallback =
         err instanceof Anthropic.APIUserAbortError || err instanceof Anthropic.APIConnectionTimeoutError ? 'timeout' : 'api_error';
       if (!committed) {
-        if (reason === 'timeout') await this.budget.commitEstimated(reservation);
+        // Resposta recebida e falha só ao lançar o uso: o gasto aconteceu, fica o estimado.
+        if (reason === 'timeout' || responded) await this.budget.commitEstimated(reservation);
         else await this.budget.release(reservation);
       }
       this.breaker.failure();

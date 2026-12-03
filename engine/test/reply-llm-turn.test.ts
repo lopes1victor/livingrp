@@ -5,6 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AgentService } from '../src/agent/DecisionCommitter.js';
+import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
@@ -117,7 +118,7 @@ describe('a conversa com a Marta (teste em jogo)', () => {
   it('desconhecido diz ser o esposo: o contexto mostra família, relação e histórico; o texto do LLM sai', async () => {
     const p = await newPlayer();
     const { composer, calls } = fakeComposer((i) =>
-      i.message.includes('esposo') ? { ok: true, text: 'Esposo? Meu marido é o Carlos. Quem é você?' } : { ok: true, text: 'Oi! Quem fala?' },
+      i.message.includes('esposo') ? { ok: true, text: 'Esposo? Meu marido é o Carlos. Quem é você?', stance: 'neutral' } : { ok: true, text: 'Oi! Quem fala?', stance: 'neutral' },
     );
     const agent = agentWith(composer);
 
@@ -151,7 +152,7 @@ describe('a conversa com a Marta (teste em jogo)', () => {
     expect(prompt).toMatch(/<mensagem_do_contato>\neu sou seu esposo\n<\/mensagem_do_contato>$/);
 
     const row = await decisionRow(r2.decision_id!);
-    expect(row.reply_target.composed).toEqual({ text: 'Esposo? Meu marido é o Carlos. Quem é você?', source: 'llm' });
+    expect(row.reply_target.composed).toEqual({ text: 'Esposo? Meu marido é o Carlos. Quem é você?', source: 'llm', stance: 'neutral' });
   });
 
   it('o marido (mesmo domicílio) é reconhecido como família', async () => {
@@ -159,7 +160,7 @@ describe('a conversa com a Marta (teste em jogo)', () => {
     const { rows } = await db.pool.query<{ household_id: string }>(`SELECT household_id FROM household_members WHERE citizen_id = '10000000-0000-4000-8000-000000000002'`);
     // Jogador que mora na casa como cônjuge do chefe da casa: para a Marta, é da família.
     await db.pool.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'relative')`, [rows[0]!.household_id, p.id]);
-    const { composer, calls } = fakeComposer(() => ({ ok: true, text: 'Oi, tudo bem por aí?' }));
+    const { composer, calls } = fakeComposer(() => ({ ok: true, text: 'Oi, tudo bem por aí?', stance: 'neutral' }));
     await agentWith(composer).processInbound(await toMarta(p, 'Oi'));
     expect(calls[0]!.speaker).toMatchObject({ relation: 'family', family_relation: 'parente', name: 'Jogador' });
     await db.pool.query(`DELETE FROM household_members WHERE citizen_id = $1`, [p.id]);
@@ -170,7 +171,7 @@ describe('guardas e fallback no turno', () => {
   it('número fora de reply_facts: template, motivo gravado e métrica', async () => {
     const p = await newPlayer();
     const metrics = new EngineMetrics();
-    const { composer } = fakeComposer(() => ({ ok: true, text: 'Oi! Me liga às 9 que a gente conversa.' }));
+    const { composer } = fakeComposer(() => ({ ok: true, text: 'Oi! Me liga às 9 que a gente conversa.', stance: 'neutral' }));
     const r = await agentWith(composer, metrics).processInbound(await toMarta(p, 'Oi'));
     const row = await decisionRow(r.decision_id!);
     const ctx = { decision_id: r.decision_id!, requester_label: row.reply_target.requester_label, npc_name: row.reply_target.npc_name };
@@ -183,7 +184,7 @@ describe('guardas e fallback no turno', () => {
 
   it('quebra de imersão: template', async () => {
     const p = await newPlayer();
-    const { composer } = fakeComposer(() => ({ ok: true, text: 'Relaxa, sou só um bot aqui.' }));
+    const { composer } = fakeComposer(() => ({ ok: true, text: 'Relaxa, sou só um bot aqui.', stance: 'neutral' }));
     const r = await agentWith(composer).processInbound(await toMarta(p, 'Oi'));
     expect((await decisionRow(r.decision_id!)).reply_target.composed).toMatchObject({ source: 'template', violations: expect.arrayContaining(['immersion']) });
   });
@@ -212,7 +213,7 @@ describe('guardas e fallback no turno', () => {
 describe('idempotência (decision:<id>:reply)', () => {
   it('reprocesso da resposta não chama o LLM de novo e não duplica o comando', async () => {
     const p = await newPlayer();
-    const { composer, calls } = fakeComposer(() => ({ ok: true, text: 'Oi! Quem fala?' }));
+    const { composer, calls } = fakeComposer(() => ({ ok: true, text: 'Oi! Quem fala?', stance: 'neutral' }));
     const agent = agentWith(composer);
     const d = await agent.decide(await toMarta(p, 'Oi'));
     expect(d.status).toBe('decided');
@@ -235,9 +236,91 @@ describe('idempotência (decision:<id>:reply)', () => {
       `UPDATE agent_decisions SET reply_target = reply_target || '{"composed":{"text":"Oi, quem é?","source":"llm"}}'::jsonb WHERE id = $1`,
       [d.decision_id],
     );
-    const { composer, calls } = fakeComposer(() => ({ ok: true, text: 'outro texto' }));
+    const { composer, calls } = fakeComposer(() => ({ ok: true, text: 'outro texto', stance: 'neutral' }));
     await agentWith(composer).deliverReply(d.decision_id!);
     expect(calls).toHaveLength(0);
     expect(await replies(d.decision_id!)).toEqual(['Oi, quem é?']);
+  });
+});
+
+describe('revisão do #84: corrida entre raias e a varredura de respostas', () => {
+  /** Compositor que só responde quando o teste solta a trava. */
+  function gatedComposer() {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let entered!: () => void;
+    const started = new Promise<void>((r) => {
+      entered = r;
+    });
+    const calls: ReplyComposeInput[] = [];
+    const composer: ReplyTextComposer = {
+      name: 'llm',
+      compose: async (input) => {
+        calls.push(input);
+        entered();
+        await gate;
+        return { ok: true, text: 'Oi! Quem fala?', stance: 'neutral' };
+      },
+    };
+    return { composer, calls, release, started };
+  }
+
+  it('duas raias entregando a mesma resposta: o LLM é chamado uma vez e sai um comando', async () => {
+    const p = await newPlayer();
+    const g = gatedComposer();
+    const a = agentWith(g.composer);
+    const b = agentWith(g.composer);
+    const d = await a.decide(await toMarta(p, 'Oi'));
+    const first = a.deliverReply(d.decision_id!);
+    await g.started;
+    // A segunda raia vê a composição reivindicada: não paga o LLM nem envia o template por cima.
+    expect(await b.deliverReply(d.decision_id!)).toBe(false);
+    g.release();
+    expect(await first).toBe(true);
+    expect(g.calls).toHaveLength(1);
+    expect(await replies(d.decision_id!)).toEqual(['Oi! Quem fala?']);
+    expect((await decisionRow(d.decision_id!)).reply_target).not.toHaveProperty('composing_at');
+  });
+
+  it('a varredura de respostas pendentes não espera o LLM nem chama de novo', async () => {
+    const p = await newPlayer();
+    const g = gatedComposer();
+    const a = agentWith(g.composer);
+    const worker = new AgentTurnWorker({ pool: db.pool, agent: agentWith(g.composer), logger }, { pollMs: 60_000, concurrency: 4 });
+    const d = await a.decide(await toMarta(p, 'Oi'));
+    const running = a.deliverReply(d.decision_id!);
+    await g.started;
+    // pump() volta com a trava ainda fechada: a resposta em composição fica de fora da varredura.
+    await (worker as unknown as { pump(): Promise<void> }).pump();
+    await (worker as unknown as { idle(): Promise<void> }).idle();
+    expect(g.calls).toHaveLength(1);
+    g.release();
+    await running;
+    await worker.stop();
+    expect(g.calls).toHaveLength(1);
+    expect(await replies(d.decision_id!)).toEqual(['Oi! Quem fala?']);
+  });
+
+  it('reivindicação expirada (instância caiu no meio): outra raia compõe e envia', async () => {
+    const p = await newPlayer();
+    const a = agentWith();
+    const d = await a.decide(await toMarta(p, 'Oi'));
+    await db.pool.query(
+      `UPDATE agent_decisions SET reply_target = reply_target || jsonb_build_object('composing_at', now() - interval '1 hour') WHERE id = $1`,
+      [d.decision_id],
+    );
+    const { composer, calls } = fakeComposer(() => ({ ok: true, text: 'Oi, quem é?', stance: 'neutral' }));
+    expect(await agentWith(composer).deliverReply(d.decision_id!)).toBe(true);
+    expect(calls).toHaveLength(1);
+    expect(await replies(d.decision_id!)).toEqual(['Oi, quem é?']);
+  });
+
+  it('stance contraditório no turno: template', async () => {
+    const p = await newPlayer();
+    const { composer } = fakeComposer(() => ({ ok: true, text: 'Pode deixar comigo.', stance: 'coming' }));
+    const r = await agentWith(composer).processInbound(await toMarta(p, 'Oi'));
+    expect((await decisionRow(r.decision_id!)).reply_target.composed).toMatchObject({ source: 'template', fallback: 'guard', violations: ['stance'] });
   });
 });

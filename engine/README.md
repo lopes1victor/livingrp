@@ -361,15 +361,20 @@ mesmo cliente, modelo e orçamento do parser (`purpose = 'reply'`). Ele recebe a
 (nome, idade, ocupação, jeito, família da casa), como o NPC conhece quem escreveu (família,
 patrão, alguém que já escreveu ou desconhecido; nunca pelo que o contato diz de si), o tom do par
 (ADR 0010), as últimas trocas do par pelo tempo virtual e a mensagem original delimitada, só como
-tom. A saída (`{ text }`, até 280 caracteres) passa pelo `ReplyGuard` (números só de
-`reply_facts`, sem aceite em recusa/pergunta, sem recusa em aceite, tamanho, sem URL nem
-marcação) e pelo `ImmersionGuard`. Guarda reprovada, timeout, erro ou orçamento esgotado:
+tom (sem os sinais `<` e `>`). A saída é `{ text, stance }` (até 280 caracteres; `stance` ∈
+`coming`/`not_coming`/`neutral`). O stance é conferido contra a decisão e o plano: sem ida real
+(tarefa de movimento, ou corrida em andamento relatada) nunca `coming`; aceite com movimento nunca
+`not_coming`. Depois, o `ReplyGuard` (números, em algarismos ou por extenso, só de
+`reply_facts`; sem aceite, inclusive coloquial, em recusa, pergunta, conversa ou contraproposta;
+sem recusa em aceite; tamanho; sem URL nem marcação) e o `ImmersionGuard`. Guarda reprovada, timeout, erro ou orçamento esgotado:
 template, com o motivo em `agent_decisions.reply_target.composed` e as contagens
 `reply_compose_total` e `reply_guard_rejections_total` em `/v1/admin/metrics`.
 
-A chamada acontece fora de transação, antes da 2ª transação (`decision:<id>:reply`), e o texto
-fica gravado em `reply_target.composed`: o reprocesso reaproveita o texto e nunca chama o LLM de
-novo. Pergunta meta, pergunta de confirmação social e limite de mensagens ficam sempre no
+A chamada acontece fora de transação, antes da 2ª transação (`decision:<id>:reply`). Antes de
+chamar, a decisão é reivindicada (`reply_target.composing_at`, com expiração acima do prazo do
+LLM): outra raia, a varredura de respostas pendentes ou outra instância não chamam o LLM de novo
+nem enviam o template por cima. A varredura roda as respostas pendentes na raia do NPC, sem
+esperar o LLM. O texto fica gravado em `reply_target.composed`: o reprocesso o reaproveita. Pergunta meta, pergunta de confirmação social e limite de mensagens ficam sempre no
 template. O texto nunca altera estado. Desligado, nada muda.
 
 ### Worker de turno (ADR 0004 §4.1/§4.5, PER-04)

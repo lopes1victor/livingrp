@@ -5,18 +5,26 @@ import type { PoolClient } from '../db.js';
 import type { DialogueTurn, ReplyPersona, ReplySpeaker, Tone } from '../domain/agent/index.js';
 import { readRecentDialogue } from './ContextAssembler.js';
 
-
 type Role = 'head' | 'spouse' | 'child' | 'parent' | 'relative' | 'other';
 
-/** Vínculo de `other` visto por quem tem o papel `self` no domicílio. */
+/**
+ * Vínculo de `other` visto por quem tem o papel `self` no domicílio. `parent` é pai/mãe do chefe:
+ * para o chefe é pai/mãe, para o cônjuge é sogro/sogra e para o filho é avô/avó.
+ */
 export function familyRelation(self: Role, other: Role, otherSex: 'f' | 'm' | null): string {
-  const f = otherSex === 'f';
-  const couple = (self === 'head' && other === 'spouse') || (self === 'spouse' && other === 'head');
-  if (couple) return f ? 'esposa' : 'marido';
-  if (other === 'child' && (self === 'head' || self === 'spouse')) return f ? 'filha' : 'filho';
-  if (self === 'child' && (other === 'head' || other === 'spouse')) return f ? 'mãe' : 'pai';
-  if (other === 'parent') return f ? 'mãe' : 'pai';
-  if (self === 'child' && other === 'child') return f ? 'irmã' : 'irmão';
+  const w = (m: string, f: string) => (otherSex === 'f' ? f : m);
+  const parents = new Set<Role>(['head', 'spouse']);
+  if (parents.has(self) && parents.has(other)) return w('marido', 'esposa');
+  if (parents.has(self) && other === 'child') return w('filho', 'filha');
+  if (self === 'head' && other === 'parent') return w('pai', 'mãe');
+  if (self === 'spouse' && other === 'parent') return w('sogro', 'sogra');
+  if (self === 'child' && parents.has(other)) return w('pai', 'mãe');
+  if (self === 'child' && other === 'child') return w('irmão', 'irmã');
+  if (self === 'child' && other === 'parent') return w('avô', 'avó');
+  if (self === 'parent' && other === 'head') return w('filho', 'filha');
+  if (self === 'parent' && other === 'spouse') return w('genro', 'nora');
+  if (self === 'parent' && other === 'child') return w('neto', 'neta');
+  if (self === 'parent' && other === 'parent') return w('marido', 'esposa');
   return 'parente';
 }
 
@@ -52,7 +60,7 @@ function personalityWords(p: Record<string, number> | undefined, sex: 'f' | 'm' 
   if (hi('conscientiousness')) out.push('responsável');
   if (lo('conscientiousness')) out.push(g('desleixado'));
   if (hi('neuroticism')) out.push(g('ansioso'));
-  if (lo('neuroticism')) out.push('tranquila');
+  if (lo('neuroticism')) out.push(g('tranquilo'));
   if (hi('openness')) out.push(g('curioso'));
   return out;
 }
@@ -93,7 +101,7 @@ export async function readReplyContext(
       ORDER BY o.joined_at, c.first_name`,
     [npcId],
   );
-  const family = fam.rows.map((r) => ({ id: r.citizen_id, relation: familyRelation(r.self_role, r.role, r.sex), name: r.first_name }));
+  const family = fam.rows.map((r) => ({ id: r.citizen_id, relation: familyRelation(r.self_role, r.role, r.sex), name: r.first_name, sex: r.sex }));
 
   const persona: ReplyPersona = {
     name: npc.first_name,
@@ -114,9 +122,12 @@ export async function readReplyContext(
   const member = family.find((m) => m.id === requesterId);
   let speaker: ReplySpeaker;
   if (member) {
-    speaker = { relation: 'family', family_relation: member.relation, name: member.name, label: args.label };
+    speaker = { relation: 'family', family_relation: member.relation, name: member.name, label: args.label, ...(member.sex ? { sex: member.sex } : {}) };
   } else if (occ.rows[0]?.employer_citizen_id === requesterId) {
-    speaker = { relation: 'employer', label: args.label };
+    // Patrão: a pessoa sabe quem é (concordância pelo sexo do cadastro, se houver).
+    const boss = await client.query<{ sex: 'f' | 'm' | null }>('SELECT sex FROM citizens WHERE id = $1', [requesterId]);
+    const sex = boss.rows[0]?.sex;
+    speaker = { relation: 'employer', label: args.label, ...(sex ? { sex } : {}) };
   } else {
     const rel = await client.query<{ interactions: number }>(
       'SELECT interactions FROM relationship_state WHERE subject_id = $1 AND object_id = $2',

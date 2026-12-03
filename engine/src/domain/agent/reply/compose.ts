@@ -7,7 +7,7 @@ import type { DialogueTurn } from '../context.js';
 import type { Tone } from '../social/tone.js';
 import type { Decision } from '../validate/types.js';
 import type { ImmersionMetricsSink } from './ImmersionGuard.js';
-import type { ReplyViolation } from './ReplyGuard.js';
+import { checkStance, type ReplyStance, type ReplyViolation } from './ReplyGuard.js';
 import { selectReply, templateReply, type ReplyContext } from './templates.js';
 
 /** Quem é a pessoa que responde (só dados dela). */
@@ -35,6 +35,8 @@ export interface ReplySpeaker {
   family_relation?: string;
   /** Primeiro nome, só quando a pessoa conhece o contato (família ou patrão). */
   name?: string;
+  /** Sexo do contato, se a pessoa sabe (concordância do tom). */
+  sex?: 'f' | 'm';
   /** Como a pessoa chama o contato (rótulo do motor). */
   label: string;
   tone?: Tone;
@@ -67,7 +69,8 @@ export type ReplyFallback =
   | 'guard'
   | 'contract';
 
-export type ReplyCandidate = { ok: true; text: string } | { ok: false; reason: ReplyFallback };
+/** stance: o que o texto diz sobre ir até o contato, declarado junto com o texto. */
+export type ReplyCandidate = { ok: true; text: string; stance: ReplyStance } | { ok: false; reason: ReplyFallback };
 
 /** Porta do compositor de texto livre (implementação: reply/llm/LlmReplyComposer). */
 export interface ReplyTextComposer {
@@ -79,6 +82,8 @@ export interface ReplyTextComposer {
 export interface ComposedReplyRecord {
   text: string;
   source: 'llm' | 'template';
+  /** Stance declarado pelo LLM (só com source llm). */
+  stance?: ReplyStance;
   fallback?: ReplyFallback;
   violations?: ReplyViolation[];
 }
@@ -108,8 +113,12 @@ export function finalizeReply(
   metrics?: ImmersionMetricsSink,
 ): ComposedReplyRecord {
   if (!candidate.ok) return { text: templateReply(d, ctx), source: 'template', fallback: candidate.reason };
+  // 1ª linha: o stance declarado contra a Decision e o plano; 2ª: o ReplyGuard sobre o texto.
+  const stance = checkStance(candidate.stance, d);
   const r = selectReply(d, ctx, candidate.text, metrics);
-  if (r.source === 'template') return { text: r.text, source: 'template', fallback: 'guard', violations: r.violations };
+  if (stance.length > 0 || r.source === 'template') {
+    return { text: templateReply(d, ctx), source: 'template', fallback: 'guard', violations: [...stance, ...r.violations] };
+  }
   if (!sendable(r.text)) return { text: templateReply(d, ctx), source: 'template', fallback: 'contract' };
-  return { text: r.text, source: 'llm' };
+  return { text: r.text, source: 'llm', stance: candidate.stance };
 }

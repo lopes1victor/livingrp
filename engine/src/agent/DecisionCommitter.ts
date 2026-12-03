@@ -202,6 +202,8 @@ interface ReplyTarget {
    * antes da 2ª transação: o reprocesso da resposta não chama o LLM de novo.
    */
   composed?: ComposedReplyRecord;
+  /** Composição em andamento (instante do banco): reivindicação com expiração (composeClaimS). */
+  composing_at?: string;
 }
 
 type InboundMsg = EventPayload<'phone.message.inbound'>;
@@ -341,7 +343,9 @@ export class AgentService {
    * Ordem de locks: agent_decisions → world_clock → seq.
    */
   async deliverReply(decisionId: string): Promise<boolean> {
-    if (this.deps.replyComposer) await this.composeReply(decisionId, this.deps.replyComposer);
+    // Outra raia (ou instância) está compondo esta resposta: não envia o template por cima nem paga
+    // o LLM de novo. Quem compõe envia; se cair, a reivindicação expira e a resposta volta à fila.
+    if (this.deps.replyComposer && (await this.composeReply(decisionId, this.deps.replyComposer)) === 'busy') return false;
     try {
       return await this.enqueueReply(decisionId);
     } catch (err) {
@@ -423,7 +427,7 @@ export class AgentService {
    * já gravado, ou resposta já enviada, não faz nada: o reprocesso nunca chama o LLM duas vezes.
    * O texto nunca altera estado: só a resposta da 2ª transação muda.
    */
-  private async composeReply(decisionId: string, composer: ReplyTextComposer): Promise<void> {
+  private async composeReply(decisionId: string, composer: ReplyTextComposer): Promise<'done' | 'busy'> {
     const { rows } = await this.deps.pool.query<{
       decision: Decision | null;
       reply_target: ReplyTarget | null;
@@ -438,10 +442,27 @@ export class AgentService {
       [decisionId],
     );
     const row = rows[0];
-    if (!row || row.replied_at || !row.decision || !row.reply_target || row.reply_target.composed) return;
+    if (!row || row.replied_at || !row.decision || !row.reply_target || row.reply_target.composed) return 'done';
     const d = row.decision;
-    if (templateOnly(d)) return;
+    if (templateOnly(d)) return 'done';
     const t = row.reply_target;
+
+    // Reivindica a composição ANTES de pagar o LLM (composing_at, com expiração): duas raias, a
+    // varredura de respostas pendentes ou outra instância nunca chamam o LLM duas vezes.
+    const claim = await this.deps.pool.query(
+      `UPDATE agent_decisions SET reply_target = reply_target || jsonb_build_object('composing_at', now())
+        WHERE id = $1 AND replied_at IS NULL AND NOT (reply_target ? 'composed')
+          AND (NOT (reply_target ? 'composing_at')
+               OR (reply_target->>'composing_at')::timestamptz < now() - make_interval(secs => $2))`,
+      [decisionId, this.composeClaimS],
+    );
+    if (!claim.rowCount) {
+      const again = await this.deps.pool.query<{ busy: boolean }>(
+        `SELECT (replied_at IS NULL AND NOT (reply_target ? 'composed')) AS busy FROM agent_decisions WHERE id = $1`,
+        [decisionId],
+      );
+      return again.rows[0]?.busy ? 'busy' : 'done';
+    }
     const ctx = { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name };
 
     let composed: ComposedReplyRecord;
@@ -478,13 +499,19 @@ export class AgentService {
         commandPayloadSchemas['phone.send_message'].safeParse({ from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number, text }).success;
       composed = finalizeReply(d, ctx, candidate, sendable, this.deps.metrics);
     } catch (err) {
-      // SQLSTATE/rede: a resposta fica pendente e o worker repete. Outro erro: template.
-      if (isTransientError(err)) throw err;
+      // SQLSTATE/rede: solta a reivindicação (melhor esforço; senão ela expira), a resposta fica
+      // pendente e o worker repete. Outro erro: template.
+      if (isTransientError(err)) {
+        await this.deps.pool
+          .query(`UPDATE agent_decisions SET reply_target = reply_target - 'composing_at' WHERE id = $1 AND NOT (reply_target ? 'composed')`, [decisionId])
+          .catch(() => undefined);
+        throw err;
+      }
       this.deps.logger.warn({ err, decision_id: decisionId, caused_by: `decision:${decisionId}` }, 'agente: composição da resposta falhou; usando template');
       composed = { text: templateReply(d, ctx), source: 'template', fallback: 'api_error' };
     }
     const upd = await this.deps.pool.query(
-      `UPDATE agent_decisions SET reply_target = reply_target || jsonb_build_object('composed', $2::jsonb)
+      `UPDATE agent_decisions SET reply_target = (reply_target - 'composing_at') || jsonb_build_object('composed', $2::jsonb)
         WHERE id = $1 AND replied_at IS NULL AND NOT (reply_target ? 'composed')`,
       [decisionId, JSON.stringify(composed)],
     );
@@ -495,6 +522,16 @@ export class AgentService {
         'agente: resposta composta',
       );
     }
+    return 'done';
+  }
+
+  /**
+   * Validade da reivindicação de composição (s): acima do prazo do LLM (turnTimeoutMs já é elevado
+   * acima do pior caso do SDK quando ele está ligado), com folga. Depois disso outra raia pode
+   * compor (a instância que reivindicou caiu).
+   */
+  get composeClaimS(): number {
+    return Math.ceil(this.cfg.turnTimeoutMs / 1000) * 2 + 5;
   }
 
   /** Fase 1a: roteamento, deduplicação, destinatário e ordem por NPC (transação curta). */
