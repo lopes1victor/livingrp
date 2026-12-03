@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * PRNG determinístico (mulberry32) semeado por um texto (FNV-1a de 32 bits). Mesmo texto ⇒
  * mesma sequência, em qualquer banco e em qualquer execução (ADR 0006 §6: hash(semente, região, n)).
@@ -30,4 +32,17 @@ export function weightedPick<T>(rnd: () => number, items: readonly T[], weight: 
     if (x < 0) return t;
   }
   return items[items.length - 1]!;
+}
+
+/**
+ * UUID estável a partir de um texto (SHA-256, formatado como UUID v5/RFC 4122). Usado para os ids
+ * de quem a simulação cria (domicílios e pessoas do gerador, recém-nascidos): como os sorteios
+ * seguintes são semeados por (semente, tick, id), ids aleatórios tornariam a simulação diferente
+ * entre dois bancos com a mesma semente. O texto tem de ser único no banco (as chaves de
+ * idempotência dos eventos garantem isso).
+ */
+export function stableUuid(text: string): string {
+  const h = createHash('sha256').update(text).digest('hex');
+  const variant = ((parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }

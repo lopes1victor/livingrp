@@ -4,7 +4,7 @@ import { SEED_IDS } from '../../seed/carlos.js';
 import { markCitizenDeadTx } from '../citizens/repository.js';
 import { FIRST_F, FIRST_M, lockRegion } from './generator.js';
 import { ensureCell, moveCell, moveCitizen, openEvent, type AgeBand, type CellKey, type IncomeBand, type Sex, type WorkStatus } from './ledger.js';
-import { prng } from './random.js';
+import { prng, stableUuid } from './random.js';
 import { DEFAULT_POPULATION_RATES, type PopulationRates } from './rates.js';
 
 /**
@@ -247,6 +247,11 @@ async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, rep
     `SELECT c.id, extract(year FROM age($1::timestamptz, c.birth_date::timestamptz))::int AS age
        FROM citizens c
       WHERE ${DEATH_ELIGIBLE}
+        -- Só quem já era contado ANTES deste tick: um recém-nascido (ou promovido) deste tick não
+        -- sorteia óbito nele. Sem isso, reexecutar o mesmo tick (retry/recuperação) sorteava óbito
+        -- para quem nasceu na primeira execução, e o retry deixava de ser neutro.
+        AND NOT EXISTS (SELECT 1 FROM demographic_moves dm JOIN demographic_events de ON de.id = dm.event_id
+                         WHERE dm.citizen_id = c.id AND dm.delta = 1 AND de.virtual_time >= $1::timestamptz)
       ORDER BY c.id`,
     [ctx.virtualTime, slice.citizens, slice.households],
   );
@@ -338,13 +343,23 @@ async function familyBirths(ctx: FlowCtx, opts: FlowOptions, dt: number, report:
       });
       if (!ev) return; // já feito neste tick
       const c = await ctx.client.query<{ id: string }>(
-        `INSERT INTO citizens (kind, first_name, last_name, birth_date, sex, region, population_tier, traits,
+        `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, sex, region, population_tier, traits,
                                logical_position, position_caused_by, position_updated_at)
-         VALUES ('npc', $1, $2, $3::timestamptz::date, $4, $5, 'individual', '{}'::jsonb,
+         VALUES ($8, 'npc', $1, $2, $3::timestamptz::date, $4, $5, 'individual', '{}'::jsonb,
                  coalesce($6::jsonb, '{}'::jsonb), CASE WHEN $6::jsonb IS NULL THEN NULL ELSE $7 END,
                  CASE WHEN $6::jsonb IS NULL THEN NULL ELSE clock_timestamp() END)
          RETURNING id`,
-        [first, mother.last_name, ctx.virtualTime, sex, mother.region, pos === null ? null : JSON.stringify(pos), ctx.causedBy],
+        [
+          first,
+          mother.last_name,
+          ctx.virtualTime,
+          sex,
+          mother.region,
+          pos === null ? null : JSON.stringify(pos),
+          ctx.causedBy,
+          // id estável: o óbito dele nos ticks seguintes é sorteado por (semente, tick, id).
+          stableUuid(`${opts.seed}|${ctx.causedBy}|birth|${mother.household_id}`),
+        ],
       );
       const child = c.rows[0]!.id;
       await ctx.client.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'child')`, [

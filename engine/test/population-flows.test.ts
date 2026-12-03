@@ -100,6 +100,16 @@ async function cohortMoves(pool: Pool) {
   return rows;
 }
 
+async function citizenMoves(pool: Pool) {
+  const { rows } = await pool.query(
+    `SELECT e.type, e.idempotency_key, m.citizen_id, m.region_code, m.delta
+       FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id
+      WHERE m.citizen_id IS NOT NULL AND e.idempotency_key LIKE 'tick:demographic:%'
+      ORDER BY e.idempotency_key, m.citizen_id`,
+  );
+  return rows;
+}
+
 async function sumByType(pool: Pool): Promise<Record<string, number>> {
   const { rows } = await pool.query<{ type: string; s: string }>(
     `SELECT e.type, sum(m.delta) AS s FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id GROUP BY e.type`,
@@ -169,11 +179,13 @@ describe('fluxos por coorte', () => {
     expect(ra.births).toBeGreaterThan(0);
     expect(ra.aged).toBeGreaterThan(0);
     expect(await cohortMoves(a.pool)).toEqual(await cohortMoves(b.pool));
+    // Individualizados também: óbitos e nascimentos com os mesmos ids nos dois bancos.
+    expect(await citizenMoves(a.pool)).toEqual(await citizenMoves(b.pool));
 
     // Mesmo tick de novo (retry/recuperação): nada novo.
     const eventsBefore = (await a.pool.query('SELECT count(*)::int AS n FROM demographic_events')).rows[0].n;
     const again = await flowsAt(a.pool, TICK0, opts);
-    expect(again).toMatchObject({ deaths: 0, births: 0, aged: 0, familyBirths: 0, failures: 0 });
+    expect(again).toMatchObject({ deaths: 0, births: 0, aged: 0, familyBirths: 0, individualDeaths: 0, failures: 0 });
     expect((await a.pool.query('SELECT count(*)::int AS n FROM demographic_events')).rows[0].n).toBe(eventsBefore);
     const dupKeys = await a.pool.query(`SELECT idempotency_key FROM demographic_events GROUP BY 1 HAVING count(*) > 1`);
     expect(dupKeys.rows).toEqual([]);
