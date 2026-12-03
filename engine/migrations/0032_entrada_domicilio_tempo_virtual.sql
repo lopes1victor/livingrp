@@ -13,7 +13,9 @@
 -- até a entrada (created_at <= joined_at). O gerador, o nascimento e o seed gravam o evento e o
 -- vínculo na mesma transação, e os dois now() coincidem. Sem esse evento (vínculo gravado fora do
 -- livro), fica NULL: quem lê a coluna trata NULL como "entrou antes de tudo" (o comportamento de
--- antes).
+-- antes). É uma aproximação: um vínculo gravado fora do livro, de um cidadão que já tinha um +1
+-- anterior, recebe a hora desse +1 antigo. O UPDATE reescreve numa transação só as linhas com
+-- evento; com o volume atual é barato (subconsulta pelo índice demographic_moves_citizen_idx).
 --
 -- Sem CHECK de ordem entre entrada e saída virtuais: o tick demográfico grava o óbito na hora do
 -- início do dia, que pode ficar antes da hora virtual da geração no mesmo dia. A filiação por semana
