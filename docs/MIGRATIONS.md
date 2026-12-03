@@ -15,6 +15,7 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0009 | Livre (reservado ao dev de cidadão/rotina) | — | — | — |
 | 0010 | Delta de tarefas e decisões do agente (ADR 0004 §7) | #26 | 0001, 0002, 0003, 0006 (`lw_world_clock_advance`) | em revisão |
 | 0011 | Delta de memórias (ADR 0004 §9) | #24 | 0001 | em revisão |
+| 0013 | Contrato v0.2: `phone.suggest_contact` no CHECK `bridge_commands_known_type` | #25 | 0002 | em revisão |
 
 Próximo livre: 0012.
 

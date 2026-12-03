@@ -22,12 +22,37 @@ export interface AppDeps {
   eventRegistry?: EventHandlerRegistry;
   /** Outbox de comandos. Padrão: criado aqui, com LISTEN próprio fechado junto com o app. */
   outbox?: CommandOutbox;
+  /**
+   * Prazo (ms) para as requisições em andamento terminarem no close(); depois disso as
+   * conexões que sobraram são derrubadas. Padrão 2000. Ver comentário em buildApp.
+   */
+  closeGraceMs?: number;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const app = Fastify({
     loggerInstance: deps.logger as FastifyBaseLogger,
     bodyLimit: 1024 * 1024,
+    // 'idle' (padrão do Fastify): o close() derruba na hora só as conexões ociosas e espera
+    // as ativas. NÃO usamos `true` (derrubar tudo na hora): cortaria um POST de resultado no
+    // meio da resposta (a ponte reenviaria, mas sem necessidade).
+    forceCloseConnections: 'idle',
+  });
+
+  // Encerramento com prazo: long-polls acordam no preClose (notifier.close) e terminam rápido,
+  // mas um cliente pode deixar uma conexão "ativa" sem nunca concluir a requisição (ex.: long-poll
+  // abortado pelo cliente ou cabeçalho pela metade) e o server.close() esperaria até o
+  // headersTimeout. Depois de closeGraceMs, derruba o que sobrou: a ponte reenvia (idempotente).
+  const closeGraceMs = deps.closeGraceMs ?? 2000;
+  let closeTimer: NodeJS.Timeout | undefined;
+  app.addHook('preClose', (done) => {
+    closeTimer = setTimeout(() => app.server.closeAllConnections(), closeGraceMs);
+    closeTimer.unref();
+    done();
+  });
+  app.addHook('onClose', (_instance, done) => {
+    if (closeTimer) clearTimeout(closeTimer);
+    done();
   });
 
   let outbox = deps.outbox;

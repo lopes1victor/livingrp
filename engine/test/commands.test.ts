@@ -155,7 +155,7 @@ describe('GET /v1/bridge/commands (long-poll)', () => {
     const a = await outbox.enqueue(dematerialize());
     const b = await outbox.enqueue({
       type: 'phone.send_message',
-      payload: { from_number: '555-0199', to_citizenid: 'ABC123', text: 'Chego em 5 min' },
+      payload: { from_number: '5550100001', to_citizenid: 'ABC123', to_number: '5551234567', text: 'Chego em 5 min' },
       causedBy: 'task:t',
       deadline: new Date(Date.now() + 60_000),
     });
@@ -553,7 +553,7 @@ describe('falha de handler de resultado não trava nada', () => {
     const poisoned = await o.enqueue({ ...dematerialize(), deadline: new Date(Date.now() - 1000) });
     const normal = await o.enqueue({
       type: 'phone.send_message',
-      payload: { from_number: '555-0199', to_citizenid: 'ABC123', text: 'oi' },
+      payload: { from_number: '5550100001', to_citizenid: 'ABC123', to_number: '5551234567', text: 'oi' },
       causedBy: 'task:t',
       deadline: new Date(Date.now() - 1000),
     });
