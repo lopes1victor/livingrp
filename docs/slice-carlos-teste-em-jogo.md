@@ -8,7 +8,9 @@ Não precisa saber programar. Você vai copiar comandos para o **PowerShell** e 
 - 📝 **o que anotar se der errado**: quais logs copiar para mandar ao time.
 
 > **Passos marcados com "depende de #N"** só funcionam depois que o PR #N entrar no `main`. Antes disso, pule esses passos ou anote o que aconteceu. A guardiã do plano avisa quando eles entrarem.
-> PRs ainda abertos que afetam este roteiro: **#19** (rotina do Carlos fora de cena), **#20** (painel admin), **#22** (contratar e salário pelo celular), **#30** (o Carlos sai de onde está e aparece perto de você) e **#35** (encadeamento dos comandos físicos: sem ele, o carro não sai do lugar).
+> PRs ainda abertos que afetam este roteiro: **#20** (painel admin), **#22** (contratar e salário pelo celular), **#30** (o Carlos sai de onde está e aparece perto de você) e **#35** (encadeamento dos comandos físicos: sem ele, o carro não sai do lugar). A rotina do Carlos fora de cena (#19) já está no `main`.
+>
+> Cada passo termina com **↩️ Para desfazer**, caso você queira parar no meio. A seção 9 desfaz tudo de uma vez.
 
 ---
 
@@ -56,6 +58,7 @@ git pull
 
 ✅ O comando termina sem erro, e aparece a pasta `D:\LivingWorld\server-data\resources\[livingworld]\lw_bridge`.
 📝 Se der erro de "local changes", **não force nada**: copie a mensagem e pare aqui.
+↩️ **Para desfazer:** não é preciso. O `git pull` só traz arquivos do repositório; o seu `server.cfg` não é versionado e não muda. Sem as linhas do passo 4, a ponte nem é carregada.
 
 ---
 
@@ -79,6 +82,7 @@ git pull
 
 ✅ O arquivo `D:\LivingWorld\server-data\engine\.env` existe e tem o seu token. Ele **não** vai para o git.
 📝 Não há log neste passo. Se o passo 3 reclamar do token, refaça este.
+↩️ **Para desfazer:** `Remove-Item D:\LivingWorld\server-data\engine\.env`.
 
 ---
 
@@ -98,7 +102,8 @@ O script faz, nesta ordem:
 ✅ No fim aparece, em verde: `Motor no ar: http://127.0.0.1:4100/v1/health`. Abrindo esse endereço no navegador, você vê algo como `{"ok":true,"version":"...","virtual_time":"..."}`.
 📝 Se falhar: copie tudo o que o script mostrou (ele já imprime as últimas linhas do log de erro) e o conteúdo de `engine\logs\engine.err.log`.
 
-> Para **parar** o motor depois: `powershell -ExecutionPolicy Bypass -File D:\LivingWorld\server-data\tools\dev-up.ps1 -Stop`. O banco continua com os dados.
+📝 Se o script disser **"A porta 4100 já está em uso"**, outro programa (um motor antigo ou o mock do motor) está ocupando a porta. Feche-o ou reinicie o PC e rode de novo; anote o nome do programa que o script mostrou.
+↩️ **Para desfazer:** pare o motor com `powershell -ExecutionPolicy Bypass -File D:\LivingWorld\server-data\tools\dev-up.ps1 -Stop` (o banco continua com os dados) e, se quiser desligar também o banco e o Redis, `cd D:\LivingWorld\server-data` e `docker compose stop`. O `-Stop` só encerra o processo se tiver certeza de que é o motor desta pasta; se não for, ele só apaga o `engine.pid` e não mexe em nada.
 
 ---
 
@@ -131,6 +136,7 @@ O script faz, nesta ordem:
 
 ✅ Você tem `server.cfg.antes-do-slice` (a cópia), `lw_secrets.cfg` com o token e o `server.cfg` com as duas linhas.
 📝 Nada para anotar aqui; os erros aparecem no próximo passo.
+↩️ **Para desfazer:** com o FXServer fechado, `Copy-Item server.cfg.antes-do-slice server.cfg -Force` e `Remove-Item lw_secrets.cfg` (na pasta `D:\LivingWorld\server-data`).
 
 ---
 
@@ -142,11 +148,17 @@ O script faz, nesta ordem:
    - `[lw_bridge] [info] motor ok (versão ...)` e `motor conectado em http://127.0.0.1:4100`.
 3. Abra o FiveM, conecte em `localhost:30120` e escolha o seu personagem.
 
-✅ No log do motor aparece um evento `player.loaded` com o seu `citizenid`.
+✅ O motor recebeu a sua entrada. O log do motor nem sempre mostra cada evento, então confira pelo banco (como abrir o banco: passo 7.2):
+```sql
+SELECT type, payload->>'citizenid' AS citizenid, occurred_at
+  FROM world_events ORDER BY received_at DESC LIMIT 5;
+```
+Deve aparecer `player.loaded` com o seu `citizenid` e, depois, `player.position` a cada 5 segundos.
 📝 Problemas comuns:
 - **`token=AUSENTE` ou `HTTP 401`:** o token do `lw_secrets.cfg` está diferente do `.env`. Refaça os passos 2 e 4.
 - **`motor indisponível`:** o motor não está rodando. Refaça o passo 3.
 - Qualquer `SCRIPT ERROR` com `lw_bridge` no console ou no F8: copie as linhas.
+↩️ **Para desfazer:** feche o FXServer (digite `quit` no console) e siga o "para desfazer" do passo 4.
 
 ---
 
@@ -205,12 +217,16 @@ Dentro do carro, mande: **`me leva pra casa e avisa minha esposa que estou chega
 Depois disso: o carro segue até o destino, você recebe a confirmação, o aviso para a "esposa" sai quando faltarem uns 5 minutos para chegar, e na chegada ele estaciona.
 📝 Anote as perguntas e respostas do Carlos, se o carro andou e se o aviso chegou. No log do motor, procure `npc.drive_to` e `phone.send_message`. Se você sair do carro no meio, deve aparecer `player_left_vehicle`; anote.
 
-### 6.6 Rotina do Carlos depois do trabalho (depende de #19)
+### 6.6 Rotina do Carlos depois do trabalho
 
 Depois que ele te deixar, afaste-se mais de 400 m.
 
 ✅ O carro some fora da sua vista e o Carlos volta para a rotina dele (casa ou trabalho), sem aparecer de novo do nada.
 📝 Anote se o carro sumiu na sua frente ou se ficou parado para sempre.
+
+---
+
+↩️ **Para desfazer o slice:** não há o que desfazer no jogo. Contrato, memórias e tarefas ficam só no banco do motor (Docker). Para recomeçar do zero, peça ao time um banco novo; **não** use `docker compose down -v`.
 
 ---
 
@@ -290,6 +306,7 @@ Com o jogo aberto e depois de pelo menos o passo 6.2:
    ✅ Ele responde normalmente e lembra de você.
 
 📝 Anote qualquer diferença antes e depois: contrato perdido, memória sumida, tarefas repetidas, mensagem respondida duas vezes.
+↩️ **Para desfazer:** não é preciso: parar e subir o motor não muda dados.
 
 ---
 
