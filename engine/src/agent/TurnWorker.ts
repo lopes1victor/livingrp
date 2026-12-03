@@ -139,7 +139,7 @@ export class AgentTurnWorker {
       `SELECT (SELECT count(*)::int FROM world_events e
                 WHERE e.type = 'phone.message.inbound' AND e.received_at >= now() - make_interval(secs => $1)
                   AND ${PENDING_INBOUND_SQL}) AS inbound,
-              (SELECT count(*)::int FROM agent_decisions WHERE replied_at IS NULL) AS replies`,
+              (SELECT count(*)::int FROM agent_decisions WHERE replied_at IS NULL AND reply_target IS NOT NULL) AS replies`,
       [this.deps.agent.inboundMaxAgeS],
     );
     return rows[0]!;
@@ -165,7 +165,7 @@ export class AgentTurnWorker {
   private async pump(): Promise<void> {
     // 1) Respostas que ficaram para trás (reinício entre a decisão e a resposta).
     const replies = await this.deps.pool.query<{ id: string }>(
-      'SELECT id FROM agent_decisions WHERE replied_at IS NULL ORDER BY created_at, id LIMIT $1',
+      'SELECT id FROM agent_decisions WHERE replied_at IS NULL AND reply_target IS NOT NULL ORDER BY created_at, id LIMIT $1',
       [this.batch],
     );
     for (const r of replies.rows) {

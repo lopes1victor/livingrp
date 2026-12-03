@@ -4,8 +4,10 @@
 -- world_events: um phone.message.inbound está pendente enquanto não tem decisão
 -- (agent_decisions.inbound_event_id) nem marcador terminal (agent.inbound_ignored ou
 -- agent.turn_failed com caused_by = 'event:<id>'). A resposta sai numa 2ª transação,
--- idempotente pela chave 'decision:<id>:reply'; replied_at IS NULL marca a decisão cuja
--- resposta ainda não foi enfileirada (o worker a recompõe da decisão gravada, sem reparsear).
+-- idempotente pela chave 'decision:<id>:reply'; replied_at IS NULL com reply_target preenchido
+-- marca a decisão cuja resposta ainda não foi enfileirada (o worker a recompõe da decisão
+-- gravada, sem reparsear). Decisões sem destinatário (plano da camada B, 0022) nunca ficam
+-- pendentes de resposta.
 --
 -- Só acrescenta colunas e índices: dá o mesmo resultado em qualquer ordem relativa às
 -- migrações posteriores à 0010.
@@ -22,7 +24,7 @@ ALTER TABLE agent_decisions
 UPDATE agent_decisions SET replied_at = created_at WHERE replied_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS agent_decisions_reply_pending_idx
-  ON agent_decisions (created_at, id) WHERE replied_at IS NULL;
+  ON agent_decisions (created_at, id) WHERE replied_at IS NULL AND reply_target IS NOT NULL;
 
 -- Fila por janela de recepção (varredura do worker) e por número do NPC (ordem por cidadão).
 CREATE INDEX IF NOT EXISTS world_events_inbound_received_idx
