@@ -146,8 +146,8 @@ Para trocar a lista: `curl -s -H "$H" -H "Content-Type: application/json" $B/moc
    ```
    Esperado: o npwd abre Contatos com "Carlos" / `5550100001` preenchidos (abra o celular se estiver fechado);
    resultado `ok` `{shown:true}`. Após confirmar, a conversa passa a mostrar "Carlos".
-   Sem o item `phone`: `ok` `{shown:false}`. Jogador offline: `rejected` "jogador offline".
-   Cliente travado/sem resposta em 8 s (`lw_phone_contact_timeout_ms`): `failed` `client_timeout`.
+   Sem o item `phone`: `ok` `{shown:false}`. Jogador offline: `rejected` `player_offline`.
+   Cliente travado/sem resposta em 10 s (`lw_phone_contact_timeout_ms`): `failed` `client_timeout`.
 10. **Ligação:** ligar para `5550100001`. Esperado: a ligação cai como indisponível em poucos segundos,
     chega um SMS do `5550100001` com o texto de `lw_phone_call_reply` ("Não consigo atender agora. Me manda
     mensagem."), o mock recebe `evento phone.call.inbound` com `outcome: "auto_declined"` e o celular continua
@@ -169,4 +169,5 @@ servidor. Em ambiente de teste podem ficar; não apague em produção (é o que 
 Registros `done` mais antigos que `lw_money_kvp_ttl_days` (padrão 30) são apagados por uma limpeza automática
 (1 min após o start e depois a cada 6 h). Registros `applying` (estado incerto) nunca são apagados.
 Os registros de dedupe do celular (`phone:send:<id do comando>`) são apagados pela própria ponte
-depois de `lw_phone_dedupe_ttl_days` (padrão 7 dias), no start do recurso.
+depois de `lw_phone_dedupe_ttl_days` (padrão 7 dias): limpeza 1 min após o start e depois a cada 6 h.
+Registros malformados não são apagados (só logados), para nunca reabrir um reenvio.

@@ -6,7 +6,7 @@ local M = {}
 M.DEFAULTS = {
     lw_phone_refresh_s = 60,
     lw_phone_call_reply = 'Não consigo atender agora. Me manda mensagem.',
-    lw_phone_contact_timeout_ms = 8000,
+    lw_phone_contact_timeout_ms = 10000,
     lw_phone_dedupe_ttl_days = 7,
 }
 

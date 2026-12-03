@@ -67,7 +67,7 @@ A ponte guarda o maior `seq` processado. Ao reiniciar começa com `after=0`; o m
 | `npc.wait_for_player` | `{ citizen_id, task_id, citizenid, timeout_s }` | `{ entered: bool }` |
 | `npc.dematerialize` | `{ citizen_id, task_id }` | `{ coords }` (última posição física) |
 | `phone.send_message` | `{ from_number, to_citizenid, to_number, text }` — `from_number` precisa estar na lista de §4; `to_number` obrigatório (o npwd endereça pelo número); `text` com 1 a 500 caracteres | `{ delivered: bool, online: bool }` — `delivered` = aceito pelo npwd (`emitMessage` não confirma entrega); `online` = jogador estava em jogo |
-| `phone.suggest_contact` | `{ to_citizenid, number, display_name, avatar_url? }` — `number` da lista de §4; `display_name` 1 a 64 caracteres; `avatar_url` só `https://` | `{ shown: bool }` — `false` se o jogador não tem celular; `rejected` se offline; `failed` `client_timeout` se o cliente não responder |
+| `phone.suggest_contact` | `{ to_citizenid, number, display_name, avatar_url? }` — `number` da lista de §4; `display_name` 1 a 64 caracteres; `avatar_url` só `https://` | `{ shown: bool }` — `false` se o jogador não tem celular; `rejected` `player_offline` se offline; `failed` `client_timeout` se o cliente não responder em `lw_phone_contact_timeout_ms` (padrão 10 s) |
 | `money.charge_player` | `{ citizenid, account: "bank", amount_cents, reason, idempotency_key }` | `{ charged: bool }` |
 | `money.pay_player` | `{ citizenid, account: "bank", amount_cents, reason, idempotency_key }` | `{ paid: bool }` |
 
@@ -89,7 +89,8 @@ Regras de dinheiro (`money.charge_player` / `money.pay_player`):
 
 Regras de telefonia (`phone.*`):
 - `phone.send_message`: o npwd não deduplica, então a ponte grava o `id` do comando em KVP **antes** de chamar o npwd. Comando repetido (inclusive após reinício) devolve o resultado gravado sem reenviar; o resultado gravado vence o `deadline`. Se havia gravação sem resultado (queda no meio), responde `failed` `unknown_after_restart` e **não** reenvia.
-- `phone.send_message`: jogador offline **não** é motivo de recusa; a mensagem fica gravada no npwd e aparece quando ele abrir o app (`online: false`). A ponte recusa (`rejected`) se o jogador estiver online com outro número (`to_number_mismatch`). Códigos de `detail`: `unknown_from_number`, `invalid_to_number`, `text_empty`, `text_too_long`, `text_invalid`, `npwd_unavailable`, `npwd_error`.
+- `phone.send_message`, **resultado incerto:** `failed` com `unknown_after_restart` ou `npwd_error` traz `data.uncertain = true` (e `delivered: false`): a mensagem pode ou não ter sido gravada no npwd. O motor não deve reenviar automaticamente com outro `id` (risco de duplicar); se reenviar, assume a duplicata. Nos demais `failed`/`rejected` nada foi enviado e `uncertain` não vem. `phone.suggest_contact` não usa `uncertain` (não grava nada; repetir é inofensivo).
+- `phone.send_message`: jogador offline **não** é motivo de recusa; a mensagem fica gravada no npwd e aparece quando ele abrir o app (`online: false`). A ponte recusa (`rejected`) se o jogador estiver online com outro número (`to_number_mismatch`). Códigos de `detail` (fixos, em inglês): `invalid_payload`, `invalid_citizenid`, `unknown_from_number`, `invalid_to_number`, `to_number_mismatch`, `text_empty`, `text_too_long`, `text_invalid`, `npwd_unavailable`, `npwd_error`, `unknown_after_restart`; em `phone.suggest_contact` também `unknown_number`, `invalid_display_name`, `invalid_avatar_url`, `player_offline`, `client_timeout`.
 
 ## 3. Saúde
 

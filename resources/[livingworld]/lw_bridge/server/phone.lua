@@ -209,29 +209,42 @@ function M.start(deps)
     -- replay: o resultado gravado no KVP vence o deadline (comando reentregue após reinício).
     dispatcher:register('phone.send_message', function(cmd) return service:send_message(cmd) end,
         { replay = function(cmd) return service:recorded(cmd) end })
+    -- PENDÊNCIA: a ida e volta ao cliente bloqueia a thread do long-poll por até
+    -- lw_phone_contact_timeout_ms (10 s). O dispatcher atual não aceita resultado diferido; quando a
+    -- infraestrutura assíncrona de comandos (orquestrador físico) existir, migrar este handler para ela.
     dispatcher:register('phone.suggest_contact', function(cmd) return service:suggest_contact(cmd) end)
 
-    -- Limpeza dos registros de dedupe antigos no KVP.
+    -- Limpeza periódica dos registros de dedupe no KVP: 1 min após o start e depois a cada 6 h.
+    -- Expirados são apagados; malformados são só logados (apagar poderia reabrir um reenvio).
     CreateThread(function()
-        Wait(10000)
-        local keys = {}
-        local h = StartFindKvp(PhoneService.KEY_PREFIX)
-        if h and h ~= -1 then
-            while true do
-                local k = FindKvp(h)
-                if not k then break end
-                keys[#keys + 1] = k
+        Wait(60000)
+        while true do
+            local keys = {}
+            local h = StartFindKvp(PhoneService.KEY_PREFIX)
+            if h and h ~= -1 then
+                while true do
+                    local k = FindKvp(h)
+                    if not k then break end
+                    keys[#keys + 1] = k
+                end
+                EndFindKvp(h)
             end
-            EndFindKvp(h)
-        end
-        local now, removed = os.time(), 0
-        for _, k in ipairs(keys) do
-            if PhoneService.expired(store.get(k), now, pcfg.dedupe_ttl_s) then
-                store.delete(k)
-                removed = removed + 1
+            local now, removed, malformed = os.time(), 0, 0
+            for i, k in ipairs(keys) do
+                local kind = PhoneService.classify(store.get(k), now, pcfg.dedupe_ttl_s)
+                if kind == 'expired' then
+                    store.delete(k)
+                    removed = removed + 1
+                elseif kind == 'malformed' then
+                    malformed = malformed + 1
+                    log('warn', ('telefonia: registro de dedupe malformado no KVP (%s); mantido'):format(k))
+                end
+                if i % 200 == 0 then Wait(0) end
             end
+            if removed > 0 then log('info', ('telefonia: %d registro(s) de dedupe expirados removidos'):format(removed)) end
+            if malformed > 0 then log('warn', ('telefonia: %d registro(s) de dedupe malformados'):format(malformed)) end
+            Wait(6 * 3600 * 1000)
         end
-        if removed > 0 then log('info', ('telefonia: %d registro(s) de dedupe expirados removidos'):format(removed)) end
     end)
 
     return { service = service, directory = directory }

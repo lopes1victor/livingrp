@@ -48,14 +48,19 @@ function PhoneService.key(cmd_id)
     return PhoneService.KEY_PREFIX .. tostring(cmd_id):lower()
 end
 
----Registro de dedupe vencido (para limpeza periódica do KVP).
+---Classifica um registro de dedupe para a limpeza periódica do KVP.
+---'malformed' NÃO é apagado (só logado): apagar poderia reabrir o reenvio do comando.
 ---@param rec any
 ---@param now integer epoch s
 ---@param ttl_s integer
----@return boolean
-function PhoneService.expired(rec, now, ttl_s)
-    if type(rec) ~= 'table' or type(rec.at) ~= 'number' then return true end
-    return now - rec.at > ttl_s
+---@return 'keep'|'expired'|'malformed'
+function PhoneService.classify(rec, now, ttl_s)
+    if type(rec) ~= 'table' or type(rec.at) ~= 'number'
+        or (rec.state ~= 'done' and rec.state ~= 'sending') then
+        return 'malformed'
+    end
+    if now - rec.at > ttl_s then return 'expired' end
+    return 'keep'
 end
 
 ---Valida o payload de phone.send_message.
@@ -63,10 +68,10 @@ end
 ---@param directory table
 ---@return table? normalized { from_number, to_citizenid, to_number, text }, string? err
 function PhoneService.validate_send(p, directory)
-    if type(p) ~= 'table' then return nil, 'payload ausente' end
+    if type(p) ~= 'table' then return nil, 'invalid_payload' end
     local from = Number.normalize(p.from_number)
     if not from or not directory:lookup(from) then return nil, 'unknown_from_number' end
-    if not validate.citizenid(p.to_citizenid) then return nil, 'citizenid inválido' end
+    if not validate.citizenid(p.to_citizenid) then return nil, 'invalid_citizenid' end
     local to = Number.normalize(p.to_number)
     if not to then return nil, 'invalid_to_number' end
     if Number.is_npc(to) then return nil, 'invalid_to_number' end -- NPC -> NPC não passa pelo npwd
@@ -80,17 +85,17 @@ end
 ---@param directory table
 ---@return table? normalized { to_citizenid, number, display_name, avatar_url? }, string? err
 function PhoneService.validate_suggest(p, directory)
-    if type(p) ~= 'table' then return nil, 'payload ausente' end
-    if not validate.citizenid(p.to_citizenid) then return nil, 'citizenid inválido' end
+    if type(p) ~= 'table' then return nil, 'invalid_payload' end
+    if not validate.citizenid(p.to_citizenid) then return nil, 'invalid_citizenid' end
     local n = Number.normalize(p.number)
     if not n or not directory:lookup(n) then return nil, 'unknown_number' end
     local name = Text.check(p.display_name, PhoneService.MAX_NAME_CHARS, { single_line = true })
-    if not name then return nil, 'display_name inválido' end
+    if not name then return nil, 'invalid_display_name' end
     local avatar
     if p.avatar_url ~= nil and p.avatar_url ~= '' then
         if type(p.avatar_url) ~= 'string' or #p.avatar_url > PhoneService.MAX_AVATAR_LEN
             or not p.avatar_url:match('^https://[%w%-%.]+[/%w%-%._~%%:@!$&\'()*+,;=?#]*$') then
-            return nil, 'avatar_url inválida (apenas https)'
+            return nil, 'invalid_avatar_url' -- só https://
         end
         avatar = p.avatar_url
     end
@@ -160,7 +165,7 @@ function PhoneService:suggest_contact(cmd)
     local p, err = PhoneService.validate_suggest(cmd.payload, self.directory)
     if not p then return 'rejected', err end
     local src = self.players.get_source(p.to_citizenid)
-    if not src then return 'rejected', 'jogador offline' end
+    if not src then return 'rejected', 'player_offline' end
     if not self.npwd.available() or not self.contacts then return 'failed', 'npwd_unavailable', { shown = false } end
     local shown, e = self.contacts.suggest(src, { name = p.display_name, number = p.number, avatar = p.avatar_url or '' })
     if shown == nil then return 'failed', e or 'client_timeout', { shown = false } end
