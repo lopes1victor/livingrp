@@ -138,7 +138,8 @@ describe('seq em ordem de commit e histórico imutável', () => {
   it('DELETE e TRUNCATE em bridge_commands são bloqueados', async () => {
     const c = await outbox.enqueue(dematerialize());
     await expect(db.pool.query('DELETE FROM bridge_commands WHERE id = $1', [c.id])).rejects.toThrow(/não é permitido/);
-    await expect(db.pool.query('TRUNCATE bridge_commands')).rejects.toThrow(/não é permitido/);
+    // (com a FK de money_request_commands, o Postgres recusa o TRUNCATE antes do trigger)
+    await expect(db.pool.query('TRUNCATE bridge_commands')).rejects.toThrow(/não é permitido|foreign key/);
   });
 });
 

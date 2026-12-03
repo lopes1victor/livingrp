@@ -4,6 +4,7 @@ import { EVENT_TYPES, type CommandType } from './bridge/contract.js';
 import { VirtualClock, type MonotonicNow } from './clock/clock.js';
 import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
+import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { PgCommandNotifier } from './commands/notifier.js';
 import { CommandOutbox } from './commands/outbox.js';
 import type { Config } from './config.js';
@@ -79,6 +80,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     execTimeoutsS: config.LW_COMMAND_EXEC_TIMEOUTS as Partial<Record<CommandType, number>>,
     moneyRetentionDays: config.LW_MONEY_RETENTION_DAYS,
   });
+  // Resultados de money.* → ledger (B3) na mesma transação do resultado.
+  registerMoneyResultHandlers(outbox, { logger });
   outbox.startExpiry(opts.expiryIntervalMs);
 
   const scheduler = new TickScheduler({
