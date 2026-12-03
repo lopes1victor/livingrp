@@ -28,7 +28,6 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0022 | Camadas de atividade A/B/C: `citizen_activity`, `citizen_activity_log`, `activity_jobs`, `agent_decisions.channel` (ADR 0007) | #46 | 0010, 0017 | em revisão |
 | 0023 | Economia dos NPCs (ADR 0008): emissão `tick:` só para `econ:wage:`/`econ:endow:` em `lw_ledger_check_restricted`, dote por pessoa, semanas fechadas em sequência, dívidas e pagamentos (só acréscimo), atraso de salário abstrato, consumo das coortes, conferências, `shelter` em `places.kind` | F4-01 (ADR no #48) | 0004, 0008, 0017, 0020 | reservada |
 | 0025 | Worker de turno do agente: `agent_decisions.decision`/`reply_target`/`replied_at`, índices da fila de `phone.message.inbound` e dos marcadores `agent.*` (ADR 0004 §4.1/§4.5, PER-04) | feat/C3-turn-worker | 0002, 0010 | em revisão |
-
 | 0027 | Índices parciais da densidade física (F3-08): `tasks_physical_open_idx`, `tasks_physical_recent_idx` (contagem de ocupantes) e `tasks_materialize_deferred_idx` (fila dos adiados) | #55 | 0010 | em revisão |
 
 Próximo livre: 0028.
