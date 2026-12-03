@@ -3,7 +3,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { AgentService } from '../src/agent/DecisionCommitter.js';
+import { AgentService, TURN_FAILED_REPLY } from '../src/agent/DecisionCommitter.js';
+import type { IntentParser } from '../src/domain/agent/index.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
@@ -229,5 +230,87 @@ describe('turno do agente', () => {
     expect(await decisionOf(ev.id)).toEqual([]);
     const ig = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'agent.inbound_ignored' AND caused_by = $1`, [`event:${ev.id}`]);
     expect(ig.rowCount).toBe(1);
+  });
+});
+
+describe('turno que falha não trava a ponte (PLAN §5.6)', () => {
+  function serviceWith(parser: IntentParser, timeoutMs = 12_000) {
+    const engine = new TaskEngine({ clock, logger });
+    const reg = new EventHandlerRegistry();
+    const svc = new AgentService({ clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs } });
+    svc.register(reg);
+    return reg;
+  }
+
+  it('só aceita o parser por regras até existir o worker de turno', () => {
+    const llm = { name: 'llm', parse: async () => ({}) } as unknown as IntentParser;
+    expect(() => new AgentService({ clock, engine: new TaskEngine({ clock, logger }), logger, parser: llm })).toThrow(/worker de turno/);
+  });
+
+  it('erro de domínio no turno: evento aceito, agent.turn_failed, resposta neutra, sem decisão/tarefa/comando físico', async () => {
+    const reg = serviceWith({ name: 'rules', parse: async () => Promise.reject(new Error('bug determinístico')) });
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    const next = { id: randomUUID(), type: 'player.dropped', occurred_at: new Date().toISOString(), payload: { citizenid: 'X', reason: 'q' } };
+    const r = await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev, next]);
+    expect(r).toEqual({ accepted: [ev.id, next.id], duplicates: [], rejected: [] }); // o lote não trava
+    expect(await decisionOf(ev.id)).toEqual([]);
+    expect(await tasksOf(npc)).toEqual([]);
+    const cmds = await commandsOf(npc);
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]).toMatchObject({ type: 'phone.send_message', payload: { text: TURN_FAILED_REPLY, to_citizenid: boss.citizenid } });
+    const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(failed.rows[0].payload).toMatchObject({ citizen_id: npc.id, error: 'bug determinístico' });
+  });
+
+  it('parse que estoura o teto de tempo vira turno falho (resposta neutra), não trava o lote', async () => {
+    const slow: IntentParser = {
+      name: 'rules',
+      parse: (input) =>
+        new Promise((_, reject) => {
+          const t = setTimeout(() => reject(new Error('nunca')), 10_000);
+          input.signal?.addEventListener('abort', () => clearTimeout(t));
+        }),
+    };
+    const reg = serviceWith(slow, 200);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    const started = Date.now();
+    const r = await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(r.accepted).toEqual([ev.id]);
+    const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(failed.rows[0].payload.error).toMatch(/excedeu 200 ms/);
+  });
+
+  it('erro transitório (40P01) sobe: a ingestão falha (503) e nada do evento fica', async () => {
+    const reg = serviceWith({ name: 'rules', parse: async () => Promise.reject(Object.assign(new Error('deadlock'), { code: '40P01' })) });
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await expect(ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev])).rejects.toThrow('deadlock');
+    expect((await db.pool.query('SELECT 1 FROM world_events WHERE id = $1', [ev.id])).rowCount).toBe(0);
+  });
+
+  it('a resposta sai pelo enfileiramento adiado do evento (depois dos demais handlers)', async () => {
+    const reg = new EventHandlerRegistry();
+    const engine = new TaskEngine({ clock, logger });
+    new AgentService({ clock, engine, logger }).register(reg);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    const replies: number[] = [];
+    reg.on('phone.message.inbound', 'conta', async (_e, ctx) => {
+      const { rows } = await ctx.client.query(
+        `SELECT count(*)::int AS n FROM bridge_commands WHERE payload->>'from_number' = $1`,
+        [npc.phone],
+      );
+      replies.push(rows[0].n);
+    });
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    expect(replies).toEqual([0]); // ainda não inserida enquanto os handlers rodam
+    expect((await commandsOf(npc)).filter((c) => c.type === 'phone.send_message')).toHaveLength(1);
   });
 });

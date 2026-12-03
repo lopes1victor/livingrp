@@ -89,6 +89,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Motor de tarefas (C3) e turno do agente (phone.message.inbound → decisão → tarefas).
   const taskEngine = new TaskEngine({ clock, logger });
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
+  // Até existir o worker de turno (docs/BACKLOG.md), o turno roda na transação do evento e só
+  // com o parser por regras: um LLM ali seguraria a ponte e o pool de conexões.
+  if (/^(1|true|yes|on)$/i.test(process.env.LW_LLM_ENABLED ?? '')) {
+    logger.warn('LW_LLM_ENABLED ignorado: o turno do agente usa só regras até existir o worker de turno');
+  }
   new AgentService({ clock, engine: taskEngine, logger }).register(eventRegistry);
 
   const scheduler = new TickScheduler({

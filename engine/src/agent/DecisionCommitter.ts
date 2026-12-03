@@ -8,8 +8,8 @@
 import type { Logger } from 'pino';
 import type { EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
-import { enqueueCommand } from '../commands/outbox.js';
-import type { PoolClient } from '../db.js';
+import { enqueueCommand, type EnqueueInput } from '../commands/outbox.js';
+import { isRetryableTxError, type PoolClient } from '../db.js';
 import {
   DEFAULT_VALIDATOR_CONFIG,
   RuleBasedIntentParser,
@@ -33,13 +33,26 @@ export interface AgentConfig {
   /** LW_POSITION_MAX_AGE_S */
   positionMaxAgeS: number;
   defaultReservationWageCents: number;
+  /** LW_AGENT_TURN_TIMEOUT_MS: teto do parse do turno (ADR §5.2). */
+  turnTimeoutMs: number;
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   validator: DEFAULT_VALIDATOR_CONFIG,
   positionMaxAgeS: 120,
   defaultReservationWageCents: 15_000,
+  turnTimeoutMs: 12_000,
 };
+
+/** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
+export const TURN_FAILED_REPLY = 'Agora não consigo, te respondo já.';
+
+/** Erros transitórios de infraestrutura: só esses viram 503 (a ponte reenvia o lote). */
+export function isTransientError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code !== 'string') return false;
+  return isRetryableTxError(err) || code.startsWith('08') || ['57P01', '57P02', '57P03', '53300'].includes(code);
+}
 
 export interface TurnResult {
   decision_id: string;
@@ -66,6 +79,11 @@ export class AgentService {
   private readonly resolver: IntentResolver;
 
   constructor(private readonly deps: AgentDeps) {
+    // Até existir o worker de turno (BACKLOG), o turno roda na transação do evento: um parser
+    // lento (LLM) seguraria a ponte e o pool. Só o parser por regras é aceito aqui.
+    if (deps.parser && deps.parser.name !== 'rules') {
+      throw new Error(`AgentService: parser '${deps.parser.name}' exige o worker de turno; use o parser por regras`);
+    }
     this.parser = deps.parser ?? new RuleBasedIntentParser();
     this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
@@ -75,7 +93,7 @@ export class AgentService {
   /** InboundRouter: liga phone.message.inbound ao turno do agente (na transação do evento). */
   register(events: EventHandlerRegistry): void {
     events.on('phone.message.inbound', 'agent', async (event, ctx) => {
-      await this.handleInbound(ctx.client, event.id, event.payload);
+      await this.handleInbound(ctx.client, event.id, event.payload, ctx.enqueueCommand);
     });
   }
 
@@ -84,7 +102,12 @@ export class AgentService {
    * refaz nada. Turnos do mesmo NPC são serializados por advisory lock (2 mensagens
    * simultâneas nunca criam 2 tarefas). Ordem de locks: NPC → world_clock → seq.
    */
-  async handleInbound(client: PoolClient, eventId: string, msg: EventPayload<'phone.message.inbound'>): Promise<TurnResult | null> {
+  async handleInbound(
+    client: PoolClient,
+    eventId: string,
+    msg: EventPayload<'phone.message.inbound'>,
+    enqueue?: (input: EnqueueInput) => void,
+  ): Promise<TurnResult | null> {
     const npc = await client.query<{ id: string }>(`SELECT id FROM citizens WHERE kind = 'npc' AND phone_number = $1`, [
       msg.to_number,
     ]);
@@ -105,6 +128,60 @@ export class AgentService {
       return { decision_id: e.id, outcome: e.outcome, reasons: e.reasons, task_ids: t.rows.map((r) => r.id), created: false };
     }
 
+    // Erro de domínio/determinístico no turno não pode devolver 503 nem travar o lote da ponte
+    // (PLAN §5.6): o turno roda num SAVEPOINT; se falhar, nada dele fica, o evento é gravado,
+    // registra-se agent.turn_failed e o jogador recebe uma resposta neutra (sem tarefa nem
+    // comando físico). Só erros transitórios (40P01/40001, conexão) sobem e viram 503.
+    const queued: EnqueueInput[] = [];
+    await client.query('SAVEPOINT lw_agent_turn');
+    let result: TurnResult;
+    try {
+      result = await this.runTurn(client, eventId, msg, npcId, (c) => queued.push(c));
+      await client.query('RELEASE SAVEPOINT lw_agent_turn');
+    } catch (err) {
+      if (isTransientError(err)) throw err;
+      await client.query('ROLLBACK TO SAVEPOINT lw_agent_turn');
+      await client.query('RELEASE SAVEPOINT lw_agent_turn');
+      this.deps.logger.error({ err, event_id: eventId, npc: npcId }, 'ALERTA agente: turno falhou; resposta neutra');
+      await this.event(client, 'agent.turn_failed', `event:${eventId}`, {
+        citizen_id: npcId,
+        error: String((err as Error)?.message ?? err).slice(0, 500),
+      }, null);
+      queued.length = 0;
+      queued.push({
+        type: 'phone.send_message',
+        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, text: TURN_FAILED_REPLY },
+        causedBy: `event:${eventId}`,
+        idempotencyKey: `event:${eventId}:turn_failed`,
+      });
+      await this.dispatch(client, queued, enqueue);
+      return null;
+    }
+    await this.dispatch(client, queued, enqueue);
+    return result;
+  }
+
+  /**
+   * Resposta pelo enfileiramento ADIADO do evento (ctx.enqueueCommand: o INSERT sai no fim da
+   * transação, depois do stamp do relógio). Chamada direta (sem ctx): relógio e INSERT aqui.
+   */
+  private async dispatch(client: PoolClient, queued: EnqueueInput[], enqueue?: (input: EnqueueInput) => void): Promise<void> {
+    if (queued.length === 0) return;
+    if (enqueue) {
+      for (const c of queued) enqueue(c);
+      return;
+    }
+    await this.deps.clock.stamp(client); // world_clock → seq
+    for (const c of queued) await enqueueCommand(client, c);
+  }
+
+  private async runTurn(
+    client: PoolClient,
+    eventId: string,
+    msg: EventPayload<'phone.message.inbound'>,
+    npcId: string,
+    enqueue: (input: EnqueueInput) => void,
+  ): Promise<TurnResult> {
     const requesterId = await this.requester(client, msg.from_citizenid);
     const vt = await this.deps.clock.peek(client);
     const { snapshot, phone_number: npcPhone } = await readNpcSnapshot(client, npcId, vt, {
@@ -127,7 +204,7 @@ export class AgentService {
         vehicle_ok: snapshot.vehicle?.state === 'ok',
       },
     });
-    const turn = await this.parser.parse({ context, inbound_event_id: eventId });
+    const turn = await this.parseWithDeadline(context, eventId);
     const resolved = await this.resolver.resolve(client, turn.intents, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
@@ -184,8 +261,7 @@ export class AgentService {
     // 4) Resposta: template validado pelo ReplyGuard, que DESCREVE a decisão já gravada.
     if (npcPhone && req.qbox_citizenid) {
       const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name });
-      await this.deps.clock.stamp(client, vt); // relógio antes do comando (world_clock → seq)
-      await enqueueCommand(client, {
+      enqueue({
         type: 'phone.send_message',
         payload: { from_number: npcPhone, to_citizenid: req.qbox_citizenid, text: reply.text },
         causedBy: `decision:${decisionId}`,
@@ -194,6 +270,21 @@ export class AgentService {
     }
     this.deps.logger.info({ decision_id: decisionId, npc: npcId, outcome: decision.outcome, reasons: decision.reasons }, 'agente: decisão');
     return { decision_id: decisionId, outcome: decision.outcome, reasons: decision.reasons, task_ids: taskIds, created: true };
+  }
+
+  /** Parse com teto de tempo (ADR §5.2): AbortSignal para o parser e corrida contra o prazo. */
+  private async parseWithDeadline(context: Awaited<ReturnType<ContextAssembler['assemble']>>, eventId: string) {
+    const signal = AbortSignal.timeout(this.cfg.turnTimeoutMs);
+    let onAbort: (() => void) | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      onAbort = () => reject(new Error(`parse excedeu ${this.cfg.turnTimeoutMs} ms`));
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([this.parser.parse({ context, inbound_event_id: eventId, signal }), timeout]);
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
   }
 
   /**
