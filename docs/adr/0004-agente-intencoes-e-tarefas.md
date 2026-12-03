@@ -269,7 +269,8 @@ O `IntentResolver` transforma menções em referências concretas, ou em `ASK_CL
 
 ```ts
 export type ResolvedLocation =
-  | { kind: "place"; place_id: string; label: string; coords: Vec3 }              // places conhecidos pelo NPC
+  | { kind: "place"; place_id: string /* places.id uuid */; code: string /* places.code */;
+      label: string /* places.name */; coords: Vec3 /* places.x,y,z */; heading: number }  // places (0003) conhecidos pelo NPC
   | { kind: "live_position"; citizenid: string; coords: Vec3; observed_at: string }; // player.position ≤ LW_POSITION_MAX_AGE_S
 
 export type ResolvedContact =
@@ -279,7 +280,7 @@ export type ResolvedContact =
 
 Regras do resolver (todas determinísticas):
 
-- `named` busca `place_aliases` normalizados (minúsculas, sem acento). Exemplos: `prefeitura` → `city_hall`; `hospital` → `pillbox`. Só vale um lugar **público** (`places.visibility = 'public'`) ou um lugar que o NPC conheça por memória com fonte. Ambíguo ou desconhecido vira `ASK_CLARIFICATION(missing: pickup_place|destination)`.
+- `named` normaliza o texto (minúsculas, sem acento) e busca em `place_aliases.alias_norm`, depois em `places.code` e por fim em `places.name` normalizado (tabela `places` da 0003, PR #7). Exemplos: `prefeitura` → `places.code = 'city_hall'`; `hospital` → `'pillbox'`. Só vale um lugar **público** (`places.kind <> 'residence'`) ou um lugar que o NPC conheça por memória com fonte (`memories.subject_ref = 'place:<places.code>'`). Residências (`kind = 'residence'`, ex.: `home:carlos_ramos`) só resolvem com essa memória, ou por `npc_place(home)` para a casa do próprio NPC, via `households.place_id`. Ambíguo ou desconhecido vira `ASK_CLARIFICATION(missing: pickup_place|destination)`.
 - `requester_position` usa o último `player.position` do solicitante. Isso equivale a "compartilhou a localização", e por isso só vale quando a própria mensagem pede atendimento no local onde o jogador está (padrões `aqui|onde estou`, ou pedido de busca sem lugar). Nunca vale para inferir onde o jogador mora ou trabalha. Ao usar a posição, o `DecisionCommitter` grava uma memória do NPC (`kind=fact`, `predicate=shared_location`, `source='told_by:<citizen do solicitante>'`) com as coordenadas e o horário. A percepção fica auditável (documento §7.5), e o NPC "sabe" a posição porque ela foi compartilhada. Posição mais velha que `LW_POSITION_MAX_AGE_S` (padrão 120 s) vira pergunta.
 - `requester_home` exige memória do NPC `fact:requester_home` com fonte. Sem ela, gera pergunta. Quando o jogador responde, o endereço vira fato `told_by`.
 - `relation_of_requester` exige memória `fact:contact` com `relation` e número. Sem ela, gera `ASK_CLARIFICATION(contact_number)`. **Não** se consulta a tabela de família do Qbox nem a de outro cidadão: isso violaria a percepção.
@@ -615,7 +616,7 @@ export interface ReplyComposer {
 
 ### 7.1 Delta sobre a migração 0001 (migração futura do lote C)
 
-Este ADR **não cria esquema paralelo**. Ele usa as tabelas e os nomes de coluna da `engine/migrations/0001_esquema_base.sql` (PR #1, `feat/F1-05-engine-skeleton`) e descreve só o que muda, numa migração `000X_agente_tarefas.sql` a ser escrita em F2-05. Neste documento, "estado" de tarefa = `tasks.status`, "tipo" = `tasks.type`, "executor" = `tasks.assignee_citizen_id`, e o solicitante é `tasks.requester_citizen_id`. O jogador também é linha de `citizens` (`kind='player'`, `qbox_citizenid`). Causas seguem o formato `caused_by = '<tipo>:<id>'` da 0001: `event:<uuid>`, `command:<uuid>`, `decision:<uuid>`, `task:<uuid>`, `tick:<nome>:<instante virtual>`, `contract:<uuid>`.
+Este ADR **não cria esquema paralelo**. Ele usa as tabelas e os nomes de coluna da `engine/migrations/0001_esquema_base.sql` (já no `main` e aplicada) e da `0003_cidadaos_lugares_veiculos.sql` (PR #7: `places`, `vehicles`, `citizen_position_log`). Ele descreve só o que muda, numa migração nova `000X_agente_tarefas.sql` (número após a 0003) a ser escrita em F2-05. Neste documento, "estado" de tarefa = `tasks.status`, "tipo" = `tasks.type`, "executor" = `tasks.assignee_citizen_id`, e o solicitante é `tasks.requester_citizen_id`. O jogador também é linha de `citizens` (`kind='player'`, `qbox_citizenid`). Causas seguem o formato `caused_by = '<tipo>:<id>'` da 0001: `event:<uuid>`, `command:<uuid>`, `decision:<uuid>`, `task:<uuid>`, `tick:<nome>:<instante virtual>`, `contract:<uuid>`.
 
 ```sql
 -- 000X_agente_tarefas.sql — delta sobre a 0001 (nomes reais da 0001)
@@ -636,9 +637,24 @@ CREATE TABLE agent_decisions (
   created_at       timestamptz NOT NULL DEFAULT now()
 );
 
--- 2) tasks: estados novos. O CHECK de status da 0001 é anônimo (nome gerado: tasks_status_check);
---    a migração confere o nome em pg_constraint antes do DROP.
-ALTER TABLE tasks DROP CONSTRAINT tasks_status_check;
+-- 2) tasks: estados novos. Na 0001 (origin/main, engine/migrations/0001_esquema_base.sql, linhas 312-313)
+--    o CHECK de status é uma restrição de coluna ANÔNIMA:
+--      status text NOT NULL DEFAULT 'pending'
+--        CHECK (status IN ('pending', 'in_progress', 'completed', 'failed', 'cancelled')),
+--    O Postgres a nomeia tasks_status_check, mas o nome não está escrito na 0001. Por isso
+--    a migração o procura em pg_constraint pela definição, em vez de confiar no nome:
+DO $$
+DECLARE c text;
+BEGIN
+  FOR c IN
+    SELECT conname FROM pg_constraint
+     WHERE conrelid = 'tasks'::regclass AND contype = 'c'
+       AND pg_get_constraintdef(oid) LIKE '%status%'
+       AND pg_get_constraintdef(oid) NOT LIKE '%finished_at%'   -- preserva o CHECK terminal ⇔ finished_at
+  LOOP
+    EXECUTE format('ALTER TABLE tasks DROP CONSTRAINT %I', c);
+  END LOOP;
+END $$;
 ALTER TABLE tasks ADD CONSTRAINT tasks_status_check
   CHECK (status IN ('pending','accepted','en_route','arrived','in_progress','completed','failed','cancelled'));
 -- O CHECK de finished_at da 0001 (terminal ⇔ finished_at) continua válido sem mudança.
@@ -693,25 +709,24 @@ CREATE UNIQUE INDEX bridge_commands_idempotency_key_uq
 -- Obs.: o gatilho lw_bridge_commands_guard da 0001 compara colunas fixas; as novas são
 -- imutáveis por convenção e o guard deve ser estendido para incluí-las na mesma migração.
 
--- 7) Lugares conhecidos (nova; seed em F2-05).
-CREATE TABLE places (
-  id          text PRIMARY KEY,                                      -- 'city_hall', 'pillbox', ...
-  label       text NOT NULL,
-  coords      jsonb NOT NULL CHECK (jsonb_typeof(coords) = 'object'),
-  visibility  text NOT NULL CHECK (visibility IN ('public', 'private')),
-  region      text
-);
+-- 7) Lugares: REUTILIZA a tabela `places` da migração 0003 (PR #7, feat/F1-10-cidadao-carlos:
+--    id uuid, code text UNIQUE ('city_hall', 'home:carlos_ramos'), name, kind
+--    ('residence','government','workplace','parking','commercial','landmark','other'),
+--    region, x, y, z, heading, source). Não recria nada; só acrescenta os apelidos.
 CREATE TABLE place_aliases (
-  alias_norm  text PRIMARY KEY,                                      -- minúsculo, sem acento
-  place_id    text NOT NULL REFERENCES places (id)
+  alias_norm  text PRIMARY KEY CHECK (alias_norm = lower(alias_norm)),  -- minúsculo, sem acento
+  place_id    uuid NOT NULL REFERENCES places (id) ON DELETE CASCADE
 );
+CREATE INDEX place_aliases_place_idx ON place_aliases (place_id);
 ```
+
+Nenhuma coluna nova em `places` é necessária. A visibilidade é **derivada** de `places.kind`: `residence` é privada (exige memória do NPC com fonte); os demais tipos são públicos. Os veículos usam a tabela `vehicles` da mesma 0003: `R06_NO_VEHICLE` checa `vehicles.state = 'ok'` (ou `damaged`, conforme a regra de C6) do veículo do NPC, e `vehicle_destroyed` grava `state = 'destroyed'`. A posição lógica e o `citizen_position_log` da 0003 são a origem do ETA (C4).
 
 **Regra das transições compostas (B3):** o `TaskEngine` aplica numa transação **todos** os passos de um sinal, numerados `step = 1..n` com o mesmo `caused_by`. Antes de aplicar, ele verifica se já existe alguma linha `(task_id, caused_by)`. Se existir, o sinal inteiro já foi processado e é ignorado. Ativações derivadas de outra tarefa (o sucessor `pending → accepted` quando o predecessor completa) gravam na tarefa sucessora `caused_by = 'task:<id do predecessor>:completed'`. Assim, nenhum passo é descartado em silêncio e a auditoria fica completa.
 
 Um `DRIVE_TO` encadeado fica `pending` (fora do índice substituído) enquanto o `PICKUP_PLAYER` está ativo. Ele passa a `accepted` **na mesma transação** em que o predecessor vai a `completed`, e o predecessor sai do predicado antes de o sucessor entrar. O índice nunca vê dois ativos.
 
-**Dependência entre PRs:** se o PR #1 for mergeado antes, este delta se aplica como migração do lote C. Se a guardiã preferir, os itens 2 e 4 podem ser antecipados na própria 0001. Em qualquer caso, nunca existem dois índices de deslocamento.
+**Dependências:** a 0001 já está no `main` e aplicada, e não é alterada. O delta acima é uma **migração nova** do lote C, numerada depois da 0003 do PR #7 (de quem depende por `places`). Nunca existem dois índices de deslocamento, porque o delta apaga o da 0001 antes de recriá-lo com o mesmo nome.
 
 ### 7.2 Estados e transições
 
@@ -754,7 +769,7 @@ Sinais vêm de `npc.entity.state` (com `task_id`), de resultados de comando (`PO
 | `npc.entity.state=arrived` / resultado ok | `DRIVE_TO` `en_route` | `step 1`: → `arrived`; `step 2`: → `in_progress` | mensagem "chegamos" |
 | `npc.entity.state=player_left_vehicle` | `DRIVE_TO` `in_progress` | → `completed` | `npc.dematerialize` ao sair da área do jogador; C4 retoma a rotina; memória |
 | `npc.entity.state=stuck` | `en_route` | `attempts+1`; < máx → mesmo estado, novo `npc.drive_to` com `driving_style=careful`; = máx → `failed(stuck)` | mensagem de atraso/falha |
-| `npc.entity.state=vehicle_destroyed` | qualquer não terminal com veículo | → `failed(vehicle_destroyed)` | marca veículo `unusable` (bloqueia R06 em decisões futuras); `npc.dematerialize`; memória importance 8 |
+| `npc.entity.state=vehicle_destroyed` | qualquer não terminal com veículo | → `failed(vehicle_destroyed)` | `vehicles.state = 'destroyed'` (bloqueia R06 em decisões futuras); `npc.dematerialize`; memória importance 8 |
 | `npc.entity.state=ped_dead` | qualquer não terminal | → `failed(ped_dead)` | estado vital do cidadão → regras de saúde (fora do slice); cancela cadeia |
 | evento interno `citizen.unavailable` (mudança de `citizens.status` para `dead`/`missing`, ou atividade não interrompível imposta pela agenda/C4) | qualquer não terminal do cidadão | → `failed(npc_unavailable)` | `npc.dematerialize` se materializado; cancela cadeia; mensagem ao solicitante quando possível |
 | `npc.entity.state=player_unreachable` **ou** `player.dropped` do solicitante | `en_route`/`arrived`/`in_progress` | → `failed(player_unreachable)` | `npc.dematerialize`; cancela sucessores |
@@ -948,7 +963,7 @@ São 41 casos: CAU 9, CON 7, PER 4, PCP 5, FIS 7, CHN 2, BUD 4, mais RUL-01, ARC
 
 ### Física e encadeamento
 
-- **FIS-01** Given PICKUP `en_route`. When `npc.entity.state=vehicle_destroyed`. Then `failed(vehicle_destroyed)`, sucessores `cancelled`, veículo `unusable`, memória importance ≥ 8, e um novo pedido logo depois recebe `R06_NO_VEHICLE`.
+- **FIS-01** Given PICKUP `en_route`. When `npc.entity.state=vehicle_destroyed`. Then `failed(vehicle_destroyed)`, sucessores `cancelled`, `vehicles.state='destroyed'`, memória importance ≥ 8, e um novo pedido logo depois recebe `R06_NO_VEHICLE`.
 - **FIS-02** Given `stuck` 3 vezes. Then `failed(stuck)` após `LW_TASK_MAX_ATTEMPTS`, com 2 `npc.drive_to` reemitidos com `careful`.
 - **FIS-03** Given o jogador desconecta (`player.dropped`) com o PICKUP `arrived`. Then `failed(player_unreachable)` e `npc.dematerialize` emitido.
 - **FIS-04** Given `npc.wait_for_player` com `ok {entered:false}`, e numa variante `failed` com `detail:"timeout"`. Then nos dois casos `failed(player_no_show)` e memória de no-show.
@@ -994,7 +1009,7 @@ Todas as mudanças de esquema são **deltas sobre a 0001** (§7.1 e §9.1). Nenh
 
 - F2-03: migração `000Y_memoria.sql` (delta de §9.1), `MemoryWriter`, `MemoryRetriever`, `Summarizer` por template.
 - F2-04: `intent.ts`, `RuleBasedIntentParser` + corpus, `LlmIntentParser` + wire, `ContextAssembler`, `ReplyComposer`/`ReplyGuard`/`GistGuard`.
-- F2-05: migração `000X_agente_tarefas.sql` (delta de §7.1: `agent_decisions`, CHECK de status, colunas de `tasks`, substituição de `tasks_one_active_movement_per_citizen`, `task_transitions` com `step`, `bridge_commands.idempotency_key`/`task_id` com extensão do guard, `places`/`place_aliases` com seed: prefeitura, hospital, delegacia, aeroporto, casa do Carlos, garagem), `Validator`, `DecisionCommitter`, `TaskEngine` com a tabela de §7.3.
+- F2-05: migração `000X_agente_tarefas.sql` (delta de §7.1: `agent_decisions`, CHECK de status, colunas de `tasks`, substituição de `tasks_one_active_movement_per_citizen`, `task_transitions` com `step`, `bridge_commands.idempotency_key`/`task_id` com extensão do guard, `place_aliases` sobre a `places` da 0003 com seed de apelidos para os lugares semeados pelo PR #7: prefeitura, hospital, delegacia, aeroporto, casa do Carlos, garagem), `Validator`, `DecisionCommitter`, `TaskEngine` com a tabela de §7.3.
 - F2-11: `start_condition`, ativação encadeada, `NOTIFY_CONTACT` jogador/NPC com templates por `NotifyTopic`.
 - F2-12: `ai_usage`, `ai_budget_counters` (com `cap_*` e upsert do escopo), `AiBudget`, métricas, variáveis no `.env.example`.
 - Contrato: nenhuma mudança obrigatória no v0. Propostas para um PR do `CONTRACT.md`: (1) fixar se o timeout de `npc.wait_for_player` volta como `ok {entered:false}` ou como `failed` (hoje o motor trata os dois); (2) `eta_s` opcional em `npc.entity.state`.
