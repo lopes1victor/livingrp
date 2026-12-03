@@ -189,6 +189,21 @@ export async function processPromotion(
   }
 }
 
+/**
+ * Promove na transação do CHAMADOR (ADR 0011 §3.5: o eleito do seed é promovido no mesmo COMMIT do
+ * mandato). Mesmas regras de processPromotion; a falta de pessoa na coorte lança (o chamador
+ * reverte tudo) em vez de marcar os pedidos como 'failed'.
+ */
+export async function promoteInTx(client: PoolClient, subjectKey: string, cfgIn: Partial<PromotionConfig> = {}): Promise<PromotionOutcome> {
+  const cfg = { ...promotionDefaults(), ...cfgIn };
+  try {
+    return await promoteTx(client, subjectKey, cfg);
+  } catch (err) {
+    if (err instanceof PromotionFailure) throw new Error(`promoção de ${subjectKey} falhou: ${err.reason} (${err.message})`);
+    throw err;
+  }
+}
+
 async function promoteTx(client: PoolClient, subjectKey: string, cfg: PromotionConfig): Promise<PromotionOutcome> {
   await lockSubject(client, subjectKey);
   const vt = await worldVirtualTime(client);

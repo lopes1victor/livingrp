@@ -42,6 +42,25 @@ export function defaultRegionOf(p: Pick<Xyz, 'x' | 'y'>): string {
   return p.y >= LS_COUNTY_NORTH_Y ? 'sandy_shores' : 'los_santos';
 }
 
+/**
+ * Limite sul (y, metros do mapa) de Paleto Bay no mesmo padrão ILUSTRATIVO: ao norte disso, o
+ * ponto é da região `paleto_bay` (ADR 0011 §3.1), com teto de densidade próprio.
+ */
+export const PALETO_BAY_SOUTH_Y = 5500;
+
+/** Região de um ponto quando Paleto Bay existe no mundo (seed do governo). */
+export function regionOfWithPaletoBay(p: Pick<Xyz, 'x' | 'y'>): string {
+  return p.y >= PALETO_BAY_SOUTH_Y ? 'paleto_bay' : defaultRegionOf(p);
+}
+
+/**
+ * Região de um ponto para as regiões que existem no mundo (tabela `regions`): sem Paleto Bay, o
+ * norte continua em `sandy_shores`, como antes do governo.
+ */
+export function regionOfFor(regions: ReadonlySet<string>): (p: Pick<Xyz, 'x' | 'y'>) => string {
+  return regions.has('paleto_bay') ? regionOfWithPaletoBay : defaultRegionOf;
+}
+
 export interface DensityConfig {
   /** LW_PHYS_MAX_PER_REGION (padrão 15; a config aceita 10–20). */
   maxPerRegion: number;

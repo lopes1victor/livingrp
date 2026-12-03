@@ -15,7 +15,7 @@ import { ensureCell, lockCellsInOrder, moveCell, moveCitizen, openEvent, REGIONS
  * 'conversation:<inbound de jogador>', ou decisão do agente pedida por jogador); tarefa não terminada; conta pessoal com saldo ≠ 0; memória
  * importance ≥ 8 nos últimos 30 dias virtuais ou citado (nome completo) em memória recente de
  * outro individualizado; pedido de promoção aberto, ou promovido nos últimos 30 dias;
- * `demotion_locked_reason`; jogador no domicílio.
+ * `demotion_locked_reason`; mandato `pending`, `active` ou `on_leave` (ADR 0011); jogador no domicílio.
  *
  * Chaves: `demote:<household_id>:tick:<N>` (tick `demographic` N) e
  * `demote:<household_id>:admin:<request_id>` (painel); sem domicílio, `citizen:<id>` no lugar
@@ -47,6 +47,7 @@ export type DemotionLock =
   | 'promotion_pending'
   | 'recent_promotion'
   | 'locked_reason'
+  | 'office_mandate'
   | 'player_in_household'
   | 'household_has_other_members';
 
@@ -117,7 +118,11 @@ export async function demotionLocks(
              THEN 'promotion_pending' END,
         CASE WHEN EXISTS (SELECT 1 FROM promotion_requests p WHERE p.citizen_id = c.id AND p.status = 'promoted'
                              AND p.virtual_time >= $2::timestamptz - make_interval(days => $3)) THEN 'recent_promotion' END,
-        CASE WHEN c.demotion_locked_reason IS NOT NULL THEN 'locked_reason' END
+        CASE WHEN c.demotion_locked_reason IS NOT NULL THEN 'locked_reason' END,
+        -- ADR 0011 §3.3: quem tem mandato vivo não é rebaixado, lendo mandates (a trava office: é
+        -- só informação e pode ter sido sobrescrita ou limpa).
+        CASE WHEN EXISTS (SELECT 1 FROM mandates md WHERE md.holder_citizen_id = c.id
+                             AND md.status IN ('pending', 'active', 'on_leave')) THEN 'office_mandate' END
       ], NULL)::text[] AS locks
        FROM citizens c WHERE c.id = ANY($1::uuid[])`,
     [citizenIds, at, recentDays],

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Logger } from 'pino';
 import type { Pool } from '../db.js';
+import { registerGovernmentEvents } from '../domain/government/player.js';
 import type { EventHandlerRegistry } from './registry.js';
 import { replayEvents } from './replay.js';
 import { foldEvents, presenceProjection, type Projection, type ProjectionState } from './snapshot.js';
@@ -12,12 +13,18 @@ export const REPLAY_PROJECTIONS: readonly Projection<unknown>[] = [presenceProje
 
 /**
  * Handlers de domínio que podem ser re-executados (EventHandlerRegistry.on com { replay: true }).
- * O runtime e a ferramenta de replay chamam esta MESMA função, para o replay exercitar o que
- * produção registra. Hoje nenhum handler de domínio é reexecutável (todos têm efeito externo ou
- * dependem de estado fora de world_events); as projeções acima são o estado derivado conferido.
+ * O runtime e a ferramenta de replay chamam esta MESMA função, com a mesma configuração, para o
+ * replay exercitar o que produção registra. Hoje o único é o vínculo do jogador ao mandato
+ * reservado (ADR 0011 §3.5, `government.bind_player`), só com LW_GOV_ENABLED; os demais handlers de
+ * domínio têm efeito externo ou dependem de estado fora de world_events, e as projeções acima são o
+ * estado derivado conferido.
  */
-export function registerReplayableHandlers(_registry: EventHandlerRegistry): void {
-  // Ponto de registro para handlers { replay: true } (ver comentário acima).
+export interface ReplayableHandlersOptions {
+  gov?: { enabled: boolean; playerCitizenId?: string | undefined };
+}
+
+export function registerReplayableHandlers(registry: EventHandlerRegistry, opts: ReplayableHandlersOptions = {}): void {
+  if (opts.gov?.enabled) registerGovernmentEvents(registry, { playerCitizenId: opts.gov.playerCitizenId });
 }
 
 export interface SeqRange {

@@ -129,6 +129,10 @@ export const populationAdmin: AdminExtension = async (app, { pool }) => {
     for (const m of body.moves) {
       if (!cellIsValid(m)) return reply.code(400).send({ error: 'invalid_input', message: `célula incoerente: ${JSON.stringify(m)}` });
     }
+    // Região da lista do motor que ainda não existe no mundo (paleto_bay antes do seed do governo).
+    const known = new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code));
+    const missing = [...new Set(body.moves.map((m) => m.region))].filter((r) => !known.has(r));
+    if (missing.length > 0) return reply.code(400).send({ error: 'invalid_input', message: `região inexistente: ${missing.join(', ')}` });
     const causedBy = `admin:${body.operator}`;
     const key = `adjust:admin:${body.request_id}`;
     const result = await withTransaction(pool, async (client) => {
