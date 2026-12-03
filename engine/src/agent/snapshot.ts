@@ -7,6 +7,8 @@ import type { ActiveTaskSnapshot, NpcSnapshot, RequesterSnapshot, TaskStatus, Ve
 export interface SnapshotConfig {
   /** Salário de reserva padrão (C5) quando o NPC não tem traits.reservation_wage_cents_per_day. */
   defaultReservationWageCents: number;
+  /** Trava a linha do NPC (FOR UPDATE OF c). Padrão true; false no preparo do contexto. */
+  lock?: boolean;
 }
 
 export interface NpcState {
@@ -41,7 +43,7 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
        FROM citizens c
        LEFT JOIN places p ON c.logical_position->>'kind' = 'at_place' AND p.id = (c.logical_position->>'place_id')::uuid
       WHERE c.id = $1 AND c.kind = 'npc'
-      FOR UPDATE OF c`,
+      ${cfg.lock === false ? '' : 'FOR UPDATE OF c'}`,
     [npcId],
   );
   const c = rows[0];

@@ -26,7 +26,7 @@ diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 (60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
 `LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_AI_STALE_RESERVATION_S` (900),
 `LW_AGENT_WORKER_POLL_MS` (1000), `LW_AGENT_WORKER_CONCURRENCY` (4), `LW_AGENT_INBOUND_MAX_AGE_S`
-(3600), `LW_AGENT_TURN_TIMEOUT_MS` (12000), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
+(3600), `LW_AGENT_TURN_TIMEOUT_MS` (20000), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
 precedência sobre o `.env`.
 
 ## Rodar
@@ -337,7 +337,9 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
   memória; a varredura periódica (`LW_AGENT_WORKER_POLL_MS`) cobre reinícios e outras instâncias.
   Mais velha que a janela: marcador `inbound_stale`, sem resposta.
 - `AgentService.processInbound`: preparo (transação curta, contexto só do NPC) → parse fora de
-  transação (LLM sob o orçamento; estourou `LW_AGENT_TURN_TIMEOUT_MS`, recai nas regras) →
+  transação (LLM sob o orçamento; falhou, recai nas regras com `fallback_reason` `timeout`,
+  `schema_invalid` ou `api_error`; com o LLM ligado o prazo é elevado acima de
+  `LW_LLM_TIMEOUT_MS × (1 + LW_LLM_MAX_RETRIES)`) →
   decisão numa transação (lock do evento → lock do NPC → relógio → seq) → resposta numa 2ª
   transação, `phone.send_message` com chave `decision:<id>:reply` e `agent_decisions.replied_at`.
 - Reinício entre a decisão e a resposta: o worker recompõe a resposta da decisão gravada
@@ -345,6 +347,18 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
 - Ordem por cidadão: grupos por número do NPC em série, na ordem de `ingest_seq`; dentro do lock
   do NPC, mensagem anterior ainda pendente adia a posterior (`deferred`). NPCs diferentes rodam
   em paralelo até `LW_AGENT_WORKER_CONCURRENCY`. Erro transitório deixa o evento na fila (backoff).
+- Erro não transitório em qualquer fase do turno (contexto, parse, decisão) vira
+  `agent.turn_failed` com resposta neutra: a fila do NPC nunca trava.
+- Destinatário validado e normalizado contra o contrato de `phone.send_message` (número só com
+  dígitos, citizenid alfanumérico) antes de criar tarefa; inválido ⇒ `agent.inbound_ignored`
+  (`reply_target_invalid`), sem tarefa nem comando. Erro permanente ao enfileirar a resposta ⇒
+  `agent.reply_failed` + `replied_at` preenchido (desfecho final, sem repetir para sempre).
+- Mensagens velhas demais são marcadas na partida e a cada 60 s.
+- Limitações conhecidas entre instâncias: (1) duas instâncias podem chamar o LLM para o mesmo
+  evento (o lock do evento só vale dentro de cada transação; só uma decisão é gravada, a outra é
+  descartada como `duplicate`, mas o custo da chamada fica); (2) a ordem das RESPOSTAS de duas
+  mensagens seguidas do mesmo NPC pode inverter entre instâncias (as decisões saem na ordem, a 2ª
+  transação de cada uma corre em paralelo).
 
 ## Memória e contexto do agente (ADR 0004 §4.2 e §9, F2-03)
 

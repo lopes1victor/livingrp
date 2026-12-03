@@ -4,12 +4,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { AgentService, AGGREGATED_REPLY, errorFingerprint, TURN_FAILED_REPLY } from '../src/agent/DecisionCommitter.js';
+import { BasicContextAssembler, type ContextAssembler } from '../src/agent/ContextAssembler.js';
+import { AgentService, AGGREGATED_REPLY, errorFingerprint, TURN_FAILED_REPLY, TurnDeadlineError } from '../src/agent/DecisionCommitter.js';
 import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
 import { ensureCell, moveCell, moveCitizen, openEvent } from '../src/domain/population/index.js';
-import { InMemoryAiBudget, RuleBasedIntentParser, type IntentParser } from '../src/domain/agent/index.js';
-import { createIntentParser } from '../src/domain/agent/parser/factory.js';
+import { InMemoryAiBudget, RuleBasedIntentParser, selectReply, type Decision, type IntentParser } from '../src/domain/agent/index.js';
+import { createIntentParser, effectiveTurnTimeoutMs, llmWorstCaseMs, TURN_DEADLINE_MARGIN_MS } from '../src/domain/agent/parser/factory.js';
 import type { LlmMessagesClient } from '../src/domain/agent/parser/llm/LlmIntentParser.js';
 import type { LlmTurnWire, WireIntent } from '../src/domain/agent/parser/llm/wire.js';
 import { VirtualClock } from '../src/clock/clock.js';
@@ -27,7 +28,8 @@ import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 import { insertNpc } from './helpers/npc.js';
 
 const logger = pino({ level: 'silent' });
-const ACCEPT_RE = /\b(to indo|tô saindo|to saindo|chego em|vou (te )?buscar|já estou a caminho)\b/i;
+// Variantes de aceite (com e sem acento): "Já tô indo", "to saindo", "chego em", ...
+const ACCEPT_RE = /(t[oô] indo|t[oô] saindo|chego em|vou (te )?buscar|j[aá] estou a caminho)/i;
 let db: TestDatabase;
 let wide: Pool;
 let notifier: PgCommandNotifier;
@@ -94,12 +96,12 @@ async function newPlayer(): Promise<{ id: string; citizenid: string }> {
   return { id: rows[0]!.id, citizenid };
 }
 
-function inbound(npc: Npc, from: { citizenid: string }, text: string, id: string = randomUUID()) {
+function inbound(npc: Npc, from: { citizenid: string }, text: string, id: string = randomUUID(), fromNumber = '5551234') {
   return {
     id,
     type: 'phone.message.inbound',
     occurred_at: new Date().toISOString(),
-    payload: { from_citizenid: from.citizenid, from_number: '5551234', to_number: npc.phone, text, has_embed: false },
+    payload: { from_citizenid: from.citizenid, from_number: fromNumber, to_number: npc.phone, text, has_embed: false },
   };
 }
 
@@ -143,10 +145,10 @@ async function commandsOf(npc: Npc) {
 const replies = async (npc: Npc) => (await commandsOf(npc)).filter((c) => c.type === 'phone.send_message');
 
 /** Serviço e worker próprios (parser/registro isolados), sem varredura periódica. */
-function serviceWith(parser: IntentParser, timeoutMs = 12_000) {
+function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: ContextAssembler) {
   const engine = new TaskEngine({ clock, logger });
   const reg = new EventHandlerRegistry();
-  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs } });
+  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs }, ...(assembler ? { assembler } : {}) });
   const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4 });
   w.register(reg);
   return { reg, svc, worker: w };
@@ -325,7 +327,7 @@ describe('turno que falha não trava a ponte nem a fila (PLAN §5.6)', () => {
     expect(r.accepted).toEqual([ev.id]);
     await w.drain();
     const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
-    expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new Error('parse excedeu 200 ms')) });
+    expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new TurnDeadlineError(200)) });
   });
 
   it('erro transitório (40P01): o evento fica gravado e pendente; o worker tenta de novo e decide uma vez', async () => {
@@ -499,8 +501,25 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
       caused_by: `decision:${decided.decision_id}`,
       payload: { to_citizenid: boss.citizenid },
     });
+    // Determinístico: o texto é exatamente o recomposto da decisão GRAVADA (variante pela semente
+    // decision_id), não depende de qual variante do template saiu.
+    const stored = await db.pool.query<{ decision: Decision; reply_target: { requester_label: string; npc_name: string } }>(
+      'SELECT decision, reply_target FROM agent_decisions WHERE id = $1',
+      [decided.decision_id],
+    );
+    const { decision, reply_target: t } = stored.rows[0]!;
+    expect(decision.outcome).toBe('accept');
+    expect(sent[0]!.payload.text).toBe(
+      selectReply(decision, { decision_id: decided.decision_id!, requester_label: t.requester_label, npc_name: t.npc_name }).text,
+    );
     expect(String(sent[0]!.payload.text)).toMatch(ACCEPT_RE);
     expect(await tasksOf(npc)).toHaveLength(1);
+  });
+
+  it('ACCEPT_RE cobre as variantes com acento', () => {
+    for (const t of ['Já tô indo', 'Tô saindo agora', 'to indo', 'Chego em 5 min', 'Vou te buscar', 'Já estou a caminho', 'ja estou a caminho']) {
+      expect(t).toMatch(ACCEPT_RE);
+    }
   });
 
   it('resposta não duplicada: dois workers, reprocesso direto e reentrega disputando a mesma decisão → 1 phone.send_message', async () => {
@@ -586,6 +605,83 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     expect(cmds.filter((c) => PHYSICAL.includes(c.type))).toEqual([]);
     expect(cmds).toEqual([expect.objectContaining({ type: 'phone.send_message', caused_by: `decision:${d.id}` })]);
     expect(String(cmds[0]!.payload.text)).not.toMatch(ACCEPT_RE);
+  });
+
+  it('erro não transitório no preparo (contexto) vira agent.turn_failed com resposta neutra e não trava a fila do NPC', async () => {
+    const base = new BasicContextAssembler();
+    let calls = 0;
+    const flaky: ContextAssembler = {
+      assemble: async (client, input) => {
+        calls++;
+        if (calls === 1) throw new Error('contexto quebrado');
+        return base.assemble(client, input);
+      },
+    };
+    const { reg, worker: w } = serviceWith(new RuleBasedIntentParser(), 12_000, flaky);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const first = inbound(npc, boss, 'vem me buscar na prefeitura');
+    const second = inbound(npc, boss, 'me pega no hospital');
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [first, second]);
+    await w.drain();
+    expect(await decisionOf(first.id)).toEqual([]);
+    const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${first.id}`]);
+    expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new Error('contexto quebrado')) });
+    // A mensagem seguinte do mesmo NPC é processada (a fila não travou).
+    expect(await decisionOf(second.id)).toMatchObject([{ outcome: 'accept', replied_at: expect.any(Date) }]);
+    const sent = await replies(npc);
+    expect(sent.map((c) => c.payload.text)).toEqual([TURN_FAILED_REPLY, expect.any(String)]);
+    expect(sent[0]).toMatchObject({ idempotency_key: `event:${first.id}:turn_failed`, caused_by: `event:${first.id}` });
+  });
+
+  it('destinatário com formatação ("555-1234") é normalizado na decisão e a resposta vai para 5551234', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura', randomUUID(), '(555) 12-34');
+    await send(ev);
+    expect(await decisionOf(ev.id)).toMatchObject([{ outcome: 'accept', replied_at: expect.any(Date) }]);
+    const sent = await replies(npc);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.payload).toMatchObject({ to_number: '5551234', to_citizenid: boss.citizenid });
+  });
+
+  it('remetente sem endereço de resposta válido: agent.inbound_ignored (reply_target_invalid), sem decisão, tarefa nem comando', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const parser = countingRules();
+    const { reg, worker: w } = serviceWith(parser);
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura', randomUUID(), 'abc');
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
+    expect(parser.calls).toBe(0); // recusado antes do parse
+    expect(await decisionOf(ev.id)).toEqual([]);
+    expect(await tasksOf(npc)).toEqual([]);
+    expect(await commandsOf(npc)).toEqual([]);
+    const ig = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.inbound_ignored' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(ig.rows).toEqual([{ payload: { citizen_id: npc.id, reason: 'reply_target_invalid' } }]);
+  });
+
+  it('erro permanente ao enfileirar a resposta: agent.reply_failed, replied_at preenchido, sem repetir para sempre', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await record([ev]);
+    const decided = await agent.decide(ev.id);
+    expect(decided).toMatchObject({ status: 'decided' });
+    // Corrompe o destinatário gravado (o outbox recusa o payload: erro permanente).
+    await db.pool.query(`UPDATE agent_decisions SET reply_target = jsonb_set(reply_target, '{to_number}', '"abc"') WHERE id = $1`, [
+      decided.decision_id,
+    ]);
+    const { worker: w } = serviceWith(countingRules());
+    await w.drain(); // termina: a decisão sai da fila de respostas (drain com fila presa estouraria)
+    expect(await decisionOf(ev.id)).toMatchObject([{ replied_at: expect.any(Date) }]);
+    expect(await replies(npc)).toEqual([]);
+    const rf = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.reply_failed' AND caused_by = $1`, [
+      `decision:${decided.decision_id}`,
+    ]);
+    expect(rf.rows).toHaveLength(1);
+    expect(rf.rows[0].payload).toMatchObject({ decision_id: decided.decision_id, citizen_id: npc.id, error_code: expect.any(String) });
+    expect(await agent.deliverReply(decided.decision_id!)).toBe(false); // idempotente
   });
 
   it('mensagem velha demais na fila não é respondida: start() a marca agent.inbound_ignored (inbound_stale)', async () => {
@@ -692,5 +788,34 @@ describe('LLM no turno (desligado por padrão; sempre sob o teto)', () => {
     const { d } = await turnWith(parser);
     expect(parse).not.toHaveBeenCalled();
     expect(d).toMatchObject({ parser: 'rules', outcome: 'accept', fallback_reason: 'budget_exhausted' });
+  });
+
+  it('motivo do fallback distinguido: prazo do turno → timeout; saída fora do schema → schema_invalid; outro erro → api_error', async () => {
+    const zodLike = Object.assign(new Error('bad'), { name: 'ZodError' });
+    const cases: [string, IntentParser['parse'], number][] = [
+      ['timeout', (input) => new Promise((_, reject) => input.signal?.addEventListener('abort', () => reject(new Error('aborted')))), 200],
+      ['schema_invalid', async () => Promise.reject(zodLike), 12_000],
+      ['api_error', async () => Promise.reject(new Error('boom')), 12_000],
+    ];
+    for (const [reason, parse, ms] of cases) {
+      const { reg, worker: w } = serviceWith({ name: 'llm', parse }, ms);
+      const boss = await newPlayer();
+      const npc = await newNpc({ employers: [boss.id] });
+      const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+      await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+      await w.drain();
+      expect(await decisionOf(ev.id)).toMatchObject([{ parser: 'rules', outcome: 'accept', fallback_reason: reason }]);
+    }
+  });
+});
+
+describe('prazo do turno × pior caso do LLM', () => {
+  it('com o LLM ligado, o prazo fica acima de LW_LLM_TIMEOUT_MS × (1 + LW_LLM_MAX_RETRIES); desligado, fica o configurado', () => {
+    const on = { LW_LLM_ENABLED: 'true', LW_LLM_MODEL: 'modelo-ficticio-de-teste', LW_AI_MONTHLY_TOKENS: '1000' };
+    expect(llmWorstCaseMs(on)).toBe(16_000); // padrões: 8000 × (1 + 1)
+    expect(effectiveTurnTimeoutMs(20_000, on)).toEqual({ ms: 20_000 });
+    expect(effectiveTurnTimeoutMs(12_000, on)).toMatchObject({ ms: 16_000 + TURN_DEADLINE_MARGIN_MS, raisedFrom: 12_000 });
+    expect(effectiveTurnTimeoutMs(12_000, { ...on, LW_LLM_TIMEOUT_MS: '5000', LW_LLM_MAX_RETRIES: '3' }).ms).toBeGreaterThan(20_000);
+    expect(effectiveTurnTimeoutMs(12_000, {})).toEqual({ ms: 12_000 });
   });
 });

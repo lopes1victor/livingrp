@@ -25,7 +25,7 @@ import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
 import { AgentTurnWorker } from './agent/TurnWorker.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser } from './domain/agent/parser/factory.js';
+import { createIntentParser, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
@@ -176,6 +176,15 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
   const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger });
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' } });
+  // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
+  // do SDK seria sempre cortada pelo prazo.
+  const turnTimeout = parser.name === 'llm' ? effectiveTurnTimeoutMs(config.LW_AGENT_TURN_TIMEOUT_MS, process.env) : { ms: config.LW_AGENT_TURN_TIMEOUT_MS };
+  if (turnTimeout.raisedFrom !== undefined) {
+    logger.warn(
+      { configured_ms: turnTimeout.raisedFrom, llm_worst_case_ms: turnTimeout.llmWorstCaseMs, turn_timeout_ms: turnTimeout.ms },
+      'agente: LW_AGENT_TURN_TIMEOUT_MS abaixo do pior caso do LLM; prazo do turno elevado',
+    );
+  }
   const agent = new AgentService({
     pool,
     clock,
@@ -183,7 +192,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     logger,
     parser,
     rulesParser,
-    config: { turnTimeoutMs: config.LW_AGENT_TURN_TIMEOUT_MS, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
+    config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });
   logger.info({ parser: agent.parserName }, 'agente: parser do turno');
   const agentWorker = new AgentTurnWorker(

@@ -32,6 +32,8 @@ export interface TurnWorkerOptions {
   /** Primeira espera de um NPC depois de erro transitório ou deferred (dobra até maxBackoffMs). */
   backoffMs?: number;
   maxBackoffMs?: number;
+  /** Intervalo da varredura de mensagens velhas demais (padrão 60 s). */
+  sweepMs?: number;
 }
 
 export interface TurnWorkerDeps {
@@ -52,6 +54,7 @@ export class AgentTurnWorker {
   private again = false;
   private stopped = false;
   private timer: NodeJS.Timeout | undefined;
+  private sweepTimer: NodeJS.Timeout | undefined;
   private readonly batch: number;
   private readonly backoffMs: number;
   private readonly maxBackoffMs: number;
@@ -79,6 +82,12 @@ export class AgentTurnWorker {
     this.kick();
     this.timer = setInterval(() => this.kick(), this.opts.pollMs);
     this.timer.unref();
+    // Também periódica: sem ela, mensagens que envelhecem com o motor no ar só sairiam da fila
+    // ao serem tocadas pelo turno (e a consulta da fila carregaria o histórico).
+    this.sweepTimer = setInterval(() => {
+      this.sweepStale().catch((err: unknown) => this.deps.logger.warn({ err }, 'agente: varredura de mensagens velhas falhou'));
+    }, this.opts.sweepMs ?? 60_000);
+    this.sweepTimer.unref();
   }
 
   /** Para de pegar trabalho novo e espera os turnos em andamento terminarem. */
@@ -86,6 +95,8 @@ export class AgentTurnWorker {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
     await this.idle();
   }
 

@@ -16,9 +16,9 @@
 // IA propõe, regras validam: o parser só devolve intenções; o Validator (puro) decide; este
 // módulo só grava o que a Decision mandou. Recusa/pergunta = zero tarefas e zero comandos
 // físicos (só a resposta phone.send_message).
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
-import type { EventPayload } from '../bridge/contract.js';
+import { commandPayloadSchemas, type EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
 import { enqueueCommand, logEnqueued, type EnqueueInput } from '../commands/outbox.js';
 import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from '../db.js';
@@ -74,7 +74,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   validator: DEFAULT_VALIDATOR_CONFIG,
   positionMaxAgeS: 120,
   defaultReservationWageCents: 15_000,
-  turnTimeoutMs: 12_000,
+  turnTimeoutMs: 20_000,
   inboundMaxAgeS: 3600,
 };
 
@@ -144,12 +144,44 @@ type InboundMsg = EventPayload<'phone.message.inbound'>;
 interface InboundRow {
   msg: InboundMsg;
   ingest_seq: string;
+  received_at: Date;
   stale: boolean;
 }
 
-type Prepared =
+type Routed =
   | { kind: 'done'; result: InboundOutcome }
-  | { kind: 'turn'; msg: InboundMsg; npcId: string; ingestSeq: string; context: AgentContext };
+  | { kind: 'turn'; msg: InboundMsg; npcId: string; ingestSeq: string; receivedAt: Date };
+
+type Prepared = Extract<Routed, { kind: 'turn' }> & { context: AgentContext };
+
+/** O prazo do turno estourou (motivo de fallback 'timeout'). */
+export class TurnDeadlineError extends Error {
+  constructor(ms: number) {
+    super(`turn deadline of ${ms}ms exceeded`);
+    this.name = 'TurnDeadlineError';
+  }
+}
+
+type SendAddress = { from_number: string; to_citizenid: string; to_number: string };
+
+/**
+ * Normaliza e valida o destinatário da resposta contra o contrato de phone.send_message
+ * (to_number só dígitos, citizenid alfanumérico). Devolve null se não dá para responder.
+ */
+export function replyAddress(fromNumber: string | null | undefined, toCitizenid: string | null | undefined, toNumber: string | null | undefined): SendAddress | null {
+  const addr: SendAddress = {
+    from_number: String(fromNumber ?? '').replace(/[\s\-().+]/g, ''),
+    to_citizenid: String(toCitizenid ?? '').trim(),
+    to_number: String(toNumber ?? '').replace(/[\s\-().+]/g, ''),
+  };
+  return commandPayloadSchemas['phone.send_message'].safeParse({ ...addr, text: 'ok' }).success ? addr : null;
+}
+
+/** Garante que a resposta composta passa no contrato antes de gravar a decisão. */
+function assertSendable(payload: SendAddress & { text: string }): void {
+  const r = commandPayloadSchemas['phone.send_message'].safeParse(payload);
+  if (!r.success) throw new Error(`reply payload rejected by contract: ${r.error.issues.map((i) => i.path.join('.')).join(',')}`);
+}
 
 export class AgentService {
   private readonly parser: IntentParser;
@@ -195,9 +227,18 @@ export class AgentService {
    * `deliverReply` (é o estado que um reinício no meio do turno deixa).
    */
   async decide(eventId: string): Promise<InboundOutcome> {
-    const prep = await withTransaction(this.deps.pool, (c) => this.prepare(c, eventId));
-    if (prep.kind === 'done') return prep.result;
+    const route = await withTransaction(this.deps.pool, (c) => this.route(c, eventId));
+    if (route.kind === 'done') return route.result;
 
+    // Daqui em diante, erro de domínio (contexto, parse, decisão) vira turno falho com resposta
+    // neutra: o evento sai da fila e as mensagens seguintes do NPC não ficam presas.
+    let prep: Prepared;
+    try {
+      prep = await withTransaction(this.deps.pool, (c) => this.prepareContext(c, route));
+    } catch (err) {
+      if (isTransientError(err)) throw err;
+      return this.fail(eventId, route.msg, route.npcId, err);
+    }
     let turn: ParsedTurn;
     try {
       turn = await this.parseWithDeadline(prep.context, eventId);
@@ -220,6 +261,44 @@ export class AgentService {
    * Ordem de locks: agent_decisions → world_clock → seq.
    */
   async deliverReply(decisionId: string): Promise<boolean> {
+    try {
+      return await this.enqueueReply(decisionId);
+    } catch (err) {
+      if (isTransientError(err)) throw err;
+      return this.replyFailed(decisionId, err);
+    }
+  }
+
+  /**
+   * Erro permanente na resposta (ex.: payload que o contrato recusa): desfecho final, sem
+   * repetir para sempre. Marcador agent.reply_failed (sem texto, só a impressão do erro),
+   * replied_at preenchido e alerta no log.
+   */
+  private async replyFailed(decisionId: string, err: unknown): Promise<boolean> {
+    return withTransaction(this.deps.pool, async (client) => {
+      const { rows } = await client.query<{ citizen_id: string; inbound_event_id: string }>(
+        'SELECT citizen_id, inbound_event_id FROM agent_decisions WHERE id = $1 AND replied_at IS NULL FOR UPDATE',
+        [decisionId],
+      );
+      const row = rows[0];
+      if (!row) return false;
+      this.deps.logger.error(
+        { err, decision_id: decisionId, citizen_id: row.citizen_id, event_id: row.inbound_event_id, caused_by: `decision:${decisionId}` },
+        'ALERTA agente: resposta da decisão não pôde ser enfileirada; encerrada sem resposta',
+      );
+      await this.event(
+        client,
+        'agent.reply_failed',
+        `decision:${decisionId}`,
+        { decision_id: decisionId, citizen_id: row.citizen_id, ...errorFingerprint(err) },
+        null,
+      );
+      await client.query('UPDATE agent_decisions SET replied_at = now() WHERE id = $1', [decisionId]);
+      return false;
+    });
+  }
+
+  private async enqueueReply(decisionId: string): Promise<boolean> {
     return withTransaction(this.deps.pool, async (client) => {
       const { rows } = await client.query<{
         decision: Decision | null;
@@ -254,8 +333,8 @@ export class AgentService {
     });
   }
 
-  /** Fase 1: roteamento, deduplicação, ordem por NPC e contexto (transação curta). */
-  private async prepare(client: PoolClient, eventId: string): Promise<Prepared> {
+  /** Fase 1a: roteamento, deduplicação, destinatário e ordem por NPC (transação curta). */
+  private async route(client: PoolClient, eventId: string): Promise<Routed> {
     const ev = await this.lockInbound(client, eventId);
     if (!ev) return { kind: 'done', result: { status: 'missing' } };
     const processed = await this.processed(client, eventId);
@@ -287,27 +366,53 @@ export class AgentService {
         { to_number: msg.to_number, citizen_id: npcId, reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE' },
         null,
       );
-      await this.send(client, {
-        type: 'phone.send_message',
-        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: AGGREGATED_REPLY },
-        causedBy: `event:${eventId}`,
-        idempotencyKey: `event:${eventId}:npc_aggregated`,
-      });
+      const addr = replyAddress(msg.to_number, msg.from_citizenid, msg.from_number);
+      if (addr) {
+        await this.send(client, {
+          type: 'phone.send_message',
+          payload: { ...addr, text: AGGREGATED_REPLY },
+          causedBy: `event:${eventId}`,
+          idempotencyKey: `event:${eventId}:npc_aggregated`,
+        });
+      }
+      return { kind: 'done', result: { status: 'ignored' } };
+    }
+    // Destinatário que a ponte não aceita (número com letras, citizenid fora do contrato): sem
+    // como responder, sem turno e sem tarefa (antes de qualquer parse ou custo de IA).
+    if (!replyAddress(msg.to_number, msg.from_citizenid, msg.from_number)) {
+      await this.event(
+        client,
+        'agent.inbound_ignored',
+        `event:${eventId}`,
+        { citizen_id: npcId, reason: 'reply_target_invalid' },
+        null,
+      );
+      this.deps.logger.warn({ event_id: eventId, citizen_id: npcId, caused_by: `event:${eventId}` }, 'agente: remetente sem endereço de resposta válido; sem turno');
       return { kind: 'done', result: { status: 'ignored' } };
     }
     if (await this.earlierPending(client, msg.to_number, ev.ingest_seq)) return { kind: 'done', result: { status: 'deferred' } };
+    return { kind: 'turn', msg, npcId, ingestSeq: ev.ingest_seq, receivedAt: ev.received_at };
+  }
 
-    // Contexto do parser: só o que o NPC sabe (percepção, C1). O Validator relê o estado na fase 3.
+  /**
+   * Fase 1b: contexto do parser, só com o que o NPC sabe (percepção, C1). Sem travar a linha do
+   * NPC: o Validator relê o estado com FOR UPDATE na fase 3.
+   */
+  private async prepareContext(client: PoolClient, route: Extract<Routed, { kind: 'turn' }>): Promise<Prepared> {
+    const { msg, npcId } = route;
     const requesterId = await this.requester(client, msg.from_citizenid);
     const vt = await this.deps.clock.peek(client);
-    const { snapshot } = await readNpcSnapshot(client, npcId, vt, { defaultReservationWageCents: this.cfg.defaultReservationWageCents });
+    const { snapshot } = await readNpcSnapshot(client, npcId, vt, {
+      defaultReservationWageCents: this.cfg.defaultReservationWageCents,
+      lock: false,
+    });
     const req = await readRequesterSnapshot(client, snapshot, requesterId, vt);
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_label: req.label,
       message_text: msg.text,
-      received_at: new Date().toISOString(),
+      received_at: route.receivedAt.toISOString(),
       now_virtual: vt.toISOString(),
       self_state: {
         activity: snapshot.activity.name,
@@ -317,7 +422,7 @@ export class AgentService {
         vehicle_ok: snapshot.vehicle?.state === 'ok',
       },
     });
-    return { kind: 'turn', msg, npcId, ingestSeq: ev.ingest_seq, context };
+    return { ...route, context };
   }
 
   /**
@@ -328,7 +433,7 @@ export class AgentService {
   private async commit(
     client: PoolClient,
     eventId: string,
-    prep: Extract<Prepared, { kind: 'turn' }>,
+    prep: Prepared,
     turn: ParsedTurn,
   ): Promise<InboundOutcome> {
     const { msg, npcId } = prep;
@@ -351,24 +456,27 @@ export class AgentService {
     });
     const decision = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, { message_text: msg.text });
 
-    const replyTarget: ReplyTarget | null =
-      npcPhone && req.qbox_citizenid
-        ? {
-            from_number: npcPhone,
-            to_citizenid: req.qbox_citizenid,
-            to_number: msg.from_number,
-            requester_label: req.label,
-            npc_name: snapshot.display_name,
-          }
-        : null;
+    // Destinatário validado e normalizado NESTA transação, antes de qualquer tarefa: sem endereço
+    // que a ponte aceite, recusa o turno (sem decisão, sem tarefa, sem comando).
+    const addr = replyAddress(npcPhone, req.qbox_citizenid ?? '', msg.from_number);
+    if (!addr) {
+      await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { citizen_id: npcId, reason: 'reply_target_invalid' }, null);
+      return { status: 'ignored' };
+    }
+    const replyTarget: ReplyTarget = { ...addr, requester_label: req.label, npc_name: snapshot.display_name };
+    // A resposta (template + ReplyGuard) já é composta e conferida contra o contrato aqui: um
+    // payload que o outbox recusaria derruba o turno antes de criar tarefa (vira turno falho).
+    // O id da decisão nasce aqui porque é a semente da variante do template (a mesma que a 2ª
+    // transação vai recompor).
+    const decisionId = randomUUID();
+    const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name });
+    assertSendable({ ...addr, text: reply.text });
 
-    // 1) Decisão (com o que a resposta vai descrever) + evento de domínio. Sem destinatário,
-    //    a resposta já nasce resolvida (replied_at = now()).
-    const ins = await client.query<{ id: string }>(
-      `INSERT INTO agent_decisions (inbound_event_id, citizen_id, requester_citizen_id, parser, fallback_reason, intents,
-                                    outcome, reasons, reply_facts, virtual_time, decision, reply_target, replied_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CASE WHEN $12::jsonb IS NULL THEN now() END)
-       RETURNING id`,
+    // 1) Decisão (com o que a resposta vai descrever) + evento de domínio.
+    await client.query(
+      `INSERT INTO agent_decisions (id, inbound_event_id, citizen_id, requester_citizen_id, parser, fallback_reason, intents,
+                                    outcome, reasons, reply_facts, virtual_time, decision, reply_target)
+       VALUES ($13, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         eventId,
         npcId,
@@ -381,10 +489,10 @@ export class AgentService {
         JSON.stringify(decision.reply_facts),
         vt,
         JSON.stringify(decision),
-        replyTarget ? JSON.stringify(replyTarget) : null,
+        JSON.stringify(replyTarget),
+        decisionId,
       ],
     );
-    const decisionId = ins.rows[0]!.id;
     await this.event(
       client,
       'agent.decision_made',
@@ -447,13 +555,16 @@ export class AgentService {
       // Sem a mensagem crua (erros do pg podem trazer dados da linha, inclusive texto do
       // jogador): só o código/classe e um hash para casar com o log, que tem o texto.
       await this.event(client, 'agent.turn_failed', `event:${eventId}`, { citizen_id: npcId, ...errorFingerprint(err) }, null);
-      await this.send(client, {
-        type: 'phone.send_message',
-        // Contrato v0.2: to_number = número npwd de quem escreveu.
-        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: TURN_FAILED_REPLY },
-        causedBy: `event:${eventId}`,
-        idempotencyKey: `event:${eventId}:turn_failed`,
-      });
+      // Contrato v0.2: to_number = número npwd de quem escreveu. Sem endereço válido, só o marcador.
+      const addr = replyAddress(msg.to_number, msg.from_citizenid, msg.from_number);
+      if (addr) {
+        await this.send(client, {
+          type: 'phone.send_message',
+          payload: { ...addr, text: TURN_FAILED_REPLY },
+          causedBy: `event:${eventId}`,
+          idempotencyKey: `event:${eventId}:turn_failed`,
+        });
+      }
       return { status: 'failed' };
     });
   }
@@ -461,13 +572,13 @@ export class AgentService {
   /** Trava o evento (um turno por evento, entre instâncias) e o lê. */
   private async lockInbound(client: PoolClient, eventId: string): Promise<InboundRow | null> {
     await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [INBOUND_LOCK_CLASS, eventId]);
-    const { rows } = await client.query<{ payload: InboundMsg; ingest_seq: string; stale: boolean }>(
-      `SELECT payload, ingest_seq, received_at < now() - make_interval(secs => $2) AS stale
+    const { rows } = await client.query<{ payload: InboundMsg; ingest_seq: string; received_at: Date; stale: boolean }>(
+      `SELECT payload, ingest_seq, received_at, received_at < now() - make_interval(secs => $2) AS stale
          FROM world_events WHERE id = $1 AND type = 'phone.message.inbound'`,
       [eventId, this.cfg.inboundMaxAgeS],
     );
     const r = rows[0];
-    return r ? { msg: r.payload, ingest_seq: r.ingest_seq, stale: r.stale } : null;
+    return r ? { msg: r.payload, ingest_seq: r.ingest_seq, received_at: r.received_at, stale: r.stale } : null;
   }
 
   /** Já processado? decisão (duplicate com o id) ou marcador terminal. */
@@ -509,8 +620,9 @@ export class AgentService {
 
   /**
    * Parse com teto de tempo (ADR §5.2): AbortSignal para o parser e corrida contra o prazo.
-   * O LLM que estoura o teto recai nas regras (fallback_reason timeout); o parser por regras
-   * que estoura é bug e vira turno falho.
+   * O LLM que falha recai nas regras com o motivo distinguido: timeout (prazo do turno),
+   * schema_invalid (saída fora do schema) ou api_error (demais erros). O parser por regras que
+   * falha é bug e vira turno falho.
    */
   private async parseWithDeadline(context: AgentContext, eventId: string): Promise<ParsedTurn> {
     try {
@@ -518,8 +630,9 @@ export class AgentService {
     } catch (err) {
       if (this.parser.name !== 'llm' || isTransientError(err)) throw err;
       this.deps.logger.warn({ err, event_id: eventId }, 'agente: parse LLM falhou ou estourou o teto do turno; usando regras');
+      const reason = err instanceof TurnDeadlineError ? 'timeout' : (err as { name?: unknown } | null)?.name === 'ZodError' ? 'schema_invalid' : 'api_error';
       const t = await this.raceDeadline(this.rules, context, eventId);
-      return { ...t, fallback_reason: 'timeout' };
+      return { ...t, fallback_reason: reason };
     }
   }
 
@@ -527,7 +640,7 @@ export class AgentService {
     const signal = AbortSignal.timeout(this.cfg.turnTimeoutMs);
     let onAbort: (() => void) | undefined;
     const timeout = new Promise<never>((_, reject) => {
-      onAbort = () => reject(new Error(`parse excedeu ${this.cfg.turnTimeoutMs} ms`));
+      onAbort = () => reject(new TurnDeadlineError(this.cfg.turnTimeoutMs));
       signal.addEventListener('abort', onAbort, { once: true });
     });
     try {
