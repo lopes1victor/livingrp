@@ -112,6 +112,15 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
   - **Nunca inelegível:** nenhuma condenação, ficha, impeachment ou cassação bloqueia a candidatura do jogador (regra E1).
   - **Tarefa F5, pena do jogador:** custódia do jogador com timer persistente, `player.jail`/`player.release` na ponte, afastamento com posse do vice e regra E1, com os testes 32–36 do ADR 0009.
   - **Futuro:** pular a pena inteira com a simulação avançando pelo tempo da pena. Precisa de um avanço rápido da simulação, ainda sem desenho.
+- **Fases 4–5, efeitos visíveis da simulação na cidade (decisão do usuário, 03/12/2026; ADR 0012):** as decisões do governador e as políticas públicas devem aparecer **diretamente na cidade**, por exemplo o aumento da população aumentando o trânsito. O usuário pediu exemplos de efeitos e reações do mundo e **que não vire um monstro**: o MVP tem no máximo 6 efeitos.
+  - **MVP (6 efeitos):** trânsito e pedestres (população e emprego); polícia e criminalidade de rua (gasto em segurança, crime, saúde); lojas abertas ou fechadas (comércio e impostos); obras (gasto em infraestrutura); protesto físico com cartazes num ponto fixo (aprovação baixa); limpeza e lixo (repasse aos municípios).
+  - **Toda política do ADR 0011 tem efeito visível**, com atraso em dias virtuais e suavização para não oscilar. Exemplo: imposto de consumo sobe → comércio cai → lojas fecham em 14 dias → menos pedestres no comércio → protesto se a aprovação ficar abaixo de −20 por 3 dias.
+  - **Mão única:** o efeito físico só apresenta; nunca muda o estado da simulação. O teto de NPCs físicos do F3-08 manda sobre qualquer multiplicador, e o comando `world.ambient` (contrato v0.5) leva só agregados por região, nunca nome ou posição de cidadão.
+  - **Tarefas:**
+    - **VIS-01 (motor):** `AmbientPresenter` com indicadores de apresentação, atraso, suavização e histerese por região e faixa horária; tabelas `ambient_*`; seed das referências e do catálogo de pontos; testes AMB-01..10 do ADR 0012. Depende do F5-01/F5-02 (ADR 0011) para os indicadores fiscais e a aprovação; sem eles, só população, emprego e comércio.
+    - **VIS-02 (contrato e ponte):** `world.ambient` v0.5 em `docs/CONTRACT.md`; `lw_bridge` aplica densidade pelo export `qbx_density:SetDensity`, cenários, portas, props, viaturas paradas e figurantes fora da visão; catálogo `lw_ambient_sites` e lista `lw_ambient_models` conferidos no jogo; testes busted AMB-B1..B7.
+    - **VIS-03 (motor):** primeira implementação da `PhysicalAmbient` do F3-08 com figurantes (`occupant_id` sintético, menor prioridade, vagas reservadas).
+    - **VIS-04 (calibração):** 8 semanas simuladas com o seed antes de ligar `LW_AMBIENT_ENABLED`; teste manual em jogo dos 6 efeitos.
 
 ## Pendências registradas
 
