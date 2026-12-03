@@ -859,20 +859,28 @@ Ao reiniciar, o TaskEngine retoma: toda tarefa não terminal tem `deadline_virtu
 ### 7.5 Densidade física por região (F3-08)
 
 O motor de tarefas decide **quando** materializar (raio do jogador, §7.2); o teto por região
-(`engine/src/tasks/density.ts`, documento §5.5) decide se **cabe agora**. Sem migração nova.
+(`engine/src/tasks/density.ts`, documento §5.5) decide se **cabe agora**. A migração 0027 só acrescenta índices parciais
+para a contagem e para a fila dos adiados.
 
 - **Teto:** `LW_PHYS_MAX_PER_REGION` (padrão 15, faixa 10–20) NPCs fisicamente materializados por
   região. Conta, por cidadão, a tarefa mais recente com situação física em `materialize_sent`,
   `materialized` ou `dematerialize_sent` (inclusive terminal, até 24 h depois de encerrada; um
   PICKUP concluído sem sucessor mantém a entidade até a ponte apagar), mais o ponto de extensão
   `PhysicalAmbient` (NPCs físicos sem tarefa, ambientação da camada A do ADR 0007; vazio até ela
-  existir). Região = a do ponto do `npc.materialize` (`params.physical_region`, herdada pelo
+  existir). Um episódio que termina sem entidade sai da conta na hora: `npc.materialize` que
+  falha de vez grava `physical: 'none'`, e um `npc.dematerialize` que volta `failed`/`rejected` numa
+  tarefa encerrada também grava `'none'`, com `system_alerts` `physical.dematerialize_failed`. Região = a do ponto do `npc.materialize` (`params.physical_region`, herdada pelo
   sucessor), por `regionOf` (padrão ilustrativo: ao norte de y = 1300 é `sandy_shores`).
 - **Excedente adiado, não falho:** `params.materialize_deferred = {code: 'region_density_cap',
   region, since, at, player_task, slice_protagonist, distance_m}` e `task.materialize_deferred` no
   primeiro adiamento. PICKUP a caminho continua a viagem abstrata e volta pelo `approach`; o resto
   espera em `queued` e o tick rápido `tasks:density_retry` manda `physical_free`. Ao materializar,
   o marcador sai.
+- **O teto do motor manda; o da ponte é rede de segurança:** `lw_npc_max_physical ≥
+  LW_PHYS_MAX_PER_REGION × regiões com jogador` (padrão da ponte 30 = 2 × 15; ver CONTRACT.md).
+  Se a ponte recusar com `rejected capacity` mesmo assim, o pedido fica adiado com o mesmo marcador
+  e `reason: 'bridge_capacity'`, sem gastar tentativa, e só pede de novo depois de 15 s reais
+  (`bridgeCapacityRetryS`), pela viagem abstrata ou pelo `tasks:density_retry`.
 - **Prioridade:** tarefa com jogador → `slice_protagonist` → mais perto do jogador → id. Pedido
   adiado fresco (reavaliado há ≤ 180 s virtuais) de prioridade maior segura a vez de quem vem
   depois. Sem vaga, o de menor prioridade da extensão, fora de tarefa ativa de PICKUP/DRIVE_TO e

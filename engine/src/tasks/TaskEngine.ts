@@ -79,6 +79,11 @@ export interface TaskEngineConfig {
   rematerializeMinIntervalS: number;
   /** Relógio real (ms) para a histerese; injetável nos testes. */
   realNowMs: () => number;
+  /**
+   * Depois de um `rejected capacity` da ponte (teto global dela), espera ao menos isto (s reais)
+   * antes de pedir de novo: o pedido fica adiado (region_density_cap) sem gastar tentativa.
+   */
+  bridgeCapacityRetryS: number;
   /** Grava a posição interpolada só se andou ≥ isto (m) ou a cada `travelWriteEveryS` virtuais. */
   travelWriteMinM: number;
   travelWriteEveryS: number;
@@ -100,6 +105,7 @@ export const DEFAULT_TASK_ENGINE_CONFIG: TaskEngineConfig = {
   rematerializeHysteresis: 0.7,
   rematerializeMinIntervalS: 120,
   realNowMs: () => Date.now(),
+  bridgeCapacityRetryS: 15,
   travelWriteMinM: 25,
   travelWriteEveryS: 300,
   playerPositionTtlS: 30,
@@ -532,7 +538,7 @@ export class TaskEngine {
   async retryDeferred(client: PoolClient, now: Date, causedBy: string): Promise<string[]> {
     const { rows } = await client.query<{ id: string; assignee_citizen_id: string }>(
       `SELECT id, assignee_citizen_id FROM tasks
-        WHERE status = 'en_route' AND params->>'physical' = 'queued'
+        WHERE status = 'en_route' AND params ? 'materialize_deferred' AND params->>'physical' = 'queued'
           AND params->'materialize_deferred'->>'code' = $1
         ORDER BY assignee_citizen_id, created_at, id`,
       [DENSITY_DEFERRED_CODE],
@@ -978,13 +984,18 @@ export class TaskEngine {
         const continuing = (OCCUPYING_PHYSICAL as readonly string[]).includes(params.physical ?? 'none');
         let region = params.physical_region ?? this.density.regionOf(at);
         if (!continuing) {
-          const gate = await this.densityGate(u, task, at, causedBy);
-          if (!gate.admitted) {
-            // PICKUP a caminho volta pela viagem abstrata ('approach' no raio); o resto espera
-            // em 'queued' e o tick rápido reavalia (retryDeferred).
-            if (task.type === 'PICKUP_PLAYER' && task.status === 'en_route') return physical === 'queued' ? 'none' : physical;
-            return 'queued';
+          // PICKUP a caminho volta pela viagem abstrata ('approach' no raio); o resto espera em
+          // 'queued' e o tick rápido reavalia (retryDeferred).
+          const stayDeferred = (): PhysicalState =>
+            task.type === 'PICKUP_PLAYER' && task.status === 'en_route' ? (physical === 'queued' ? 'none' : physical) : 'queued';
+          // A ponte recusou por capacidade há pouco: espera o intervalo antes de pedir de novo.
+          const d = params.materialize_deferred;
+          if (d?.reason === 'bridge_capacity' && d.not_before_real_ms !== undefined && this.cfg.realNowMs() < d.not_before_real_ms) {
+            await this.patchParams(u, task, { materialize_deferred: { ...d, at: u.vt.toISOString() } });
+            return stayDeferred();
           }
+          const gate = await this.densityGate(u, task, at, causedBy);
+          if (!gate.admitted) return stayDeferred();
           region = gate.region;
         }
         u.commands.push({
@@ -1152,6 +1163,22 @@ export class TaskEngine {
         return physical;
       case 'physical':
         return e.state;
+      case 'defer_materialize':
+        return this.deferForBridgeCapacity(u, task, causedBy);
+      case 'dematerialize_failed': {
+        // Sem confirmação do apagar: a vaga sai da conta (o teto da ponte segura o mundo) e fica
+        // um alerta para o operador conferir a entidade.
+        const region = params.physical_region ?? null;
+        this.deps.logger.warn(
+          { alert: 'physical.dematerialize_failed', task_id: task.id, citizen_id: task.assignee_citizen_id, region, detail: e.detail, caused_by: causedBy },
+          'tarefas: npc.dematerialize falhou numa tarefa encerrada; vaga liberada',
+        );
+        await u.client.query(
+          `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('physical.dematerialize_failed', 'warning', $1, $2)`,
+          [causedBy, JSON.stringify({ task_id: task.id, citizen_id: task.assignee_citizen_id, region, detail: e.detail })],
+        );
+        return physical;
+      }
       case 'end_position': {
         const target = this.target(params);
         if (target) {
@@ -1198,18 +1225,65 @@ export class TaskEngine {
    * o primeiro adiamento grava task.materialize_deferred e cada reavaliação renova o marcador
    * (que segura a vez na fila por prioridade).
    */
-  private async densityGate(u: Unit, task: TaskRow, at: Xyz, causedBy: string): Promise<{ admitted: boolean; region: string }> {
+  private async requestPriority(u: Unit, task: TaskRow, at: Xyz): Promise<PhysicalPriority> {
     const { rows } = await u.client.query<{ player_task: boolean; slice: boolean }>(
       `SELECT EXISTS (SELECT 1 FROM citizens WHERE id = $2 AND kind = 'player') AS player_task,
               EXISTS (SELECT 1 FROM citizens WHERE id = $1 AND demotion_locked_reason = 'slice_protagonist') AS slice`,
       [task.assignee_citizen_id, task.requester_citizen_id],
     );
-    const priority: PhysicalPriority = {
+    return {
       playerTask: rows[0]?.player_task === true,
       sliceProtagonist: rows[0]?.slice === true,
       distanceM: distanceTo(at, await this.requesterXyz(u.client, task)),
       citizenId: task.assignee_citizen_id,
     };
+  }
+
+  /**
+   * `rejected capacity` da ponte: o teto global dela bateu antes do teto do motor (convars
+   * desalinhados; ver CONTRACT.md). Não é falha do NPC: a vaga da região sai da conta, o pedido
+   * fica adiado (region_density_cap, motivo bridge_capacity) sem gastar tentativa, e só volta a
+   * pedir depois de `bridgeCapacityRetryS` reais (pela viagem abstrata ou pelo retryDeferred).
+   */
+  private async deferForBridgeCapacity(u: Unit, task: TaskRow, causedBy: string): Promise<PhysicalState> {
+    const params = task.params;
+    const at = params.materialize_anchor ?? (await this.npcInfo(u.client, task.assignee_citizen_id, u.vt)).coords;
+    const region = params.physical_region ?? (at ? this.density.regionOf(at) : 'unknown');
+    const priority = at
+      ? await this.requestPriority(u, task, at)
+      : { playerTask: true, sliceProtagonist: false, distanceM: null, citizenId: task.assignee_citizen_id };
+    const prev = params.materialize_deferred;
+    const marker: DeferredMarker = {
+      code: DENSITY_DEFERRED_CODE,
+      reason: 'bridge_capacity',
+      region,
+      since: prev?.since ?? u.vt.toISOString(),
+      at: u.vt.toISOString(),
+      player_task: priority.playerTask,
+      slice_protagonist: priority.sliceProtagonist,
+      distance_m: priority.distanceM,
+      not_before_real_ms: this.cfg.realNowMs() + this.cfg.bridgeCapacityRetryS * 1000,
+      logged: true,
+    };
+    await this.patchParams(u, task, { materialize_deferred: marker });
+    if (prev?.reason !== 'bridge_capacity') {
+      this.deps.logger.warn(
+        { alert: 'physical.bridge_capacity', task_id: task.id, citizen_id: task.assignee_citizen_id, region, caused_by: causedBy },
+        'tarefas: ponte recusou materialize por capacidade; pedido adiado (alinhe lw_npc_max_physical ao teto do motor)',
+      );
+      await this.recordEvent(u.client, u.vt, 'task.materialize_deferred', causedBy, {
+        task_id: task.id,
+        citizen_id: task.assignee_citizen_id,
+        code: DENSITY_DEFERRED_CODE,
+        reason: 'bridge_capacity',
+        region,
+      });
+    }
+    return task.type === 'PICKUP_PLAYER' && task.status === 'en_route' ? 'none' : 'queued';
+  }
+
+  private async densityGate(u: Unit, task: TaskRow, at: Xyz, causedBy: string): Promise<{ admitted: boolean; region: string }> {
+    const priority = await this.requestPriority(u, task, at);
     const res = await this.density.admit(u.client, { taskId: task.id, citizenId: task.assignee_citizen_id, at, priority, vt: u.vt }, causedBy);
     if (res.admitted) return res;
     const prev = task.params.materialize_deferred;
@@ -1233,6 +1307,7 @@ export class TaskEngine {
     }
     const marker: DeferredMarker = {
       code: DENSITY_DEFERRED_CODE,
+      reason: 'region_cap',
       region: res.region,
       since: prev?.since ?? u.vt.toISOString(),
       at: u.vt.toISOString(),
@@ -1242,7 +1317,7 @@ export class TaskEngine {
       logged: true,
     };
     await this.patchParams(u, task, { materialize_deferred: marker });
-    if (!prev || !prev.logged) {
+    if (!prev || !prev.logged || prev.reason === 'bridge_capacity') {
       this.deps.logger.info(
         {
           task_id: task.id,

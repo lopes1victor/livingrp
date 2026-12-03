@@ -94,6 +94,10 @@ export type Effect =
   | { kind: 'end_position' }
   | { kind: 'retry'; on: boolean }
   | { kind: 'physical'; state: PhysicalState }
+  /** A ponte recusou o npc.materialize por capacidade (teto global dela): adia como o teto da região (F3-08). */
+  | { kind: 'defer_materialize'; reason: 'bridge_capacity' }
+  /** O npc.dematerialize de uma tarefa encerrada falhou: libera a vaga com alerta, sem deixar o episódio contando. */
+  | { kind: 'dematerialize_failed'; detail: string | null }
   | { kind: 'vehicle_destroyed' }
   | { kind: 'cancel_successors' }
   | { kind: 'fail_other_npc_tasks' }
@@ -254,10 +258,17 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
     case 'npc.materialize':
       if (s.status === 'ok') return onMaterialized(t);
       if (!isMovement(t) || !ACTIVE.has(t.status)) return { ignored: `materialize ${s.status} em ${t.status}` };
+      // Teto global da ponte (rede de segurança; quem manda é o teto do motor): não é falha do
+      // NPC. Adia (region_density_cap, motivo bridge_capacity) sem gastar tentativa.
+      if (s.status === 'rejected' && s.detail === 'capacity') {
+        return { steps: [], effects: [{ kind: 'defer_materialize', reason: 'bridge_capacity' }] };
+      }
       if (t.attempts + 1 < cfg.maxAttempts) {
         return { steps: [], effects: [{ kind: 'attempt' }, { kind: 'physical', state: 'none' }, { kind: 'materialize' }] };
       }
-      return fail({ ...t, physical: 'none' }, 'materialize_failed');
+      // Grava 'none', como o stuck grava 'dematerialized'. Sem isso, a tarefa terminal ficaria
+      // em 'materialize_sent' e ocuparia uma vaga da região por 24 h (revisão do #55).
+      return fail({ ...t, physical: 'none' }, 'materialize_failed', [{ kind: 'physical', state: 'none' }]);
     case 'npc.drive_to':
       if (t.status !== 'en_route') return { ignored: `resultado de drive_to em ${t.status}` };
       return s.status === 'ok' ? arrived(t) : commandFailure(t, s, cfg);
@@ -269,7 +280,14 @@ function commandResult(t: TaskView, s: CommandResultSignal, cfg: StateMachineCon
       return commandFailure(t, s);
     case 'npc.dematerialize':
       // Só um ok do comando corrente (o engine descarta os antigos) marca "sem entidade".
-      if (s.status !== 'ok') return { ignored: `dematerialize ${s.status}` };
+      if (s.status !== 'ok') {
+        // Tarefa encerrada esperando o apagar: o episódio acaba aqui, com alerta. Sem isso, ela
+        // contaria como 'dematerialize_sent' no teto da região por 24 h (revisão do #55).
+        if (TERMINAL.has(t.status) && t.physical === 'dematerialize_sent') {
+          return { steps: [], effects: [{ kind: 'physical', state: 'none' }, { kind: 'dematerialize_failed', detail: s.detail }] };
+        }
+        return { ignored: `dematerialize ${s.status}` };
+      }
       {
         const c = s.data.coords as { x?: unknown; y?: unknown; z?: unknown } | undefined;
         const coords = c && typeof c.x === 'number' && typeof c.y === 'number' && typeof c.z === 'number' ? { x: c.x, y: c.y, z: c.z } : undefined;

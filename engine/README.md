@@ -424,6 +424,13 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   segura a vez. Sem vaga, o de menor prioridade da extensão que não esteja em tarefa ativa de
   PICKUP/DRIVE_TO recebe o pedido de sair (sempre fora da visão: `npc.dematerialize` `when_hidden`).
   O teto nunca tira NPC de tarefa: um episódio físico em curso (retry, entidade herdada) mantém a vaga.
+- Episódio que acaba sem entidade sai da conta na hora: `npc.materialize` que falha de vez grava
+  `physical: 'none'`; `npc.dematerialize` que falha numa tarefa encerrada também, com `system_alerts`
+  `physical.dematerialize_failed`.
+- **O teto do motor manda.** O `lw_npc_max_physical` da ponte é rede de segurança (padrão 30, regra
+  `≥ LW_PHYS_MAX_PER_REGION × regiões com jogador`). Um `rejected capacity` da ponte vira adiamento
+  (`region_density_cap`, `reason: 'bridge_capacity'`), sem gastar tentativa; pede de novo depois de 15 s reais.
+- Índices parciais da contagem e da fila dos adiados: migração 0027.
 - Trava: advisory `physical:region:<r>` tomada sem esperar (`pg_try_advisory_xact_lock`); ocupada,
   o pedido fica para o próximo tick. Dois pedidos nunca passam juntos e não há ciclo de travas
   com o tick que percorre vários cidadãos.

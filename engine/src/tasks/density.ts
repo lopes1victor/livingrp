@@ -88,6 +88,13 @@ export function comparePriority(a: PhysicalPriority, b: PhysicalPriority): numbe
 /** Marcador do pedido adiado (tasks.params.materialize_deferred). */
 export interface DeferredMarker {
   code: typeof DENSITY_DEFERRED_CODE;
+  /**
+   * Por que está adiado: teto da região do motor (padrão) ou `rejected capacity` da ponte (teto
+   * global dela; rede de segurança que não deveria bater antes do motor).
+   */
+  reason?: 'region_cap' | 'bridge_capacity';
+  /** bridge_capacity: não pede de novo antes disto (ms reais). */
+  not_before_real_ms?: number;
   region: string;
   /** Primeiro adiamento deste pedido (virtual). */
   since: string;
@@ -138,14 +145,26 @@ const TERMINAL_SQL = `('completed', 'failed', 'cancelled')`;
  */
 export async function taskOccupants(client: Queryable, regionOf: (p: Xyz) => string, region: string | null): Promise<TaskOccupant[]> {
   const { rows } = await client.query<{ citizen_id: string; task_id: string; physical: string; region: string | null; anchor: Xyz | null }>(
-    `SELECT DISTINCT ON (t.assignee_citizen_id)
-            t.assignee_citizen_id AS citizen_id, t.id AS task_id, t.params->>'physical' AS physical,
-            t.params->>'physical_region' AS region, t.params->'materialize_anchor' AS anchor
-       FROM tasks t
-      WHERE coalesce(t.params->>'physical', 'none') NOT IN ('none', 'queued')
-        AND (t.status NOT IN ${TERMINAL_SQL} OR t.finished_at > now() - interval '24 hours')
-      ORDER BY t.assignee_citizen_id, (t.status NOT IN ${TERMINAL_SQL}) DESC, t.finished_at DESC NULLS FIRST,
-               t.created_at DESC, t.chain_seq DESC NULLS LAST, t.id`,
+    // Dois ramos, cada um com o predicado de um índice parcial da 0027 (abertas; encerradas
+    // nas últimas 24 h): a contagem não varre `tasks`.
+    `SELECT DISTINCT ON (x.citizen_id) x.citizen_id, x.task_id, x.physical, x.region, x.anchor
+       FROM (
+         SELECT t.assignee_citizen_id AS citizen_id, t.id AS task_id, t.params->>'physical' AS physical,
+                t.params->>'physical_region' AS region, t.params->'materialize_anchor' AS anchor,
+                true AS open, t.finished_at, t.created_at, t.chain_seq
+           FROM tasks t
+          WHERE t.status NOT IN ${TERMINAL_SQL}
+            AND coalesce(t.params->>'physical', 'none') NOT IN ('none', 'queued')
+         UNION ALL
+         SELECT t.assignee_citizen_id, t.id, t.params->>'physical', t.params->>'physical_region', t.params->'materialize_anchor',
+                false, t.finished_at, t.created_at, t.chain_seq
+           FROM tasks t
+          WHERE t.status IN ${TERMINAL_SQL}
+            AND coalesce(t.params->>'physical', 'none') NOT IN ('none', 'queued')
+            AND t.finished_at > now() - interval '24 hours'
+       ) x
+      ORDER BY x.citizen_id, x.open DESC, x.finished_at DESC NULLS FIRST,
+               x.created_at DESC, x.chain_seq DESC NULLS LAST, x.task_id`,
   );
   const out: TaskOccupant[] = [];
   for (const r of rows) {
@@ -246,7 +265,7 @@ export class PhysicalDensity {
     const { rows: waiting } = await client.query<{ citizen_id: string; d: DeferredMarker }>(
       `SELECT DISTINCT ON (assignee_citizen_id) assignee_citizen_id AS citizen_id, params->'materialize_deferred' AS d
          FROM tasks
-        WHERE status = 'en_route' AND params->'materialize_deferred'->>'region' = $1
+        WHERE status = 'en_route' AND params ? 'materialize_deferred' AND params->'materialize_deferred'->>'region' = $1
           AND (params->'materialize_deferred'->>'at')::timestamptz >= $2::timestamptz
           AND coalesce(params->>'physical', 'none') IN ('none', 'dematerialized', 'queued')
           AND assignee_citizen_id <> $3

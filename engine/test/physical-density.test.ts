@@ -367,6 +367,141 @@ describe('teto respeitado', () => {
   });
 });
 
+describe('fim do episódio sem entidade libera a vaga (revisão do #55)', () => {
+  async function attempts(taskId: string): Promise<number> {
+    const { rows } = await db.pool.query<{ attempts: number }>('SELECT attempts FROM tasks WHERE id = $1', [taskId]);
+    return rows[0]!.attempts;
+  }
+
+  it('materialize que falha de vez grava physical none: a vaga abre e o próximo pedido materializa', async () => {
+    const engine = engineFor(1);
+    const z = newZone();
+    const player = await newPlayer(z);
+    const a = await pickupAt(engine, player, near(z, 30));
+    const b = await pickupAt(engine, player, near(z, 60));
+    expect(await task(b.task)).toMatchObject({ physical: 'none', deferred: { code: 'region_density_cap' } });
+
+    // As 3 tentativas falham na ponte (falhas comuns de spawn).
+    for (const detail of ['no_hidden_spawn', 'probe_timeout', 'spawn_error:ped']) {
+      await report(a.task, 'npc.materialize', { status: 'failed', detail, data: {} });
+    }
+    expect(await task(a.task)).toMatchObject({ status: 'failed', physical: 'none' });
+    expect(await occupancy(engine, regionOf(z))).toBe(0);
+
+    await seen(player);
+    await fastTick(engine);
+    expect(await task(b.task)).toMatchObject({ status: 'en_route', physical: 'materialize_sent', deferred: null });
+    expect(await occupancy(engine, regionOf(z))).toBe(1);
+  });
+
+  it('rejected capacity da ponte vira adiamento (bridge_capacity), sem gastar tentativa, e pede de novo depois do intervalo', async () => {
+    const engine = engineFor(2);
+    const z = newZone();
+    const player = await newPlayer(z);
+    const a = await pickupAt(engine, player, near(z, 30));
+    expect(await task(a.task)).toMatchObject({ physical: 'materialize_sent' });
+
+    // Mais recusas do que tentativas: a tarefa nunca falha por isso.
+    for (let i = 0; i < 4; i++) {
+      await report(a.task, 'npc.materialize', { status: 'rejected', detail: 'capacity', data: {} });
+      expect(await task(a.task)).toMatchObject({
+        status: 'en_route',
+        physical: 'none',
+        deferred: { code: 'region_density_cap', reason: 'bridge_capacity', region: regionOf(z) },
+      });
+      expect(await attempts(a.task)).toBe(0);
+      expect(await occupancy(engine, regionOf(z))).toBe(0);
+      // Antes do intervalo (15 s reais), o tick não pede de novo.
+      await seen(player);
+      await fastTick(engine);
+      expect(await commandTypes(a.task)).toHaveLength(i + 1);
+      // Depois do intervalo, pede de novo e volta a ocupar a vaga.
+      real.t += 15_000;
+      await seen(player);
+      await fastTick(engine);
+      expect(await commandTypes(a.task)).toHaveLength(i + 2);
+      expect(await task(a.task)).toMatchObject({ physical: 'materialize_sent', deferred: null });
+    }
+    // Um só registro por episódio de recusa (o marcador sai quando o pedido sai).
+    const evs = await deferredEvents(a.task);
+    expect(evs.length).toBeGreaterThanOrEqual(1);
+    expect(evs.every((e) => e.reason === 'bridge_capacity')).toBe(true);
+
+    await report(a.task, 'npc.materialize', { status: 'ok', data: { ped_net_id: 1, coords: near(z, 30), heading: 0 } });
+    expect(await task(a.task)).toMatchObject({ status: 'en_route', physical: 'materialized' });
+  });
+
+  it('DRIVE_TO recusado por capacidade espera em queued e o retryDeferred pede de novo depois do intervalo', async () => {
+    const engine = engineFor(2);
+    const z = newZone();
+    const player = await newPlayer(z);
+    const npc = await npcAt(near(z, 60));
+    const d = await accept(engine, npc, player, driveToPlan(player, near(z, 2000)));
+    expect(await task(d)).toMatchObject({ physical: 'materialize_sent' });
+    await report(d, 'npc.materialize', { status: 'rejected', detail: 'capacity', data: {} });
+    expect(await task(d)).toMatchObject({ status: 'en_route', physical: 'queued', deferred: { reason: 'bridge_capacity' } });
+    await fastTick(engine);
+    expect(await commandTypes(d)).toEqual(['npc.materialize']);
+    real.t += 15_000;
+    await fastTick(engine);
+    expect(await commandTypes(d)).toEqual(['npc.materialize', 'npc.materialize']);
+    expect(await task(d)).toMatchObject({ physical: 'materialize_sent', deferred: null });
+    expect(await attempts(d)).toBe(0);
+  });
+
+  it('dematerialize que falha numa tarefa encerrada libera a vaga, com alerta', async () => {
+    const engine = engineFor(1);
+    const z = newZone();
+    const player = await newPlayer(z);
+    const a = await pickupAt(engine, player, near(z, 30));
+    await report(a.task, 'npc.materialize', { status: 'ok', data: { ped_net_id: 1, coords: near(z, 30), heading: 0 } });
+    await withTransaction(db.pool, (c) => engine.cancelTasks(c, [a.task], 'requester_cancel', `test:cancel:${randomUUID()}`));
+    const { rows: pend } = await db.pool.query<{ id: string }>(
+      `SELECT id FROM bridge_commands WHERE task_id = $1 AND type = 'npc.drive_to' AND status = 'pending'`,
+      [a.task],
+    );
+    for (const r of pend) await outbox.report(r.id, { status: 'failed', detail: 'superseded', data: {} });
+    expect(await task(a.task)).toMatchObject({ status: 'cancelled', physical: 'dematerialize_sent' });
+    expect(await occupancy(engine, regionOf(z))).toBe(1);
+
+    await report(a.task, 'npc.dematerialize', { status: 'failed', detail: 'passenger_aboard', data: {} });
+    expect(await task(a.task)).toMatchObject({ status: 'cancelled', physical: 'none' });
+    expect(await occupancy(engine, regionOf(z))).toBe(0);
+    const { rows: alerts } = await db.pool.query<{ severity: string; detail: Record<string, unknown> }>(
+      `SELECT severity, detail FROM system_alerts WHERE kind = 'physical.dematerialize_failed' AND detail->>'task_id' = $1`,
+      [a.task],
+    );
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ severity: 'warning', detail: { detail: 'passenger_aboard', region: regionOf(z) } });
+  });
+
+  it('a contagem de ocupantes usa os índices parciais da 0027', async () => {
+    const c = await db.pool.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query('SET LOCAL enable_seqscan = off');
+      const plan = async (sql: string) =>
+        (await c.query<{ 'QUERY PLAN': string }>(`EXPLAIN ${sql}`)).rows.map((r) => r['QUERY PLAN']).join('\n');
+      const occ = await plan(
+        `SELECT 1 FROM tasks t WHERE t.status NOT IN ('completed', 'failed', 'cancelled')
+           AND coalesce(t.params->>'physical', 'none') NOT IN ('none', 'queued')
+         UNION ALL
+         SELECT 1 FROM tasks t WHERE t.status IN ('completed', 'failed', 'cancelled')
+           AND coalesce(t.params->>'physical', 'none') NOT IN ('none', 'queued') AND t.finished_at > now() - interval '24 hours'`,
+      );
+      expect(occ).toContain('tasks_physical_open_idx');
+      expect(occ).toContain('tasks_physical_recent_idx');
+      const waiting = await plan(
+        `SELECT 1 FROM tasks WHERE status = 'en_route' AND params ? 'materialize_deferred' AND params->'materialize_deferred'->>'region' = 'x'`,
+      );
+      expect(waiting).toContain('tasks_materialize_deferred_idx');
+    } finally {
+      await c.query('ROLLBACK');
+      c.release();
+    }
+  });
+});
+
 describe('prioridade quando o teto bate', () => {
   async function scenario(cols: { first: Record<string, unknown>; second: Record<string, unknown>; firstDx: number; secondDx: number }) {
     const engine = engineFor(1);

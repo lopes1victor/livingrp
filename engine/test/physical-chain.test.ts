@@ -254,7 +254,7 @@ describe('encadeamento físico pelos resultados (FSM da ponte)', () => {
     expect(bridge.results.filter((r) => r.status === 'rejected')).toEqual([]);
   });
 
-  it('resultado de dematerialize que não é ok não marca "sem entidade"', async () => {
+  it('resultado de dematerialize que não é ok libera a vaga, com alerta (revisão do #55)', async () => {
     const npc = await newNpc();
     const bridge = new FsmBridge({ pool: db.pool, outbox, events, logger, clock }, new Set([npc]));
     const [p] = await insert(npc, [plan()[0]!]);
@@ -265,6 +265,14 @@ describe('encadeamento físico pelos resultados (FSM da ponte)', () => {
       [p],
     );
     await outbox.report(rows[0]!.id, { status: 'failed', detail: 'despawn_timeout', data: {} });
-    expect(await task(p!)).toMatchObject({ status: 'cancelled', physical: 'dematerialize_sent' });
+    // A ponte não conseguiu remover a entidade: a vaga do motor é liberada mesmo assim
+    // (a entidade órfã fica com a ponte, que tem o próprio teto), e um alerta fica gravado.
+    expect(await task(p!)).toMatchObject({ status: 'cancelled', physical: 'none' });
+    const alerts = await db.pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM system_alerts
+        WHERE kind = 'physical.dematerialize_failed' AND detail->>'task_id' = $1`,
+      [p],
+    );
+    expect(alerts.rows[0]!.n).toBe(1);
   });
 });
