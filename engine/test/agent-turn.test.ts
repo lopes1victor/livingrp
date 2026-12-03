@@ -144,9 +144,10 @@ describe('turno do agente', () => {
     const tasks = await tasksOf(npc);
     expect(tasks).toMatchObject([{ type: 'PICKUP_PLAYER', status: 'en_route' }]);
     const cmds = await commandsOf(npc);
-    expect(cmds.map((c) => c.type)).toEqual(['npc.materialize', 'npc.drive_to', 'phone.send_message']);
-    expect(cmds[2]!.payload).toMatchObject({ to_citizenid: boss.citizenid });
-    expect(String(cmds[2]!.payload.text)).not.toMatch(/João|Silva/); // nunca o nome Qbox
+    // encadeamento físico (#35): só o materialize sai no aceite; o drive_to vem com a entidade criada
+    expect(cmds.map((c) => c.type)).toEqual(['npc.materialize', 'phone.send_message']);
+    expect(cmds[1]!.payload).toMatchObject({ to_citizenid: boss.citizenid });
+    expect(String(cmds[1]!.payload.text)).not.toMatch(/João|Silva/); // nunca o nome Qbox
   });
 
   it('CAU-01: fora do expediente → decline R03, 0 tarefas, só 1 phone.send_message sem aceite, memórias da mensagem e da recusa', async () => {

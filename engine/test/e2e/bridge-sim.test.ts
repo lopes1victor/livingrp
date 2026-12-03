@@ -538,23 +538,20 @@ describe('E2E: FSM física da ponte (um comando por cidadão, recusa por estado)
 // ---------------------------------------------------------------------------
 describe('E2E: PICKUP_PLAYER pelo motor de tarefas contra a FSM da ponte', () => {
   /**
-   * DEVE FALHAR HOJE (achado da revisão do #33). Ao aceitar o PICKUP, o TaskEngine enfileira
-   * `npc.materialize` e `npc.drive_to` na MESMA transação; a ponte real recusa o drive_to com
-   * `rejected invalid_state` porque a entidade ainda está em SPAWNING. O conserto (encadeamento
-   * físico por resultados: drive_to só depois do `ok` do materialize) vem num PR do motor; quando
-   * ele entrar, este teste passa e o `.fails` tem de ser removido (o vitest acusa se passar com ele).
+   * Achado da revisão do #33, corrigido no #35: o TaskEngine encadeia os comandos físicos pelos
+   * resultados (drive_to só depois do `ok` do materialize), então a ponte não recusa por estado.
    *
    * Comportamento esperado: o drive_to do PICKUP nunca é recusado por estado e a tarefa chega em
    * `arrived` com o NPC parado no ponto de encontro.
    */
-  it.fails('PICKUP aceito → materialize e drive_to → drive_to NÃO é recusado e a tarefa chega (hoje: rejected invalid_state)', async () => {
+  it('PICKUP aceito → materialize e depois drive_to → drive_to NÃO é recusado e a tarefa chega', async () => {
     const { TaskEngine } = await import('../../src/tasks/TaskEngine.js');
     const { seedCarlos, SEED_IDS } = await import('../../src/seed/carlos.js');
     const { seedSlicePlaces } = await import('../../src/seed/slice-places.js');
     const { pino } = await import('pino');
     const engine = world.engine;
     const tasks = new TaskEngine({ clock: engine.clock, logger: pino({ level: 'silent' }) });
-    tasks.register({ events: engine.eventRegistry, outbox: engine.outbox, ticks: engine.tickRegistry });
+    // O runtime (#28) já registra um TaskEngine nos registros do motor; este só grava o plano.
     await seedCarlos(world.db.pool).catch(() => undefined);
     await seedSlicePlaces(world.db.pool).catch(() => undefined);
 
