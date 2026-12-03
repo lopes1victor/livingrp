@@ -268,4 +268,10 @@ export interface Decision {
   offer_resolution?: { offer_id: string; answer: 'yes' | 'no' };
   /** "Sim" a uma oferta: o que foi aceito, pelo TIPO da oferta (C3/C5 aplicam). */
   offer_acceptance?: { offer_id: string; kind: PendingOffer['kind']; amount_cents?: number; delay_minutes?: number };
+  /**
+   * "Sim" a uma oferta de emprego junto com outro pedido ("sim, vem me buscar"): o contrato fecha,
+   * o pedido foi avaliado como se o contrato já valesse, mas não foi aceito. Aqui fica o motivo
+   * (a resposta cita a contratação e, em seguida, a recusa/pergunta do pedido).
+   */
+  followup?: { outcome: 'decline' | 'clarify' | 'negotiate'; reasons: ReasonCode[]; clarify?: ClarifyField[] };
 }
