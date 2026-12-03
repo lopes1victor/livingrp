@@ -11,6 +11,7 @@ const EXPECTED_TABLES = [
   'activity_jobs',
   'admin_actions',
   'agent_decisions',
+  'agent_offers',
   'ai_budget_counters',
   'ai_usage',
   'bridge_commands',

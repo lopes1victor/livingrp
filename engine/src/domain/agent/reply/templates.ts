@@ -87,6 +87,9 @@ const MISC = {
   drive_chained: 'Combinado, {req}. Assim que você entrar no carro a gente segue pra {place}.',
   pickup_chained: 'Combinado, {req}. No horário eu passo pra te pegar em {place}.',
   confirm_plain: 'Fechado, {req}. Combinado.',
+  hired_go_now: ' Já tô indo pra {place}, uns {eta} minutos.',
+  hired_go_later: ' No horário eu passo em {place}.',
+  hired_followup_retry: ' Sobre a corrida, me pede de novo que eu te digo como fica.',
   accept_default: 'Beleza, {req}.',
   notify_timed: ' E aviso {contact} na hora certa.',
   notify_now: ' E já aviso {contact}.',
@@ -207,6 +210,22 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
         t = pick(ACCEPT[d.primary_intent], seed) ?? MISC.accept_default;
       }
       let text = fill(t, v);
+      if (d.primary_intent === 'CONFIRM_OFFER' && d.job_action?.kind === 'accept_job') {
+        // "sim, vem me buscar": contratação + o pedido aceito ou o motivo de não ter sido.
+        const move = d.plan.find((p) => p.is_movement);
+        if (move) text += fill(move.initial_status === 'accepted' && v.eta !== undefined ? MISC.hired_go_now : MISC.hired_go_later, v);
+        const fu = d.followup;
+        if (fu) {
+          const r = fu.reasons[0];
+          const extra =
+            fu.outcome === 'clarify'
+              ? pick(CLARIFY[fu.clarify?.[0] ?? 'intent'], seed)
+              : fu.outcome === 'decline' && r
+                ? pick(DECLINE[r], seed)
+                : undefined;
+          text += extra ? ` ${fill(extra, v)}` : fill(MISC.hired_followup_retry, v);
+        }
+      }
       const notify = d.plan.find((p) => p.type === 'NOTIFY_CONTACT');
       if (notify && d.primary_intent !== 'NOTIFY_CONTACT') {
         text += notify.start_condition ? MISC.notify_timed : MISC.notify_now;

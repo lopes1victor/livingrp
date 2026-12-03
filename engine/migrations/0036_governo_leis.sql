@@ -12,7 +12,7 @@
 --
 -- Depende de 0001 (citizens), 0017 (lw_caused_by_ok), 0028 (commitments) e 0033 (mandates,
 -- fiscal_params, gov_rules_versions, lw_gov_append_only, lw_gov_shares_ok). Só cria objetos novos:
--- dá o mesmo resultado em qualquer ordem relativa às migrações reservadas 0034 e 0035 (regra 3).
+-- dá o mesmo resultado em qualquer ordem relativa às migrações 0034 e 0035 (reservadas) e 0037 (agent_offers) (regra 3).
 -- Não insere nem altera NPC (regra 7 não se aplica): os projetos da oposição vêm do seed.
 
 -- ===========================================================================
