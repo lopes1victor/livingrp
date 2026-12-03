@@ -167,9 +167,36 @@ export const eventBatchSchema = z.object({
 // §2 Comandos (motor → ponte)
 // ---------------------------------------------------------------------------
 
+// Regras de formato da ponte (lw_bridge: modules/validate.lua, modules/phone/{number,text,service}.lua,
+// modules/physical/payload.lua). O motor aplica as MESMAS regras ao enfileirar, para nunca mandar
+// um comando que a ponte vai recusar por formato.
+
+/** citizenid do Qbox nos comandos: alfanumérico ASCII, 1..32 (validate.citizenid da ponte). */
+const cmdCitizenid = z.string().regex(/^[A-Za-z0-9]{1,32}$/, 'citizenid: 1-32 de [A-Za-z0-9]');
+
+// Caracteres de controle exceto \n e \t (Text.has_control da ponte).
+const CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+/** Texto: sem controle, não vazio depois do trim, até `max` caracteres (code points, como utf8.len). */
+const bridgeText = (max: number, opts: { singleLine?: boolean } = {}) =>
+  z
+    .string()
+    .refine((v) => !CONTROL.test(v), 'texto com caractere de controle')
+    .refine((v) => !opts.singleLine || !/[\n\t]/.test(v), 'texto em uma linha')
+    .refine((v) => v.trim() !== '', 'texto vazio')
+    .refine((v) => [...v].length <= max, `texto com mais de ${max} caracteres`);
+
+/** Número de jogador na forma canônica (só dígitos, 3..15) e fora da faixa de NPC (Number.normalize). */
+const playerNumber = z
+  .string()
+  .regex(/^\d{3,15}$/, 'número: 3-15 dígitos, sem separadores')
+  .refine((v) => !/^5550\d{6}$/.test(v), 'to_number não pode ser número de NPC');
+
+/** avatar_url: só https://, até 512 caracteres (mesmo padrão da ponte). */
+const AVATAR = /^https:\/\/[A-Za-z0-9\-.]+[/A-Za-z0-9\-._~%:@!$&'()*+,;=?#]*$/;
+
 // Contrato §2 (regras de dinheiro): unidades inteiras do Qbox → múltiplo de 100 centavos.
 const money = z.object({
-  citizenid,
+  citizenid: cmdCitizenid,
   account: z.literal('bank'),
   amount_cents: z
     .number()
@@ -203,11 +230,12 @@ export const commandPayloadSchemas = {
     task_id: z.uuid(),
     ped_model: npcModel,
     // v0.2: jogador cujo escopo/bucket a ponte usa (obrigatório na ponte v0.2).
-    relevant_citizenid: citizenid,
+    relevant_citizenid: cmdCitizenid,
     // v0.2: coords/heading = âncora lógica (posição na rota abstrata).
     coords: coordsSchema,
     heading,
-    max_snap_m: z.number().positive().max(1000).optional(),
+    // teto da ponte: lw_npc_max_snap_m (padrão e máximo do contrato = 250)
+    max_snap_m: z.number().positive().max(250).optional(),
     vehicle: z
       .object({
         model: npcModel,
@@ -223,15 +251,15 @@ export const commandPayloadSchemas = {
     destination: coordsSchema,
     arrive_radius_m: z.number().min(1).max(200).optional(),
     driving_style: z.enum(['normal', 'careful']).optional(),
-    target_citizenid: citizenid.optional(),
-    passenger_citizenid: citizenid.optional(),
+    target_citizenid: cmdCitizenid.optional(),
+    passenger_citizenid: cmdCitizenid.optional(),
     park: z.boolean().optional(),
     timeout_s: z.number().min(5).max(3600).optional(),
   }),
   'npc.wait_for_player': z.object({
     citizen_id: z.uuid(),
     task_id: z.uuid(),
-    citizenid,
+    citizenid: cmdCitizenid,
     timeout_s: z.number().int().min(1).max(600),
     // banco do motorista (-1) nunca: o NPC dirige
     seats: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
@@ -246,23 +274,16 @@ export const commandPayloadSchemas = {
   // v0.1: from_number da lista §4, to_number obrigatório (o npwd endereça pelo número), texto 1..500.
   'phone.send_message': z.object({
     from_number: npcPhoneSchema,
-    to_citizenid: citizenid,
-    to_number: z.string().min(1).max(32),
-    text: z.string().min(1).max(500),
+    to_citizenid: cmdCitizenid,
+    to_number: playerNumber,
+    text: bridgeText(500),
   }),
   // v0.1: sugere o contato do NPC no celular (o jogador confirma no app Contatos).
   'phone.suggest_contact': z.object({
-    to_citizenid: citizenid,
+    to_citizenid: cmdCitizenid,
     number: npcPhoneSchema,
-    display_name: z
-      .string()
-      .min(1)
-      .max(64)
-      .refine((v) => !/[\r\n]/.test(v), 'display_name em uma linha'),
-    avatar_url: z
-      .url()
-      .refine((v) => v.startsWith('https://'), 'avatar_url só https://')
-      .optional(),
+    display_name: bridgeText(64, { singleLine: true }),
+    avatar_url: z.string().max(512).regex(AVATAR, 'avatar_url: só https:// com caracteres de URL').optional(),
   }),
   'money.charge_player': money,
   'money.pay_player': money,

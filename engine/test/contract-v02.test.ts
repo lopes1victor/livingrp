@@ -173,6 +173,52 @@ describe('contrato v0.2 — comandos (motor → ponte)', () => {
     expect(parse('phone.suggest_contact', { ...s, number: '5551234567' })).toBe(false);
   });
 
+  describe('mesmas regras de formato da ponte (lw_bridge)', () => {
+    const m = { from_number: '5550100001', to_citizenid: 'ABC123', to_number: '5551234567', text: 'oi' };
+    const s = { to_citizenid: 'ABC123', number: '5550100001', display_name: 'Carlos' };
+
+    it('citizenid dos comandos: alfanumérico, até 32 (validate.citizenid)', () => {
+      expect(parse('phone.send_message', { ...m, to_citizenid: 'A'.repeat(32) })).toBe(true);
+      expect(parse('phone.send_message', { ...m, to_citizenid: 'A'.repeat(33) })).toBe(false);
+      expect(parse('phone.send_message', { ...m, to_citizenid: 'ABC-123' })).toBe(false);
+      expect(parse('money.charge_player', {
+        citizenid: 'ABC 123', account: 'bank', amount_cents: 100, reason: 'r', idempotency_key: 'k',
+      })).toBe(false);
+      const w = { citizen_id: randomUUID(), task_id: randomUUID(), timeout_s: 60 };
+      expect(parse('npc.wait_for_player', { ...w, citizenid: 'ABC123' })).toBe(true);
+      expect(parse('npc.wait_for_player', { ...w, citizenid: 'ABC_123' })).toBe(false);
+    });
+
+    it('max_snap_m até 250 (lw_npc_max_snap_m)', () => {
+      const v = { citizen_id: randomUUID(), task_id: randomUUID(), ped_model: 'a_m_m_business_01', relevant_citizenid: 'ABC123', coords, heading: 0 };
+      expect(parse('npc.materialize', { ...v, max_snap_m: 250 })).toBe(true);
+      expect(parse('npc.materialize', { ...v, max_snap_m: 251 })).toBe(false);
+    });
+
+    it('to_number: 3–15 dígitos canônicos, nunca número de NPC', () => {
+      expect(parse('phone.send_message', { ...m, to_number: '123' })).toBe(true);
+      expect(parse('phone.send_message', { ...m, to_number: '12' })).toBe(false);
+      expect(parse('phone.send_message', { ...m, to_number: '555-123-4567' })).toBe(false);
+      expect(parse('phone.send_message', { ...m, to_number: '5550100002' })).toBe(false);
+    });
+
+    it('texto: sem caractere de controle (\\n e \\t permitidos), não em branco, limite em caracteres', () => {
+      expect(parse('phone.send_message', { ...m, text: 'linha 1\nlinha 2\tok' })).toBe(true);
+      expect(parse('phone.send_message', { ...m, text: 'bip\u0007' })).toBe(false);
+      expect(parse('phone.send_message', { ...m, text: '   ' })).toBe(false);
+      expect(parse('phone.send_message', { ...m, text: '😀'.repeat(500) })).toBe(true); // 500 caracteres, 1000 unidades UTF-16
+      expect(parse('phone.suggest_contact', { ...s, display_name: 'Carlos\tTab' })).toBe(false);
+      expect(parse('phone.suggest_contact', { ...s, display_name: 'x'.repeat(65) })).toBe(false);
+    });
+
+    it('avatar_url: só https:// com caracteres de URL, até 512', () => {
+      expect(parse('phone.suggest_contact', { ...s, avatar_url: 'https://cdn.exemplo.invalid/a/b.png?x=1' })).toBe(true);
+      expect(parse('phone.suggest_contact', { ...s, avatar_url: 'https://exemplo.invalid/a b.png' })).toBe(false);
+      expect(parse('phone.suggest_contact', { ...s, avatar_url: 'https://exemplo.invalid/"><script>' })).toBe(false);
+      expect(parse('phone.suggest_contact', { ...s, avatar_url: `https://exemplo.invalid/${'a'.repeat(512)}` })).toBe(false);
+    });
+  });
+
   it('data dos resultados ok (só leitura, nunca recusa)', () => {
     expect(checkResultData('npc.materialize', 'ok', { ped_net_id: 1, vehicle_net_id: 2, coords, heading: 0, snapped_m: 12 })).toBeNull();
     expect(checkResultData('npc.materialize', 'ok', {})).not.toBeNull();
