@@ -81,6 +81,8 @@ export type Effect =
   | { kind: 'notify_npc' }
   | { kind: 'set_eta' }
   | { kind: 'attempt' }
+  /** Grava a posição lógica final do NPC no destino da tarefa (a rotina não volta ao destino antigo). */
+  | { kind: 'end_position' }
   | { kind: 'retry'; on: boolean }
   | { kind: 'physical'; state: PhysicalState }
   | { kind: 'vehicle_destroyed' }
@@ -242,7 +244,7 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig, detail
       return pickupBoarded(t);
     case 'player_left_vehicle':
       if (t.type !== 'DRIVE_TO' || t.status !== 'in_progress') return { ignored: `desembarque em ${t.type}/${t.status}` };
-      return { steps: ['completed'], effects: [{ kind: 'dematerialize' }] };
+      return { steps: ['completed'], effects: [{ kind: 'end_position' }, { kind: 'dematerialize' }] };
     case 'stuck': {
       // Contrato v0.2: 'recover:N' é progresso da escada de recuperação da PONTE (não mandar
       // comando: reiniciaria a escada). Stuck definitivo acompanha o failed do drive_to, e quem

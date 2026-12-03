@@ -40,7 +40,7 @@ Ordem = prioridade. "Lote" agrupa o que pode rodar em paralelo.
 - **C2** (F2-04, F2-12) Agente: `IntentParser` por regras (padrão/testes) + adaptador LLM opcional (Claude via env, orçamento de tokens). Saída = `Intent` zod (`PICKUP_PLAYER`, `DRIVE_TO`, `DECLINE`, `NEGOTIATE`, `SMALL_TALK`, `NOTIFY_CONTACT`).
 - **C3** (F2-05, F2-11) Motor de tarefas: validador (disponibilidade, expediente, contrato vigente, um deslocamento ativo, veículo ok) → `tasks` + comandos; máquina de estados; tarefas encadeadas (avisar outro NPC).
   - Pendência (C3, revisão do #28): **worker de turno**. Hoje o turno do agente roda na transação do evento e só com o parser por regras (o `AgentService` recusa outro parser; `LW_LLM_ENABLED` é ignorado com aviso). Antes de ligar o LLM: fila reconstruível a partir de `world_events` não processados, turno fora da transação do evento e **resposta numa 2ª transação idempotente** (`decision:<id>:reply`), mais o reprocesso de decisão sem resposta (ADR 0004 §4.1/§4.5, PER-04).
-  - Pendência (depois do C1, #24): gravar a memória `fact/shared_location` (`told_by:<jogador>`) quando a busca usa `requester_position` (ADR 0004 §3.3/§9.2).
+  - ~~Pendência (depois do C1, #24): memória `fact/shared_location`~~ — feito (fix/F2-05-pendencias-c3).
 - **C4** (F2-02) Rotina fora de cena: agenda por tick, deslocamento abstrato com tempo de viagem coerente.
 - **C5** (F2-10) Contratar/demitir pelo celular; salário pago pelo ledger no tick lento.
 - **C6** (F2-09) Ponte: `npc.drive_to`/`npc.wait_for_player`, estacionar, detecção de stuck/carro destruído e recuperação.
