@@ -1,6 +1,7 @@
 // Encadeamento dos comandos físicos pelos resultados, contra um stub que modela a FSM da
 // ponte (test/helpers/fsmBridge.ts): materialize ok → drive_to → arrived → wait_for_player
 // → drive_to destino → dematerialize. Um comando físico em voo por cidadão.
+import { readPresence } from '../src/domain/routine/guards.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -264,7 +265,7 @@ describe('encadeamento físico pelos resultados (FSM da ponte)', () => {
       `SELECT id FROM bridge_commands WHERE task_id = $1 AND type = 'npc.dematerialize'`,
       [p],
     );
-    await outbox.report(rows[0]!.id, { status: 'failed', detail: 'despawn_timeout', data: {} });
+    await outbox.report(rows[0]!.id, { status: 'failed', detail: 'passenger_aboard', data: {} });
     // A ponte não conseguiu remover a entidade: a vaga do motor é liberada mesmo assim
     // (a entidade órfã fica com a ponte, que tem o próprio teto), e um alerta fica gravado.
     expect(await task(p!)).toMatchObject({ status: 'cancelled', physical: 'none' });
@@ -274,5 +275,14 @@ describe('encadeamento físico pelos resultados (FSM da ponte)', () => {
       [p],
     );
     expect(alerts.rows[0]!.n).toBe(1);
+    // A tarefa guarda a falha: a presença da rotina segue "materializado" mesmo sem sinal novo
+    // (revisão do #61, B1; ver activity-followups.test.ts).
+    const params = await db.pool.query<{ f: { detail: string | null; at: string } }>(`SELECT params->'dematerialize_failed' AS f FROM tasks WHERE id = $1`, [p]);
+    expect(params.rows[0]!.f).toMatchObject({ detail: 'passenger_aboard' });
+    await db.pool.query(
+      `UPDATE world_events SET received_at = now() - interval '45 minutes' WHERE type = 'npc.entity.state' AND payload->>'citizen_id' = $1`,
+      [npc],
+    );
+    expect((await readPresence(db.pool, [npc])).get(npc)).toMatchObject({ presence: 'materialized', reason: 'dematerialize_failed' });
   });
 });

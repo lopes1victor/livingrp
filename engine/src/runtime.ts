@@ -12,6 +12,7 @@ import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
 import { resolvePopulationRates } from './domain/population/rates.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
+import { createPgRoutineGuards } from './domain/routine/guards.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
 import { CommandOutbox } from './commands/outbox.js';
@@ -101,7 +102,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
   const activityCfg = loadActivityConfig(process.env);
-  if (!activityCfg.enabled) registerRoutine(tickRegistry);
+  // Mesma presença das camadas (LW_NPC_PRESENCE_TIMEOUT_MIN, LW_MATERIALIZE_RADIUS_M), com aviso.
+  if (!activityCfg.enabled) registerRoutine(tickRegistry, { guards: createPgRoutineGuards(activityCfg.presence) });
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
   // População híbrida (ADR 0006): fluxos demográficos (F3-03), promoções, rebaixamentos e
@@ -174,7 +176,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
-  // Camadas ANTES do agente: na transação do evento, a ordem de travas é camada → cidadão.
+  // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
+  // trava de C → linha de camada (src/activity/store.ts), a mesma do gatilho de posição.
   activity?.register(tickRegistry, eventRegistry);
   // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
   // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que

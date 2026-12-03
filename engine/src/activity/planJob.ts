@@ -4,7 +4,7 @@ import type { AiBudget, AiReservation } from '../domain/agent/budget/AiBudget.js
 import type { ActivityConfig } from './config.js';
 import type { JobRow } from './jobs.js';
 import { PLAN_DUE_EVENT_TYPE, planDueEventId, validatePlan, type Planner, type PlanProposal } from './plan.js';
-import { getActivity } from './store.js';
+import { getActivity, lockCitizen } from './store.js';
 import type { LeaseLost as LeaseLostT } from './worker.js';
 
 /**
@@ -13,7 +13,8 @@ import type { LeaseLost as LeaseLostT } from './worker.js';
  *      reserva orçamento purpose 'plan' (escopos global → plan:global → npc), reusando a reserva
  *      aberta do mesmo evento (PgAiBudget).
  *  P   planner: LLM só com reserva válida; senão regras. Heartbeat do lease enquanto espera.
- *  T2  trava a linha; Validator modo plan; agent_decisions (channel 'plan', sem solicitante;
+ *  T2  trava o cidadão e depois a linha (ordem cidadão → camada, store.ts); Validator modo plan;
+ *      agent_decisions (channel 'plan', sem solicitante;
  *      UNIQUE do inbound_event_id ⇒ outra tentativa venceu: libera a reserva); agenda next_b_at;
  *      fecha o job com a checagem do lease. Depois de T2, fecha a reserva com o uso real.
  * Sem resposta ao jogador: nenhum phone.send_message. As intenções aceitas ficam registradas na
@@ -23,6 +24,8 @@ import type { LeaseLost as LeaseLostT } from './worker.js';
 export interface PlanHooks {
   /** Chamado depois do planner e antes de T2 (teste ACT-33: "cai antes da T2"). */
   beforeCommit?: (job: JobRow) => void | Promise<void>;
+  /** Chamado na T2 entre a trava do cidadão e a da linha de camada (teste de ordem de travas). */
+  betweenT2Locks?: (job: JobRow) => void | Promise<void>;
 }
 
 export interface PlanDeps {
@@ -127,13 +130,15 @@ export async function runLayerBPlan(
   let conflict = false;
   try {
     await withTransaction(deps.pool, async (client) => {
+      // Cidadão primeiro: o gatilho de posição trava o cidadão e depois a linha de camada.
+      await lockCitizen(client, job.citizen_id);
+      await deps.hooks?.betweenT2Locks?.(job);
       const activity = await getActivity(client, job.citizen_id, true);
       if (!activity) {
         await worker.finish(client, job.id, 'skipped');
         conflict = true;
         return;
       }
-      await client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [job.citizen_id]);
       const ins = await client.query(
         `INSERT INTO agent_decisions (inbound_event_id, citizen_id, requester_citizen_id, parser, fallback_reason, intents,
                                       outcome, reasons, virtual_time, channel)

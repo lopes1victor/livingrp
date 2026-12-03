@@ -510,6 +510,21 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
   `LW_ACTIVITY_B_USE_LLM` (false), `LW_ACTIVITY_C_MAX` (20), dwell de C/B (10/60 min), janelas, lotes,
   timeouts do tick (200/2000 ms), lease/heartbeat/tentativas (60 s/10 s/5), workers por camada,
   retenções, `LW_ACTIVITY_WEIGHTS` (JSON dos pesos) e `LW_INSTANCE_ID`.
+- **Desempenho** (follow-up do #46, ADR 0007 §7c): a relevância lê as posições dos jogadores uma vez
+  por passada (varredura solta no índice da 0009) e faz uma consulta de sinais por NPC; o worker
+  reivindica 8 jobs curtos por vaga. Com 1000 NPCs e um jogador a 1 Hz: ~2,6 ms por NPC na passada
+  (`test/activity-perf.test.ts`, grupo `mundo`).
+- **Presença sem sinal**: NPC "materializado" sem `npc.entity.state` há mais de
+  `LW_NPC_PRESENCE_TIMEOUT_MIN` (30 min reais), sem tarefa ativa e sem indício de entidade no mundo
+  fica `unknown`: a rotina volta a agir, e o `layer_a` (ou o tick da rotina sem as camadas) grava
+  `npc.presence_unknown` e o alerta `physical.presence_unknown` uma vez por episódio. Seguram a
+  presença: tarefa ativa; último estado terminal ou `player_entered_vehicle`; dematerialize sem ok
+  na última tarefa física; jogador a até `LW_MATERIALIZE_RADIUS_M` das últimas coords da entidade.
+- **Ordem de travas**: cidadão → trava de C → linha de `citizen_activity` em todos os caminhos (o
+  gatilho de posição trava o cidadão primeiro). Exceção: a linha da vítima da promoção para C, com
+  `SKIP LOCKED`.
+- **Teste de desempenho**: `test/activity-perf.test.ts` registra os tempos em `[perf]`; só reprova
+  acima de 5 ms por NPC com `LW_PERF_ASSERT=1`.
 
 ## População híbrida (ADR 0006, F3-01/F3-02/F3-05)
 
