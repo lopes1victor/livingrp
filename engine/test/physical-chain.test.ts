@@ -192,6 +192,12 @@ describe('encadeamento físico pelos resultados (FSM da ponte)', () => {
       await settle(bridge); // dematerialize aceito em FAILED → despawning
       expect(bridge.stateOf(npc)).toBe('despawning');
       await bridge.despawned(npc); // ok → materialize
+      const mat = await db.pool.query(
+        `SELECT payload FROM bridge_commands WHERE task_id = $1 AND type = 'npc.materialize' ORDER BY seq DESC LIMIT 1`,
+        [p],
+      );
+      // o carro volta com a condição que tinha (a ponte aplica min(atual, pedido))
+      expect(mat.rows[0].payload.vehicle.condition).toEqual({ fuel_pct: 40, engine_health: 350, body_health: 600 });
       await settle(bridge); // spawn → materialized → drive_to careful
       expect(bridge.stateOf(npc)).toBe('driving');
       expect(await task(p!)).toMatchObject({ status: 'en_route' });

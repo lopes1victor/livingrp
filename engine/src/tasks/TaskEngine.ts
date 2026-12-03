@@ -10,7 +10,7 @@
 // - Hora virtual por clock.peek(client) (sem lock); no fim, clock.stamp ANTES dos comandos
 //   (ordem de locks única do motor: world_clock → advisory do seq).
 import type { Logger } from 'pino';
-import type { EventPayload } from '../bridge/contract.js';
+import { vehicleConditionSchema, type EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
 import type { TickRegistry } from '../clock/scheduler.js';
 import { enqueueCommand, type CommandOutbox, type CommandResultContext, type EnqueueInput } from '../commands/outbox.js';
@@ -72,6 +72,8 @@ export interface TaskParams {
   current_cmd?: string;
   /** Retry físico em curso (dematerialize → materialize → drive_to). */
   retrying?: boolean;
+  /** Condição do carro devolvida pelo último dematerialize ok (o retry não recria o carro inteiro). */
+  vehicle_condition?: { fuel_pct?: number; engine_health?: number; body_health?: number };
 }
 
 interface TaskRow {
@@ -204,6 +206,17 @@ export class TaskEngine {
         });
         await this.releaseQueued(ctx.client, (ctx.command.payload as { citizen_id: string }).citizen_id, `command:${ctx.command.id}`);
         return;
+      }
+    }
+    // Condição do carro no dematerialize ok: o próximo materialize (retry) a repassa à ponte,
+    // que aplica min(atual, pedido): o carro não volta com saúde cheia.
+    if (ctx.command.type === 'npc.dematerialize' && ctx.result.status === 'ok') {
+      const vc = vehicleConditionSchema.safeParse(ctx.result.data.vehicle_condition);
+      if (vc.success && Object.keys(vc.data).length > 0) {
+        await ctx.client.query(`UPDATE tasks SET params = params || jsonb_build_object('vehicle_condition', $2::jsonb) WHERE id = $1`, [
+          taskId,
+          JSON.stringify(vc.data),
+        ]);
       }
     }
     const signal: CommandResultSignal = {
@@ -531,7 +544,9 @@ export class TaskEngine {
             task_id: task.id,
             ped_model: npc.ped_model ?? this.cfg.defaultPedModel,
             relevant_citizenid: relevant,
-            ...(npc.vehicle ? { vehicle: npc.vehicle } : {}),
+            ...(npc.vehicle
+              ? { vehicle: { ...npc.vehicle, ...(params.vehicle_condition ? { condition: params.vehicle_condition } : {}) } }
+              : {}),
             coords: at,
             heading: 0,
           },

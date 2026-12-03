@@ -134,7 +134,12 @@ export class FsmBridge {
     const cmd = n.active;
     n.state = 'idle';
     n.active = undefined;
-    await this.report(cmd, 'ok', undefined, { coords: { x: 0, y: 0, z: 0 } });
+    await this.report(cmd, 'ok', undefined, {
+      coords: { x: 0, y: 0, z: 0 },
+      heading: 0,
+      hidden: true,
+      vehicle_condition: { fuel_pct: 40, engine_health: 350, body_health: 600 },
+    });
     await this.entity(citizenId, n.task_id!, 'dematerialized');
   }
 
