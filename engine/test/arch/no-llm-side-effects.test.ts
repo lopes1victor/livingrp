@@ -101,11 +101,21 @@ export function checkFile(rel: string, source: string): string[] {
 const files = new Map(walk(SRC).map((p) => [relative(SRC, p).split(sep).join('/'), readFileSync(p, 'utf8')]));
 const graph = new Map([...files].map(([rel, src]) => [rel, new Set(importsOf(rel, src))]));
 
-function reach(start: string): Set<string> {
+/**
+ * Raízes de composição (worker de turno, PER-04): montam o motor (banco, ponte) e injetam o
+ * IntentParser construído pela factory no AgentService. Alcançam o SDK só por esse import; não
+ * são "módulos que falam com o LLM" e ficam fora da lista de permitidos (checada abaixo).
+ */
+const COMPOSITION_ROOTS = new Set(['runtime.ts', 'main.ts']);
+const FACTORY = `${AGENT}parser/factory.ts`;
+
+/** Alcançáveis a partir de start; `skip` corta a travessia naquele arquivo. */
+function reach(start: string, skip?: string): Set<string> {
   const seen = new Set<string>();
   const stack = [start];
   while (stack.length > 0) {
     for (const d of graph.get(stack.pop()!) ?? []) {
+      if (d === skip) continue;
       if (!seen.has(d)) {
         seen.add(d);
         stack.push(d);
@@ -116,7 +126,7 @@ function reach(start: string): Set<string> {
 }
 
 describe('ARC-01: lista de permitidos para o agente e para quem fala com o LLM', () => {
-  const llmFiles = [...graph.keys()].filter((f) => reach(f).has(SDK));
+  const llmFiles = [...graph.keys()].filter((f) => !COMPOSITION_ROOTS.has(f) && reach(f).has(SDK));
   const subjects = [...new Set([...llmFiles, ...[...files.keys()].filter((f) => f.startsWith(AGENT))])].sort();
 
   it('o teste não é vazio', () => {
@@ -132,8 +142,17 @@ describe('ARC-01: lista de permitidos para o agente e para quem fala com o LLM',
     expect(checkFile(rel, files.get(rel)!)).toEqual([]);
   });
 
-  it('nenhum arquivo que alcança o SDK está fora de domain/agent', () => {
+  it('nenhum arquivo que alcança o SDK está fora de domain/agent (fora as raízes de composição)', () => {
     expect(llmFiles.filter((f) => !f.startsWith(AGENT))).toEqual([]);
+  });
+
+  it('as raízes de composição só alcançam o SDK pela factory (injetam o parser; não chamam o LLM)', () => {
+    const outside = [...graph.keys()].filter((f) => !f.startsWith(AGENT) && reach(f).has(SDK)).sort();
+    expect(outside.every((f) => COMPOSITION_ROOTS.has(f))).toBe(true);
+    for (const f of outside) expect(reach(f, FACTORY).has(SDK)).toBe(false);
+    // Só a raiz importa a factory diretamente (fora de domain/agent).
+    const importers = [...graph].filter(([f, deps]) => !f.startsWith(AGENT) && deps.has(FACTORY)).map(([f]) => f);
+    expect(importers).toEqual(['runtime.ts']);
   });
 
   describe('evasões das revisões (cada uma é reprovada)', () => {

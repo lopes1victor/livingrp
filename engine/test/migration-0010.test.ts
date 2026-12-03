@@ -14,7 +14,9 @@ let dir: string;
 beforeAll(async () => {
   db = await createTestDatabase('mig0010');
   dir = await mkdtemp(join(tmpdir(), 'lw-mig-'));
-  await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true, filter: (src) => !/0010_agente_tarefas\.sql$/.test(src) });
+  // Fora a 0010 e as que dependem dela (docs/MIGRATIONS.md, coluna "Depende de"): a 0025 altera
+  // agent_decisions, criada pela 0010, e entra junto com ela no segundo passo.
+  await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true, filter: (src) => !/(0010_agente_tarefas|0025_worker_turno_agente)\.sql$/.test(src) });
 });
 
 afterAll(async () => {
@@ -41,7 +43,7 @@ describe('migração 0010 sobre banco usado', () => {
     );
 
     const r = await runMigrations(db.pool);
-    expect(r.applied).toEqual(['0010_agente_tarefas.sql']);
+    expect(r.applied).toEqual(['0010_agente_tarefas.sql', '0025_worker_turno_agente.sql']);
     const after = await db.pool.query(
       `SELECT type, status, is_movement, deadline_virtual IS NOT NULL AS has_deadline FROM tasks ORDER BY type, status`,
     );

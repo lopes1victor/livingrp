@@ -1,6 +1,17 @@
 // Turno do agente (ADR 0004 §4): InboundRouter → ContextAssembler → IntentParser →
-// IntentResolver → Validator → DecisionCommitter. Tudo numa transação (a do evento):
-// decisão, tarefas, comandos e resposta gravam juntos ou nada grava.
+// IntentResolver → Validator → DecisionCommitter → resposta.
+//
+// O turno NÃO roda na transação do evento (pendência do C3, PER-04): a ingestão só grava o
+// phone.message.inbound e acorda o AgentTurnWorker (src/agent/TurnWorker.ts), que chama
+// processInbound fora dela. Fases de um turno:
+//   1. preparo (transação curta): roteia o número, deduplica, confere a ordem do NPC e monta o
+//      contexto só com o que o NPC sabe;
+//   2. parse FORA de transação (o LLM pode levar segundos sem segurar conexão nem lock);
+//   3. decisão (1 transação): relê o estado do NPC com FOR UPDATE, valida e grava decisão,
+//      tarefas, memórias e evento de domínio. Nenhum comando sai aqui além dos do TaskEngine;
+//   4. resposta (2ª transação, idempotente por 'decision:<id>:reply'): compõe o texto a partir
+//      da decisão GRAVADA e marca replied_at. Se o motor cair entre 3 e 4, o worker vê a decisão
+//      sem resposta e a compõe de novo, sem reparsear.
 //
 // IA propõe, regras validam: o parser só devolve intenções; o Validator (puro) decide; este
 // módulo só grava o que a Decision mandou. Recusa/pergunta = zero tarefas e zero comandos
@@ -9,19 +20,20 @@ import { createHash } from 'node:crypto';
 import type { Logger } from 'pino';
 import type { EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
-import { enqueueCommand, type EnqueueInput } from '../commands/outbox.js';
-import { isRetryableTxError, type PoolClient } from '../db.js';
+import { enqueueCommand, logEnqueued, type EnqueueInput } from '../commands/outbox.js';
+import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from '../db.js';
 import {
   DEFAULT_VALIDATOR_CONFIG,
   RuleBasedIntentParser,
   selectReply,
   validate,
+  type AgentContext,
   type Decision,
   type IntentParser,
+  type ParsedTurn,
   type ValidatorConfig,
 } from '../domain/agent/index.js';
 import { writeMemory } from '../domain/memory/index.js';
-import type { EventHandlerRegistry } from '../events/registry.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
@@ -29,6 +41,20 @@ import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
 
 /** Classe da chave do advisory lock por NPC (forma de 2 chaves: não colide com as de 1 chave). */
 const NPC_LOCK_CLASS = 4100;
+/** Classe do advisory lock por evento de entrada: um turno por evento, em qualquer instância. */
+const INBOUND_LOCK_CLASS = 4101;
+
+/**
+ * Condição SQL "este phone.message.inbound (alias e) ainda não foi processado": sem decisão e
+ * sem marcador terminal (agent.inbound_ignored / agent.turn_failed). É a definição da fila
+ * reconstruível a partir de world_events (usa os índices da 0025).
+ */
+export const PENDING_INBOUND_SQL = `
+  NOT EXISTS (SELECT 1 FROM agent_decisions d WHERE d.inbound_event_id = e.id)
+  AND NOT EXISTS (
+    SELECT 1 FROM world_events m
+     WHERE m.type IN ('agent.inbound_ignored', 'agent.turn_failed') AND m.caused_by = 'event:' || e.id::text
+  )`;
 
 export interface AgentConfig {
   validator: ValidatorConfig;
@@ -37,6 +63,11 @@ export interface AgentConfig {
   defaultReservationWageCents: number;
   /** LW_AGENT_TURN_TIMEOUT_MS: teto do parse do turno (ADR §5.2). */
   turnTimeoutMs: number;
+  /**
+   * LW_AGENT_INBOUND_MAX_AGE_S: mensagem recebida há mais que isso e ainda sem turno não é
+   * respondida (marcador agent.inbound_ignored, reason inbound_stale). Também é a janela da fila.
+   */
+  inboundMaxAgeS: number;
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -44,6 +75,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   positionMaxAgeS: 120,
   defaultReservationWageCents: 15_000,
   turnTimeoutMs: 12_000,
+  inboundMaxAgeS: 3600,
 };
 
 /** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
@@ -51,7 +83,6 @@ export const TURN_FAILED_REPLY = 'Agora não consigo, te respondo já.';
 /** Resposta R04 a mensagem para NPC rebaixado (agregado): sem turno do agente. */
 export const AGGREGATED_REPLY = 'Agora não consigo. Depois te falo.';
 
-/** Erros transitórios de infraestrutura: só esses viram 503 (a ponte reenvia o lote). */
 /** Código/classe do erro e hash da mensagem (para casar com o log sem gravar o texto). */
 export function errorFingerprint(err: unknown): { error_code: string; error_hash: string } {
   const e = err as { code?: unknown; name?: unknown; message?: unknown } | null;
@@ -60,74 +91,191 @@ export function errorFingerprint(err: unknown): { error_code: string; error_hash
   return { error_code: code.slice(0, 64), error_hash: createHash('sha256').update(message).digest('hex').slice(0, 16) };
 }
 
+/** Erros transitórios de infraestrutura: o evento fica pendente e o worker tenta de novo. */
 export function isTransientError(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   if (typeof code !== 'string') return false;
   return isRetryableTxError(err) || code.startsWith('08') || ['57P01', '57P02', '57P03', '53300'].includes(code);
 }
 
-export interface TurnResult {
-  decision_id: string;
-  outcome: Decision['outcome'];
-  reasons: string[];
-  task_ids: string[];
-  /** false = decisão já existia para este evento (reentrega): nada foi refeito. */
-  created: boolean;
+/**
+ * Resultado de processInbound:
+ * - decided: decisão gravada agora (e resposta enfileirada);
+ * - duplicate: o evento já tinha decisão ou marcador (nada refeito);
+ * - ignored: número que não é de NPC, NPC agregado ou mensagem velha demais (marcador gravado);
+ * - failed: erro de domínio no turno (agent.turn_failed + resposta neutra);
+ * - deferred: há mensagem anterior do mesmo NPC ainda pendente (ordem por cidadão): tentar depois;
+ * - missing: o id não é um phone.message.inbound gravado.
+ */
+export type InboundStatus = 'decided' | 'duplicate' | 'ignored' | 'failed' | 'deferred' | 'missing';
+
+export interface InboundOutcome {
+  status: InboundStatus;
+  decision_id?: string;
+  outcome?: Decision['outcome'];
+  reasons?: string[];
+  task_ids?: string[];
 }
 
 export interface AgentDeps {
+  pool: Pool;
   clock: Pick<VirtualClock, 'peek' | 'stamp'>;
   engine: TaskEngine;
   logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  /** Padrão: regras. Com LW_LLM_ENABLED=true e teto efetivo, o LlmIntentParser (createIntentParser). */
   parser?: IntentParser;
+  /** Regras usadas quando o parse LLM estoura o teto do turno (padrão: regras sem opções). */
+  rulesParser?: IntentParser;
   assembler?: ContextAssembler;
   config?: Partial<AgentConfig>;
 }
 
+/** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
+interface ReplyTarget {
+  from_number: string;
+  to_citizenid: string;
+  to_number: string;
+  requester_label: string;
+  npc_name: string;
+}
+
+type InboundMsg = EventPayload<'phone.message.inbound'>;
+
+interface InboundRow {
+  msg: InboundMsg;
+  ingest_seq: string;
+  stale: boolean;
+}
+
+type Prepared =
+  | { kind: 'done'; result: InboundOutcome }
+  | { kind: 'turn'; msg: InboundMsg; npcId: string; ingestSeq: string; context: AgentContext };
+
 export class AgentService {
   private readonly parser: IntentParser;
+  private readonly rules: IntentParser;
   private readonly assembler: ContextAssembler;
   private readonly cfg: AgentConfig;
   private readonly resolver: IntentResolver;
 
   constructor(private readonly deps: AgentDeps) {
-    // Até existir o worker de turno (BACKLOG), o turno roda na transação do evento: um parser
-    // lento (LLM) seguraria a ponte e o pool. Só o parser por regras é aceito aqui.
-    if (deps.parser && deps.parser.name !== 'rules') {
-      throw new Error(`AgentService: parser '${deps.parser.name}' exige o worker de turno; use o parser por regras`);
-    }
-    this.parser = deps.parser ?? new RuleBasedIntentParser();
+    // Com o worker de turno, o parse roda fora de qualquer transação: o adaptador LLM é aceito
+    // (construído por createIntentParser, que exige o teto global, e sempre sob o orçamento).
+    this.rules = deps.rulesParser ?? new RuleBasedIntentParser();
+    this.parser = deps.parser ?? this.rules;
     this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
   }
 
-  /** InboundRouter: liga phone.message.inbound ao turno do agente (na transação do evento). */
-  register(events: EventHandlerRegistry): void {
-    events.on('phone.message.inbound', 'agent', async (event, ctx) => {
-      await this.handleInbound(ctx.client, event.id, event.payload, ctx.enqueueCommand);
-    });
+  get parserName(): IntentParser['name'] {
+    return this.parser.name;
+  }
+
+  get inboundMaxAgeS(): number {
+    return this.cfg.inboundMaxAgeS;
   }
 
   /**
-   * Um turno. Idempotente por inbound_event_id (agent_decisions UNIQUE): reentrega não
-   * refaz nada. Turnos do mesmo NPC são serializados por advisory lock (2 mensagens
-   * simultâneas nunca criam 2 tarefas). Ordem de locks: NPC → world_clock → seq.
+   * Um turno completo para um phone.message.inbound já gravado: decide e responde.
+   * Idempotente por evento (agent_decisions UNIQUE + marcadores + lock por evento): chamar de
+   * novo, em qualquer instância, não refaz nada; só completa a resposta que faltar.
+   * Erro transitório (deadlock, conexão) sobe: o evento continua pendente e o worker repete.
    */
-  async handleInbound(
-    client: PoolClient,
-    eventId: string,
-    msg: EventPayload<'phone.message.inbound'>,
-    enqueue?: (input: EnqueueInput) => void,
-  ): Promise<TurnResult | null> {
+  async processInbound(eventId: string): Promise<InboundOutcome> {
+    const result = await this.decide(eventId);
+    if (result.decision_id && (result.status === 'decided' || result.status === 'duplicate')) {
+      await this.deliverReply(result.decision_id);
+    }
+    return result;
+  }
+
+  /**
+   * Fases 1 a 3 (sem a resposta). Depois de `decide`, a decisão fica com replied_at NULL até
+   * `deliverReply` (é o estado que um reinício no meio do turno deixa).
+   */
+  async decide(eventId: string): Promise<InboundOutcome> {
+    const prep = await withTransaction(this.deps.pool, (c) => this.prepare(c, eventId));
+    if (prep.kind === 'done') return prep.result;
+
+    let turn: ParsedTurn;
+    try {
+      turn = await this.parseWithDeadline(prep.context, eventId);
+    } catch (err) {
+      if (isTransientError(err)) throw err;
+      return this.fail(eventId, prep.msg, prep.npcId, err);
+    }
+    try {
+      return await withTransaction(this.deps.pool, (c) => this.commit(c, eventId, prep, turn));
+    } catch (err) {
+      if (isTransientError(err)) throw err;
+      return this.fail(eventId, prep.msg, prep.npcId, err);
+    }
+  }
+
+  /**
+   * 2ª transação: enfileira a resposta de uma decisão gravada (chave 'decision:<id>:reply') e
+   * marca replied_at. Idempotente: com replied_at preenchido não faz nada; a linha da decisão
+   * fica travada durante a transação (dois workers não compõem duas vezes).
+   * Ordem de locks: agent_decisions → world_clock → seq.
+   */
+  async deliverReply(decisionId: string): Promise<boolean> {
+    return withTransaction(this.deps.pool, async (client) => {
+      const { rows } = await client.query<{
+        decision: Decision | null;
+        reply_target: ReplyTarget | null;
+        replied_at: Date | null;
+        citizen_id: string;
+        inbound_event_id: string;
+      }>(
+        `SELECT decision, reply_target, replied_at, citizen_id, inbound_event_id
+           FROM agent_decisions WHERE id = $1 FOR UPDATE`,
+        [decisionId],
+      );
+      const row = rows[0];
+      if (!row || row.replied_at) return false;
+      if (row.decision && row.reply_target) {
+        const t = row.reply_target;
+        const reply = selectReply(row.decision, { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name });
+        await this.send(client, {
+          type: 'phone.send_message',
+          // Contrato v0.2: to_number = número npwd de quem escreveu (responde no mesmo fio).
+          payload: { from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number, text: reply.text },
+          causedBy: `decision:${decisionId}`,
+          idempotencyKey: `decision:${decisionId}:reply`,
+        });
+      }
+      await client.query('UPDATE agent_decisions SET replied_at = now() WHERE id = $1', [decisionId]);
+      this.deps.logger.debug(
+        { decision_id: decisionId, citizen_id: row.citizen_id, event_id: row.inbound_event_id, caused_by: `decision:${decisionId}` },
+        'agente: resposta enfileirada',
+      );
+      return true;
+    });
+  }
+
+  /** Fase 1: roteamento, deduplicação, ordem por NPC e contexto (transação curta). */
+  private async prepare(client: PoolClient, eventId: string): Promise<Prepared> {
+    const ev = await this.lockInbound(client, eventId);
+    if (!ev) return { kind: 'done', result: { status: 'missing' } };
+    const processed = await this.processed(client, eventId);
+    if (processed) return { kind: 'done', result: processed };
+    const { msg } = ev;
+
+    if (ev.stale) {
+      await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { reason: 'inbound_stale' }, null);
+      this.deps.logger.warn({ event_id: eventId, caused_by: `event:${eventId}` }, 'agente: mensagem velha demais, sem resposta');
+      return { kind: 'done', result: { status: 'ignored' } };
+    }
+
     const npc = await client.query<{ id: string; population_tier: string | null }>(
-      `SELECT id, population_tier FROM citizens WHERE kind = 'npc' AND phone_number = $1`, [
-      msg.to_number,
-    ]);
+      `SELECT id, population_tier FROM citizens WHERE kind = 'npc' AND phone_number = $1`,
+      [msg.to_number],
+    );
     const npcId = npc.rows[0]?.id;
     if (!npcId) {
       await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { to_number: msg.to_number, reason: 'not_npc_number' }, null);
-      return null;
+      return { kind: 'done', result: { status: 'ignored' } };
     }
     if (npc.rows[0]!.population_tier !== 'individual') {
       // Rebaixado (ADR 0006 §8): fora das camadas de atividade. Sem turno, sem decisão e sem
@@ -139,96 +287,21 @@ export class AgentService {
         { to_number: msg.to_number, citizen_id: npcId, reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE' },
         null,
       );
-      await this.dispatch(
-        client,
-        [
-          {
-            type: 'phone.send_message',
-            payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: AGGREGATED_REPLY },
-            causedBy: `event:${eventId}`,
-            idempotencyKey: `event:${eventId}:npc_aggregated`,
-          },
-        ],
-        enqueue,
-      );
-      return null;
-    }
-    await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [NPC_LOCK_CLASS, npcId]);
-
-    const existing = await client.query<{ id: string; outcome: Decision['outcome']; reasons: string[] }>(
-      'SELECT id, outcome, reasons FROM agent_decisions WHERE inbound_event_id = $1',
-      [eventId],
-    );
-    if (existing.rows[0]) {
-      const e = existing.rows[0];
-      const t = await client.query<{ id: string }>('SELECT id FROM tasks WHERE decision_id = $1 ORDER BY chain_seq', [e.id]);
-      return { decision_id: e.id, outcome: e.outcome, reasons: e.reasons, task_ids: t.rows.map((r) => r.id), created: false };
-    }
-
-    // Erro de domínio/determinístico no turno não pode devolver 503 nem travar o lote da ponte
-    // (PLAN §5.6): o turno roda num SAVEPOINT; se falhar, nada dele fica, o evento é gravado,
-    // registra-se agent.turn_failed e o jogador recebe uma resposta neutra (sem tarefa nem
-    // comando físico). Só erros transitórios (40P01/40001, conexão) sobem e viram 503.
-    const queued: EnqueueInput[] = [];
-    await client.query('SAVEPOINT lw_agent_turn');
-    let result: TurnResult;
-    try {
-      result = await this.runTurn(client, eventId, msg, npcId, (c) => queued.push(c));
-      await client.query('RELEASE SAVEPOINT lw_agent_turn');
-    } catch (err) {
-      if (isTransientError(err)) throw err;
-      await client.query('ROLLBACK TO SAVEPOINT lw_agent_turn');
-      await client.query('RELEASE SAVEPOINT lw_agent_turn');
-      this.deps.logger.error(
-        { err, event_id: eventId, citizen_id: npcId, citizenid: msg.from_citizenid, caused_by: `event:${eventId}` },
-        'ALERTA agente: turno falhou; resposta neutra',
-      );
-      // Sem a mensagem crua (erros do pg podem trazer dados da linha, inclusive texto do
-      // jogador): só o código/classe e um hash para casar com o log, que tem o texto.
-      await this.event(client, 'agent.turn_failed', `event:${eventId}`, { citizen_id: npcId, ...errorFingerprint(err) }, null);
-      queued.length = 0;
-      queued.push({
+      await this.send(client, {
         type: 'phone.send_message',
-        // Contrato v0.2: to_number = número npwd de quem escreveu.
-        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: TURN_FAILED_REPLY },
+        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: AGGREGATED_REPLY },
         causedBy: `event:${eventId}`,
-        idempotencyKey: `event:${eventId}:turn_failed`,
+        idempotencyKey: `event:${eventId}:npc_aggregated`,
       });
-      await this.dispatch(client, queued, enqueue);
-      return null;
+      return { kind: 'done', result: { status: 'ignored' } };
     }
-    await this.dispatch(client, queued, enqueue);
-    return result;
-  }
+    if (await this.earlierPending(client, msg.to_number, ev.ingest_seq)) return { kind: 'done', result: { status: 'deferred' } };
 
-  /**
-   * Resposta pelo enfileiramento ADIADO do evento (ctx.enqueueCommand: o INSERT sai no fim da
-   * transação, depois do stamp do relógio). Chamada direta (sem ctx): relógio e INSERT aqui.
-   */
-  private async dispatch(client: PoolClient, queued: EnqueueInput[], enqueue?: (input: EnqueueInput) => void): Promise<void> {
-    if (queued.length === 0) return;
-    if (enqueue) {
-      for (const c of queued) enqueue(c);
-      return;
-    }
-    await this.deps.clock.stamp(client); // world_clock → seq
-    for (const c of queued) await enqueueCommand(client, c);
-  }
-
-  private async runTurn(
-    client: PoolClient,
-    eventId: string,
-    msg: EventPayload<'phone.message.inbound'>,
-    npcId: string,
-    enqueue: (input: EnqueueInput) => void,
-  ): Promise<TurnResult> {
+    // Contexto do parser: só o que o NPC sabe (percepção, C1). O Validator relê o estado na fase 3.
     const requesterId = await this.requester(client, msg.from_citizenid);
     const vt = await this.deps.clock.peek(client);
-    const { snapshot, phone_number: npcPhone } = await readNpcSnapshot(client, npcId, vt, {
-      defaultReservationWageCents: this.cfg.defaultReservationWageCents,
-    });
+    const { snapshot } = await readNpcSnapshot(client, npcId, vt, { defaultReservationWageCents: this.cfg.defaultReservationWageCents });
     const req = await readRequesterSnapshot(client, snapshot, requesterId, vt);
-
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
@@ -244,7 +317,33 @@ export class AgentService {
         vehicle_ok: snapshot.vehicle?.state === 'ok',
       },
     });
-    const turn = await this.parseWithDeadline(context, eventId);
+    return { kind: 'turn', msg, npcId, ingestSeq: ev.ingest_seq, context };
+  }
+
+  /**
+   * Fase 3: a decisão. Ordem de locks: evento → NPC → world_clock → seq. Turnos do mesmo NPC
+   * são serializados (2 mensagens simultâneas nunca criam 2 tarefas) e só passam na ordem de
+   * ingestão (mensagem anterior ainda pendente ⇒ deferred).
+   */
+  private async commit(
+    client: PoolClient,
+    eventId: string,
+    prep: Extract<Prepared, { kind: 'turn' }>,
+    turn: ParsedTurn,
+  ): Promise<InboundOutcome> {
+    const { msg, npcId } = prep;
+    if (!(await this.lockInbound(client, eventId))) return { status: 'missing' };
+    await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [NPC_LOCK_CLASS, npcId]);
+    const processed = await this.processed(client, eventId);
+    if (processed) return processed;
+    if (await this.earlierPending(client, msg.to_number, prep.ingestSeq)) return { status: 'deferred' };
+
+    const requesterId = await this.requester(client, msg.from_citizenid);
+    const vt = await this.deps.clock.peek(client);
+    const { snapshot, phone_number: npcPhone } = await readNpcSnapshot(client, npcId, vt, {
+      defaultReservationWageCents: this.cfg.defaultReservationWageCents,
+    });
+    const req = await readRequesterSnapshot(client, snapshot, requesterId, vt);
     const resolved = await this.resolver.resolve(client, turn.intents, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
@@ -252,11 +351,24 @@ export class AgentService {
     });
     const decision = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, { message_text: msg.text });
 
-    // 1) Decisão + evento de domínio.
+    const replyTarget: ReplyTarget | null =
+      npcPhone && req.qbox_citizenid
+        ? {
+            from_number: npcPhone,
+            to_citizenid: req.qbox_citizenid,
+            to_number: msg.from_number,
+            requester_label: req.label,
+            npc_name: snapshot.display_name,
+          }
+        : null;
+
+    // 1) Decisão (com o que a resposta vai descrever) + evento de domínio. Sem destinatário,
+    //    a resposta já nasce resolvida (replied_at = now()).
     const ins = await client.query<{ id: string }>(
       `INSERT INTO agent_decisions (inbound_event_id, citizen_id, requester_citizen_id, parser, fallback_reason, intents,
-                                    outcome, reasons, reply_facts, virtual_time)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+                                    outcome, reasons, reply_facts, virtual_time, decision, reply_target, replied_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CASE WHEN $12::jsonb IS NULL THEN now() END)
+       RETURNING id`,
       [
         eventId,
         npcId,
@@ -268,15 +380,18 @@ export class AgentService {
         decision.reasons,
         JSON.stringify(decision.reply_facts),
         vt,
+        JSON.stringify(decision),
+        replyTarget ? JSON.stringify(replyTarget) : null,
       ],
     );
     const decisionId = ins.rows[0]!.id;
-    await this.event(client, 'agent.decision_made', `event:${eventId}`, {
-      decision_id: decisionId,
-      citizen_id: npcId,
-      outcome: decision.outcome,
-      reasons: decision.reasons,
-    }, vt);
+    await this.event(
+      client,
+      'agent.decision_made',
+      `event:${eventId}`,
+      { decision_id: decisionId, citizen_id: npcId, outcome: decision.outcome, reasons: decision.reasons },
+      vt,
+    );
 
     // 2) Memórias do próprio NPC (mensagem lida e decisão), idempotentes por caused_by.
     await this.memories(client, npcId, requesterId, eventId, decisionId, msg.text, decision, req.label, vt);
@@ -297,18 +412,6 @@ export class AgentService {
     if (decision.cancel && decision.cancel.task_ids.length > 0) {
       await this.deps.engine.cancelTasks(client, decision.cancel.task_ids, 'requester_cancel', `decision:${decisionId}`);
     }
-
-    // 4) Resposta: template validado pelo ReplyGuard, que DESCREVE a decisão já gravada.
-    if (npcPhone && req.qbox_citizenid) {
-      const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name });
-      enqueue({
-        type: 'phone.send_message',
-        // Contrato v0.2: to_number = número npwd de quem escreveu (responde no mesmo fio).
-        payload: { from_number: npcPhone, to_citizenid: req.qbox_citizenid, to_number: msg.from_number, text: reply.text },
-        causedBy: `decision:${decisionId}`,
-        idempotencyKey: `decision:${decisionId}:reply`,
-      });
-    }
     this.deps.logger.info(
       {
         event_id: eventId,
@@ -320,14 +423,107 @@ export class AgentService {
         reasons: decision.reasons,
         task_ids: taskIds,
         parser: turn.parser,
+        ...(turn.fallback_reason ? { fallback_reason: turn.fallback_reason } : {}),
       },
       'agente: decisão',
     );
-    return { decision_id: decisionId, outcome: decision.outcome, reasons: decision.reasons, task_ids: taskIds, created: true };
+    return { status: 'decided', decision_id: decisionId, outcome: decision.outcome, reasons: decision.reasons, task_ids: taskIds };
   }
 
-  /** Parse com teto de tempo (ADR §5.2): AbortSignal para o parser e corrida contra o prazo. */
-  private async parseWithDeadline(context: Awaited<ReturnType<ContextAssembler['assemble']>>, eventId: string) {
+  /**
+   * Erro de domínio/determinístico no turno não pode travar a fila nem o NPC (PLAN §5.6):
+   * nada do turno fica, registra-se agent.turn_failed e o jogador recebe uma resposta neutra
+   * (sem tarefa nem comando físico). Idempotente pelo lock do evento e pela chave do comando.
+   */
+  private async fail(eventId: string, msg: InboundMsg, npcId: string, err: unknown): Promise<InboundOutcome> {
+    return withTransaction(this.deps.pool, async (client) => {
+      if (!(await this.lockInbound(client, eventId))) return { status: 'missing' };
+      const processed = await this.processed(client, eventId);
+      if (processed) return processed;
+      this.deps.logger.error(
+        { err, event_id: eventId, citizen_id: npcId, citizenid: msg.from_citizenid, caused_by: `event:${eventId}` },
+        'ALERTA agente: turno falhou; resposta neutra',
+      );
+      // Sem a mensagem crua (erros do pg podem trazer dados da linha, inclusive texto do
+      // jogador): só o código/classe e um hash para casar com o log, que tem o texto.
+      await this.event(client, 'agent.turn_failed', `event:${eventId}`, { citizen_id: npcId, ...errorFingerprint(err) }, null);
+      await this.send(client, {
+        type: 'phone.send_message',
+        // Contrato v0.2: to_number = número npwd de quem escreveu.
+        payload: { from_number: msg.to_number, to_citizenid: msg.from_citizenid, to_number: msg.from_number, text: TURN_FAILED_REPLY },
+        causedBy: `event:${eventId}`,
+        idempotencyKey: `event:${eventId}:turn_failed`,
+      });
+      return { status: 'failed' };
+    });
+  }
+
+  /** Trava o evento (um turno por evento, entre instâncias) e o lê. */
+  private async lockInbound(client: PoolClient, eventId: string): Promise<InboundRow | null> {
+    await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [INBOUND_LOCK_CLASS, eventId]);
+    const { rows } = await client.query<{ payload: InboundMsg; ingest_seq: string; stale: boolean }>(
+      `SELECT payload, ingest_seq, received_at < now() - make_interval(secs => $2) AS stale
+         FROM world_events WHERE id = $1 AND type = 'phone.message.inbound'`,
+      [eventId, this.cfg.inboundMaxAgeS],
+    );
+    const r = rows[0];
+    return r ? { msg: r.payload, ingest_seq: r.ingest_seq, stale: r.stale } : null;
+  }
+
+  /** Já processado? decisão (duplicate com o id) ou marcador terminal. */
+  private async processed(client: PoolClient, eventId: string): Promise<InboundOutcome | null> {
+    const d = await client.query<{ id: string; outcome: Decision['outcome']; reasons: string[] }>(
+      'SELECT id, outcome, reasons FROM agent_decisions WHERE inbound_event_id = $1',
+      [eventId],
+    );
+    if (d.rows[0]) {
+      const e = d.rows[0];
+      const t = await client.query<{ id: string }>('SELECT id FROM tasks WHERE decision_id = $1 ORDER BY chain_seq', [e.id]);
+      return { status: 'duplicate', decision_id: e.id, outcome: e.outcome, reasons: e.reasons, task_ids: t.rows.map((r) => r.id) };
+    }
+    const m = await client.query(
+      `SELECT 1 FROM world_events WHERE type IN ('agent.inbound_ignored', 'agent.turn_failed') AND caused_by = $1 LIMIT 1`,
+      [`event:${eventId}`],
+    );
+    return m.rowCount ? { status: 'duplicate' } : null;
+  }
+
+  /** Há mensagem anterior para o mesmo número de NPC ainda sem turno (dentro da janela)? */
+  private async earlierPending(client: PoolClient, toNumber: string, ingestSeq: string): Promise<boolean> {
+    const { rowCount } = await client.query(
+      `SELECT 1 FROM world_events e
+        WHERE e.type = 'phone.message.inbound' AND e.payload->>'to_number' = $1 AND e.ingest_seq < $2
+          AND e.received_at >= now() - make_interval(secs => $3)
+          AND ${PENDING_INBOUND_SQL}
+        LIMIT 1`,
+      [toNumber, ingestSeq, this.cfg.inboundMaxAgeS],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  /** Comando direto nesta transação (relógio antes do comando: world_clock → seq). */
+  private async send(client: PoolClient, input: EnqueueInput): Promise<void> {
+    await this.deps.clock.stamp(client);
+    logEnqueued(this.deps.logger, input, await enqueueCommand(client, input));
+  }
+
+  /**
+   * Parse com teto de tempo (ADR §5.2): AbortSignal para o parser e corrida contra o prazo.
+   * O LLM que estoura o teto recai nas regras (fallback_reason timeout); o parser por regras
+   * que estoura é bug e vira turno falho.
+   */
+  private async parseWithDeadline(context: AgentContext, eventId: string): Promise<ParsedTurn> {
+    try {
+      return await this.raceDeadline(this.parser, context, eventId);
+    } catch (err) {
+      if (this.parser.name !== 'llm' || isTransientError(err)) throw err;
+      this.deps.logger.warn({ err, event_id: eventId }, 'agente: parse LLM falhou ou estourou o teto do turno; usando regras');
+      const t = await this.raceDeadline(this.rules, context, eventId);
+      return { ...t, fallback_reason: 'timeout' };
+    }
+  }
+
+  private async raceDeadline(parser: IntentParser, context: AgentContext, eventId: string): Promise<ParsedTurn> {
     const signal = AbortSignal.timeout(this.cfg.turnTimeoutMs);
     let onAbort: (() => void) | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -335,7 +531,7 @@ export class AgentService {
       signal.addEventListener('abort', onAbort, { once: true });
     });
     try {
-      return await Promise.race([this.parser.parse({ context, inbound_event_id: eventId, signal }), timeout]);
+      return await Promise.race([parser.parse({ context, inbound_event_id: eventId, signal }), timeout]);
     } finally {
       if (onAbort) signal.removeEventListener('abort', onAbort);
     }

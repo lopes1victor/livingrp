@@ -1,12 +1,17 @@
 // Turno do agente ponta a ponta no banco (ADR 0004 §4 e §11): phone.message.inbound →
-// InboundRouter → parser por regras → Validator → DecisionCommitter → TaskEngine.
+// worker de turno → InboundRouter → parser → Validator → DecisionCommitter → TaskEngine →
+// resposta numa 2ª transação (PER-04).
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AgentService, AGGREGATED_REPLY, errorFingerprint, TURN_FAILED_REPLY } from '../src/agent/DecisionCommitter.js';
+import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
 import { ensureCell, moveCell, moveCitizen, openEvent } from '../src/domain/population/index.js';
-import type { IntentParser } from '../src/domain/agent/index.js';
+import { InMemoryAiBudget, RuleBasedIntentParser, type IntentParser } from '../src/domain/agent/index.js';
+import { createIntentParser } from '../src/domain/agent/parser/factory.js';
+import type { LlmMessagesClient } from '../src/domain/agent/parser/llm/LlmIntentParser.js';
+import type { LlmTurnWire, WireIntent } from '../src/domain/agent/parser/llm/wire.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
@@ -28,11 +33,15 @@ let wide: Pool;
 let notifier: PgCommandNotifier;
 let clock: VirtualClock;
 let events: EventHandlerRegistry;
+/** Registro SEM o worker: o evento é gravado e fica na fila (como se o motor caísse logo depois). */
+let bare: EventHandlerRegistry;
 let agent: AgentService;
+let worker: AgentTurnWorker;
 
 const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
 const WORK_ALL_DAY = { version: 1, entries: [{ days: ALL_DAYS, start: '00:00', end: '24:00', activity: 'work', place_id: SEED_IDS.places.taxiStand }] };
 const HOME_ALL_DAY = { version: 1, entries: [{ days: ALL_DAYS, start: '00:00', end: '24:00', activity: 'home', place_id: SEED_IDS.places.ramosHome }] };
+const PHYSICAL = ['npc.materialize', 'npc.drive_to', 'npc.wait_for_player', 'npc.dematerialize'];
 
 interface Npc {
   id: string;
@@ -94,14 +103,25 @@ function inbound(npc: Npc, from: { citizenid: string }, text: string, id: string
   };
 }
 
+/** Grava o evento (ingestão) e espera o worker esvaziar a fila. */
 async function send(ev: ReturnType<typeof inbound>, pool: Pool = db.pool) {
   const r = await ingestEvents({ pool, registry: events, logger, clock }, [ev]);
   expect(r.rejected).toEqual([]);
+  await worker.drain();
   return r;
 }
 
+/** Só grava (sem worker): o turno fica pendente na fila reconstruível. */
+async function record(evs: ReturnType<typeof inbound>[]) {
+  const r = await ingestEvents({ pool: db.pool, registry: bare, logger, clock }, evs);
+  expect(r.accepted).toHaveLength(evs.length);
+}
+
 async function decisionOf(eventId: string) {
-  const { rows } = await db.pool.query('SELECT id, outcome, reasons FROM agent_decisions WHERE inbound_event_id = $1', [eventId]);
+  const { rows } = await db.pool.query(
+    'SELECT id, outcome, reasons, parser, fallback_reason, replied_at, created_at FROM agent_decisions WHERE inbound_event_id = $1',
+    [eventId],
+  );
   return rows;
 }
 
@@ -112,12 +132,24 @@ async function tasksOf(npc: Npc) {
 
 /** Comandos do NPC: os físicos (payload.citizen_id) e as mensagens dele (from_number). */
 async function commandsOf(npc: Npc) {
-  const { rows } = await db.pool.query<{ type: string; payload: Record<string, unknown> }>(
-    `SELECT type, payload FROM bridge_commands
+  const { rows } = await db.pool.query<{ type: string; payload: Record<string, unknown>; idempotency_key: string | null; caused_by: string }>(
+    `SELECT type, payload, idempotency_key, caused_by FROM bridge_commands
       WHERE payload->>'citizen_id' = $1 OR payload->>'from_number' = $2 ORDER BY seq`,
     [npc.id, npc.phone],
   );
   return rows;
+}
+
+const replies = async (npc: Npc) => (await commandsOf(npc)).filter((c) => c.type === 'phone.send_message');
+
+/** Serviço e worker próprios (parser/registro isolados), sem varredura periódica. */
+function serviceWith(parser: IntentParser, timeoutMs = 12_000) {
+  const engine = new TaskEngine({ clock, logger });
+  const reg = new EventHandlerRegistry();
+  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs } });
+  const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4 });
+  w.register(reg);
+  return { reg, svc, worker: w };
 }
 
 beforeAll(async () => {
@@ -130,12 +162,16 @@ beforeAll(async () => {
   clock = await VirtualClock.resume(db.pool, { scale: 60 });
   const engine = new TaskEngine({ clock, logger });
   events = new EventHandlerRegistry();
+  bare = new EventHandlerRegistry();
   engine.register({ events, outbox: new CommandOutbox({ pool: db.pool, notifier, logger }), ticks: new TickRegistry() });
-  agent = new AgentService({ clock, engine, logger });
-  agent.register(events);
+  agent = new AgentService({ pool: db.pool, clock, engine, logger });
+  // Sem start(): sem varredura periódica; cada teste acorda e esvazia a fila (drain).
+  worker = new AgentTurnWorker({ pool: db.pool, agent, logger }, { pollMs: 60_000, concurrency: 4 });
+  worker.register(events);
 });
 
 afterAll(async () => {
+  await worker?.stop();
   await notifier?.close();
   await wide?.end();
   await db?.drop();
@@ -192,11 +228,11 @@ describe('turno do agente', () => {
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
     await send(ev);
     expect((await send(ev)).duplicates).toEqual([ev.id]);
-    const again = await withTransaction(db.pool, (c) => agent.handleInbound(c, ev.id, ev.payload));
-    expect(again).toMatchObject({ created: false, outcome: 'accept' });
+    const again = await agent.processInbound(ev.id);
+    expect(again).toMatchObject({ status: 'duplicate', outcome: 'accept' });
     expect(await decisionOf(ev.id)).toHaveLength(1);
     expect(await tasksOf(npc)).toHaveLength(1);
-    expect((await commandsOf(npc)).filter((c) => c.type === 'phone.send_message')).toHaveLength(1);
+    expect(await replies(npc)).toHaveLength(1);
     const mem = await db.pool.query('SELECT count(*)::int AS n FROM memories WHERE citizen_id = $1', [npc.id]);
     expect(mem.rows[0].n).toBe(2);
   });
@@ -217,7 +253,11 @@ describe('turno do agente', () => {
     const npc = await newNpc({ employers: [boss.id] });
     const e1 = inbound(npc, boss, 'vem me buscar na prefeitura');
     const e2 = inbound(npc, boss, 'me pega no hospital');
-    const results = await Promise.all([send(e1, wide), send(e2, wide)]);
+    const results = await Promise.all([
+      ingestEvents({ pool: wide, registry: events, logger, clock }, [e1]),
+      ingestEvents({ pool: wide, registry: events, logger, clock }, [e2]),
+    ]);
+    await worker.drain();
     expect(results.flatMap((r) => r.accepted).sort()).toEqual([e1.id, e2.id].sort());
     const outcomes = [...(await decisionOf(e1.id)), ...(await decisionOf(e2.id))].map((d) => d.outcome).sort();
     expect(outcomes).toEqual(['accept', 'decline']);
@@ -245,28 +285,16 @@ describe('turno do agente', () => {
   });
 });
 
-describe('turno que falha não trava a ponte (PLAN §5.6)', () => {
-  function serviceWith(parser: IntentParser, timeoutMs = 12_000) {
-    const engine = new TaskEngine({ clock, logger });
-    const reg = new EventHandlerRegistry();
-    const svc = new AgentService({ clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs } });
-    svc.register(reg);
-    return reg;
-  }
-
-  it('só aceita o parser por regras até existir o worker de turno', () => {
-    const llm = { name: 'llm', parse: async () => ({}) } as unknown as IntentParser;
-    expect(() => new AgentService({ clock, engine: new TaskEngine({ clock, logger }), logger, parser: llm })).toThrow(/worker de turno/);
-  });
-
+describe('turno que falha não trava a ponte nem a fila (PLAN §5.6)', () => {
   it('erro de domínio no turno: evento aceito, agent.turn_failed, resposta neutra, sem decisão/tarefa/comando físico', async () => {
-    const reg = serviceWith({ name: 'rules', parse: async () => Promise.reject(new Error('bug determinístico')) });
+    const { reg, worker: w } = serviceWith({ name: 'rules', parse: async () => Promise.reject(new Error('bug determinístico')) });
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id] });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
     const next = { id: randomUUID(), type: 'player.dropped', occurred_at: new Date().toISOString(), payload: { citizenid: 'X', reason: 'q' } };
     const r = await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev, next]);
     expect(r).toEqual({ accepted: [ev.id, next.id], duplicates: [], rejected: [] }); // o lote não trava
+    await w.drain();
     expect(await decisionOf(ev.id)).toEqual([]);
     expect(await tasksOf(npc)).toEqual([]);
     const cmds = await commandsOf(npc);
@@ -278,7 +306,7 @@ describe('turno que falha não trava a ponte (PLAN §5.6)', () => {
     expect(JSON.stringify(failed.rows[0].payload)).not.toContain('bug determinístico');
   });
 
-  it('parse que estoura o teto de tempo vira turno falho (resposta neutra), não trava o lote', async () => {
+  it('parse lento não segura a ingestão; o parser por regras que estoura o teto vira turno falho (resposta neutra)', async () => {
     const slow: IntentParser = {
       name: 'rules',
       parse: (input) =>
@@ -287,45 +315,62 @@ describe('turno que falha não trava a ponte (PLAN §5.6)', () => {
           input.signal?.addEventListener('abort', () => clearTimeout(t));
         }),
     };
-    const reg = serviceWith(slow, 200);
+    const { reg, worker: w } = serviceWith(slow, 200);
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id] });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
     const started = Date.now();
     const r = await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
-    expect(Date.now() - started).toBeLessThan(3000);
+    expect(Date.now() - started).toBeLessThan(1000);
     expect(r.accepted).toEqual([ev.id]);
+    await w.drain();
     const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
     expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new Error('parse excedeu 200 ms')) });
   });
 
-  it('erro transitório (40P01) sobe: a ingestão falha (503) e nada do evento fica', async () => {
-    const reg = serviceWith({ name: 'rules', parse: async () => Promise.reject(Object.assign(new Error('deadlock'), { code: '40P01' })) });
+  it('erro transitório (40P01): o evento fica gravado e pendente; o worker tenta de novo e decide uma vez', async () => {
+    const rules = new RuleBasedIntentParser();
+    let calls = 0;
+    const flaky: IntentParser = {
+      name: 'rules',
+      parse: async (input) => {
+        calls++;
+        if (calls === 1) throw Object.assign(new Error('deadlock'), { code: '40P01' });
+        return rules.parse(input);
+      },
+    };
+    const { reg, worker: w } = serviceWith(flaky);
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id] });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
-    await expect(ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev])).rejects.toThrow('deadlock');
-    expect((await db.pool.query('SELECT 1 FROM world_events WHERE id = $1', [ev.id])).rowCount).toBe(0);
+    expect((await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev])).accepted).toEqual([ev.id]);
+    await w.drain();
+    expect(calls).toBe(2);
+    expect(await decisionOf(ev.id)).toMatchObject([{ outcome: 'accept' }]);
+    expect(await replies(npc)).toHaveLength(1);
+    const failed = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(failed.rowCount).toBe(0);
   });
 
-  it('a resposta sai pelo enfileiramento adiado do evento (depois dos demais handlers)', async () => {
-    const reg = new EventHandlerRegistry();
-    const engine = new TaskEngine({ clock, logger });
-    new AgentService({ clock, engine, logger }).register(reg);
+  it('a ingestão não roda o turno: na transação do evento não há decisão nem resposta; depois do COMMIT o worker decide', async () => {
+    const { reg, worker: w } = serviceWith(new RuleBasedIntentParser());
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
-    const replies: number[] = [];
+    const seen: number[] = [];
     reg.on('phone.message.inbound', 'conta', async (_e, ctx) => {
       const { rows } = await ctx.client.query(
-        `SELECT count(*)::int AS n FROM bridge_commands WHERE payload->>'from_number' = $1`,
-        [npc.phone],
+        `SELECT (SELECT count(*) FROM agent_decisions WHERE inbound_event_id = $1)
+              + (SELECT count(*) FROM bridge_commands WHERE payload->>'from_number' = $2) AS n`,
+        [ev.id, npc.phone],
       );
-      replies.push(rows[0].n);
+      seen.push(Number(rows[0].n));
     });
     await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
-    expect(replies).toEqual([0]); // ainda não inserida enquanto os handlers rodam
-    expect((await commandsOf(npc)).filter((c) => c.type === 'phone.send_message')).toHaveLength(1);
+    expect(seen).toEqual([0]);
+    await w.drain();
+    expect(await decisionOf(ev.id)).toHaveLength(1);
+    expect(await replies(npc)).toHaveLength(1);
   });
 });
 
@@ -349,7 +394,7 @@ describe('(e) memória shared_location', () => {
       source: `told_by:${boss.id}`,
       caused_by: `decision:${d.id}`,
     });
-    await withTransaction(db.pool, (c) => agent.handleInbound(c, ev.id, ev.payload));
+    await agent.processInbound(ev.id);
     const again = await db.pool.query(`SELECT count(*)::int AS n FROM memories WHERE citizen_id = $1 AND predicate = 'shared_location'`, [npc.id]);
     expect(again.rows[0].n).toBe(1);
   });
@@ -380,11 +425,272 @@ describe('NPC rebaixado (agregado) fora da camada ativa (ADR 0006 §8, revisão 
     const ev = inbound(npc, player, 'vem me buscar no aeroporto, urgente');
     await send(ev);
     await send(ev); // reentrega: nada duplicado
+    expect(await agent.processInbound(ev.id)).toEqual({ status: 'duplicate' });
     expect(await decisionOf(ev.id)).toEqual([]);
     expect(await tasksOf(npc)).toEqual([]);
     const cmds = await commandsOf(npc);
-    expect(cmds).toEqual([{ type: 'phone.send_message', payload: expect.objectContaining({ text: AGGREGATED_REPLY, to_citizenid: player.citizenid }) }]);
+    expect(cmds).toEqual([
+      expect.objectContaining({ type: 'phone.send_message', payload: expect.objectContaining({ text: AGGREGATED_REPLY, to_citizenid: player.citizenid }) }),
+    ]);
     const ignored = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.inbound_ignored' AND caused_by = $1`, [`event:${ev.id}`]);
     expect(ignored.rows).toEqual([{ payload: expect.objectContaining({ reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE', citizen_id: npc.id }) }]);
+  });
+});
+
+describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
+  /** Parser por regras que conta as chamadas (prova de "sem reparsear"). */
+  function countingRules() {
+    const rules = new RuleBasedIntentParser();
+    const parser: IntentParser & { calls: number } = {
+      name: 'rules',
+      calls: 0,
+      parse: async (input) => {
+        parser.calls++;
+        return rules.parse(input);
+      },
+    };
+    return parser;
+  }
+
+  it('reinício no meio do turno (antes da decisão): a fila se reconstrói de world_events e o novo worker decide e responde uma vez', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await record([ev]); // gravado; o motor "caiu" antes do turno
+    expect(await decisionOf(ev.id)).toEqual([]);
+
+    // Motor novo: outro serviço e outro worker, nada em memória; start() varre a fila.
+    const parser = countingRules();
+    const { worker: restarted } = serviceWith(parser);
+    expect(await restarted.pendingCounts()).toMatchObject({ inbound: expect.any(Number) });
+    await restarted.start();
+    await restarted.drain();
+    await restarted.stop();
+    expect(parser.calls).toBe(1);
+    expect(await decisionOf(ev.id)).toMatchObject([{ outcome: 'accept', replied_at: expect.any(Date) }]);
+    expect(await tasksOf(npc)).toHaveLength(1);
+    expect(await replies(npc)).toHaveLength(1);
+  });
+
+  it('reinício no meio do turno (entre a decisão e a resposta): a decisão sem resposta é recomposta da decisão gravada, sem reparsear', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await record([ev]);
+    // 1ª transação feita; o motor cai antes da 2ª (resposta).
+    const decided = await agent.decide(ev.id);
+    expect(decided).toMatchObject({ status: 'decided', outcome: 'accept' });
+    expect(await decisionOf(ev.id)).toMatchObject([{ replied_at: null }]);
+    expect(await replies(npc)).toEqual([]);
+    const pending = await worker.pendingCounts();
+    expect(pending.replies).toBeGreaterThanOrEqual(1);
+
+    const parser = countingRules();
+    const { worker: restarted } = serviceWith(parser);
+    await restarted.start();
+    await restarted.drain();
+    await restarted.stop();
+    expect(parser.calls).toBe(0); // sem reparsear
+    expect(await decisionOf(ev.id)).toMatchObject([{ id: decided.decision_id, replied_at: expect.any(Date) }]);
+    const sent = await replies(npc);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      idempotency_key: `decision:${decided.decision_id}:reply`,
+      caused_by: `decision:${decided.decision_id}`,
+      payload: { to_citizenid: boss.citizenid },
+    });
+    expect(String(sent[0]!.payload.text)).toMatch(ACCEPT_RE);
+    expect(await tasksOf(npc)).toHaveLength(1);
+  });
+
+  it('resposta não duplicada: dois workers, reprocesso direto e reentrega disputando a mesma decisão → 1 phone.send_message', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await record([ev]);
+    const decided = await agent.decide(ev.id); // decisão sem resposta
+    const a = serviceWith(countingRules());
+    const b = serviceWith(countingRules());
+    const results = await Promise.all([
+      a.worker.drain(),
+      b.worker.drain(),
+      a.svc.deliverReply(decided.decision_id!),
+      b.svc.processInbound(ev.id),
+      agent.deliverReply(decided.decision_id!),
+    ]);
+    // Só uma das entregas diretas pode ter enfileirado (as demais viram no-op).
+    expect(results.slice(2).filter((r) => r === true).length).toBeLessThanOrEqual(1);
+    expect(await agent.deliverReply(decided.decision_id!)).toBe(false);
+    expect(await agent.processInbound(ev.id)).toMatchObject({ status: 'duplicate', decision_id: decided.decision_id });
+    expect(await decisionOf(ev.id)).toHaveLength(1);
+    const sent = await replies(npc);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.idempotency_key).toBe(`decision:${decided.decision_id}:reply`);
+  });
+
+  it('ordem por cidadão: a 2ª mensagem do mesmo NPC espera a 1ª (mesmo com o parse da 1ª lento); outro NPC não espera', async () => {
+    const rules = new RuleBasedIntentParser();
+    const slowFirst: IntentParser = {
+      name: 'rules',
+      parse: async (input) => {
+        if (input.context.message.text.includes('prefeitura')) await new Promise((r) => setTimeout(r, 400));
+        return rules.parse(input);
+      },
+    };
+    const { reg, worker: w } = serviceWith(slowFirst);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const other = await newNpc({ employers: [boss.id] });
+    const first = inbound(npc, boss, 'vem me buscar na prefeitura');
+    const second = inbound(npc, boss, 'me pega no hospital');
+    const elsewhere = inbound(other, boss, 'me pega no hospital');
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [first, second, elsewhere]);
+    await w.drain();
+
+    const [d1] = await decisionOf(first.id);
+    const [d2] = await decisionOf(second.id);
+    const [d3] = await decisionOf(elsewhere.id);
+    // Na ordem de chegada: a 1ª aceita e a 2ª é recusada por já haver deslocamento ativo.
+    expect(d1).toMatchObject({ outcome: 'accept' });
+    expect(d2).toMatchObject({ outcome: 'decline', reasons: ['R05_MOVEMENT_TASK_ACTIVE'] });
+    expect(d1.created_at.getTime()).toBeLessThanOrEqual(d2.created_at.getTime());
+    // O outro NPC roda em paralelo: decide antes da 1ª (que está presa no parse lento).
+    expect(d3).toMatchObject({ outcome: 'accept' });
+    expect(d3.created_at.getTime()).toBeLessThan(d1.created_at.getTime());
+    // As respostas saem na mesma ordem das mensagens.
+    const sent = await replies(npc);
+    expect(sent.map((c) => c.idempotency_key)).toEqual([`decision:${d1.id}:reply`, `decision:${d2.id}:reply`]);
+  });
+
+  it('ordem por cidadão entre instâncias: com a mensagem anterior pendente, a posterior é adiada (deferred), sem decisão', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const first = inbound(npc, boss, 'vem me buscar na prefeitura');
+    const second = inbound(npc, boss, 'me pega no hospital');
+    await record([first, second]);
+    expect(await agent.processInbound(second.id)).toEqual({ status: 'deferred' });
+    expect(await decisionOf(second.id)).toEqual([]);
+    expect(await agent.processInbound(first.id)).toMatchObject({ status: 'decided', outcome: 'accept' });
+    expect(await agent.processInbound(second.id)).toMatchObject({ status: 'decided', outcome: 'decline' });
+  });
+
+  it('recusa sem tarefa pelo worker: decline com zero tarefas e zero comandos físicos; só a resposta, causada pela decisão', async () => {
+    const stranger = await newPlayer();
+    const npc = await newNpc();
+    const ev = inbound(npc, stranger, 'vem me buscar na prefeitura, urgente');
+    await send(ev);
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'decline', replied_at: expect.any(Date) });
+    expect(await tasksOf(npc)).toEqual([]);
+    const cmds = await commandsOf(npc);
+    expect(cmds.filter((c) => PHYSICAL.includes(c.type))).toEqual([]);
+    expect(cmds).toEqual([expect.objectContaining({ type: 'phone.send_message', caused_by: `decision:${d.id}` })]);
+    expect(String(cmds[0]!.payload.text)).not.toMatch(ACCEPT_RE);
+  });
+
+  it('mensagem velha demais na fila não é respondida: start() a marca agent.inbound_ignored (inbound_stale)', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await record([ev]);
+    await db.pool.query(`UPDATE world_events SET received_at = now() - interval '2 hours' WHERE id = $1`, [ev.id]);
+    const { worker: w } = serviceWith(countingRules());
+    await w.start();
+    await w.drain();
+    await w.stop();
+    expect(await decisionOf(ev.id)).toEqual([]);
+    expect(await commandsOf(npc)).toEqual([]);
+    const ig = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.inbound_ignored' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(ig.rows).toEqual([{ payload: { reason: 'inbound_stale' } }]);
+  });
+});
+
+describe('LLM no turno (desligado por padrão; sempre sob o teto)', () => {
+  const MODEL = 'modelo-ficticio-de-teste';
+  const PRICES = { inputPerMTokUsd: 0, outputPerMTokUsd: 0, cacheReadPerMTokUsd: 0 };
+
+  function wire(kind: WireIntent['kind'], place: string): LlmTurnWire {
+    const intent: WireIntent = {
+      kind,
+      confirm_answer: 'none',
+      place: { kind: 'named', text: place },
+      then_place: { kind: 'none', text: null },
+      contact_relation: 'none',
+      contact_name: null,
+      contact_number: null,
+      gist: null,
+      decline_reason: 'none',
+      negotiate_topic: 'none',
+      amount_cents: null,
+      delay_minutes: null,
+      quit_initiated_by: 'none',
+      urgency: 'normal',
+      trigger: 'now',
+      trigger_minutes: null,
+      trigger_at: null,
+      missing: [],
+      evidence: null,
+    };
+    return { intents: [intent], confidence: 0.95 };
+  }
+
+  function fakeClient() {
+    const parse = vi.fn(async () => ({
+      id: 'msg_fake',
+      type: 'message',
+      role: 'assistant',
+      content: [],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 600, output_tokens: 80, cache_read_input_tokens: null, cache_creation_input_tokens: null },
+      parsed_output: { ok: true, value: wire('PICKUP_PLAYER', 'prefeitura') },
+    }));
+    return { client: { messages: { parse } } as unknown as LlmMessagesClient, parse };
+  }
+
+  const budgetOf = (monthlyTokens: number) => new InMemoryAiBudget({ tokensPerNpcPerDay: 0, monthlyTokens, monthlyMicroUsd: 0, prices: PRICES });
+
+  async function turnWith(parser: IntentParser) {
+    const { reg, worker: w } = serviceWith(parser);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
+    const [d] = await decisionOf(ev.id);
+    return { d, npc };
+  }
+
+  it.each([
+    ['env vazio (padrão)', {}],
+    ['LW_LLM_ENABLED=false com modelo e teto', { LW_LLM_ENABLED: 'false', LW_LLM_MODEL: MODEL, LW_AI_MONTHLY_TOKENS: '1000000' }],
+    ['LW_LLM_ENABLED=true sem teto global efetivo', { LW_LLM_ENABLED: 'true', LW_LLM_MODEL: MODEL }],
+    ['LW_LLM_ENABLED=true sem modelo', { LW_LLM_ENABLED: 'true', LW_AI_MONTHLY_TOKENS: '1000000' }],
+  ])('LLM desligado (%s) não chama o adaptador: o turno usa as regras', async (_n, env) => {
+    const { client, parse } = fakeClient();
+    const parser = createIntentParser({ env, client, budget: budgetOf(1_000_000) });
+    expect(parser.name).toBe('rules');
+    const { d } = await turnWith(parser);
+    expect(d).toMatchObject({ parser: 'rules', outcome: 'accept', fallback_reason: null });
+    expect(parse).not.toHaveBeenCalled();
+  });
+
+  it('LW_LLM_ENABLED=true com modelo e teto: o AgentService aceita o adaptador e o turno usa o LLM sob o orçamento', async () => {
+    const { client, parse } = fakeClient();
+    const budget = budgetOf(1_000_000);
+    const parser = createIntentParser({ env: { LW_LLM_ENABLED: 'true', LW_LLM_MODEL: MODEL, LW_AI_MONTHLY_TOKENS: '1000000' }, client, budget });
+    expect(parser.name).toBe('llm');
+    const { d } = await turnWith(parser);
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(d).toMatchObject({ parser: 'llm', outcome: 'accept', fallback_reason: null });
+    expect([...budget.records.values()]).toEqual([expect.objectContaining({ status: 'committed', reservation: expect.objectContaining({ purpose: 'intent' }) })]);
+  });
+
+  it('teto esgotado: o adaptador não é chamado e o turno recai nas regras (budget_exhausted)', async () => {
+    const { client, parse } = fakeClient();
+    const parser = createIntentParser({ env: { LW_LLM_ENABLED: 'true', LW_LLM_MODEL: MODEL, LW_AI_MONTHLY_TOKENS: '10' }, client, budget: budgetOf(10) });
+    expect(parser.name).toBe('llm');
+    const { d } = await turnWith(parser);
+    expect(parse).not.toHaveBeenCalled();
+    expect(d).toMatchObject({ parser: 'rules', outcome: 'accept', fallback_reason: 'budget_exhausted' });
   });
 });
