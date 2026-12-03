@@ -1,5 +1,6 @@
-// ADR 0011, parte 2: projetos de lei, decreto, sessão de votação, lobby por conversa, nomeação com
-// posse adiada, sucessão e os 2 projetos da oposição (GOV-05, 07, 08, 09, 10, 19, 21, 22).
+// ADR 0011, parte 2: projetos de lei, sessão de votação, lobby por conversa, nomeação com
+// posse adiada, sucessão, as ações do painel e os 2 projetos da oposição (GOV-04, 05, 06, 07, 08, 09,
+// 10, 19, 20, 21, 22). O decreto é do painel (#86).
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
@@ -8,11 +9,11 @@ import {
   appointSecretary,
   bindPlayerGovernor,
   decideBill,
-  decreeBudget,
   dismissSecretary,
   epsilonOf,
   fiscalParamsFor,
   GovernmentPolitics,
+  LAW_ACTIONS,
   govOptions,
   npcGovernorScore,
   openBill,
@@ -21,6 +22,7 @@ import {
   seedGovernment,
   succeedGovernor,
   type GovOptions,
+  type LawActionName,
   type VoteInputs,
 } from '../src/domain/government/index.js';
 import type { Decision, ParsedTurn } from '../src/domain/agent/index.js';
@@ -561,48 +563,52 @@ describe('licença, suplência e presidência (§3.3)', () => {
   });
 });
 
-describe('decreto e sucessão (§3.4, §5.3, §6.2)', () => {
-  it('GOV-21: um decreto por semana, até 500 bps por área em relação à última lei; o decreto vira linha de fiscal_params', async () => {
+describe('ações do painel, leis na mesma semana e sucessão (§3.4, §5.3, §6.2)', () => {
+  it('ações da parte 2 para o painel (#86): parâmetros do formulário, recusas da lista fechada sem efeito, veto', async () => {
     const t = plus(T1, 21 * DAY);
-    const ok = await withTransaction(pool, (c) =>
-      decreeBudget(c, GOV, { citizenId: player, shares: { security: 2500, health: 3000, education: 2500, infrastructure: 2000 }, at: t, causedBy: `event:${randomUUID()}` }),
-    );
-    expect(ok).toMatchObject({ ok: true });
-    const d = ok as { decree_id: string; fiscal_id: number; valid_from_week: string };
-    expect((await pool.query('SELECT caused_by, valid_from_week FROM fiscal_params WHERE id = $1', [d.fiscal_id])).rows[0]).toEqual({
-      caused_by: `decree:${d.decree_id}`,
-      valid_from_week: d.valid_from_week,
+    const act = (name: LawActionName, params: Record<string, unknown>, at: Date = t, who: string = player) =>
+      withTransaction(pool, (c) => LAW_ACTIONS[name].run(c, GOV, { citizenId: who, params, at, causedBy: `event:${randomUUID()}` }));
+    const bills0 = await count('SELECT count(*) AS n FROM bills');
+    // Fora da faixa (LW_GOV_TAX_MAX_BPS = 4000) e efeito inválido: out_of_range, nada gravado.
+    expect(await act('bill.propose', { title: 'Imposto alto', kind: 'set_tax_rate', tax: 'income', rate_bps: '4500' })).toEqual({ ok: false, reason: 'out_of_range' });
+    expect(await act('bill.propose', { title: 'Nada', kind: 'set_budget_shares', security: 1, health: 1, education: 1, infrastructure: 1 })).toEqual({ ok: false, reason: 'out_of_range' });
+    expect(await count('SELECT count(*) AS n FROM bills')).toBe(bills0);
+    // Campos soltos do formulário, com números em texto.
+    const ok = await act('bill.propose', { title: 'Renda a 9%', kind: 'set_tax_rate', tax: 'income', rate_bps: '900' });
+    expect(ok).toMatchObject({ ok: true, text: expect.stringMatching(/em votação/) });
+    const n = bills0 + 1;
+    expect((await pool.query('SELECT effects, author_ref FROM bills WHERE number = $1', [n])).rows[0]).toEqual({
+      effects: [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 900 }],
+      author_ref: expect.stringMatching(/^mandate:/),
     });
-    const again = await withTransaction(pool, (c) =>
-      decreeBudget(c, GOV, { citizenId: player, shares: { security: 3000, health: 2500, education: 2500, infrastructure: 2000 }, at: t, causedBy: `event:${randomUUID()}` }),
-    );
-    expect(again).toEqual({ ok: false, reason: 'decree_limit' });
-    // Na semana seguinte: 600 bps de desvio em relação à lei do seed → decree_limit (o decreto anterior não abre espaço).
-    const far = await withTransaction(pool, (c) =>
-      decreeBudget(c, GOV, { citizenId: player, shares: { security: 2400, health: 3100, education: 2500, infrastructure: 2000 }, at: plus(t, 7 * DAY), causedBy: `event:${randomUUID()}` }),
-    );
-    expect(far).toEqual({ ok: false, reason: 'decree_limit' });
-    const bad = await withTransaction(pool, (c) =>
-      decreeBudget(c, GOV, { citizenId: player, shares: { security: 2500, health: 2500, education: 2500, infrastructure: 2000 }, at: plus(t, 7 * DAY), causedBy: `event:${randomUUID()}` }),
-    );
-    expect(bad).toEqual({ ok: false, reason: 'out_of_range' });
+    expect(await act('bill.position', { bill: String(n), position: '-1' })).toMatchObject({ ok: true });
+    expect(await act('bill.position', { bill: 9999, position: 1 })).toEqual({ ok: false, reason: 'out_of_range' });
+    // Sanção fora da fase; um NPC qualquer não governa.
+    expect(await act('bill.sanction', { bill: n })).toEqual({ ok: false, reason: 'wrong_phase' });
+    const npc = await deputy('state.vice_governor');
+    expect(await act('bill.veto', { bill: n }, t, npc)).toEqual({ ok: false, reason: 'not_governor' });
+    expect(await act('office.appoint', { office: 'state.secretary.health', appointee: 'x' })).toEqual({ ok: false, reason: 'invalid_appointee' });
+    expect(await act('office.appoint', { office: 'state.governor', appointee: npc })).toEqual({ ok: false, reason: 'invalid_appointee' });
+    // A sessão fecha; aprovado, o veto pelo painel; a posição −1 entrou como g na conta.
+    const deadline = (await pool.query<{ d: Date }>('SELECT voting_deadline_virtual AS d FROM bills WHERE number = $1', [n])).rows[0]!.d;
+    await runLegislaturePass(pool, REL, GOV, { now: deadline, logger: SILENT });
+    const g = (await pool.query<{ g: number }>(`SELECT DISTINCT (v.inputs->>'g')::int AS g FROM bill_votes v JOIN bills b ON b.id = v.bill_id WHERE b.number = $1`, [n])).rows;
+    expect(g).toEqual([{ g: -1 }]);
+    const st = (await pool.query<{ s: string }>('SELECT status AS s FROM bills WHERE number = $1', [n])).rows[0]!.s;
+    if (st === 'passed') expect(await act('bill.veto', { bill: n }, plus(deadline, HOUR))).toMatchObject({ ok: true });
+    expect(await act('bill.veto', { bill: n }, plus(deadline, HOUR))).toEqual({ ok: false, reason: 'wrong_phase' });
   });
 
-  it('GOV-21: duas leis sancionadas e um decreto na mesma semana: três linhas, vale a de maior id; o limite do decreto conta da última lei', async () => {
+  it('GOV-21 (leis): duas leis sancionadas na mesma semana: duas linhas de fiscal_params com a mesma semana; vale a de maior id, com os efeitos das duas', async () => {
     // Pesos zerados e θ = 0: todos votam yes (S = 0 ≥ θ), e os dois projetos passam.
     const all: GovOptions = { ...GOV, voteWeights: { party: 0, gov: 0, base: 0, deal: 0, theta: 0, epsilon: 0 } };
     const t0 = plus(T1, 23 * DAY);
     const lawA = await withTransaction(pool, (c) =>
       openBill(c, all, { authorRef: 'party:popular', title: 'Consumo a 7%', effects: [{ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 700 }], at: t0, causedBy: `event:${randomUUID()}` }),
     );
+    const shares = { security: 2800, health: 2700, education: 2500, infrastructure: 2000 };
     const lawB = await withTransaction(pool, (c) =>
-      openBill(c, all, {
-        authorRef: 'party:popular',
-        title: 'Mais saúde, de novo',
-        effects: [{ kind: 'set_budget_shares', shares_bps: { security: 2800, health: 2700, education: 2500, infrastructure: 2000 } }],
-        at: t0,
-        causedBy: `event:${randomUUID()}`,
-      }),
+      openBill(c, all, { authorRef: 'party:popular', title: 'Mais saúde, de novo', effects: [{ kind: 'set_budget_shares', shares_bps: shares }], at: t0, causedBy: `event:${randomUUID()}` }),
     );
     const deadline = plus(t0, 2 * DAY);
     const r = await runLegislaturePass(pool, REL, all, { now: deadline, logger: SILENT });
@@ -616,25 +622,13 @@ describe('decreto e sucessão (§3.4, §5.3, §6.2)', () => {
     const b = await sanction(lawB.id);
     expect(a).toMatchObject({ ok: true, status: 'enacted' });
     expect(b).toMatchObject({ ok: true, status: 'enacted' });
-    // Fora do prazo e fora da fase: recusado, nada gravado.
     expect(await sanction(lawA.id)).toEqual({ ok: false, reason: 'wrong_phase' });
-    // 2300/3200 está a 500 bps da lei B (2800/2700) e a 700 da lei do seed (3000/2500): o limite conta da última lei.
-    const shares = { security: 2300, health: 3200, education: 2500, infrastructure: 2000 };
-    const d = await withTransaction(pool, (c) => decreeBudget(c, GOV, { citizenId: player, shares, at, causedBy: `event:${randomUUID()}` }));
-    expect(d).toMatchObject({ ok: true });
-    const dec = d as { fiscal_id: number; valid_from_week: string };
-    const rows = (
-      await pool.query<{ id: string; caused_by: string }>('SELECT id, caused_by FROM fiscal_params WHERE valid_from_week = $1 ORDER BY id', [dec.valid_from_week])
-    ).rows;
-    expect(rows.map((x) => x.caused_by)).toEqual([`bill:${lawA.id}:enacted`, `bill:${lawB.id}:enacted`, expect.stringMatching(/^decree:/)]);
-    const eff = (await fiscalParamsFor(pool, dec.valid_from_week))!;
-    expect(Number(eff.id)).toBe(dec.fiscal_id);
+    const week = (await pool.query<{ w: string }>('SELECT valid_from_week AS w FROM fiscal_params WHERE id = $1', [(b as { fiscal_id: number }).fiscal_id])).rows[0]!.w;
+    const rows = (await pool.query<{ caused_by: string }>('SELECT caused_by FROM fiscal_params WHERE valid_from_week = $1 ORDER BY id', [week])).rows;
+    expect(rows.map((x) => x.caused_by)).toEqual([`bill:${lawA.id}:enacted`, `bill:${lawB.id}:enacted`]);
+    const eff = (await fiscalParamsFor(pool, week))!;
+    expect(Number(eff.id)).toBe((b as { fiscal_id: number }).fiscal_id);
     expect(eff).toMatchObject({ consumption_tax_bps: 700, shares_bps: shares });
-    // Um decreto que passa de 500 bps em relação à última lei: decree_limit (na semana seguinte).
-    const far = await withTransaction(pool, (c) =>
-      decreeBudget(c, GOV, { citizenId: player, shares: { security: 2200, health: 3300, education: 2500, infrastructure: 2000 }, at: plus(at, 7 * DAY), causedBy: `event:${randomUUID()}` }),
-    );
-    expect(far).toEqual({ ok: false, reason: 'decree_limit' });
   });
 
   it('GOV-05/06: condenado, o vice assume; o jogador recebe not_governor; o governador NPC sanciona pela regra do §4.2', async () => {
@@ -653,8 +647,8 @@ describe('decreto e sucessão (§3.4, §5.3, §6.2)', () => {
     const bills0 = await count('SELECT count(*) AS n FROM bills');
     const r = await withTransaction(pool, (c) => proposeBill(c, GOV, { citizenId: player, title: 'x', effects: INCOME_900, at: t, causedBy: `event:${randomUUID()}` }));
     expect(r).toEqual({ ok: false, reason: 'not_governor' });
-    const d = await withTransaction(pool, (c) => decreeBudget(c, GOV, { citizenId: player, shares: { security: 3000, health: 2500, education: 2500, infrastructure: 2000 }, at: t, causedBy: `event:${randomUUID()}` }));
-    expect(d).toEqual({ ok: false, reason: 'not_governor' });
+    const v = await withTransaction(pool, (c) => LAW_ACTIONS['office.dismiss'].run(c, GOV, { citizenId: player, params: { office: 'state.secretary.health' }, at: t, causedBy: `event:${randomUUID()}` }));
+    expect(v).toEqual({ ok: false, reason: 'not_governor' });
     expect(await count('SELECT count(*) AS n FROM bills')).toBe(bills0);
 
     // Governador NPC: decide por B com o partido dele, R = 0, sem acordos, O do estado inteiro.

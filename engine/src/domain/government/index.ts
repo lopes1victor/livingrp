@@ -8,7 +8,7 @@ export * from './treasury.js';
 export * from './worker.js';
 export * from './appointments.js';
 export * from './bills.js';
-export * from './decree.js';
 export * from './legislature.js';
 export * from './lobby.js';
 export * from './vote.js';
+export * from './lawActions.js';

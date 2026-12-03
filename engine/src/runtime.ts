@@ -225,7 +225,6 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     offerAppoint: config.LW_GOV_OFFER_APPOINT,
     taxMinBps: config.LW_GOV_TAX_MIN_BPS,
     taxMaxBps: config.LW_GOV_TAX_MAX_BPS,
-    decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
     openBillsMax: config.LW_GOV_OPEN_BILLS_MAX,
     worldSeed: config.LW_GOV_WORLD_SEED,
     commitmentDeadlineH: relations.commitmentDefaultDeadlineH,

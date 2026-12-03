@@ -1,18 +1,18 @@
--- 0036 — Governo jogável, parte 2: projetos de lei, votação, decretos e posse adiada (ADR 0011 §4,
--- §5.3, §6.2, §12).
+-- 0036 — Governo jogável, parte 2: projetos de lei, votação e posse adiada (ADR 0011 §4, §12).
 --
 -- Projetos de lei (bills, com o log só de acréscimo bill_events), a posição pública do governador
 -- por projeto (bill_positions, só acréscimo: o g(b, t) do §4.3 é a última posição até t), os
--- votos nominais com os termos inteiros da conta (bill_votes), os decretos de remanejamento do
--- orçamento (budget_decrees, um por semana fiscal) e as sessões que uma nomeação pendente ainda
--- espera (appointment_waits, §4.4). A conta do voto também existe em SQL (lw_gov_vote_score,
+-- votos nominais com os termos inteiros da conta (bill_votes) e as sessões que uma nomeação
+-- pendente ainda espera (appointment_waits, §4.4). A conta do voto também existe em SQL (lw_gov_vote_score,
 -- lw_gov_vote_of, lw_gov_epsilon, lw_gov_party_term), igual à do TypeScript (GOV-07).
 --
--- Fica para a parte 3: o painel e o contrato v0.5 (gov_actions, gov.action/gov.panel).
+-- O painel e o contrato v0.5 (gov_actions, gov.action/gov.panel) e o decreto (budget.decree) são
+-- do #86 (F5-02, migração 0039): a vigência das leis serializa com ele pela mesma trava consultiva.
 --
 -- Depende de 0001 (citizens), 0017 (lw_caused_by_ok), 0028 (commitments) e 0033 (mandates,
 -- fiscal_params, gov_rules_versions, lw_gov_append_only, lw_gov_shares_ok). Só cria objetos novos:
--- dá o mesmo resultado em qualquer ordem relativa às migrações 0034 e 0035 (reservadas) e 0037 (agent_offers) (regra 3).
+-- dá o mesmo resultado em qualquer ordem relativa às migrações 0034 (reservada), 0035, 0037 e 0039
+-- (painel, #86) (regra 3).
 -- Não insere nem altera NPC (regra 7 não se aplica): os projetos da oposição vêm do seed.
 
 -- ===========================================================================
@@ -122,27 +122,7 @@ CREATE TRIGGER bill_votes_append_only BEFORE UPDATE OR DELETE ON bill_votes
   FOR EACH ROW EXECUTE FUNCTION lw_gov_append_only();
 
 -- ===========================================================================
--- 3. Decretos (§5.3, §6.2): remanejamento entre áreas, um por semana fiscal
--- ===========================================================================
-
-CREATE TABLE budget_decrees (
-  id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  -- Semana fiscal em que o decreto passa a valer (a seguinte à do ato).
-  valid_from_week     text NOT NULL UNIQUE CHECK (valid_from_week ~ '^\d{4}-W\d{2}$'),
-  shares_bps          jsonb NOT NULL CHECK (lw_gov_shares_ok(shares_bps)),
-  -- A última lei vigente contra a qual o limite foi medido, e a linha nova gravada.
-  law_fiscal_id       bigint NOT NULL REFERENCES fiscal_params (id),
-  fiscal_id           bigint NOT NULL UNIQUE REFERENCES fiscal_params (id),
-  governor_citizen_id uuid NOT NULL REFERENCES citizens (id),
-  caused_by           text NOT NULL CHECK (lw_caused_by_ok(caused_by)),
-  virtual_time        timestamptz NOT NULL,
-  created_at          timestamptz NOT NULL DEFAULT now()
-);
-CREATE TRIGGER budget_decrees_append_only BEFORE UPDATE OR DELETE ON budget_decrees
-  FOR EACH ROW EXECUTE FUNCTION lw_gov_append_only();
-
--- ===========================================================================
--- 4. Posse adiada (§4.4): as sessões que uma nomeação pendente espera
+-- 3. Posse adiada (§4.4): as sessões que uma nomeação pendente espera
 -- ===========================================================================
 
 -- reason: 'vote' (voto prometido no momento da nomeação) ou 'deferral' (o adiamento único de um
@@ -163,7 +143,7 @@ CREATE INDEX commitments_open_vote_bill_idx ON commitments ((object->>'bill_ref'
   WHERE status = 'open' AND object->>'kind' = 'vote';
 
 -- ===========================================================================
--- 5. A conta do voto em SQL (§4.3), em inteiros: igual à do TypeScript (GOV-07)
+-- 4. A conta do voto em SQL (§4.3), em inteiros: igual à do TypeScript (GOV-07)
 -- ===========================================================================
 -- Divisão inteira do Postgres trunca em direção a zero, como o `trunc` do ADR.
 

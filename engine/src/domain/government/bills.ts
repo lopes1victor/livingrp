@@ -153,6 +153,8 @@ export async function setBillPosition(
 
 /** Vigência (§4.2, §6.2): linha nova de fiscal_params, valendo da semana fiscal seguinte a t. */
 async function enact(client: Pick<PoolClient, 'query'>, bill: BillRow, t: Date, causedBy: string): Promise<number> {
+  // A mesma trava consultiva do decreto do painel (#86): a cópia lê a linha de maior id.
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:fiscal_params'))`);
   const ref = await latestFiscal(client);
   const next = applyEffects(ref, bill.effects);
   const { rows } = await client.query<{ id: string }>(

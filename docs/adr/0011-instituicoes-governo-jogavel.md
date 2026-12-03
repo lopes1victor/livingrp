@@ -609,7 +609,7 @@ Mesma convenção da Emenda 1 do ADR 0009: o guardião fixou estes valores para 
 
 ## Emenda 2 (03/12/2026): desvios da parte 2 da implementação (F5-14, migração 0036), propostos no PR para o guardião decidir
 
-Projetos de lei, votação, lobby, decreto, nomeações e sucessão do estado. O painel e o contrato v0.5 (§5) ficam para a parte 3: as ações do §5.3 existem no motor como funções com as recusas da lista fechada, sem o canal que as chama.
+Projetos de lei, votação, lobby, nomeações e sucessão do estado. O painel, o contrato v0.5 (§5) e o decreto (`budget.decree`) são do #86 (F5-02, migração 0039). As ações `bill.*` e `office.*` da parte 2 ficam em `LAW_ACTIONS` (`lawActions.ts`), funções de domínio com as recusas da lista fechada, para o despacho do painel registrar por nome; a vigência das leis usa a mesma trava consultiva do decreto (`gov:fiscal_params`).
 
 1. **Worker do legislativo, não jobs enfileirados.** As sessões vencidas, as sanções pendentes (governador NPC e sanção tácita) e as posses adiadas rodam numa passada periódica de um worker próprio (`GovLegislatureWorker`, só com `LW_GOV_ENABLED`), como o `GovTreasuryWorker` da Emenda 1. Cada item tem a sua transação e confere o status sob trava antes de mudar, então reprocessar não muda nada. As causas são as do §9 (`job:bill_session:<id>`, `job:gov_appointment:<mandate_id>`). Uma falha grava o alerta `gov.legislature_failed` e não trava os outros itens.
 2. **Posição do governador com histórico.** `g(b, t)` é lido de `bill_positions` (só acréscimo): vale a última posição até `t`. O aceite do lobby e a sessão leem a mesma. `bills.governor_position` é só cache. O projeto proposto pelo governador nasce com +1.

@@ -223,7 +223,6 @@ export const configFields = z
     LW_GOV_OFFER_APPOINT: z.coerce.number().int().min(0).max(10_000).default(250),
     LW_GOV_TAX_MIN_BPS: z.coerce.number().int().min(0).max(10_000).default(0),
     LW_GOV_TAX_MAX_BPS: z.coerce.number().int().min(0).max(10_000).default(4000),
-    LW_GOV_DECREE_SHIFT_BPS: z.coerce.number().int().min(0).max(10_000).default(500),
     LW_GOV_OPEN_BILLS_MAX: z.coerce.number().int().min(1).max(50).default(3),
     // Semente do desempate ε do voto (§4.3): texto fixo, o mesmo em qualquer banco.
     LW_GOV_WORLD_SEED: z.string().min(1).max(64).default('livingworld'),

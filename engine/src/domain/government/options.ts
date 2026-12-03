@@ -93,8 +93,6 @@ export interface GovOptions {
   /** Faixa das alíquotas aceitas num projeto (LW_GOV_TAX_MIN_BPS, LW_GOV_TAX_MAX_BPS). */
   taxMinBps: number;
   taxMaxBps: number;
-  /** Desvio máximo por área de um decreto em relação à última lei (LW_GOV_DECREE_SHIFT_BPS). */
-  decreeShiftBps: number;
   /** Projetos do governador em votação ao mesmo tempo (LW_GOV_OPEN_BILLS_MAX). */
   openBillsMax: number;
   /** Semente do desempate ε (LW_GOV_WORLD_SEED). */
@@ -117,7 +115,6 @@ export const DEFAULT_GOV_OPTIONS: GovOptions = {
   offerAppoint: 250,
   taxMinBps: 0,
   taxMaxBps: 4000,
-  decreeShiftBps: 500,
   openBillsMax: 3,
   worldSeed: 'livingworld',
   commitmentDeadlineH: 72,
