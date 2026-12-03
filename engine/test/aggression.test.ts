@@ -531,6 +531,24 @@ describe('AGR-02: gatilhos ligados ao mundo', () => {
     expect((await rows<{ p: number }>(w, `SELECT (inputs->>'provocation')::float AS p FROM aggression_evaluations`))[0]!.p).toBe(16);
   });
 
+  it('encounter: dois NPCs na mesma janela virtual têm gatilhos e scene_id distintos; a cena nasce com o fechamento agendado', async () => {
+    const w = await makeWorld();
+    const npc2 = await insertNpc(w.db.pool, { first_name: 'Outro', traits: { temperament: { v: 1, temper: 100, warmth: 0 } } });
+    await place(w, npc2, NPC_POS);
+    await setAxes(w, { anger: 100, grudge: 100 }, npc2);
+    for (const id of [w.npc, npc2]) {
+      const r = await withTransaction(w.db.pool, (c) => maybeEncounter(c, w.agr, { npcId: id, playerCitizenids: [w.qbox], eventId: 'evt-same', virtualTime: w.clock.t, causedBy: 'event:evt-same', axes: async () => ({ anger: 90, grudge: 90 }) }));
+      expect(r[0]).toMatchObject({ registered: true });
+    }
+    const ids = await rows<{ event_id: string }>(w, `SELECT event_id FROM aggression_triggers`);
+    expect(new Set(ids.map((x) => stableUuid('agr:scene:' + x.event_id))).size).toBe(2);
+    await w.worker.drain();
+    const sc = await scenes(w);
+    expect(sc).toHaveLength(1);
+    expect((await rows(w, `SELECT 1 FROM tasks WHERE type = 'CONFRONT' AND status = 'in_progress'`)).length).toBe(1);
+    expect((await rows(w, `SELECT 1 FROM activity_jobs WHERE kind = 'agr_close'`)).length).toBe(1);
+  });
+
   it('encounter: NPC furioso (ou com rancor amargo) perto do jogador gera gatilho P = 0, no máximo um por janela de verificação', async () => {
     const w = await makeWorld();
     const calm = await makeWorld();

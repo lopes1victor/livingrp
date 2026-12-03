@@ -228,11 +228,16 @@ async function startScene(
   const { client, citizenId: npcId, now, deps } = ctx;
   const cfg = deps.cfg;
   const realNow = new Date(cfg.realNowMs());
-  await client.query(
+  const ins = await client.query(
     `INSERT INTO aggression_scenes (id, npc_citizen_id, target_ref, status, step, max_step, started_virtual, started_real, step_since_real, caused_by, rules_version)
      VALUES ($1, $2, $3, 'active', 1, 1, $4, $5, $5, $6, $7) ON CONFLICT (id) DO NOTHING`,
     [s.sceneId, npcId, s.target.ref, now, realNow, s.trigger.caused_by, s.version],
   );
+  if ((ins.rowCount ?? 0) === 0) {
+    // Cena já existe com esse id: só vale se for deste NPC (reprocesso); de outro NPC é colisão e nada se reusa.
+    const own = await client.query(`SELECT 1 FROM aggression_scenes WHERE id = $1 AND npc_citizen_id = $2`, [s.sceneId, npcId]);
+    if ((own.rowCount ?? 0) === 0) throw new Error(`agr: scene_id ${s.sceneId} já pertence a outra cena`);
+  }
   // A tarefa de deslocamento da rotina (a pé, sem o jogador) termina `failed` com
   // `interrupted_by_confront`, na mesma transação, na ordem de travas de sempre (cidadão → tarefas).
   const inherit = await physicalInheritance(client, npcId);

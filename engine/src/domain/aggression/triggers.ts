@@ -112,9 +112,9 @@ export async function maybeEncounter(
         npcId: input.npcId,
         targetRef: `player:${cid}`,
         kind: 'encounter',
-        // Chave por (NPC, jogador, janela virtual): no máximo um gatilho de encontro por par e janela,
+        // Chave por (NPC, jogador, janela virtual); o NPC no id mantém o scene_id único por NPC: no máximo um gatilho de encontro por par e janela,
         // quaisquer que sejam os eventos de origem.
-        eventId: `enc:${cid}:${bucket}`,
+        eventId: `enc:${input.npcId}:${cid}:${bucket}`,
         p: 0,
         virtualTime: input.virtualTime,
         causedBy: input.causedBy,
