@@ -17,7 +17,7 @@ por semana virtual, múltiplos de 100, com regras inteiras e determinísticas.
 | **Renda mínima** (novo) | não havia | **Los Santos US$ 280, Sandy Shores US$ 200, Paleto Bay US$ 220** por semana, mais a comida dos demais membros | decisão do guardião: moderada, cobre os gastos básicos de um domicílio de 1 adulto (aluguel de 1 pessoa + comida de 1 adulto), sem luxo |
 | **Consumo discricionário** (novo) | não havia | **60% da sobra de renda da semana** | sem ele, quem ganha acima do básico acumula sem fim (o risco "inflação de saldo" do ADR 0008 §13) |
 | Salários abstratos do gerador (baixa, média, alta) | 450 / 900 / 2.000 | **iguais** | os domicílios já semeados guardam o salário na ocupação; mudar a tabela só valeria para quem nascer depois. O consumo discricionário faz o papel do ajuste |
-| Faixa da E5 (`LW_ECON_NET_ISSUE_BAND`) | −200 a +200 (o ECO-12 precisou de +300) | **−100 a +200** por pessoa e semana | simulação: ~+80 sem o governo e ~+142 com ele; abaixo de −100 é colapso, acima de +200 é inflação |
+| Faixa da E5 (`LW_ECON_NET_ISSUE_BAND`) | −200 a +200 (o ECO-12 precisou de +300) | **−100 a +200** por pessoa e semana | simulação: +75 a +85 sem o governo e +135 a +160 com ele (o seed varia entre execuções); abaixo de −100 é colapso, acima de +200 é inflação |
 | Dote, despejo, aperto, teto de salário | 4 sem., 4 sem., 6 sem., US$ 2.500 | iguais | — |
 
 ### 1.1 Renda mínima
@@ -68,7 +68,7 @@ Sandy Shores):
 
 **Com o governo** (`--gov`: Paleto Bay e os eleitos; 68 unidades): a dívida vai de 0% a 4% (3
 unidades). A renda mínima vai para 16 unidades (US$ 5.190 por semana). O Gini vai de 0,28 a 0,45, a
-emissão líquida fica em US$ 142–143 por pessoa, e E1–E5 e E6 dão ok nas 8 semanas, sem alertas.
+emissão líquida fica entre US$ 135 e US$ 160 por pessoa (a revisão mediu 138–159 em outras execuções: o seed não é determinístico), e E1–E5 e E6 dão ok nas 8 semanas, sem alertas.
 
 **Leitura:**
 
@@ -151,7 +151,7 @@ A economia fecha **semanas virtuais inteiras**:
   - fluxos da semana por tipo (salário, renda mínima, dote, comida, aluguel, transporte,
     combustível, discricionário, dívida nova e paga).
 - **Consumo das coortes:** o indicador por região.
-- **Dívidas e despejos:** domicílios com dívida aberta, por categoria, e os despejos.
+- **Dívidas e despejos:** domicílios com dívida aberta, por categoria, e os despejos das últimas 8 semanas.
 - **Conferências E1–E5** das últimas 4 semanas, com a emissão líquida por pessoa e se está na faixa.
 - **Alertas** `economy.*` abertos. O esperado é "nenhum".
 - **Tesouro do estado** (com o governo): última semana, saldo e E6.

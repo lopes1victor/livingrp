@@ -483,6 +483,6 @@ Feita para ligar `LW_ECON_ENABLED` no servidor de teste. Números, simulação e
   - Depois das dívidas e das quatro categorias (passo 4c), a unidade gasta `discretionaryBps` (padrão 6000 = 60%) da sobra de renda da semana (renda, com a renda mínima, − despesas devidas), só do disponível.
   - Nunca vira dívida.
   - `sinkToWorld` com chave `econ:expense:<unidade>:other:<semana>`.
-  - Sem isso, a emissão de salário acima do básico vira inflação de saldo (§13); com isso, a emissão líquida fica em ~US$ 80 por pessoa e semana.
+  - Sem isso, a emissão de salário acima do básico vira inflação de saldo (§13); com isso, a emissão líquida fica em US$ 75–85 por pessoa e semana sem o governo (US$ 135–160 com ele; o seed varia).
 - **Aluguel recalibrado e faixa da E5:** tabela de aluguel menor e com degrau por tamanho menor; faixa da E5 em −US$ 100 a +US$ 200.
 - **Testes:** CAL-01 a CAL-04 (`economy.test.ts`); calibração de 8 semanas e fumaça do motor (`economy-calibration.test.ts`); o ECO-12 roda com os padrões, sem alargar a faixa.

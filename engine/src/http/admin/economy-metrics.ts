@@ -1,4 +1,5 @@
 import type { Pool } from '../../db.js';
+import { weekByPeriod, weekOf } from '../../domain/economy/weeks.js';
 
 /**
  * Seção `economy` do GET /v1/admin/metrics (ADR 0008 §9, F4-01): o retrato da última semana que
@@ -7,7 +8,13 @@ import type { Pool } from '../../db.js';
  * `last_week: null` e zeros, sem erro.
  *
  * Também traz um resumo do tesouro do estado (ADR 0011), se o governo fechou semanas.
+ *
+ * Custo: as contagens de despejo e as conferências ficam nas últimas `ECONOMY_METRICS_WINDOW_WEEKS`
+ * semanas (não o histórico inteiro), e o saldo do tesouro só é somado se o governo fechou semana.
  */
+export const ECONOMY_METRICS_WINDOW_WEEKS = 8;
+const WEEK_MS = 7 * 86_400_000;
+
 const num = (v: unknown) => (v === null || v === undefined ? 0 : Number(v));
 
 function pct(sorted: number[], p: number): number {
@@ -18,12 +25,30 @@ function pct(sorted: number[], p: number): number {
 export async function collectEconomyMetrics(pool: Pool) {
   const q = async <T extends object>(sql: string, params: unknown[] = []) => (await pool.query<T & Record<string, unknown>>(sql, params)).rows;
   const last = (await q<{ p: string | null }>(`SELECT max(period) AS p FROM economy_household_weeks WHERE status = 'closed'`))[0]?.p ?? null;
+  const treasury = await treasurySummary(q);
+  // Economia desligada (nenhuma semana fechada): nada mais a consultar.
+  if (!last) {
+    return {
+      last_week: null,
+      window_weeks: ECONOMY_METRICS_WINDOW_WEEKS,
+      households_in_debt: 0,
+      debts_open: [],
+      evictions_total: 0,
+      evictions_deferred_weeks: 0,
+      checks: [],
+      alerts_open: {},
+      treasury,
+    };
+  }
+  // Janela: as últimas N semanas até a última fechada (o rótulo ISO ordena como texto).
+  const from = weekOf(new Date(weekByPeriod(last).start.getTime() - (ECONOMY_METRICS_WINDOW_WEEKS - 1) * WEEK_MS)).period;
 
-  const [checks, alerts, debts, evictions, treasury] = await Promise.all([
+  const [checks, alerts, debts, evictions] = await Promise.all([
     q<{ period: string; ok: boolean; net: string | null; in_band: boolean | null; individuals: string | null }>(
       `SELECT period, ok, detail->'e5'->>'net_per_capita' AS net, (detail->'e5'->>'in_band')::boolean AS in_band,
               detail->'e5'->>'individuals' AS individuals
-         FROM economy_checks ORDER BY period DESC LIMIT 4`,
+         FROM economy_checks WHERE period >= $1 ORDER BY period DESC LIMIT 4`,
+      [from],
     ),
     q<{ kind: string; n: string }>(
       `SELECT kind, count(*) AS n FROM system_alerts WHERE kind LIKE 'economy.%' AND acknowledged_at IS NULL GROUP BY 1 ORDER BY 1`,
@@ -36,19 +61,15 @@ export async function collectEconomyMetrics(pool: Pool) {
     q<{ done: string; deferred: string }>(
       `SELECT count(*) FILTER (WHERE summary->>'eviction' = 'done') AS done,
               count(*) FILTER (WHERE summary->>'eviction' = 'deferred') AS deferred
-         FROM economy_household_weeks`,
-    ),
-    q<{ week: string | null; balance: string | null; e6_ok: boolean | null }>(
-      `SELECT (SELECT max(week) FROM gov_treasury_weeks) AS week,
-              (SELECT sum(e.amount_cents) FROM ledger_entries e JOIN accounts a ON a.id = e.account_id
-                WHERE a.owner_kind = 'government') AS balance,
-              (SELECT c.ok FROM gov_treasury_checks c ORDER BY c.week DESC, c.seq DESC LIMIT 1) AS e6_ok`,
+         FROM economy_household_weeks WHERE period >= $1 AND period <= $2`,
+      [from, last],
     ),
   ]);
   const inDebt = (await q<{ n: string }>(`SELECT count(DISTINCT household_id) AS n FROM household_debts WHERE status = 'open'`))[0]?.n;
 
+  // Retrato da última semana fechada (bloco para escopo das consultas).
   let lastWeek = null;
-  if (last) {
+  {
     const [units, flows, cohort] = await Promise.all([
       q<{ status: string; n: string; members: string; min_units: string; min_cents: string; other: string; wages: string; transfers: string }>(
         `SELECT status, count(*) AS n, sum(coalesce((summary->>'members')::int, 0)) AS members,
@@ -118,9 +139,9 @@ export async function collectEconomyMetrics(pool: Pool) {
     };
   }
 
-  const t = treasury[0];
   return {
     last_week: lastWeek,
+    window_weeks: ECONOMY_METRICS_WINDOW_WEEKS,
     households_in_debt: num(inDebt),
     debts_open: debts.map((d) => ({ category: d.category, households: num(d.households), open_cents: num(d.open_cents) })),
     evictions_total: num(evictions[0]?.done),
@@ -133,6 +154,22 @@ export async function collectEconomyMetrics(pool: Pool) {
       individuals: c.individuals === null ? null : num(c.individuals),
     })),
     alerts_open: Object.fromEntries(alerts.map((a) => [a.kind, num(a.n)])),
-    treasury: t?.week ? { last_week: t.week, balance_cents: num(t.balance), e6_ok: t.e6_ok } : null,
+    treasury,
   };
+}
+
+type Query = <T extends object>(sql: string, params?: unknown[]) => Promise<Array<T & Record<string, unknown>>>;
+
+/** Tesouro (ADR 0011): só com semana do governo fechada; o saldo soma as contas do governo pelo índice da conta. */
+async function treasurySummary(q: Query) {
+  const week = (await q<{ week: string | null }>(`SELECT max(week) AS week FROM gov_treasury_weeks`))[0]?.week ?? null;
+  if (!week) return null;
+  const t = (
+    await q<{ balance: string | null; e6_ok: boolean | null }>(
+      `SELECT (SELECT sum(e.amount_cents) FROM accounts a JOIN ledger_entries e ON e.account_id = a.id
+                WHERE a.owner_kind = 'government') AS balance,
+              (SELECT c.ok FROM gov_treasury_checks c ORDER BY c.week DESC, c.seq DESC LIMIT 1) AS e6_ok`,
+    )
+  )[0];
+  return { last_week: week, balance_cents: num(t?.balance), e6_ok: t?.e6_ok ?? null };
 }

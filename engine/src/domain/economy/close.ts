@@ -109,6 +109,8 @@ export interface WeekSummary {
     endowment: number;
     /** Renda mínima paga na semana (F4-01, econ:wage:floor:); ausente nos marcadores antigos. */
     min_income?: number;
+    /** Unidade solo: créditos de fora da economia abstrata na semana (salary:, acertos do bridge etc.). */
+    external?: number;
   };
   due: Record<string, number>;
   paid: Record<string, number>;
@@ -522,6 +524,23 @@ async function unitAccount(client: PoolClient, unit: EconomyUnit): Promise<strin
     : (await ensureCitizenAccount(client, unit.key)).id;
 }
 
+/** Renda ganha na semana (sem o dote, que é estoque, e sem a renda mínima). */
+function weekEarned(summary: WeekSummary): number {
+  const i = summary.income;
+  return i.transfers + i.wages + i.arrears_paid + (i.external ?? 0);
+}
+
+/** Créditos na conta em [início, fim) da semana com chave fora da família econ: (unidade solo). */
+async function externalCredits(client: PoolClient, accountId: string, w: { start: Date; end: Date }): Promise<number> {
+  const { rows } = await client.query<{ s: string }>(
+    `SELECT coalesce(sum(e.amount_cents), 0) AS s FROM ledger_entries e JOIN ledger_transactions x ON x.id = e.transaction_id
+      WHERE e.account_id = $1 AND e.amount_cents > 0 AND x.virtual_time >= $2 AND x.virtual_time < $3
+        AND x.idempotency_key NOT LIKE 'econ:%'`,
+    [accountId, w.start, w.end],
+  );
+  return Number(rows[0]!.s);
+}
+
 /** Saldo com as transações até o instante t, limitado ao disponível agora (reservas). */
 async function availableAsOf(client: PoolClient, accountId: string, t: Date): Promise<number> {
   const { rows } = await client.query<{ s: string }>(
@@ -770,7 +789,11 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   const floorBase = reference ? minIncomeFor(region, p) : 0;
   const floorIncome =
     floorBase > 0 ? floorBase + live.filter((m) => m !== reference).reduce((a, m) => a + foodFor(ageAt(m.birth_date, w.end), p), 0) : 0;
-  const earned = summary.income.transfers + summary.income.wages + summary.income.arrears_paid;
+  // Unidade solo: a conta é a pessoal e não há repasse; a renda vinda de fora da economia abstrata
+  // (salário de emprego real, acertos do bridge) são os créditos na conta dentro da semana com chave
+  // fora da família econ:. O mesmo valor entra no piso e no gasto discricionário (passo 4c).
+  if (unit.kind === 'solo') summary.income.external = await externalCredits(client, account, w);
+  const earned = weekEarned(summary);
   const topUp = floor100(Math.max(0, floorIncome - earned));
   if (topUp > 0) {
     await issueFromWorld(client, {
@@ -921,7 +944,7 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   // − despesas devidas), só do disponível depois das dívidas e das categorias; nunca vira dívida. Sem
   // ele, quem ganha acima do básico acumula sem fim (inflação de saldo, ADR 0008 §13) e a E5 sai da
   // faixa. A sobra guardada é o que separa as faixas de renda ao longo das semanas (desigualdade).
-  const weekIncome = summary.income.transfers + summary.income.wages + summary.income.arrears_paid + (summary.income.min_income ?? 0);
+  const weekIncome = weekEarned(summary) + (summary.income.min_income ?? 0);
   const surplus = weekIncome - CATEGORIES.reduce((a, c) => a + dueBy[c], 0);
   const other = floor100(Math.min(avail, Math.floor((Math.max(0, surplus) * p.discretionaryBps) / 10_000)));
   if (other > 0) {

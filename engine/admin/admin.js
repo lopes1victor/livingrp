@@ -553,8 +553,8 @@ async function loadEconomy() {
     kvTable([
       ['Domicílios com dívida aberta', eco.households_in_debt],
       ...eco.debts_open.map((d) => [`  ${d.category}`, `${d.households} domicílio(s), ${money(d.open_cents)}`]),
-      ['Despejos (total)', eco.evictions_total],
-      ['Semanas com despejo adiado', eco.evictions_deferred_weeks],
+      [`Despejos (últimas ${eco.window_weeks} semanas)`, eco.evictions_total],
+      ['Semanas com despejo adiado (mesma janela)', eco.evictions_deferred_weeks],
     ]),
   );
   nodes.push(el('h3', {}, 'Conferências E1–E5 (últimas semanas)'));

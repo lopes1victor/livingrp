@@ -156,7 +156,7 @@ export const configFields = z
       }),
     LW_ECON_WAGE_CAP_PER_WORKER_WEEK: z.coerce.number().int().min(0).max(100_000_000).default(250_000),
     // Faixa da emissão líquida por pessoa e semana (centavos), "mín,máx". Calibração F4-01: a
-    // simulação de 8 semanas dá ~+US$ 80 sem o governo e ~+US$ 142 com ele.
+    // simulação de 8 semanas dá +US$ 75–85 sem o governo e +US$ 135–160 com ele (o seed varia).
     LW_ECON_NET_ISSUE_BAND: z
       .string()
       .default('-10000,20000')
