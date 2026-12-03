@@ -9,6 +9,7 @@ import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
+import { resolvePopulationRates } from './domain/population/rates.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
@@ -92,7 +93,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   registerRoutine(tickRegistry);
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
-  // População híbrida (ADR 0006): reconciliação enfileirada no tick demographic; o worker roda o job.
+  // População híbrida (ADR 0006): fluxos demográficos (F3-03), promoções, rebaixamentos e
+  // reconciliação enfileirada no tick demographic; os workers rodam promoções e reconciliação.
   configurePopulation({
     ratio: config.LW_POP_INDIVIDUAL_RATIO,
     margin: config.LW_POP_RATIO_MARGIN,
@@ -103,7 +105,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     demotionsPerDay: config.LW_POP_DEMOTIONS_PER_DAY,
     demotionRecentDays: config.LW_POP_DEMOTION_RECENT_DAYS,
   });
-  registerPopulation(tickRegistry);
+  registerPopulation(tickRegistry, {
+    flows: { seed: config.LW_POP_SEED, rates: resolvePopulationRates(config.LW_POP_RATES) },
+  });
 
   // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
   // reserva e o commit) fecham pelo estimado no tick lento. Quem chamar a IA usa esta instância.

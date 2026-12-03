@@ -3,6 +3,7 @@ import type { TickContext, TickRegistry } from '../../clock/scheduler.js';
 import type { Pool, PoolClient } from '../../db.js';
 import { demotionsTickHandler } from './demotion.js';
 import { promotionsTickHandler } from './promotion.js';
+import { FLOWS_HANDLER_NAME, flowsTickHandler, type FlowOptions } from './flows.js';
 
 /**
  * Reconciliação demográfica (ADR 0006 §5, F3-05):
@@ -162,8 +163,13 @@ export async function reconcileTickHandler(ctx: TickContext): Promise<void> {
   }
 }
 
-/** Handlers do tick demographic, na ordem do ADR §9: promoções, rebaixamentos, reconciliação. */
-export function registerPopulation(registry: TickRegistry): void {
+/**
+ * Handlers do tick demographic, na ordem do ADR §9: fluxos (F3-03: nascimentos, óbitos,
+ * envelhecimento), promoções, rebaixamentos e, por último, a reconciliação enfileirada (vê o
+ * estado já com os efeitos do tick). `flows: false` não registra os fluxos.
+ */
+export function registerPopulation(registry: TickRegistry, opts: { flows?: FlowOptions | false } = {}): void {
+  if (opts.flows !== false) registry.register('demographic', FLOWS_HANDLER_NAME, flowsTickHandler(opts.flows));
   registry.register('demographic', 'population.promotions', promotionsTickHandler());
   registry.register('demographic', 'population.demotions', demotionsTickHandler());
   registry.register('demographic', RECONCILE_HANDLER_NAME, reconcileTickHandler);
