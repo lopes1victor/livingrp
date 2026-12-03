@@ -1,7 +1,7 @@
 // Templates pt-BR de resposta (ADR 0004 §6) e de aviso a terceiros (§7.4).
 // A resposta DESCREVE a Decision já tomada; nunca promete o que o Validator não aceitou.
 import type { IntentKind } from '../intent.js';
-import type { Decision, NotifyTopic, ReasonCode } from '../validate/types.js';
+import type { Decision, NotifyTopic, ReasonCode, SocialAnswer } from '../validate/types.js';
 import { checkReply, formatBrl, type ReplyViolation } from './ReplyGuard.js';
 
 export interface ReplyContext {
@@ -50,6 +50,7 @@ const DECLINE: Partial<Record<ReasonCode, Template[]>> = {
   R13_NOT_EMPLOYER: ['Você não é meu patrão, {req}. Não funciona assim.'],
   R14_JOB_RULES: ['Valeu pelo convite, {req}, mas não posso aceitar.'],
   R15_NOTIFY_CONTENT: ['Esse recado eu não posso passar, {req}.'],
+  R16_UPSET: ['Depois do jeito que você me tratou? Agora não, {req}.'],
 };
 
 const CLARIFY: Record<string, Template[]> = {
@@ -133,6 +134,34 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
     wage: d.job_action?.kind === 'accept_job' ? formatBrl(d.job_action.wage_cents_per_day) : undefined,
   };
   const reason = d.reasons.find((r) => r !== 'R15_NOTIFY_CONTENT') ?? d.reasons[0];
+  // ADR 0010 §5.3: pergunta de confirmação de um ato e resposta a ato confirmado.
+  const social = f.social;
+  if (social?.question && (d.outcome === 'clarify' || d.outcome === 'reply_only')) return social.question;
+  if (social?.answer && d.outcome === 'reply_only' && !d.reasons.includes('R11_RATE_LIMITED')) return fill(SOCIAL_ANSWER[social.answer], v);
+  const text = baseReply(d, v, seed, reason);
+  return social?.question ? `${text} ${social.question}` : text;
+}
+
+/** Respostas a atos sociais confirmados (ADR 0010 §5.3). */
+const SOCIAL_ANSWER: Record<SocialAnswer, string> = {
+  bribe_refused: 'Isso eu não aceito, {req}.',
+  pressure_refused: 'Sem base eu não prendo ninguém, {req}.',
+  noted: 'Tá anotado, {req}.',
+  noted_political: 'Vou pensar nisso, {req}.',
+  ack: 'Entendi, {req}.',
+};
+
+/** Variante de conversa pelo tom (ADR 0010 §8.2): só faixas, nunca números. */
+function toneSmallTalk(d: Decision): Template | undefined {
+  const tone = d.reply_facts.tone;
+  if (!tone) return undefined;
+  if (tone.anger === 'furious') return 'Fala logo o que você quer, {req}.';
+  if (tone.anger === 'irritated' || tone.affection === 'hostile') return 'Hum. Fala, {req}.';
+  if (tone.affection === 'close' || tone.affection === 'warm') return 'Opa, {req}! Bom falar com você. Precisa de alguma coisa?';
+  return undefined;
+}
+
+function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | undefined): string {
   let t: Template | undefined;
   switch (d.outcome) {
     case 'accept': {
@@ -171,7 +200,7 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
     case 'reply_only':
       if (d.reasons.includes('R11_RATE_LIMITED')) return fill('Calma, {req}, uma coisa de cada vez.', v);
       if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER')) return String(v.status);
-      t = pick(REPLY_ONLY[d.primary_intent], seed) ?? 'Pode falar, {req}.';
+      t = (d.primary_intent === 'SMALL_TALK' ? toneSmallTalk(d) : undefined) ?? pick(REPLY_ONLY[d.primary_intent], seed) ?? 'Pode falar, {req}.';
       return fill(t, v);
   }
 }

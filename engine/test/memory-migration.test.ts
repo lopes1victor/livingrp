@@ -16,6 +16,8 @@ import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 const MIGRATIONS = fileURLToPath(new URL('../migrations', import.meta.url));
 const CARLOS = SEED_IDS.citizens.carlos;
 const NOW = '2026-12-03T14:00:00.000Z';
+/** Migrações que usam colunas da 0011 (memories.subject_ref): aplicadas depois dela. */
+const DEPENDS_ON_0011 = ['0028_'];
 
 let db: TestDatabase;
 let pool: Pool;
@@ -24,10 +26,11 @@ let before: string;
 beforeAll(async () => {
   db = await createTestDatabase('memmig');
   pool = db.pool;
-  // Aplica tudo MENOS a 0011, como um banco que já rodava antes deste PR.
+  // Aplica tudo MENOS a 0011, como um banco que já rodava antes deste PR. As migrações que
+  // dependem da 0011 (colunas de memories) também ficam para depois dela.
   before = await mkdtemp(join(tmpdir(), 'lw-mig-'));
   for (const f of await readdir(MIGRATIONS)) {
-    if (f.endsWith('.sql') && !f.startsWith('0011_')) await copyFile(join(MIGRATIONS, f), join(before, f));
+    if (f.endsWith('.sql') && !f.startsWith('0011_') && !DEPENDS_ON_0011.some((p) => f.startsWith(p))) await copyFile(join(MIGRATIONS, f), join(before, f));
   }
   await runMigrations(pool, { dir: before });
   await seedCarlos(pool);
@@ -54,7 +57,7 @@ afterAll(async () => {
 describe('0011 com memórias legadas ruins', () => {
   it('aplica sem erro, desfaz duplicatas por sufixo e não apaga nada', async () => {
     const res = await runMigrations(pool);
-    expect(res.applied).toEqual(['0011_memoria.sql']);
+    expect(res.applied).toEqual(['0011_memoria.sql', '0028_relacoes_carma.sql']);
     const { rows } = await pool.query<{ content: string; caused_by: string | null }>(
       `SELECT content, caused_by FROM memories WHERE citizen_id = $1 ORDER BY created_at`,
       [CARLOS],
