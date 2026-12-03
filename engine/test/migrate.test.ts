@@ -18,6 +18,11 @@ const EXPECTED_TABLES = [
   'agr_rules_versions',
   'ai_budget_counters',
   'ai_usage',
+  'appointment_waits',
+  'bill_events',
+  'bill_positions',
+  'bill_votes',
+  'bills',
   'bridge_commands',
   'business_successions',
   'case_evidence',
@@ -244,17 +249,19 @@ ALTER TABLE tasks ADD COLUMN standin_0034 text;
       const standIns = { '0034_standin.sql': standIn34 };
       const no35 = '0035_agressao_regras_briga.sql';
       const no33 = '0033_governo_nucleo.sql';
+      const no36 = '0036_governo_leis.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
       await runMigrations(normal.pool, { dir: await mk(standIns, []) });
       const full = await mk(standIns, []);
-      // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
+      // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem. A 0036 (F5-14)
+      // depende da 0033 e chega junto com ela.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no36]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, '0034_standin.sql']);
+      expect(second.applied).toEqual([no33, '0034_standin.sql', no36]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
