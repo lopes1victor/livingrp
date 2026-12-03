@@ -85,6 +85,8 @@ CREATE TABLE economy_endowments (
 );
 CREATE TRIGGER economy_endowments_append_only BEFORE UPDATE OR DELETE ON economy_endowments
   FOR EACH ROW EXECUTE FUNCTION lw_economy_append_only();
+CREATE TRIGGER economy_endowments_no_truncate BEFORE TRUNCATE ON economy_endowments
+  FOR EACH STATEMENT EXECUTE FUNCTION lw_economy_append_only();
 
 -- Atraso de salário da empresa abstrata (§3.5): o que passou do teto. Pago depois com a chave
 -- econ:wage:<occ>:<n>:arrears:<semana>; o pago é derivado das transações (nada mutável aqui
@@ -101,6 +103,29 @@ CREATE TABLE abstract_wage_arrears (
   PRIMARY KEY (occupation_id, period_no)
 );
 CREATE INDEX abstract_wage_arrears_open_idx ON abstract_wage_arrears (household_id) WHERE status = 'open';
+
+-- O atraso não é apagado; valor e chaves são imutáveis; o status só vai de 'open' para 'paid', uma vez.
+CREATE FUNCTION lw_wage_arrears_transition() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'economia: atraso %/% não é apagado', OLD.occupation_id, OLD.period_no USING ERRCODE = 'restrict_violation';
+  END IF;
+  IF (NEW.occupation_id, NEW.period_no, NEW.household_id, NEW.period, NEW.amount_cents, NEW.caused_by, NEW.created_at)
+     IS DISTINCT FROM (OLD.occupation_id, OLD.period_no, OLD.household_id, OLD.period, OLD.amount_cents, OLD.caused_by, OLD.created_at) THEN
+    RAISE EXCEPTION 'economia: dados do atraso %/% são imutáveis', OLD.occupation_id, OLD.period_no USING ERRCODE = 'restrict_violation';
+  END IF;
+  IF NEW.status IS DISTINCT FROM OLD.status AND NOT (OLD.status = 'open' AND NEW.status = 'paid') THEN
+    RAISE EXCEPTION 'economia: atraso %/% não passa de % para %', OLD.occupation_id, OLD.period_no, OLD.status, NEW.status
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER abstract_wage_arrears_transition BEFORE UPDATE OR DELETE ON abstract_wage_arrears
+  FOR EACH ROW EXECUTE FUNCTION lw_wage_arrears_transition();
+CREATE TRIGGER abstract_wage_arrears_no_truncate BEFORE TRUNCATE ON abstract_wage_arrears
+  FOR EACH STATEMENT EXECUTE FUNCTION lw_economy_append_only();
 
 -- Semanas fechadas por domicílio, em sequência (§5.2).
 CREATE TABLE economy_household_weeks (
@@ -139,6 +164,8 @@ CREATE TRIGGER economy_household_weeks_sequence BEFORE INSERT ON economy_househo
   FOR EACH ROW EXECUTE FUNCTION lw_economy_week_sequence();
 CREATE TRIGGER economy_household_weeks_append_only BEFORE UPDATE OR DELETE ON economy_household_weeks
   FOR EACH ROW EXECUTE FUNCTION lw_economy_append_only();
+CREATE TRIGGER economy_household_weeks_no_truncate BEFORE TRUNCATE ON economy_household_weeks
+  FOR EACH STATEMENT EXECUTE FUNCTION lw_economy_append_only();
 
 -- Dívidas com fornecedor abstrato (§6.1). O pago é derivado dos pagamentos.
 CREATE TABLE household_debts (
@@ -171,6 +198,24 @@ CREATE TRIGGER household_debt_payments_append_only BEFORE UPDATE OR DELETE ON ho
 CREATE TRIGGER household_debt_payments_no_truncate BEFORE TRUNCATE ON household_debt_payments
   FOR EACH STATEMENT EXECUTE FUNCTION lw_economy_append_only();
 
+-- Pagamento só em dívida aberta: a dívida baixada ('written_off') ou quitada ('paid') não recebe
+-- mais nada. O pagamento que quita entra antes de a dívida virar 'paid', na mesma transação.
+CREATE FUNCTION lw_household_debt_payment_open() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  st text;
+BEGIN
+  SELECT status INTO st FROM household_debts WHERE id = NEW.debt_id;
+  IF st IS DISTINCT FROM 'open' THEN
+    RAISE EXCEPTION 'economia: dívida % está % e não aceita pagamento', NEW.debt_id, coalesce(st, 'inexistente')
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER household_debt_payments_open BEFORE INSERT ON household_debt_payments
+  FOR EACH ROW EXECUTE FUNCTION lw_household_debt_payment_open();
+
 -- A dívida só muda de 'open' para 'paid'/'written_off', uma vez; valor e chaves imutáveis.
 CREATE FUNCTION lw_household_debt_transition() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -192,7 +237,8 @@ CREATE TRIGGER household_debts_transition BEFORE UPDATE OR DELETE ON household_d
   FOR EACH ROW EXECUTE FUNCTION lw_household_debt_transition();
 
 -- No COMMIT: Σ pagamentos ≤ valor; 'paid' ⇔ Σ = valor; cada pagamento é uma transação
--- econ:debt:<id>:* que debita a conta do domicílio pelo mesmo valor e credita sys:world.
+-- econ:debt:<id>:* que debita a conta do próprio devedor pelo mesmo valor (a conta do domicílio,
+-- ou a conta corrente da pessoa quando a unidade é individual) e credita sys:world.
 CREATE FUNCTION lw_household_debt_check(p_debt uuid) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -216,7 +262,11 @@ BEGIN
    WHERE p.debt_id = p_debt
      AND (t.idempotency_key NOT LIKE 'econ:debt:' || p_debt::text || ':%'
           OR NOT EXISTS (SELECT 1 FROM ledger_entries e JOIN accounts a ON a.id = e.account_id
-                          WHERE e.transaction_id = t.id AND a.code = 'sys:world' AND e.amount_cents = p.amount_cents))
+                          WHERE e.transaction_id = t.id AND a.code = 'sys:world' AND e.amount_cents = p.amount_cents)
+          OR NOT EXISTS (SELECT 1 FROM ledger_entries e JOIN accounts a ON a.id = e.account_id
+                          WHERE e.transaction_id = t.id AND e.amount_cents = -p.amount_cents
+                            AND a.owner_id = d.household_id
+                            AND (a.owner_kind = 'household' OR (a.owner_kind = 'citizen' AND a.type = 'checking'))))
    LIMIT 1;
   IF bad IS NOT NULL THEN
     RAISE EXCEPTION 'economia: pagamento % da dívida % não confere com a transação', bad, p_debt

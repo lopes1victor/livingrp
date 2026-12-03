@@ -160,6 +160,69 @@ describe('dívidas e pagamentos (só acréscimo, conferência no COMMIT)', () =>
       /já resolvida/,
     );
   });
+
+  it('dívida baixada (written_off) ou quitada não aceita pagamento', async () => {
+    const off = await newDebt(300);
+    await pool.query(`UPDATE household_debts SET status = 'written_off', resolved_by = 'tick:slow:9', resolved_reason = 'despejo' WHERE id = $1`, [off.debt]);
+    await expect(withTransaction(pool, (c) => pay(c, off, 300, '2026-W50'))).rejects.toThrow(/está written_off e não aceita pagamento/);
+    const paid = await newDebt(300);
+    await withTransaction(pool, async (c) => {
+      await pay(c, paid, 300, '2026-W50');
+      await c.query(`UPDATE household_debts SET status = 'paid', resolved_by = 'tick:slow:3' WHERE id = $1`, [paid.debt]);
+    });
+    await expect(withTransaction(pool, (c) => pay(c, paid, 100, '2026-W51'))).rejects.toThrow(/está paid e não aceita pagamento/);
+  });
+
+  it('pagamento só debitando a conta do próprio devedor (domicílio, ou a pessoa na unidade individual)', async () => {
+    const d = await newDebt(500);
+    // Outro domicílio paga a dívida: recusado no COMMIT.
+    const other = await newDebt(100);
+    await expect(withTransaction(pool, (c) => pay(c, { debt: d.debt, account: other.account }, 200, '2026-W50'))).rejects.toThrow(/não confere/);
+    // A conta pessoal de um membro também não serve para a dívida do domicílio.
+    const npc = await anyGeneratedNpc();
+    const personal = (await ensureCitizenAccount(pool, npc)).id;
+    await issueFromWorld(pool, { ...base, caused_by: 'seed:teste', idempotency_key: `seed:p:${randomUUID()}`, account: { account_id: personal }, amount_cents: 1000 });
+    await expect(withTransaction(pool, (c) => pay(c, { debt: d.debt, account: personal }, 200, '2026-W50'))).rejects.toThrow(/não confere/);
+    // A conta do próprio domicílio serve.
+    await withTransaction(pool, (c) => pay(c, d, 200, '2026-W50'));
+    // Unidade individual: a dívida é da pessoa (household_id = citizen_id) e sai da conta corrente dela.
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO household_debts (household_id, category, period, amount_cents, caused_by) VALUES ($1, 'food', '2026-W49', 300, 'tick:slow:1') RETURNING id`,
+      [npc],
+    );
+    await withTransaction(pool, (c) => pay(c, { debt: rows[0]!.id, account: personal }, 100, '2026-W50'));
+  });
+});
+
+describe('atrasos de salário (abstract_wage_arrears)', () => {
+  it('só acréscimo: valor imutável, status só de open para paid, sem DELETE nem TRUNCATE', async () => {
+    const npc = await anyGeneratedNpc();
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO occupations (citizen_id, title, salary_cents, pay_period, valid_from, caused_by)
+       VALUES ($1, 'teste', 10000, 'weekly', $2, 'seed:teste') RETURNING id`,
+      [npc, VT],
+    );
+    const occ = rows[0]!.id;
+    await pool.query(
+      `INSERT INTO abstract_wage_arrears (occupation_id, period_no, household_id, period, amount_cents, caused_by) VALUES ($1, 0, $2, '2026-W49', 5000, 'tick:slow:1')`,
+      [occ, randomUUID()],
+    );
+    const where = `WHERE occupation_id = '${occ}' AND period_no = 0`;
+    await expect(pool.query(`UPDATE abstract_wage_arrears SET amount_cents = 1 ${where}`)).rejects.toThrow(/imutáveis/);
+    await expect(pool.query(`UPDATE abstract_wage_arrears SET household_id = gen_random_uuid() ${where}`)).rejects.toThrow(/imutáveis/);
+    await expect(pool.query(`DELETE FROM abstract_wage_arrears ${where}`)).rejects.toThrow(/não é apagado/);
+    await pool.query(`UPDATE abstract_wage_arrears SET status = 'paid' ${where}`);
+    await expect(pool.query(`UPDATE abstract_wage_arrears SET status = 'open' ${where}`)).rejects.toThrow(/não passa de paid para open/);
+    await expect(pool.query(`TRUNCATE abstract_wage_arrears`)).rejects.toThrow(/só acréscimo/);
+  });
+});
+
+describe('TRUNCATE bloqueado nas tabelas só de acréscimo', () => {
+  it('economy_household_weeks, economy_endowments e household_debt_payments', async () => {
+    for (const t of ['economy_household_weeks', 'economy_endowments', 'household_debt_payments']) {
+      await expect(pool.query(`TRUNCATE ${t}`)).rejects.toThrow(/TRUNCATE em .* não é permitido/);
+    }
+  });
 });
 
 describe('dote por pessoa, abrigo e fonte de memória', () => {
