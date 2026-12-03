@@ -123,7 +123,8 @@ const ALLOWED: readonly RegExp[] = [
 // quebrou" não casa.
 // ---------------------------------------------------------------------------------------------
 const ENT = 'npc|ia|ai|bot|robo|personagem|simulacao|i a|a i';
-const ENT_BARE = 'npc|ia|bot|robo|i a|a i';
+// "vc e ia comigo?": `ia` sem artigo só é sigla no fim da frase (ou antes de "né/mesmo/hein"); no meio é o verbo.
+const ENT_BARE = 'npc|bot|robo|i a|a i|ia(?=\\s*$|\\s+(?:ne|mesmo|hein)\\b)';
 const SELFREF: ReadonlyArray<{ term: string; re: RegExp }> = [
   {
     // "sou uma maquina no volante" e "sou um programa de indio" são expressões comuns.
@@ -161,12 +162,22 @@ interface Segment {
   question: boolean;
 }
 
-/** Frases e orações (., !, ?, ;, vírgula, quebra de linha), antes de qualquer normalização. */
+const ELLIPSIS_MARK = '\u0001';
+const ACRONYM_MARK = '\u0002';
+
+/**
+ * Frases e orações (., !, ?, ;, vírgula, quebra de linha), antes de qualquer normalização. Ponto
+ * entre letras ("n.p.c", "i.a.") e reticências ("você é... um robô?") fazem parte da frase.
+ */
 function segments(text: string): Segment[] {
+  const guarded = text
+    .replace(/\.{2,}|…/g, (m) => ELLIPSIS_MARK.repeat(m.length))
+    .replace(/(?<=\p{L})\.(?=\p{L})/gu, ACRONYM_MARK);
+  const restore = (t: string) => t.replaceAll(ELLIPSIS_MARK, '.').replaceAll(ACRONYM_MARK, '.');
   const out: Segment[] = [];
-  for (const m of text.matchAll(/([^.!?;,\n]*)([.!?;,\n]*)/g)) {
+  for (const m of guarded.matchAll(/([^.!?;,\n]*)([.!?;,\n]*)/g)) {
     if (m[0].length === 0) continue;
-    out.push({ text: m[1] ?? '', raw: m[0], question: (m[2] ?? '').includes('?') });
+    out.push({ text: restore(m[1] ?? ''), raw: restore(m[0]), question: (m[2] ?? '').includes('?') });
   }
   return out;
 }
@@ -237,7 +248,11 @@ export function splitMeta(text: string): { rest: string; hadMeta: boolean; empty
     if (g.text.trim().length > 0 && checkImmersion(g.raw, 'input').length > 0) hadMeta = true;
     else kept.push(g.raw);
   }
-  if (!hadMeta) return { rest: text, hadMeta: false, empty: false };
+  if (!hadMeta) {
+    // Nenhuma frase é meta, mas a mensagem inteira é (padrão que atravessa a pontuação).
+    if (checkImmersion(text, 'input').length > 0) return { rest: '', hadMeta: true, empty: true };
+    return { rest: text, hadMeta: false, empty: false };
+  }
   const rest = kept.join('').replace(/^[\s.,;!?]+|[\s,;]+$/g, '').trim();
   return { rest, hadMeta: true, empty: !/[\p{L}\p{N}]/u.test(rest) };
 }

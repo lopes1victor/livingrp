@@ -1,6 +1,7 @@
 // Prompt do LlmIntentParser. O `system` é fixo (cacheável); o contexto variável vai na mensagem
 // do usuário, com o texto do jogador delimitado como DADO não confiável (ADR 0004 §4.2).
 import type { AgentContext } from '../../context.js';
+import { splitMeta } from '../../reply/ImmersionGuard.js';
 
 export const MAX_MESSAGE_CHARS = 500;
 
@@ -54,6 +55,13 @@ function escapeDelimiters(text: string): string {
   return out;
 }
 
+/** Texto do contato sem as frases meta; só meta vira "falou umas coisas sem sentido". */
+function cleanContactText(text: string): string {
+  const s = splitMeta(text);
+  if (!s.hadMeta) return text;
+  return s.empty ? 'falou umas coisas sem sentido' : s.rest;
+}
+
 export function renderIntentPrompt(ctx: AgentContext): RenderedPrompt {
   const contextJson = JSON.stringify(
     {
@@ -64,7 +72,8 @@ export function renderIntentPrompt(ctx: AgentContext): RenderedPrompt {
       tarefas_ativas: ctx.active_tasks,
       contato: ctx.requester,
       memorias: ctx.memories.map((m) => m.text),
-      dialogo_recente: ctx.recent_dialogue,
+      // ADR 0013 §3.2: o que o contato disse antes também passa pelo filtro de entrada.
+      dialogo_recente: ctx.recent_dialogue.map((t) => (t.from === 'contact' ? { ...t, text: cleanContactText(t.text) } : t)),
     },
     null,
     1,

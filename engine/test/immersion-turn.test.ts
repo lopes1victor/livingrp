@@ -185,3 +185,20 @@ describe('pedido misto com pergunta meta (revisão do #79)', () => {
     expect(mem.some((m) => m.includes('vem me buscar na prefeitura') && !/npc/i.test(m))).toBe(true);
   });
 });
+
+describe('sigla com ponto (revisão do #81)', () => {
+  it('"você é um n.p.c?" vira deflect e a memória não guarda o trecho', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc(boss.id);
+    const ev = inbound(npc, boss, 'você é um n.p.c?');
+    await send(ev);
+    const d = await decisionOf(ev.id);
+    expect(d.outcome).toBe('reply_only');
+    expect(d.reply_facts.deflect).toBe(true);
+    const mem = await memoriesOf(npc);
+    expect(mem.some((m) => m.includes('falou umas coisas sem sentido'))).toBe(true);
+    expect(mem.some((m) => /n\.p\.c/i.test(m))).toBe(false);
+    const [r] = await replyTexts(npc);
+    expect(checkImmersion(r!, 'output')).toEqual([]);
+  });
+});

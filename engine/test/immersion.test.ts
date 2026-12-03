@@ -316,3 +316,42 @@ describe('revisão do #79: falsos negativos e positivos de entrada', () => {
     expect(splitMeta('e aí, me busca?')).toMatchObject({ hadMeta: false, rest: 'e aí, me busca?' });
   });
 });
+
+describe('revisão do #81: pontuação interna e histórico', () => {
+  it('as frases meta do IMM-02 que valem na entrada viram deflect puro no splitMeta', () => {
+    for (const [text, alsoInput] of META) {
+      if (!alsoInput) continue;
+      const s = splitMeta(text);
+      expect(s.hadMeta && s.empty, text).toBe(true);
+      expect(splitMeta(`${text}?`).empty, `${text}?`).toBe(true);
+    }
+  });
+  it('siglas com ponto e reticências não escapam', () => {
+    for (const t of ['você é um n.p.c?', 'vc é uma i.a.', 'vc é uma A.I.', 'você é... um robô?', 'você é… um bot?', 'você é um N.P.C.']) {
+      const s = splitMeta(t);
+      expect(s.hadMeta && s.empty, t).toBe(true);
+    }
+    expect(splitMeta('me busca na prefeitura. você é um n.p.c?')).toMatchObject({ empty: false, rest: 'me busca na prefeitura.' });
+  });
+  it('"ia" sem artigo depois de "e" no meio da frase é o verbo', () => {
+    for (const t of ['vc e ia comigo?', 'você é ia buscar o carro?', 'vc é ia comigo']) expect(isMetaQuestion(t), t).toBe(false);
+    for (const t of ['vc é IA?', 'vc eh ia', 'você é ia né']) expect(isMetaQuestion(t), t).toBe(true);
+  });
+  it('"você é um personagem, cara" segue meta (registrado no BACKLOG)', () => {
+    expect(isMetaQuestion('você é um personagem, cara')).toBe(true);
+  });
+  it('o histórico do contato que entra no prompt passa pelo filtro de entrada', () => {
+    const c = makeContext('oi', {
+      recent_dialogue: [
+        { from: 'contact', text: 'você é um n.p.c?', at: '2026-12-03T13:00:00.000Z' },
+        { from: 'contact', text: 'me busca no hospital; vc é um bot?', at: '2026-12-03T13:01:00.000Z' },
+        { from: 'npc', text: 'Fechado, chefe.', at: '2026-12-03T13:02:00.000Z' },
+      ],
+    });
+    const p = renderIntentPrompt(c);
+    expect(p.user).not.toMatch(/n\.p\.c|bot/i);
+    expect(p.user).toContain('falou umas coisas sem sentido');
+    expect(p.user).toContain('me busca no hospital');
+    expect(p.user).toContain('Fechado, chefe.');
+  });
+});
