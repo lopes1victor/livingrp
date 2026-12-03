@@ -3,7 +3,7 @@
 // resposta numa 2ª transação (PER-04).
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BasicContextAssembler, type ContextAssembler } from '../src/agent/ContextAssembler.js';
 import {
   AgentService,
@@ -160,8 +160,12 @@ function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: Conte
   const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs }, ...(assembler ? { assembler } : {}) });
   const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4 });
   w.register(reg);
+  ownWorkers.push(w);
   return { reg, svc, worker: w };
 }
+
+/** Workers próprios dos testes: parados no fim de cada teste (sem timer de backoff pendente). */
+const ownWorkers: AgentTurnWorker[] = [];
 
 beforeAll(async () => {
   db = await createTestDatabase('agent_turn');
@@ -179,6 +183,16 @@ beforeAll(async () => {
   // Sem start(): sem varredura periódica; cada teste acorda e esvazia a fila (drain).
   worker = new AgentTurnWorker({ pool: db.pool, agent, logger }, { pollMs: 60_000, concurrency: 4 });
   worker.register(events);
+});
+
+// Isolamento entre testes (PR #65, CI): todos os workers varrem a MESMA fila (world_events do
+// banco do arquivo). Um setTimeout(kick) de backoff deixado por um teste (ex.: o deferred do
+// CON-02 no worker global) acordava o worker durante o teste seguinte e decidia o evento dele com
+// o parser errado. O worker global só é usado via drain(), que agora cancela as esperas de
+// backoff quando a fila esvazia; os workers próprios são parados ao fim de cada teste (o stop()
+// também cancela as esperas).
+afterEach(async () => {
+  await Promise.all(ownWorkers.splice(0).map((w) => w.stop()));
 });
 
 afterAll(async () => {
@@ -719,6 +733,7 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     await expect(svc.deliverReply(decided.decision_id!)).rejects.toThrow(/Connection terminated/);
     expect(await decisionOf(ev.id)).toMatchObject([{ replied_at: null }]);
     const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4, backoffMs: 20 });
+    ownWorkers.push(w);
     await w.drain();
     expect(errors).toEqual([]); // as duas falhas aconteceram
     const sent = await replies(npc);
@@ -902,5 +917,43 @@ describe('prazo do turno × pior caso do LLM', () => {
     expect(effectiveTurnTimeoutMs(12_000, on)).toMatchObject({ ms: 16_000 + TURN_DEADLINE_MARGIN_MS, raisedFrom: 12_000 });
     expect(effectiveTurnTimeoutMs(12_000, { ...on, LW_LLM_TIMEOUT_MS: '5000', LW_LLM_MAX_RETRIES: '3' }).ms).toBeGreaterThan(20_000);
     expect(effectiveTurnTimeoutMs(12_000, {})).toEqual({ ms: 12_000 });
+  });
+});
+
+describe('esperas de backoff não vazam para o teste seguinte (PR #65)', () => {
+  it('o drain que esvazia a fila cancela o kick de backoff pendente: outro worker não decide o evento do parse lento', async () => {
+    const rules = new RuleBasedIntentParser();
+    let calls = 0;
+    const flaky: IntentParser = {
+      name: 'rules',
+      parse: async (input) => {
+        calls++;
+        if (calls === 1) throw Object.assign(new Error('deadlock'), { code: '40P01' });
+        return rules.parse(input);
+      },
+    };
+    const A = serviceWith(flaky);
+    const boss0 = await newPlayer();
+    const npc0 = await newNpc({ employers: [boss0.id] });
+    await ingestEvents({ pool: db.pool, registry: A.reg, logger, clock }, [inbound(npc0, boss0, 'vem me buscar na prefeitura')]);
+    await A.worker.drain();
+    // O erro transitório agendou um kick de backoff (250 ms) no worker A. Sem cancelá-lo no fim do
+    // drain, ele acordava A durante o parse lento abaixo, e A decidia o evento com o parser normal.
+    const slow: IntentParser = {
+      name: 'rules',
+      parse: (input) =>
+        new Promise((_, reject) => {
+          const t = setTimeout(() => reject(new Error('nunca')), 10_000);
+          input.signal?.addEventListener('abort', () => clearTimeout(t));
+        }),
+    };
+    const { reg, worker: w } = serviceWith(slow, 400);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
+    const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
+    expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new TurnDeadlineError(400)) });
   });
 });

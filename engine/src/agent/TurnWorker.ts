@@ -57,6 +57,8 @@ export class AgentTurnWorker {
   private stopped = false;
   private timer: NodeJS.Timeout | undefined;
   private sweepTimer: NodeJS.Timeout | undefined;
+  /** Esperas de backoff pendentes (setTimeout → kick); canceladas no stop() e no fim do drain(). */
+  private readonly retryTimers = new Set<NodeJS.Timeout>();
   private readonly batch: number;
   private readonly backoffMs: number;
   private readonly maxBackoffMs: number;
@@ -99,7 +101,26 @@ export class AgentTurnWorker {
     this.timer = undefined;
     if (this.sweepTimer) clearInterval(this.sweepTimer);
     this.sweepTimer = undefined;
+    this.clearRetryTimers();
     await this.idle();
+    // Um turno que terminou durante a espera pode ter agendado outra.
+    this.clearRetryTimers();
+  }
+
+  /** Agenda um kick depois de `ms` (backoff), guardando o timer para poder cancelá-lo. */
+  private retryLater(ms: number): void {
+    if (this.stopped) return;
+    const t = setTimeout(() => {
+      this.retryTimers.delete(t);
+      this.kick();
+    }, ms);
+    t.unref();
+    this.retryTimers.add(t);
+  }
+
+  private clearRetryTimers(): void {
+    for (const t of this.retryTimers) clearTimeout(t);
+    this.retryTimers.clear();
   }
 
   /** Pede uma varredura (coalescida: no máximo uma rodando e uma na fila). */
@@ -125,7 +146,13 @@ export class AgentTurnWorker {
       this.kick();
       await this.idle();
       const pending = await this.pendingCounts();
-      if (pending.inbound === 0 && pending.replies === 0) return;
+      if (pending.inbound === 0 && pending.replies === 0) {
+        // Fila vazia: as esperas de backoff agendadas durante o drain não têm mais o que fazer.
+        // Sem cancelá-las, uma delas acordaria o worker mais tarde e varreria a fila no meio de
+        // outro trabalho (nos testes, decidindo o evento de outro teste com este parser).
+        this.clearRetryTimers();
+        return;
+      }
       if (Date.now() > deadline) {
         throw new Error(`agente: fila não esvaziou (${pending.inbound} mensagens, ${pending.replies} respostas)`);
       }
@@ -174,7 +201,7 @@ export class AgentTurnWorker {
         await this.deps.agent.deliverReply(r.id);
       } catch (err) {
         this.deps.logger.warn({ err, decision_id: r.id, caused_by: `decision:${r.id}` }, 'agente: resposta pendente falhou; tentando depois');
-        setTimeout(() => this.kick(), this.backoffMs).unref();
+        this.retryLater(this.backoffMs);
       }
     }
 
@@ -234,7 +261,7 @@ export class AgentTurnWorker {
     const delay = prev ? Math.min(prev.delay * 2, this.maxBackoffMs) : this.backoffMs;
     this.backoff.set(lane, { until: Date.now() + delay, delay });
     // Sem isto, o NPC só seria tentado de novo na próxima varredura periódica.
-    setTimeout(() => this.kick(), delay).unref();
+    this.retryLater(delay);
   }
 
   /**
