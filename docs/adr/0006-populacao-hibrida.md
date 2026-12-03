@@ -58,7 +58,7 @@ Pessoas são inteiras e o teste do documento é uma igualdade exata. Fluxos frac
 
 ## 4. Deltas de esquema propostos
 
-Uma migração (número definido na implementação, depois das do lote C). SQL ilustrativo; nomes finais podem mudar na revisão.
+Uma migração `000X_populacao_hibrida.sql` (placeholder: 0002, 0004 e 0005 já estão reservadas; o número real é definido na implementação). SQL ilustrativo; nomes finais podem mudar na revisão.
 
 ### 4.1 `regions` e `population_cohorts`
 
