@@ -1,0 +1,489 @@
+import { randomUUID } from 'node:crypto';
+
+/**
+ * FakeBridge: simulador da lw_bridge (Lua/FiveM) para testes ponta a ponta do motor SEM FXServer.
+ *
+ * Fala o docs/CONTRACT.md (v0.2) por HTTP de verdade:
+ *  - eventos: POST /v1/bridge/events em lote, reenviando até `accepted`/`duplicates`;
+ *  - comandos: long-poll GET /v1/bridge/commands?after=<maior seq>&wait=<s>;
+ *  - resultados: POST /v1/bridge/commands/{id}/result, com reenvio em erro de rede/5xx.
+ *
+ * Reproduz as garantias da ponte real (resources/[livingworld]/lw_bridge):
+ *  - dedupe por id de comando: reentrega nunca reexecuta, só reenvia o MESMO resultado;
+ *    o "journal" sobrevive a `restart()` (como o KVP do servidor), a memória não;
+ *  - dinheiro idempotente por idempotency_key numa carteira Qbox falsa (`wallet`):
+ *    player_offline não consome a chave; mesma chave devolve o resultado gravado;
+ *  - depois de reiniciar começa com after=0 (o motor reentrega o que está pendente).
+ *
+ * O comportamento de cada comando é um ROTEIRO configurável (`script(type, fn)`): ok,
+ * failed (com uncertain), rejected player_offline, atrasos, sem resposta (queda), resultado
+ * duplicado ou divergente. Os roteiros físicos do Carlos (npc.*) usam `npcAutopilot()`.
+ */
+
+export interface WireCommand {
+  seq: number;
+  id: string;
+  type: string;
+  issued_at: string;
+  deadline: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface ResultBody {
+  status: 'ok' | 'failed' | 'rejected';
+  detail?: string;
+  data?: Record<string, unknown>;
+}
+
+/** O que a ponte faz com um comando novo. */
+export interface Plan {
+  /** Resultado a reportar; `null` = nunca responde (simula ponte travada/caída no meio). */
+  result: ResultBody | null;
+  /** Espera antes de reportar (ms). */
+  delayMs?: number;
+  /** Quantas vezes manda o MESMO resultado (reenvio; o motor responde duplicate). Padrão 1. */
+  repeat?: number;
+  /** Depois do resultado, manda um resultado DIFERENTE (o motor deve responder 409). */
+  divergent?: ResultBody;
+  /** Eventos npc.entity.state etc. emitidos antes do resultado (roteiros físicos). */
+  events?: { type: EventType; payload: Record<string, unknown> }[];
+}
+
+export type Script = (cmd: WireCommand, bridge: FakeBridge) => Plan | Promise<Plan>;
+
+export type EventType =
+  | 'player.loaded'
+  | 'player.dropped'
+  | 'player.position'
+  | 'phone.message.inbound'
+  | 'phone.call.inbound'
+  | 'npc.entity.state';
+
+export interface BridgeEvent {
+  id: string;
+  type: string;
+  occurred_at: string;
+  payload: Record<string, unknown>;
+}
+
+export interface EventsResponse {
+  accepted: string[];
+  duplicates: string[];
+  rejected: { id: string | null; reason: string }[];
+}
+
+export interface ReportRecord {
+  id: string;
+  body: ResultBody & { reported_at: string };
+  http: number;
+  response: Record<string, unknown> | null;
+}
+
+export interface FakeBridgeOptions {
+  baseUrl: string | (() => string);
+  token: string;
+  /** wait= do long-poll (s). Padrão 2 (testes). */
+  pollWaitS?: number;
+  /** Atraso entre tentativas em erro de rede/5xx (ms). Padrão 100. */
+  retryMs?: number;
+}
+
+/** Carteira Qbox falsa: saldo por citizenid e chaves de idempotência aplicadas (KVP money:*). */
+export class FakeWallet {
+  readonly balances = new Map<string, number>();
+  readonly online = new Set<string>();
+  readonly applied = new Map<string, { fingerprint: string; result: ResultBody }>();
+  /** Movimentos efetivos (para provar que nada foi cobrado duas vezes). */
+  readonly moves: { key: string; citizenid: string; cents: number }[] = [];
+
+  setPlayer(citizenid: string, cents: number, online = true): void {
+    this.balances.set(citizenid, cents);
+    if (online) this.online.add(citizenid);
+    else this.online.delete(citizenid);
+  }
+
+  /** Mesma semântica da money_service da ponte (docs/CONTRACT.md §2, regras de dinheiro). */
+  execute(kind: 'charge' | 'pay', p: Record<string, unknown>): ResultBody {
+    const key = String(p.idempotency_key);
+    const cid = String(p.citizenid);
+    const cents = Number(p.amount_cents);
+    const fingerprint = `${kind}|${cid}|${p.account}|${cents}`;
+    const prev = this.applied.get(key);
+    if (prev) {
+      if (prev.fingerprint !== fingerprint) {
+        return { status: 'rejected', detail: 'idempotency_key já usada com outro payload' };
+      }
+      return prev.result;
+    }
+    const field = kind === 'charge' ? 'charged' : 'paid';
+    // offline: não consome a chave (o motor pode reenfileirar com a mesma chave)
+    if (!this.online.has(cid)) return { status: 'rejected', detail: 'player_offline' };
+    const balance = this.balances.get(cid) ?? 0;
+    if (kind === 'charge' && balance < cents) {
+      return { status: 'failed', detail: 'saldo insuficiente', data: { [field]: false } };
+    }
+    this.balances.set(cid, balance + (kind === 'charge' ? -cents : cents));
+    this.moves.push({ key, citizenid: cid, cents: kind === 'charge' ? -cents : cents });
+    const result: ResultBody = { status: 'ok', data: { [field]: true } };
+    this.applied.set(key, { fingerprint, result });
+    return result;
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export class FakeBridge {
+  readonly wallet = new FakeWallet();
+  /** Todos os comandos recebidos (inclusive reentregas), na ordem. */
+  readonly received: WireCommand[] = [];
+  /** Comandos executados de fato (o roteiro rodou). */
+  readonly executed: WireCommand[] = [];
+  readonly reports: ReportRecord[] = [];
+  readonly eventResponses: EventsResponse[] = [];
+  /** Journal persistente (sobrevive a restart, como o KVP): id -> resultado ou 'pending'. */
+  readonly journal = new Map<string, ResultBody | 'pending'>();
+
+  private maxSeq = 0;
+  private running = false;
+  private loop: Promise<void> | null = null;
+  private abort: AbortController | null = null;
+  private readonly scripts = new Map<string, Script>();
+  private readonly tasks = new Set<Promise<void>>();
+  private generation = 0;
+  /** Gerações derrubadas por restart({ crash: true }): o que estava em execução se perdeu. */
+  private readonly crashed = new Set<number>();
+  /** id -> geração que começou a executar (para saber se a execução morreu num crash). */
+  private readonly startedIn = new Map<string, number>();
+  private stateSeq = new Map<string, number>();
+
+  constructor(private readonly opts: FakeBridgeOptions) {
+    // Padrões: dinheiro pela carteira falsa; o resto sem roteiro responde como a ponte real.
+    this.script('money.charge_player', (c) => ({ result: this.wallet.execute('charge', c.payload) }));
+    this.script('money.pay_player', (c) => ({ result: this.wallet.execute('pay', c.payload) }));
+  }
+
+  get baseUrl(): string {
+    return typeof this.opts.baseUrl === 'function' ? this.opts.baseUrl() : this.opts.baseUrl;
+  }
+
+  /** Define o roteiro de um tipo de comando. */
+  script(type: string, fn: Script): this {
+    this.scripts.set(type, fn);
+    return this;
+  }
+
+  // -------------------------------------------------------------------------
+  // Ciclo de vida
+  // -------------------------------------------------------------------------
+  start(): this {
+    if (this.running) return this;
+    this.running = true;
+    this.abort = new AbortController();
+    const gen = ++this.generation;
+    this.loop = this.pollLoop(gen, this.abort.signal);
+    return this;
+  }
+
+  /** Para o long-poll. Com `drain`, espera os resultados em andamento terminarem. */
+  async stop(opts: { drain?: boolean } = {}): Promise<void> {
+    this.running = false;
+    this.abort?.abort();
+    await this.loop?.catch(() => undefined);
+    this.loop = null;
+    if (opts.drain) await Promise.allSettled([...this.tasks]);
+  }
+
+  /**
+   * Reinício da ponte (`restart lw_bridge`): perde a memória (maior seq), mantém o journal e a
+   * carteira (KVP do servidor) e volta com after=0 (o motor reentrega o que está pendente).
+   *  - padrão: o que estava em execução termina e reporta (reinício "limpo");
+   *  - `crash: true`: o que estava em execução se perde; na reentrega, a ponte responde
+   *    failed "bridge_restart" sem reexecutar (como o journal da lw_bridge).
+   */
+  async restart(opts: { crash?: boolean } = {}): Promise<void> {
+    if (opts.crash) this.crashed.add(this.generation);
+    await this.stop();
+    this.maxSeq = 0;
+    this.start();
+  }
+
+  // -------------------------------------------------------------------------
+  // Eventos (ponte -> motor)
+  // -------------------------------------------------------------------------
+  event(type: EventType, payload: Record<string, unknown>, id: string = randomUUID()): BridgeEvent {
+    return { id, type, occurred_at: new Date().toISOString(), payload };
+  }
+
+  /** POST /v1/bridge/events; reenvia em erro de rede/5xx (como a fila da ponte). */
+  async sendEvents(events: BridgeEvent[], opts: { attempts?: number } = {}): Promise<EventsResponse> {
+    const attempts = opts.attempts ?? 50;
+    for (let i = 0; ; i++) {
+      try {
+        const res = await this.http('POST', '/v1/bridge/events', { events });
+        if (res.status === 200) {
+          const body = res.body as unknown as EventsResponse;
+          this.eventResponses.push(body);
+          return body;
+        }
+        if (res.status < 500) throw new Error(`eventos recusados: HTTP ${res.status} ${JSON.stringify(res.body)}`);
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('eventos recusados')) throw err;
+      }
+      if (i + 1 >= attempts) throw new Error('motor indisponível para eventos');
+      await sleep(this.opts.retryMs ?? 100);
+    }
+  }
+
+  /** Atalho: emite um evento e devolve a resposta do motor. */
+  async emit(type: EventType, payload: Record<string, unknown>): Promise<{ event: BridgeEvent; response: EventsResponse }> {
+    const event = this.event(type, payload);
+    return { event, response: await this.sendEvents([event]) };
+  }
+
+  // Construtores de payload (CONTRACT §1, v0.2).
+  static playerLoaded(p: { citizenid: string; name: string; phone_number?: string; coords?: Coords; heading?: number }) {
+    return { phone_number: '', ...p };
+  }
+  static playerPosition(p: { citizenid: string; coords: Coords; heading?: number; in_vehicle_net_id?: number }) {
+    return { heading: 0, ...p };
+  }
+  static phoneInbound(p: { from_citizenid: string; from_number: string; to_number: string; text: string }) {
+    return { has_embed: false, ...p };
+  }
+  /** npc.entity.state com state_seq crescente por citizen_id (como a ponte). */
+  npcState(p: {
+    citizen_id: string;
+    task_id: string;
+    state: string;
+    command_id?: string;
+    coords?: Coords;
+    heading?: number;
+    detail?: string;
+    extra?: Record<string, unknown>;
+  }): Record<string, unknown> {
+    const seq = Math.max((this.stateSeq.get(p.citizen_id) ?? 0) + 1, Date.now());
+    this.stateSeq.set(p.citizen_id, seq);
+    const { extra, ...rest } = p;
+    return { coords: { x: 0, y: 0, z: 0 }, heading: 0, ...rest, state_seq: seq, ...extra };
+  }
+
+  // -------------------------------------------------------------------------
+  // Comandos (motor -> ponte)
+  // -------------------------------------------------------------------------
+  private async pollLoop(gen: number, signal: AbortSignal): Promise<void> {
+    const wait = this.opts.pollWaitS ?? 2;
+    while (this.running && gen === this.generation) {
+      let commands: WireCommand[] | null = null;
+      try {
+        const res = await this.http('GET', `/v1/bridge/commands?after=${this.maxSeq}&wait=${wait}`, undefined, {
+          signal,
+          timeoutMs: (wait + 5) * 1000,
+        });
+        if (res.status === 200 && Array.isArray((res.body as { commands?: unknown }).commands)) {
+          commands = (res.body as { commands: WireCommand[] }).commands;
+        }
+      } catch {
+        // motor fora / reiniciando: tenta de novo
+      }
+      if (!this.running || gen !== this.generation) return;
+      if (!commands) {
+        await sleep(this.opts.retryMs ?? 100);
+        continue;
+      }
+      for (const cmd of [...commands].sort((a, b) => a.seq - b.seq)) {
+        if (cmd.seq > this.maxSeq) this.maxSeq = cmd.seq;
+        this.received.push(cmd);
+        this.track(this.handle(cmd));
+      }
+    }
+  }
+
+  private track(p: Promise<void>): void {
+    this.tasks.add(p);
+    void p.finally(() => this.tasks.delete(p));
+  }
+
+  private async handle(cmd: WireCommand): Promise<void> {
+    const known = this.journal.get(cmd.id);
+    if (known === 'pending') {
+      // execução perdida num crash: responde bridge_restart (nunca reexecuta)
+      if (this.crashed.has(this.startedIn.get(cmd.id) ?? -1)) {
+        const r: ResultBody = { status: 'failed', detail: 'bridge_restart' };
+        this.journal.set(cmd.id, r);
+        await this.report(cmd.id, r);
+      }
+      return; // em execução: reentrega não reexecuta
+    }
+    if (known) return void (await this.report(cmd.id, known)); // já executado: reenvia o MESMO resultado
+    const gen = this.generation;
+    this.startedIn.set(cmd.id, gen);
+    this.journal.set(cmd.id, 'pending');
+    this.executed.push(cmd);
+    const script = this.scripts.get(cmd.type);
+    const plan: Plan = script
+      ? await script(cmd, this)
+      : { result: { status: 'rejected', detail: 'não implementado' } };
+    for (const ev of plan.events ?? []) await this.sendEvents([this.event(ev.type, ev.payload)]);
+    if (plan.delayMs) await sleep(plan.delayMs);
+    if (this.crashed.has(gen)) return; // a ponte caiu no meio: nada é reportado
+    if (!plan.result) return; // sem resposta: fica pendente no journal (como ponte travada)
+    this.journal.set(cmd.id, plan.result);
+    for (let i = 0; i < (plan.repeat ?? 1); i++) await this.report(cmd.id, plan.result);
+    if (plan.divergent) await this.report(cmd.id, plan.divergent, { once: true });
+  }
+
+  /** POST do resultado, com reenvio em erro de rede/5xx até 200/400/404/409. */
+  async report(id: string, result: ResultBody, opts: { once?: boolean } = {}): Promise<ReportRecord> {
+    const body = { ...result, reported_at: new Date().toISOString() };
+    for (;;) {
+      try {
+        const res = await this.http('POST', `/v1/bridge/commands/${id}/result`, body);
+        if (res.status < 500 || opts.once) {
+          const rec: ReportRecord = { id, body, http: res.status, response: res.body };
+          this.reports.push(rec);
+          return rec;
+        }
+      } catch {
+        if (opts.once) {
+          const rec: ReportRecord = { id, body, http: 0, response: null };
+          this.reports.push(rec);
+          return rec;
+        }
+      }
+      await sleep(this.opts.retryMs ?? 100);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Utilidades
+  // -------------------------------------------------------------------------
+  reportsFor(id: string): ReportRecord[] {
+    return this.reports.filter((r) => r.id === id);
+  }
+
+  /** Espera uma condição (polling) — para os cenários. */
+  async waitFor<T>(fn: () => T | undefined | null | false | Promise<T | undefined | null | false>, timeoutMs = 10_000): Promise<T> {
+    const t0 = Date.now();
+    for (;;) {
+      const v = await fn();
+      if (v) return v;
+      if (Date.now() - t0 > timeoutMs) throw new Error('FakeBridge.waitFor: tempo esgotado');
+      await sleep(25);
+    }
+  }
+
+  private async http(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    o: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<{ status: number; body: Record<string, unknown> | null }> {
+    const signals = [AbortSignal.timeout(o.timeoutMs ?? 5000)];
+    if (o.signal) signals.push(o.signal);
+    const res = await fetch(this.baseUrl + path, {
+      method,
+      headers: {
+        Authorization: `Bearer ${this.opts.token}`,
+        Accept: 'application/json',
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.any(signals),
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+    } catch {
+      parsed = null;
+    }
+    return { status: res.status, body: parsed };
+  }
+}
+
+export interface Coords {
+  x: number;
+  y: number;
+  z: number;
+}
+
+// ---------------------------------------------------------------------------
+// Ganchos para os cenários do Carlos (C3: pedido -> decisão -> tarefas -> físico)
+// ---------------------------------------------------------------------------
+
+export interface NpcAutopilotOptions {
+  /** Onde o NPC "aparece" (coords do materialized). Padrão: âncora do comando. */
+  spawnAt?: (cmd: WireCommand) => Coords;
+  /** Atraso de cada ação física (ms). Padrão 50. */
+  stepMs?: number;
+  /** Sobrescreve o plano por tipo (ex.: forçar stuck ou no_hidden_spawn). */
+  override?: Partial<Record<string, Script>>;
+}
+
+/**
+ * Roteiros físicos plausíveis para npc.* (ADR 0002): materialize -> materialized + ok com
+ * net ids; drive_to -> en_route/arrived + ok; wait_for_player -> player_entered_vehicle + ok;
+ * dematerialize -> dematerialized + ok. Use em `installNpcAutopilot(bridge)` quando o C3
+ * enfileirar comandos físicos do Carlos.
+ */
+export function installNpcAutopilot(bridge: FakeBridge, opts: NpcAutopilotOptions = {}): void {
+  const step = opts.stepMs ?? 50;
+  let net = 1000;
+  const coordsOf = (v: unknown): Coords => {
+    const c = v as Partial<Coords> | undefined;
+    return { x: Number(c?.x ?? 0), y: Number(c?.y ?? 0), z: Number(c?.z ?? 0) };
+  };
+  const base = (cmd: WireCommand) => ({
+    citizen_id: String(cmd.payload.citizen_id),
+    task_id: String(cmd.payload.task_id),
+    command_id: cmd.id,
+  });
+  const plans: Record<string, Script> = {
+    'npc.materialize': (cmd, b) => {
+      const at = opts.spawnAt?.(cmd) ?? coordsOf(cmd.payload.coords);
+      return {
+        delayMs: step,
+        events: [{ type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'materialized', coords: at }) }],
+        result: {
+          status: 'ok',
+          data: {
+            ped_net_id: ++net,
+            ...(cmd.payload.vehicle ? { vehicle_net_id: ++net } : {}),
+            coords: at,
+            heading: Number(cmd.payload.heading ?? 0),
+            snapped_m: 0,
+          },
+        },
+      };
+    },
+    'npc.drive_to': (cmd, b) => {
+      const dest = coordsOf(cmd.payload.destination);
+      return {
+        delayMs: step,
+        events: [
+          { type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'en_route', extra: { distance_remaining_m: 100 } }) },
+          { type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'arrived', coords: dest }) },
+        ],
+        result: { status: 'ok', data: { coords: dest, heading: 0, parked: cmd.payload.park === true, distance_m: 0 } },
+      };
+    },
+    'npc.wait_for_player': (cmd, b) => ({
+      delayMs: step,
+      events: [
+        {
+          type: 'npc.entity.state',
+          payload: b.npcState({ ...base(cmd), state: 'player_entered_vehicle', extra: { citizenid: cmd.payload.citizenid, seat: 1 } }),
+        },
+      ],
+      result: { status: 'ok', data: { entered: true, seat: 1 } },
+    }),
+    'npc.dematerialize': (cmd, b) => ({
+      delayMs: step,
+      events: [{ type: 'npc.entity.state', payload: b.npcState({ ...base(cmd), state: 'dematerialized' }) }],
+      result: { status: 'ok', data: { coords: { x: 0, y: 0, z: 0 }, heading: 0, hidden: true } },
+    }),
+  };
+  for (const [type, fn] of Object.entries({ ...plans, ...opts.override })) {
+    if (fn) bridge.script(type, fn);
+  }
+}
