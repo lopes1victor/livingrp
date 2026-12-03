@@ -36,6 +36,75 @@ CREATE TRIGGER places_updated_at BEFORE UPDATE ON places
 ALTER TABLE households ADD COLUMN place_id uuid REFERENCES places (id);
 
 -- ---------------------------------------------------------------------------
+-- Posição lógica: forma mínima no banco e causa obrigatória em toda mudança
+-- ---------------------------------------------------------------------------
+--
+-- Formato completo em src/domain/citizens/schemas.ts (logicalPositionSchema). O banco
+-- garante o mínimo estrutural, para que uma escrita "crua" não deixe uma linha ilegível:
+--   at_place   → place_id (uuid)
+--   in_transit → from/to (uuid ou {x,y,z}), departed_at_virtual/eta_virtual (texto), vehicle_id? (uuid)
+--   coords     → x/y/z numéricos
+-- '{}' significa "posição ainda não definida".
+
+CREATE FUNCTION lw_is_uuid_text(v jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT jsonb_typeof(v) = 'string'
+     AND (v #>> '{}') ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+$$;
+
+CREATE FUNCTION lw_is_xyz(v jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT jsonb_typeof(v) = 'object'
+     AND jsonb_typeof(v -> 'x') = 'number'
+     AND jsonb_typeof(v -> 'y') = 'number'
+     AND jsonb_typeof(v -> 'z') = 'number'
+$$;
+
+CREATE FUNCTION lw_logical_position_valid(p jsonb) RETURNS boolean
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE p ->> 'kind'
+    WHEN 'at_place' THEN coalesce(lw_is_uuid_text(p -> 'place_id'), false)
+    WHEN 'in_transit' THEN coalesce(
+          (lw_is_uuid_text(p -> 'from') OR lw_is_xyz(p -> 'from'))
+      AND (lw_is_uuid_text(p -> 'to') OR lw_is_xyz(p -> 'to'))
+      AND jsonb_typeof(p -> 'departed_at_virtual') = 'string'
+      AND jsonb_typeof(p -> 'eta_virtual') = 'string'
+      AND (NOT (p ? 'vehicle_id') OR lw_is_uuid_text(p -> 'vehicle_id')), false)
+    WHEN 'coords' THEN coalesce(lw_is_xyz(p), false)
+    ELSE false
+  END
+$$;
+
+-- Toda mudança de logical_position (em citizens ou vehicles) precisa de uma causa
+-- informada para AQUELA mudança: quem escreve faz, na mesma transação,
+--   SELECT set_config('lw.position_cause', '<tipo>:<id>', true);
+-- e o trigger copia a causa para position_caused_by, carimba position_updated_at e
+-- limpa a variável (a próxima mudança precisa informar a sua). Sem causa → erro.
+-- Sem mudança de posição, position_caused_by/position_updated_at não podem ser editados.
+CREATE FUNCTION lw_position_take_cause() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  cause text;
+BEGIN
+  IF NEW.logical_position IS NOT DISTINCT FROM OLD.logical_position THEN
+    NEW.position_caused_by := OLD.position_caused_by;
+    NEW.position_updated_at := OLD.position_updated_at;
+    RETURN NEW;
+  END IF;
+  cause := nullif(btrim(coalesce(current_setting('lw.position_cause', true), '')), '');
+  IF cause IS NULL THEN
+    RAISE EXCEPTION '%: mudança de logical_position de % sem causa (set_config(''lw.position_cause'', ...) na transação)',
+      TG_TABLE_NAME, OLD.id
+      USING ERRCODE = 'check_violation';
+  END IF;
+  PERFORM set_config('lw.position_cause', '', true);
+  NEW.position_caused_by := cause;
+  NEW.position_updated_at := clock_timestamp();
+  RETURN NEW;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Cidadãos: agenda, causa da posição e formato do número de NPC
 -- ---------------------------------------------------------------------------
 
@@ -46,12 +115,10 @@ ALTER TABLE citizens
 -- Causa da última mudança de posição ('<tipo>:<id>', ex.: 'task:<uuid>', 'seed:carlos').
 ALTER TABLE citizens ADD COLUMN position_caused_by text;
 
--- logical_position = '{}' significa "posição ainda não definida". Fora isso, precisa
--- ter um kind conhecido e uma causa registrada.
 ALTER TABLE citizens ADD CONSTRAINT citizens_logical_position_shape CHECK (
   logical_position = '{}'::jsonb
   OR (
-    logical_position ->> 'kind' IN ('at_place', 'in_transit', 'coords')
+    lw_logical_position_valid(logical_position)
     AND position_caused_by IS NOT NULL
     AND length(btrim(position_caused_by)) > 0
     AND position_updated_at IS NOT NULL
@@ -77,23 +144,8 @@ CREATE TABLE citizen_position_log (
 
 CREATE INDEX citizen_position_log_citizen_idx ON citizen_position_log (citizen_id, id);
 
--- Uma mudança de posição precisa trazer um position_updated_at novo (o serviço grava
--- clock_timestamp() junto com position_caused_by). Isso impede que um UPDATE "cru"
--- troque logical_position herdando em silêncio a causa da mudança anterior.
-CREATE FUNCTION lw_citizen_position_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
-BEGIN
-  IF NEW.logical_position IS DISTINCT FROM OLD.logical_position
-     AND NEW.position_updated_at IS NOT DISTINCT FROM OLD.position_updated_at THEN
-    RAISE EXCEPTION 'citizens: mudança de logical_position de % sem position_updated_at/position_caused_by novos', OLD.id
-      USING ERRCODE = 'check_violation';
-  END IF;
-  RETURN NEW;
-END;
-$$;
-
-CREATE TRIGGER citizens_position_guard BEFORE UPDATE OF logical_position ON citizens
-  FOR EACH ROW EXECUTE FUNCTION lw_citizen_position_guard();
+CREATE TRIGGER citizens_position_cause BEFORE UPDATE ON citizens
+  FOR EACH ROW EXECUTE FUNCTION lw_position_take_cause();
 
 CREATE FUNCTION lw_citizen_position_log() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -131,6 +183,8 @@ ALTER TABLE occupations ADD CONSTRAINT occupations_self_employed_no_employer CHE
 -- ---------------------------------------------------------------------------
 -- Veículos do motor (veículo próprio de NPC; não é o qbx_vehicles do jogador)
 -- ---------------------------------------------------------------------------
+-- A posição lógica do veículo acompanha a do cidadão que o dirige (moveCitizen):
+-- parte junto, fica in_transit junto e para onde o trajeto termina.
 
 CREATE TABLE vehicles (
   id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -147,12 +201,13 @@ CREATE TABLE vehicles (
   position_updated_at timestamptz,
   created_at          timestamptz NOT NULL DEFAULT now(),
   updated_at          timestamptz NOT NULL DEFAULT now(),
-  CHECK (
+  CONSTRAINT vehicles_logical_position_shape CHECK (
     logical_position = '{}'::jsonb
     OR (
-      logical_position ->> 'kind' IN ('at_place', 'in_transit', 'coords')
+      lw_logical_position_valid(logical_position)
       AND position_caused_by IS NOT NULL
       AND length(btrim(position_caused_by)) > 0
+      AND position_updated_at IS NOT NULL
     )
   )
 );
@@ -160,4 +215,37 @@ CREATE TABLE vehicles (
 CREATE TRIGGER vehicles_updated_at BEFORE UPDATE ON vehicles
   FOR EACH ROW EXECUTE FUNCTION lw_set_updated_at();
 
+CREATE TRIGGER vehicles_position_cause BEFORE UPDATE ON vehicles
+  FOR EACH ROW EXECUTE FUNCTION lw_position_take_cause();
+
 CREATE INDEX vehicles_owner_idx ON vehicles (owner_citizen_id) WHERE owner_citizen_id IS NOT NULL;
+
+CREATE TABLE vehicle_position_log (
+  id            bigserial PRIMARY KEY,
+  vehicle_id    uuid NOT NULL REFERENCES vehicles (id) ON DELETE CASCADE,
+  from_position jsonb,
+  to_position   jsonb NOT NULL,
+  caused_by     text NOT NULL CHECK (length(btrim(caused_by)) > 0),
+  changed_at    timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE INDEX vehicle_position_log_vehicle_idx ON vehicle_position_log (vehicle_id, id);
+
+CREATE FUNCTION lw_vehicle_position_log() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.logical_position <> '{}'::jsonb THEN
+      INSERT INTO vehicle_position_log (vehicle_id, from_position, to_position, caused_by)
+      VALUES (NEW.id, NULL, NEW.logical_position, NEW.position_caused_by);
+    END IF;
+  ELSIF NEW.logical_position IS DISTINCT FROM OLD.logical_position THEN
+    INSERT INTO vehicle_position_log (vehicle_id, from_position, to_position, caused_by)
+    VALUES (NEW.id, OLD.logical_position, NEW.logical_position, NEW.position_caused_by);
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER vehicles_position_log AFTER INSERT OR UPDATE OF logical_position ON vehicles
+  FOR EACH ROW EXECUTE FUNCTION lw_vehicle_position_log();

@@ -79,9 +79,17 @@ binário vem do pacote opcional da plataforma e o script não é necessário.
 - Código em `src/domain/citizens/`: formatos zod (`schemas.ts`: `logical_position`, agenda
   semanal, traços, `caused_by`), números de NPC (`phone.ts`) e repositório/serviço
   (`repository.ts`).
-- Mudança de posição só por `moveCitizen` (um lugar por vez, causa obrigatória, deslocamento
-  parte da posição atual, controle otimista por `expectedFrom`). O banco registra cada mudança
-  em `citizen_position_log` por trigger e recusa `UPDATE` de posição sem novo carimbo.
+- Mudança de posição só por `moveCitizen`: um lugar por vez, causa obrigatória, sem
+  teletransporte lógico (sair de um lugar exige `in_transit`; trajeto termina só no destino
+  declarado ou em `coords` como interrupção; `coords → at_place` só a até 150 m), salvo causa
+  `admin:`/`seed:`. Veículo do trajeto: travado, só do dono, utilizável, fora de outro
+  deslocamento e no mesmo lugar do cidadão; acompanha o cidadão na partida e na chegada.
+  **C3/C4 devem sempre passar `expectedFrom`** (controle otimista).
+- No banco: a causa de cada mudança de posição (cidadão ou veículo) vem de
+  `set_config('lw.position_cause', '<tipo>:<id>', true)` na mesma transação; o trigger a
+  consome (vale para uma mudança só), carimba a hora e grava `citizen_position_log` /
+  `vehicle_position_log`. `UPDATE` de posição sem causa é recusado; CHECK valida a forma mínima
+  da posição (`at_place` exige `place_id` etc.).
 - Números npwd de NPC: `^5550\d{6}$` (ex.: `5550100001`), fora da faixa que o qbx_core gera
   para jogadores. CHECK `citizens_npc_phone_format`.
 - Seed: `src/seed/carlos.ts` (UUIDs fixos, `ON CONFLICT DO NOTHING`; lugares com a origem das

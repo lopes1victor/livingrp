@@ -19,6 +19,7 @@ const EXPECTED_TABLES = [
   'places',
   'schema_migrations',
   'tasks',
+  'vehicle_position_log',
   'vehicles',
   'world_clock',
   'world_events',

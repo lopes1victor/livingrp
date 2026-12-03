@@ -1,26 +1,50 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { Pool } from '../src/db.js';
+import { withTransaction, type Pool } from '../src/db.js';
 import {
   CitizenInvariantError,
   getCitizen,
   getCurrentHousehold,
   getCurrentOccupations,
   getPositionHistory,
+  getVehiclePositionHistory,
   getVehiclesOf,
   moveCitizen,
   type LogicalPosition,
+  type TransitEndpoint,
 } from '../src/domain/citizens/index.js';
 import { runMigrations } from '../src/migrate.js';
-import { SEED_CAUSE, SEED_IDS, SEED_PHONES, seedCarlos } from '../src/seed/carlos.js';
+import { SEED_CAUSE, SEED_IDS, SEED_PHONES, SEED_PLACES, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 let db: TestDatabase;
 let pool: Pool;
 
 const CARLOS = SEED_IDS.citizens.carlos;
+const MARTA = SEED_IDS.citizens.marta;
+const CAR = SEED_IDS.carlosVehicle;
 const HOME = SEED_IDS.places.ramosHome;
 const CITY_HALL = SEED_IDS.places.cityHall;
+const STAND = SEED_IDS.places.taxiStand;
 const AT_HOME: LogicalPosition = { kind: 'at_place', place_id: HOME };
+const AT_CITY_HALL: LogicalPosition = { kind: 'at_place', place_id: CITY_HALL };
+const AT_STAND: LogicalPosition = { kind: 'at_place', place_id: STAND };
+const cityHallPlace = SEED_PLACES.find((p) => p.id === CITY_HALL)!;
+
+function transit(
+  from: TransitEndpoint,
+  to: TransitEndpoint,
+  extra: { vehicle_id?: string; hour?: number } = {},
+): LogicalPosition {
+  const h = String(extra.hour ?? 10).padStart(2, '0');
+  return {
+    kind: 'in_transit',
+    from,
+    to,
+    departed_at_virtual: `2026-12-03T${h}:00:00Z`,
+    eta_virtual: `2026-12-03T${h}:25:00Z`,
+    ...(extra.vehicle_id !== undefined ? { vehicle_id: extra.vehicle_id } : {}),
+  };
+}
 
 beforeAll(async () => {
   db = await createTestDatabase('citizens');
@@ -33,7 +57,16 @@ afterAll(async () => {
 });
 
 async function counts(): Promise<Record<string, number>> {
-  const tables = ['places', 'citizens', 'households', 'household_members', 'vehicles', 'occupations', 'citizen_position_log'];
+  const tables = [
+    'places',
+    'citizens',
+    'households',
+    'household_members',
+    'vehicles',
+    'occupations',
+    'citizen_position_log',
+    'vehicle_position_log',
+  ];
   const out: Record<string, number> = {};
   for (const t of tables) {
     const { rows } = await pool.query<{ n: string }>(`SELECT count(*) AS n FROM ${t}`);
@@ -45,6 +78,18 @@ async function counts(): Promise<Record<string, number>> {
 async function expectInvariant(promise: Promise<unknown>, code: string): Promise<void> {
   await expect(promise).rejects.toBeInstanceOf(CitizenInvariantError);
   await expect(promise).rejects.toMatchObject({ code });
+}
+
+/** Escrita "crua" de posição de veículo, como faria uma correção administrativa. */
+async function adminSetVehiclePosition(pos: LogicalPosition, cause = 'admin:test'): Promise<void> {
+  await withTransaction(pool, async (c) => {
+    await c.query(`SELECT set_config('lw.position_cause', $1, true)`, [cause]);
+    await c.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1`, [CAR, JSON.stringify(pos)]);
+  });
+}
+
+async function carPosition(): Promise<LogicalPosition | null> {
+  return (await getVehiclesOf(pool, CARLOS))[0]!.logical_position;
 }
 
 describe('seed do Carlos', () => {
@@ -72,6 +117,7 @@ describe('seed do Carlos', () => {
     expect(second.updatedPlaces).toBe(0);
     expect(await counts()).toEqual(after1);
     expect(after1.citizen_position_log).toBe(3);
+    expect(after1.vehicle_position_log).toBe(1);
   });
 
   it('Carlos completo: idade, casa com esposa e filho, carro, emprego, agenda, telefone, traços', async () => {
@@ -96,7 +142,7 @@ describe('seed do Carlos', () => {
       ['Marta Ramos', 'spouse'],
     ]);
 
-    const marta = await getCitizen(pool, SEED_IDS.citizens.marta);
+    const marta = await getCitizen(pool, MARTA);
     expect(marta?.phone_number).toBe(SEED_PHONES.marta);
 
     const vehicles = await getVehiclesOf(pool, CARLOS);
@@ -118,52 +164,40 @@ describe('seed do Carlos', () => {
     await moveCitizen(pool, {
       citizenId: CARLOS,
       to: { kind: 'coords', x: 100, y: 200, z: 30 },
-      causedBy: 'test:mundo_mudou',
+      causedBy: 'admin:mundo_mudou',
     });
     await seedCarlos(pool);
     expect((await getCitizen(pool, CARLOS))?.logical_position).toEqual({ kind: 'coords', x: 100, y: 200, z: 30 });
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'test:volta' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
   });
 });
 
-describe('invariantes de posição', () => {
-  it('mudança registra causa no histórico e só há uma posição por vez', async () => {
+describe('invariantes de posição do cidadão', () => {
+  it('trajeto com veículo: o carro parte e chega junto, com causa no histórico dos dois', async () => {
     const before = (await getPositionHistory(pool, CARLOS)).length;
-    const transit: LogicalPosition = {
-      kind: 'in_transit',
-      from: HOME,
-      to: CITY_HALL,
-      departed_at_virtual: '2026-12-03T10:00:00Z',
-      eta_virtual: '2026-12-03T10:25:00Z',
-      vehicle_id: SEED_IDS.carlosVehicle,
-    };
-    const r1 = await moveCitizen(pool, { citizenId: CARLOS, to: transit, causedBy: 'task:t1', expectedFrom: AT_HOME });
-    expect(r1.changed).toBe(true);
-    expect(r1.citizen.logical_position).toEqual(transit);
-    expect(r1.citizen.position_caused_by).toBe('task:t1');
+    const vBefore = (await getVehiclePositionHistory(pool, CAR)).length;
+    const route = transit(HOME, CITY_HALL, { vehicle_id: CAR });
 
-    const r2 = await moveCitizen(pool, {
-      citizenId: CARLOS,
-      to: { kind: 'at_place', place_id: CITY_HALL },
-      causedBy: 'task:t1',
-    });
-    expect(r2.changed).toBe(true);
+    const r1 = await moveCitizen(pool, { citizenId: CARLOS, to: route, causedBy: 'task:t1', expectedFrom: AT_HOME });
+    expect(r1).toMatchObject({ changed: true, vehicleMoved: CAR });
+    expect(r1.citizen.logical_position).toEqual(route);
+    expect(r1.citizen.position_caused_by).toBe('task:t1');
+    expect(await carPosition()).toEqual(route);
+
+    const r2 = await moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'task:t1', expectedFrom: route });
+    expect(r2).toMatchObject({ changed: true, vehicleMoved: CAR });
+    expect(await carPosition()).toEqual(AT_CITY_HALL);
 
     const history = await getPositionHistory(pool, CARLOS);
     expect(history).toHaveLength(before + 2);
-    expect(history.at(-2)).toMatchObject({ from_position: AT_HOME, to_position: transit, caused_by: 'task:t1' });
-    expect(history.at(-1)).toMatchObject({
-      from_position: transit,
-      to_position: { kind: 'at_place', place_id: CITY_HALL },
-      caused_by: 'task:t1',
-    });
+    expect(history.at(-2)).toMatchObject({ from_position: AT_HOME, to_position: route, caused_by: 'task:t1' });
+    expect(history.at(-1)).toMatchObject({ from_position: route, to_position: AT_CITY_HALL, caused_by: 'task:t1' });
+    const vHistory = await getVehiclePositionHistory(pool, CAR);
+    expect(vHistory).toHaveLength(vBefore + 2);
+    expect(vHistory.at(-1)).toMatchObject({ from_position: route, to_position: AT_CITY_HALL, caused_by: 'task:t1' });
 
     // Mover para onde já está não gera histórico.
-    const r3 = await moveCitizen(pool, {
-      citizenId: CARLOS,
-      to: { kind: 'at_place', place_id: CITY_HALL },
-      causedBy: 'task:t2',
-    });
+    const r3 = await moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'task:t2' });
     expect(r3.changed).toBe(false);
     expect(await getPositionHistory(pool, CARLOS)).toHaveLength(before + 2);
   });
@@ -182,7 +216,7 @@ describe('invariantes de posição', () => {
       moveCitizen(pool, {
         citizenId: CARLOS,
         to: { kind: 'at_place', place_id: '30000000-0000-4000-8000-0000000000ff' },
-        causedBy: 'test:x',
+        causedBy: 'admin:x',
       }),
       'unknown_place',
     );
@@ -192,74 +226,64 @@ describe('invariantes de posição', () => {
     );
   });
 
-  it('deslocamento parte de onde o cidadão está e não se sobrepõe a outro', async () => {
-    // Carlos está na prefeitura (teste anterior).
-    const fromHome: LogicalPosition = {
-      kind: 'in_transit',
-      from: HOME,
-      to: CITY_HALL,
-      departed_at_virtual: '2026-12-03T11:00:00Z',
-      eta_virtual: '2026-12-03T11:20:00Z',
-    };
-    await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: fromHome, causedBy: 'task:t3' }), 'invalid_transit_origin');
+  it('sem teletransporte lógico: sair de um lugar exige deslocamento (salvo admin:/seed:)', async () => {
+    // Carlos está na prefeitura.
+    await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'task:x' }), 'teleport_forbidden');
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: { kind: 'coords', x: 1, y: 2, z: 3 }, causedBy: 'event:x' }),
+      'teleport_forbidden',
+    );
+    const r = await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:correcao' });
+    expect(r.changed).toBe(true);
+    // Correção administrativa do cidadão não leva o carro (que continua na prefeitura).
+    expect(r.vehicleMoved).toBeNull();
+    expect(await carPosition()).toEqual(AT_CITY_HALL);
+  });
 
-    const fromCityHall: LogicalPosition = { ...fromHome, from: CITY_HALL, to: HOME };
-    await moveCitizen(pool, { citizenId: CARLOS, to: fromCityHall, causedBy: 'task:t3' });
+  it('trajeto termina só no destino declarado; coords valem como interrupção; entrar num lugar exige estar perto', async () => {
+    // Carlos em casa, a pé.
+    const route = transit(HOME, CITY_HALL, { hour: 11 });
+    await moveCitizen(pool, { citizenId: CARLOS, to: route, causedBy: 'task:t3', expectedFrom: AT_HOME });
 
-    const another: LogicalPosition = { ...fromHome, from: CITY_HALL, to: { x: 1, y: 2, z: 3 } };
-    await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: another, causedBy: 'task:t4' }), 'invalid_transit_origin');
+    await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: AT_STAND, causedBy: 'task:t3' }), 'invalid_transit_end');
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(HOME, STAND, { hour: 11 }), causedBy: 'task:t4' }),
+      'invalid_transit_origin',
+    );
 
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'task:t3' });
+    // Interrupção no caminho (ex.: camada física reporta onde o ped está).
+    const stuck: LogicalPosition = { kind: 'coords', x: -150, y: -1200, z: 30 };
+    await moveCitizen(pool, { citizenId: CARLOS, to: stuck, causedBy: 'event:stuck' });
+    await expectInvariant(moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'event:x' }), 'teleport_forbidden');
+
+    const nearCityHall: LogicalPosition = { kind: 'coords', x: cityHallPlace.x + 20, y: cityHallPlace.y, z: cityHallPlace.z };
+    await moveCitizen(pool, { citizenId: CARLOS, to: nearCityHall, causedBy: 'event:pos' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_CITY_HALL, causedBy: 'event:arrived' });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+  });
+
+  it('deslocamento não começa fora da posição atual', async () => {
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(CITY_HALL, HOME), causedBy: 'task:t5' }),
+      'invalid_transit_origin',
+    );
   });
 
   it('controle otimista: expectedFrom diferente da posição gravada é conflito', async () => {
     await expectInvariant(
-      moveCitizen(pool, {
-        citizenId: CARLOS,
-        to: { kind: 'coords', x: 5, y: 5, z: 5 },
-        causedBy: 'test:x',
-        expectedFrom: { kind: 'at_place', place_id: CITY_HALL },
-      }),
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(HOME, CITY_HALL), causedBy: 'task:x', expectedFrom: AT_CITY_HALL }),
       'position_conflict',
     );
   });
 
   it('duas mudanças concorrentes com o mesmo expectedFrom: só uma vence', async () => {
-    const attempt = (x: number) =>
-      moveCitizen(pool, {
-        citizenId: CARLOS,
-        to: { kind: 'coords', x, y: 0, z: 0 },
-        causedBy: `test:race_${x}`,
-        expectedFrom: AT_HOME,
-      });
-    const results = await Promise.allSettled([attempt(1), attempt(2)]);
+    const attempt = (to: string) =>
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(HOME, to), causedBy: `task:race_${to}`, expectedFrom: AT_HOME });
+    const results = await Promise.allSettled([attempt(CITY_HALL), attempt(STAND)]);
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
     const rejected = results.find((r) => r.status === 'rejected');
     expect((rejected as PromiseRejectedResult).reason).toMatchObject({ code: 'position_conflict' });
-    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'test:volta' });
-  });
-
-  it('veículo destruído não pode ser usado no deslocamento', async () => {
-    await pool.query(`UPDATE vehicles SET state = 'destroyed' WHERE id = $1`, [SEED_IDS.carlosVehicle]);
-    try {
-      await expectInvariant(
-        moveCitizen(pool, {
-          citizenId: CARLOS,
-          to: {
-            kind: 'in_transit',
-            from: HOME,
-            to: CITY_HALL,
-            departed_at_virtual: '2026-12-03T12:00:00Z',
-            eta_virtual: '2026-12-03T12:20:00Z',
-            vehicle_id: SEED_IDS.carlosVehicle,
-          },
-          causedBy: 'task:t5',
-        }),
-        'vehicle_unavailable',
-      );
-    } finally {
-      await pool.query(`UPDATE vehicles SET state = 'ok' WHERE id = $1`, [SEED_IDS.carlosVehicle]);
-    }
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
   });
 
   it('cidadão morto não se move', async () => {
@@ -270,29 +294,154 @@ describe('invariantes de posição', () => {
   });
 });
 
-describe('garantias no banco', () => {
-  it('UPDATE cru de posição sem novo carimbo/causa é recusado', async () => {
-    await expect(
-      pool.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [
-        CARLOS,
-        JSON.stringify({ kind: 'coords', x: 9, y: 9, z: 9 }),
-      ]),
-    ).rejects.toThrow(/sem position_updated_at/);
+describe('invariantes do veículo no deslocamento', () => {
+  it('o veículo precisa estar onde o cidadão está', async () => {
+    // Carlos em casa; o carro ficou na prefeitura.
+    expect(await carPosition()).toEqual(AT_CITY_HALL);
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(HOME, STAND, { vehicle_id: CAR }), causedBy: 'task:v1' }),
+      'vehicle_not_here',
+    );
+    await adminSetVehiclePosition(AT_HOME);
+    expect(await carPosition()).toEqual(AT_HOME);
   });
 
-  it('posição com kind desconhecido ou sem causa é recusada', async () => {
+  it('só o dono usa o veículo', async () => {
+    await expectInvariant(
+      moveCitizen(pool, { citizenId: MARTA, to: transit(HOME, CITY_HALL, { vehicle_id: CAR }), causedBy: 'task:v2' }),
+      'vehicle_not_owned',
+    );
+    expect(await carPosition()).toEqual(AT_HOME);
+    expect((await getCitizen(pool, MARTA))?.logical_position).toEqual(AT_HOME);
+  });
+
+  it('veículo já em deslocamento não pode ser usado de novo', async () => {
+    await adminSetVehiclePosition(transit(HOME, STAND));
+    try {
+      await expectInvariant(
+        moveCitizen(pool, { citizenId: CARLOS, to: transit(HOME, CITY_HALL, { vehicle_id: CAR }), causedBy: 'task:v3' }),
+        'vehicle_in_use',
+      );
+    } finally {
+      await adminSetVehiclePosition(AT_HOME);
+    }
+  });
+
+  it('mesmo carro pedido ao mesmo tempo: só um deslocamento usa o carro e ele acompanha o motorista', async () => {
+    // Cenário da revisão: Carlos e Marta pedem o carro ao mesmo tempo.
+    const results = await Promise.allSettled([
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(HOME, STAND, { vehicle_id: CAR }), causedBy: 'task:c1' }),
+      moveCitizen(pool, { citizenId: MARTA, to: transit(HOME, CITY_HALL, { vehicle_id: CAR }), causedBy: 'task:c2' }),
+    ]);
+    expect(results[0]!.status).toBe('fulfilled');
+    expect(results[1]).toMatchObject({ status: 'rejected', reason: { code: 'vehicle_not_owned' } });
+    expect(await carPosition()).toEqual(transit(HOME, STAND, { vehicle_id: CAR }));
+    expect((await getCitizen(pool, MARTA))?.logical_position).toEqual(AT_HOME);
+
+    // Carlos chega ao ponto; o carro estaciona lá.
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_STAND, causedBy: 'task:c1' });
+    expect(await carPosition()).toEqual(AT_STAND);
+
+    // Duas viagens simultâneas do Carlos com o carro: só uma acontece.
+    const twice = await Promise.allSettled([
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(STAND, HOME, { vehicle_id: CAR }), causedBy: 'task:c3' }),
+      moveCitizen(pool, { citizenId: CARLOS, to: transit(STAND, CITY_HALL, { vehicle_id: CAR }), causedBy: 'task:c4' }),
+    ]);
+    expect(twice.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(twice.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'invalid_transit_origin' } });
+    const carlosPos = (await getCitizen(pool, CARLOS))!.logical_position;
+    expect(await carPosition()).toEqual(carlosPos);
+
+    // Interrupção no caminho: o carro fica onde o Carlos ficou.
+    const stop: LogicalPosition = { kind: 'coords', x: 500, y: -500, z: 40 };
+    await moveCitizen(pool, { citizenId: CARLOS, to: stop, causedBy: 'event:vehicle_stuck' });
+    expect(await carPosition()).toEqual(stop);
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+    await adminSetVehiclePosition(AT_HOME);
+  });
+
+  it('veículo destruído não pode ser usado no deslocamento', async () => {
+    await pool.query(`UPDATE vehicles SET state = 'destroyed' WHERE id = $1`, [CAR]);
+    try {
+      await expectInvariant(
+        moveCitizen(pool, { citizenId: CARLOS, to: transit(HOME, CITY_HALL, { vehicle_id: CAR }), causedBy: 'task:t5' }),
+        'vehicle_unavailable',
+      );
+    } finally {
+      await pool.query(`UPDATE vehicles SET state = 'ok' WHERE id = $1`, [CAR]);
+    }
+  });
+});
+
+describe('garantias no banco', () => {
+  it('UPDATE cru de posição sem causa da própria mudança é recusado', async () => {
     await expect(
+      pool.query(`UPDATE citizens SET logical_position = $2::jsonb, position_updated_at = clock_timestamp() WHERE id = $1`, [
+        CARLOS,
+        JSON.stringify(AT_CITY_HALL),
+      ]),
+    ).rejects.toThrow(/sem causa/);
+    await expect(
+      pool.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1`, [CAR, JSON.stringify(AT_CITY_HALL)]),
+    ).rejects.toThrow(/sem causa/);
+  });
+
+  it('a causa vale para uma única mudança e é gravada no histórico', async () => {
+    await expect(
+      withTransaction(pool, async (c) => {
+        await c.query(`SELECT set_config('lw.position_cause', 'admin:uma_vez', true)`);
+        await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [CARLOS, JSON.stringify(AT_CITY_HALL)]);
+        await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [CARLOS, JSON.stringify(AT_HOME)]);
+      }),
+    ).rejects.toThrow(/sem causa/);
+
+    await withTransaction(pool, async (c) => {
+      await c.query(`SELECT set_config('lw.position_cause', 'admin:uma_vez', true)`);
+      await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [CARLOS, JSON.stringify(AT_CITY_HALL)]);
+    });
+    expect((await getPositionHistory(pool, CARLOS)).at(-1)).toMatchObject({
+      caused_by: 'admin:uma_vez',
+      to_position: AT_CITY_HALL,
+    });
+    await moveCitizen(pool, { citizenId: CARLOS, to: AT_HOME, causedBy: 'admin:volta' });
+  });
+
+  it('causa e carimbo não podem ser editados sem mudança de posição', async () => {
+    const before = await getCitizen(pool, CARLOS);
+    await pool.query(
+      `UPDATE citizens SET position_caused_by = 'falso:x', position_updated_at = now() - interval '1 day' WHERE id = $1`,
+      [CARLOS],
+    );
+    const after = await getCitizen(pool, CARLOS);
+    expect(after?.position_caused_by).toBe(before?.position_caused_by);
+    expect(after?.position_updated_at).toEqual(before?.position_updated_at);
+  });
+
+  it('posição com forma inválida é recusada mesmo com causa', async () => {
+    const insert = (pos: string, cause: string | null = 'test:x') =>
       pool.query(
         `INSERT INTO citizens (kind, first_name, logical_position, position_caused_by, position_updated_at)
-         VALUES ('npc', 'X', '{"kind":"teleport"}', 'test:x', now())`,
-      ),
-    ).rejects.toThrow(/citizens_logical_position_shape/);
+         VALUES ('npc', 'X', $1::jsonb, $2, now())`,
+        [pos, cause],
+      );
+    for (const pos of [
+      '{"kind":"teleport"}',
+      '{"kind":"at_place"}',
+      '{"kind":"at_place","place_id":"casa"}',
+      '{"kind":"coords","x":0,"y":0}',
+      '{"kind":"coords","x":"0","y":0,"z":0}',
+      '{"kind":"in_transit","from":"30000000-0000-4000-8000-000000000001"}',
+      '{"kind":"in_transit","from":"30000000-0000-4000-8000-000000000001","to":{"x":1},"departed_at_virtual":"a","eta_virtual":"b"}',
+    ]) {
+      await expect(insert(pos), pos).rejects.toThrow(/citizens_logical_position_shape/);
+    }
+    await expect(insert('{"kind":"coords","x":0,"y":0,"z":0}', null)).rejects.toThrow(/citizens_logical_position_shape/);
     await expect(
       pool.query(
-        `INSERT INTO citizens (kind, first_name, logical_position, position_updated_at)
-         VALUES ('npc', 'X', '{"kind":"coords","x":0,"y":0,"z":0}', now())`,
+        `INSERT INTO vehicles (model, plate, logical_position, position_caused_by, position_updated_at)
+         VALUES ('asea', 'XX 1', '{"kind":"at_place"}', 'test:x', now())`,
       ),
-    ).rejects.toThrow(/citizens_logical_position_shape/);
+    ).rejects.toThrow(/vehicles_logical_position_shape/);
   });
 
   it('número de NPC fora do formato 5550XXXXXX é recusado (jogador não é afetado)', async () => {
@@ -320,7 +469,7 @@ describe('garantias no banco', () => {
       pool.query(
         `INSERT INTO occupations (citizen_id, employer_citizen_id, title, salary_cents, valid_from, employment_type)
          VALUES ($1, $2, 'x', 1, now(), 'self_employed')`,
-        [CARLOS, SEED_IDS.citizens.marta],
+        [CARLOS, MARTA],
       ),
     ).rejects.toThrow(/occupations_self_employed_no_employer/);
   });
