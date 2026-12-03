@@ -81,6 +81,20 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
   - **Secretarias** com titulares NPC nomeados (com a trava `office:` contra rebaixamento).
   - **Crises e eventos aleatórios** determinísticos por semente (PRNG com carry, como no F3-03).
   - **Painel/app de governo** no jogo, pelo qual o governador (o usuário) opera orçamento, impostos, leis e nomeações. Toda ação vira um comando validado pelo motor, e a IA só propõe ou explica.
+- **Fases 4–5, governo jogável (decisão do usuário, 03/12/2026):** a experiência de governar deve ser viva, como um simulador de governo num mundo real e melhorado com IA. Requisito do F5 (e do F4 na economia).
+  - **Painéis de governo** no jogo (app/tablet do governador): economia (impostos, alíquotas, orçamento por secretaria, investimentos, indicadores com histórico), leis, nomeações e agenda. Cada ação vira um comando validado pelo motor e lançado no ledger quando mexe em dinheiro.
+  - **Projetos de lei com tramitação na assembleia:** o projeto é apresentado (pelo governador, por deputados NPC ou por bancadas), passa por comissão, emendas e votação em plenário, e depois por sanção ou veto, com prazos no tempo virtual. Se aprovado, os efeitos entram com defasagem nos indicadores.
+  - **Voto dos deputados NPC** calculado por regras a partir de:
+    - partido e orientação da bancada;
+    - interesses e base eleitoral da região;
+    - temperatura de relacionamento com o governador e com quem fez lobby;
+    - carma e reputação percebida;
+    - pressão de grupos e sindicatos;
+    - opinião dos eleitores dele.
+
+    A IA só explica o voto ou dá o tom da fala; ela nunca decide o voto.
+  - **Lobby e negociação política por conversa:** o jogador conversa com políticos NPC (telefone ou presencial) para pedir apoio, oferecer cargo, emenda ou apoio em troca de voto, ou pressionar. A IA classifica a fala em atos políticos tipados (`ask_support`, `offer_appointment`, `offer_amendment`, `threat`, `promise`...). As regras avaliam se o NPC aceita, conforme interesses, relacionamento e temperamento, e registram o acordo como **compromisso rastreável**: promessa cumprida ou quebrada mexe no relacionamento e no carma.
+  - **Corrupção e investigação:** ofertas ilegais (propina) são atos possíveis, mas deixam rastro no ledger e em eventos, e podem ser descobertas (documento §10). Nenhum atalho fora das regras.
 
 ## Pendências registradas
 
