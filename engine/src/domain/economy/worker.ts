@@ -27,9 +27,10 @@ export interface EconomyPassReport {
 
 /** Unidades que a passada visita (exportada para os testes). */
 export async function economyUnits(pool: Pool): Promise<EconomyUnit[]> {
-  // Domicílios com vínculo aberto, e os que têm membro que saiu por MORTE (0024) a partir do início
-  // da próxima semana deles: a semana da morte ainda é deles (salário do período anterior à morte;
-  // congelar e extinguir quando o último membro morre). Mesma filiação de close.ts (MEMBER_SINCE_SQL).
+  // Domicílios com vínculo aberto, e os que têm membro que saiu (óbito ou migração interna, com a
+  // saída em hora virtual, 0030) a partir do início da próxima semana deles: a semana da saída ainda
+  // é deles (salário do período anterior à morte; congelar e extinguir quando o último membro morre).
+  // Mesma filiação de close.ts (MEMBER_SINCE_SQL).
   // nx.start: início da semana seguinte à última fechada do domicílio (rótulo ISO 'IYYY-"W"IW').
   // Sem semana fechada, só conta quem tem entrada no livro demográfico (movimento +1): é dela que sai
   // a primeira semana (dueWeek). O domicílio só de mortos sem nenhum movimento (morreram antes da

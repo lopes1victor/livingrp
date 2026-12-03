@@ -25,12 +25,13 @@ import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from './weeks.
  * qualquer ordem de jobs) grava o mesmo.
  * O congelamento (extinto × rebaixado × vazio) também vem do histórico (última saída de cada
  * membro no livro demográfico), não do status atual.
- * Filiação: a 0024 fecha o vínculo do morto (left_at em hora REAL, left_reason = 'death') no
- * COMMIT do óbito. Para a semana W, a unidade tem os vínculos abertos e os fechados por morte com
- * a morte (livro demográfico) a partir do início de W: o morto pertence às semanas em que viveu.
- * Limites conhecidos (estado atual, não histórico): a saída por outro motivo (a migração interna
- * grava left_at real sem left_reason) tira a pessoa do domicílio antigo já nas semanas ainda não
- * fechadas antes da saída; a casa (households.place_id); a proteção do recorte
+ * Filiação, pelo histórico nas duas pontas: entrada em hora virtual (joined_virtual_at, 0032) e
+ * saída em hora virtual (left_virtual_at, 0030: óbito e migração interna). Pertence a W quem entrou
+ * antes do fim de W e não saiu antes do início de W (memberOf). O morto pertence às semanas em que
+ * viveu; quem sai na migração interna pertence ao domicílio antigo até a semana da saída, e a
+ * unidade nova dele começa na semana seguinte (dueWeek). Vínculo antigo sem hora virtual: entrada
+ * desconhecida = desde sempre; saída desconhecida = não pertence mais a nenhuma semana não fechada.
+ * Limites conhecidos (estado atual, não histórico): a casa (households.place_id); a proteção do recorte
  * (demotion_locked_reason); o "ocupado" que adia o despejo (inerente: é o estado do jogo agora); e
  * o disponível do repasse e das despesas é limitado pelas reservas atuais.
  *
@@ -88,8 +89,12 @@ interface Member {
   demotion_locked_reason: string | null;
   /** Vínculo aberto (left_at nulo). */
   open: boolean;
-  /** Hora virtual da morte (livro demográfico), se o vínculo foi fechado por morte. */
-  death_vt: Date | null;
+  /** Entrada em hora virtual (0032); null = desconhecida (vínculo antigo fora do livro): desde sempre. */
+  joined_vt: Date | null;
+  /** Saída em hora virtual (0030), se o vínculo foi fechado; null num vínculo fechado = hora desconhecida. */
+  left_vt: Date | null;
+  /** Motivo da saída (0024): 'death' ou null. */
+  left_reason: string | null;
 }
 
 export interface WeekSummary {
@@ -139,16 +144,21 @@ function rentFor(region: string, size: number, p: EconomyPrices): number {
 }
 
 /**
- * Hora virtual da morte de m.citizen_id pelo livro demográfico (evento 'death'), ou NULL.
- * A 0024 fecha o vínculo do morto (left_at em hora REAL, left_reason = 'death') no COMMIT do
- * óbito; a filiação da semana W vem do histórico: vínculo aberto, ou fechado por morte com a
- * morte a partir do início de W (o morto ainda pertence às semanas em que viveu).
+ * Vínculos de household_members `m` que ainda pertencem a alguma semana a partir da semana que começa
+ * em $2 (NULL = desde sempre): abertos, ou fechados com a saída em hora virtual (0030) que ainda
+ * alcança essa semana. A saída por morte alcança a semana da morte (o morto pertence às semanas em
+ * que viveu); a saída em vida (migração interna, troca de domicílio) só alcança as semanas que
+ * terminaram antes dela: a semana da saída já é da unidade nova (sem contar a pessoa duas vezes).
+ * Vínculo fechado sem hora virtual (saída antiga fora do livro) não pertence a mais nenhuma semana;
+ * o fechado por MORTE sem hora virtual (morto sem evento `death` no livro, #72) ainda é listado enquanto
+ * a unidade não tem semana fechada: não pertence a nenhuma semana (memberOf), e a unidade congela
+ * pelo caminho dos mortos.
+ * A entrada (0032) é conferida por semana em memberOf. Mesma regra de memberOf.
  */
-const DEATH_VT_SQL = `(SELECT max(de.virtual_time) FROM demographic_moves dm JOIN demographic_events de ON de.id = dm.event_id
-                        WHERE dm.citizen_id = m.citizen_id AND de.type = 'death')`;
-
-/** Filiação de household_members `m` a partir do instante $2 (NULL = desde sempre). */
-export const MEMBER_SINCE_SQL = `(m.left_at IS NULL OR (m.left_reason = 'death' AND ($2::timestamptz IS NULL OR ${DEATH_VT_SQL} >= $2::timestamptz)))`;
+export const MEMBER_SINCE_SQL = `(m.left_at IS NULL
+  OR (m.left_reason = 'death' AND m.left_virtual_at IS NULL AND $2::timestamptz IS NULL)
+  OR (m.left_virtual_at IS NOT NULL AND ($2::timestamptz IS NULL
+  OR m.left_virtual_at >= $2::timestamptz + CASE WHEN m.left_reason = 'death' THEN interval '0' ELSE interval '7 days' END)))`;
 
 /** Início da próxima semana da unidade (a seguinte à última fechada), ou null sem semana fechada. */
 async function nextWeekStart(client: Pick<PoolClient, 'query'>, unit: EconomyUnit): Promise<Date | null> {
@@ -167,7 +177,7 @@ async function lockMembers(client: PoolClient, unit: EconomyUnit): Promise<Membe
   if (unit.kind === 'solo') {
     return (
       await client.query<Member>(
-        `SELECT id, birth_date::text AS birth_date, status, population_tier, demotion_locked_reason, true AS open, NULL::timestamptz AS death_vt
+        `SELECT id, birth_date::text AS birth_date, status, population_tier, demotion_locked_reason, true AS open, NULL::timestamptz AS joined_vt, NULL::timestamptz AS left_vt, NULL::text AS left_reason
            FROM citizens WHERE id = $1 AND kind = 'npc' FOR UPDATE`,
         [unit.key],
       )
@@ -179,7 +189,7 @@ async function lockMembers(client: PoolClient, unit: EconomyUnit): Promise<Membe
   const rows = (
     await client.query<Member>(
       `SELECT c.id, c.birth_date::text AS birth_date, c.status, c.population_tier, c.demotion_locked_reason,
-              (m.left_at IS NULL) AS open, ${DEATH_VT_SQL} AS death_vt
+              (m.left_at IS NULL) AS open, m.joined_virtual_at AS joined_vt, m.left_virtual_at AS left_vt, m.left_reason
          FROM household_members m JOIN citizens c ON c.id = m.citizen_id
         WHERE m.household_id = $1 AND c.kind = 'npc' AND ${MEMBER_SINCE_SQL}
         ORDER BY c.id, (m.left_at IS NULL) DESC FOR UPDATE OF c`,
@@ -189,9 +199,19 @@ async function lockMembers(client: PoolClient, unit: EconomyUnit): Promise<Membe
   return rows.filter((r, i) => i === 0 || rows[i - 1]!.id !== r.id);
 }
 
-/** Pertence à unidade na semana W: vínculo aberto, ou fechado por morte a partir do início de W. */
+/**
+ * Pertence à unidade na semana W, pelo histórico nas duas pontas (0032 e 0030):
+ * - entrou antes do fim de W (entrada desconhecida = desde sempre): quem chega no meio de W (nascimento,
+ *   chegada, troca de domicílio) já é da unidade em W, como a contagem do livro no fim de W;
+ * - e ainda estava nela: vínculo aberto; saída por morte a partir do início de W (o morto pertence às
+ *   semanas em que viveu, inclusive a da morte: B1 e congelamento); saída em vida só depois do fim
+ *   de W (a semana da saída é da unidade nova, para a pessoa não entrar em duas unidades na mesma semana).
+ */
 function memberOf(m: Member, w: Week): boolean {
-  return m.open || (m.death_vt !== null && m.death_vt.getTime() >= w.start.getTime());
+  const entered = m.joined_vt === null || m.joined_vt.getTime() < w.end.getTime();
+  const until = m.left_reason === 'death' ? w.start : w.end;
+  const stayed = m.open || (m.left_vt !== null && m.left_vt.getTime() >= until.getTime());
+  return entered && stayed;
 }
 
 /** Ids dos membros candidatos, sem trava (pré-checagem barata do worker). */
@@ -326,6 +346,77 @@ export async function countedAt(client: Pick<PoolClient, 'query'>, ids: string[]
   return new Map(rows.map((r) => [r.citizen_id, r.region_code]));
 }
 
+/**
+ * Primeira semana de um membro num domicílio, pela entrada em hora virtual (0032): a semana da
+ * entrada, se a pessoa já estava no mundo antes dela (veio de outra unidade: a semana da troca é da
+ * unidade nova, memberOf); senão (entrou no mundo junto com o domicílio: gerador, promoção, seed) a
+ * primeira semana inteira (§5.2). `lastEntry` é o último movimento +1 da pessoa no livro até a entrada.
+ */
+function memberStart(joined: Date, lastEntry: Date | null): Week {
+  const w = weekOf(joined);
+  return lastEntry !== null && lastEntry.getTime() < w.start.getTime() ? w : nextWeek(w);
+}
+
+/** Entrada virtual e último +1 no livro até ela, por vínculo do domicílio (todos, ou só `ids`). */
+async function memberEntries(
+  client: Pick<PoolClient, 'query'>,
+  householdId: string,
+  ids: string[] | null,
+): Promise<Array<{ citizen_id: string; joined: Date | null; last: Date | null }>> {
+  return (
+    await client.query<{ citizen_id: string; joined: Date | null; last: Date | null }>(
+      `SELECT m.citizen_id, m.joined_virtual_at AS joined,
+              (SELECT max(e.virtual_time) FROM demographic_moves dm JOIN demographic_events e ON e.id = dm.event_id
+                WHERE dm.citizen_id = m.citizen_id AND dm.delta = 1 AND e.virtual_time <= m.joined_virtual_at) AS last
+         FROM household_members m WHERE m.household_id = $1 AND ($2::uuid[] IS NULL OR m.citizen_id = ANY($2::uuid[]))`,
+      [householdId, ids],
+    )
+  ).rows;
+}
+
+/** Início do domicílio quando todas as entradas virtuais são conhecidas: o menor início dos membros. */
+function knownStart(rows: Array<{ joined: Date | null; last: Date | null }>): Week | null {
+  if (rows.length === 0 || !rows.every((r) => r.joined !== null && r.last !== null)) return null;
+  return rows.map((r) => memberStart(r.joined!, r.last)).reduce((a, b) => (b.start.getTime() < a.start.getTime() ? b : a));
+}
+
+/**
+ * Quem, pelo histórico (0030/0032), pertenceu a outro domicílio numa semana que terminou antes de W
+ * (e até a saída em vida dele de lá). A primeira semana da pessoa lá segue a regra do dueWeek: o
+ * domicílio começa no primeiro marcador dele, ou, sem marcador, no menor início dos membros
+ * (knownStart); a pessoa, na semana da entrada dela, se essa for depois. Quem entrou junto com o
+ * domicílio e saiu em vida na primeira semana inteira dele nunca pertenceu a semana nenhuma lá: o
+ * dote é da unidade nova.
+ */
+async function belongedBefore(client: PoolClient, unit: EconomyUnit, ids: string[], w: Week): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (ids.length === 0) return out;
+  const links = (
+    await client.query<{ citizen_id: string; household_id: string; joined: Date; left_vt: Date | null; left_reason: string | null; left_at: Date | null }>(
+      `SELECT citizen_id, household_id, joined_virtual_at AS joined, left_virtual_at AS left_vt, left_reason, left_at
+         FROM household_members
+        WHERE citizen_id = ANY($1::uuid[]) AND household_id <> $2 AND joined_virtual_at IS NOT NULL`,
+      [ids, unit.key],
+    )
+  ).rows;
+  for (const l of links) {
+    if (out.has(l.citizen_id)) continue;
+    // Saída em vida sem hora virtual (vínculo antigo): sem como saber as semanas de lá; fica de fora.
+    if (l.left_at !== null && l.left_vt === null) continue;
+    const limit = l.left_vt !== null && l.left_reason !== 'death' && l.left_vt.getTime() < w.start.getTime() ? l.left_vt : w.start;
+    const firstMarker = (
+      await client.query<{ p: string | null }>('SELECT min(period) AS p FROM economy_household_weeks WHERE household_id = $1', [l.household_id])
+    ).rows[0]?.p;
+    const entries = await memberEntries(client, l.household_id, null);
+    const own = entries.find((e) => e.citizen_id === l.citizen_id);
+    const hhStart = firstMarker ? weekByPeriod(firstMarker) : knownStart(entries) ?? memberStart(l.joined, own?.last ?? null);
+    const join = weekOf(l.joined);
+    const first = join.start.getTime() > hhStart.start.getTime() ? join : hhStart;
+    if (first.end.getTime() <= limit.getTime()) out.add(l.citizen_id);
+  }
+  return out;
+}
+
 /** Próxima semana a fechar do domicílio, se já terminou até `now` (§5.2). */
 export async function dueWeek(
   client: Pick<PoolClient, 'query'>,
@@ -352,23 +443,67 @@ export async function dueWeek(
     const t = await firstEntry(null);
     if (!t) return null;
     week = nextWeek(weekOf(t)); // primeira semana inteira
-    // Quem veio de outra unidade (domicílio anterior em household_members, ou "domicílio de um")
-    // já teve semanas fechadas lá: a unidade nova começa depois da última delas (sem cobrir duas vezes).
-    const covered = (
+    let known = false;
+    if (unit.kind === 'household') {
+      // Entrada no domicílio em hora virtual (0032), se todas são conhecidas: a unidade começa no
+      // menor início dos membros (memberStart). O "já estava no mundo" é pelo ÚLTIMO +1 até a
+      // entrada: quem foi rebaixado e promovido de novo, ou emigrou e voltou, entra no mundo de novo
+      // junto com o domicílio novo.
+      const start = knownStart(await memberEntries(client, unit.key, memberIds));
+      if (start) {
+        week = start;
+        known = true;
+      }
+    }
+    // Sem as entradas virtuais (vínculos antigos): quem veio de outra unidade (domicílio anterior em
+    // household_members, ou "domicílio de um") já teve semanas fechadas lá; a unidade nova começa
+    // depois da última delas (sem cobrir duas vezes). Com as entradas conhecidas, quem decide cada
+    // semana é a filiação histórica (memberOf), e o que já foi fechado em outra unidade não entra: senão
+    // o início dependeria da ordem dos fechamentos. Pelo mesmo motivo, o domicílio de que a pessoa saiu
+    // em vida com hora virtual (0030) também fica de fora.
+    const covered = known ? null : (
       await client.query<{ p: string | null }>(
         `SELECT max(k.period) AS p FROM economy_household_weeks k
           WHERE k.household_id <> $2 AND (k.household_id = ANY($1::uuid[])
-             OR k.household_id IN (SELECT household_id FROM household_members WHERE citizen_id = ANY($1::uuid[])))`,
+             OR k.household_id IN (SELECT household_id FROM household_members WHERE citizen_id = ANY($1::uuid[])
+                                      AND NOT (left_virtual_at IS NOT NULL AND left_reason IS DISTINCT FROM 'death')))`,
         [memberIds, unit.key],
       )
     ).rows[0]?.p;
     if (covered && covered >= week.period) week = nextWeek(weekByPeriod(covered));
+    // "Domicílio de um": não tem vínculo próprio; começa quando a pessoa sai em vida do domicílio
+    // (0030). Mesmo que o domicílio anterior ainda não tenha fechado essas semanas (recuperação), ele
+    // as cobre até a semana anterior à saída (memberOf): a unidade individual começa na semana da saída.
+    const leftVt = unit.kind !== 'solo' ? null : (
+      await client.query<{ t: Date | null }>(
+        `SELECT max(m.left_virtual_at) AS t FROM household_members m
+          WHERE m.citizen_id = ANY($1::uuid[]) AND m.household_id <> $2 AND m.left_virtual_at IS NOT NULL
+            AND m.left_reason IS DISTINCT FROM 'death'`,
+        [memberIds, unit.key],
+      )
+    ).rows[0]?.t;
+    if (leftVt) {
+      const from = weekOf(leftVt);
+      if (from.start.getTime() > week.start.getTime()) week = from;
+    }
   } else if (last.status === 'closed') {
     week = nextWeek(weekByPeriod(last.period));
   } else {
-    const t = await firstEntry(weekByPeriod(last.period).end); // voltou depois do congelamento
-    if (!t) return null;
-    week = weekOf(t);
+    // Voltou depois do congelamento: alguém entrou no mundo (+1 no livro) ou, em hora virtual (0032),
+    // entrou no domicílio depois da semana congelada (a semana da entrada já é da unidade, memberOf).
+    const frozenEnd = weekByPeriod(last.period).end;
+    const t = await firstEntry(frozenEnd);
+    const joined =
+      unit.kind !== 'household' ? null : (
+        await client.query<{ t: Date | null }>(
+          `SELECT min(joined_virtual_at) AS t FROM household_members
+            WHERE household_id = $1 AND citizen_id = ANY($2::uuid[]) AND left_at IS NULL AND joined_virtual_at >= $3`,
+          [unit.key, memberIds, frozenEnd],
+        )
+      ).rows[0]?.t ?? null;
+    const back = [t, joined].filter((x): x is Date => x !== null);
+    if (back.length === 0) return null;
+    week = weekOf(new Date(Math.min(...back.map((x) => x.getTime()))));
   }
   return week.end.getTime() <= now.getTime() ? { week, seq: (last?.seq ?? 0) + 1 } : null;
 }
@@ -496,6 +631,17 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   // mortos). Depois do marcador, economyUnits() não a lista mais. O morto sem nenhum movimento no livro
   // (morreu antes da 0017, backfill da 0024) nem chega aqui: não tem semana de entrada, e
   // economyUnits() não lista esse domicílio.
+  // Com a entrada em hora virtual (0032), ninguém em W também pode ser "ainda não entrou": o domicílio
+  // esvaziou (saída em vida) e alguém com vínculo aberto entra nele depois de W. Aí W congela como
+  // 'empty', sem pagar nem cobrar e sem liberar a casa (há vínculo aberto); a unidade volta na semana
+  // da entrada (dueWeek). Os mortos acima são só o caso em que todos os vínculos já saíram.
+  if (members.length === 0 && candidates.some((m) => m.open)) {
+    const summary = emptySummary(optionsVersion(o));
+    summary.frozen = 'empty';
+    summary.protected = o.protectSlice && candidates.some((m) => m.demotion_locked_reason === 'slice_protagonist');
+    await insertMarker(client, unit, w, due.seq, 'frozen', summary);
+    return { week: w, summary };
+  }
   const noneBelongs = members.length === 0;
   const scope = noneBelongs ? candidates : members;
   const ids = scope.map((m) => m.id);
@@ -525,9 +671,9 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
       await writeOffOpen(client, unit, cause, 'domicílio extinto');
       if (await releasePlace(client, unit)) summary.eviction = 'done';
     } else if (noneBelongs && !isProtected) {
-      // Todos os candidatos estão mortos (vínculos fechados por morte), mesmo com o motivo 'demoted' ou
-      // 'empty' pelo livro: a casa é liberada, para não ficar com dois domicílios na mesma casa (o
-      // freeResidence já a trata como livre). Dívida não há: nenhuma semana foi fechada antes.
+      // Todos os vínculos já saíram (o caso de vínculo aberto voltou acima), mesmo com o motivo
+      // 'demoted' ou 'empty' pelo livro: a casa é liberada, para não ficar com dois domicílios na mesma
+      // casa (o freeResidence já a trata como livre). Dívida não há: nenhuma semana foi fechada antes.
       if (await releasePlace(client, unit)) summary.eviction = 'done';
     }
     await insertMarker(client, unit, w, due.seq, 'frozen', summary);
@@ -616,7 +762,12 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
       (r) => r.citizen_id,
     ),
   );
-  const newcomers = live.filter((m) => !endowed.has(m.id) && ageAt(m.birth_date, w.end) >= ENDOWMENT_MIN_AGE);
+  // Quem, pelo histórico (0030/0032), já pertencia a outro domicílio numa semana anterior a W não
+  // recebe aqui: o dote é daquele domicílio, na primeira semana dele com a pessoa. Sem isso, na
+  // recuperação, a unidade nova que fechasse primeiro levaria o dote (dependeria da ordem dos jobs).
+  const eligible = live.filter((m) => !endowed.has(m.id) && ageAt(m.birth_date, w.end) >= ENDOWMENT_MIN_AGE);
+  const before = await belongedBefore(client, unit, eligible.map((m) => m.id), w);
+  const newcomers = eligible.filter((m) => !before.has(m.id));
   if (newcomers.length > 0) {
     // Parte da pessoa na despesa semanal × semanas, limitada pela faixa de renda dela no fim da
     // semana (célula derivada da ocupação vigente e da idade, como no rebaixamento).

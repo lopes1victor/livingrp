@@ -35,8 +35,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0029 | Índice `world_events_player_position_vt_idx` (`virtual_time`, só `player.position`) que a 0022 nunca criou: o nome que ela usou já era do índice da 0009, e o `IF NOT EXISTS` pulou. O índice da 0009 não muda | fix/0029-indice-posicao-virtual | 0009, 0022 | em revisão |
 | 0030 | Hora virtual da saída do domicílio: `household_members.left_virtual_at` (óbito e migração interna; backfill das saídas por morte pela hora do evento `death`) | fix/F3-mortes-reprocessar | 0017, 0024 | em revisão |
 | 0031 | Relações, parte 2 (ADR 0010 §6, §7.2; revisão do #68): só índices. `task_transitions_finished_vt_idx` (fila do consumidor em tempo virtual), `commitments_open_kind_idx` e `commitments_open_parties_idx` (verificadores e poda), BRIN em `created_at` de `social_acts`, `relationship_entries` e `commitment_events` (`/metrics` por janela). Único parcial `commitment_events_ledger_once_idx` (um lançamento resolve no máximo um `pay`, revisão do #71). | feat/F4-05-relacoes-p2 | 0010, 0028 | em revisão |
+| 0032 | Hora virtual da entrada no domicílio: `household_members.joined_virtual_at` (gerador, nascimento e seed; backfill pelo evento do livro demográfico com movimento +1 do cidadão gravado até a entrada) | feat/F4-01-entrada-virtual | 0001, 0017, 0030 | em revisão |
 
-Próximo livre: 0032.
+Próximo livre: 0033.
 
 ## Regras
 

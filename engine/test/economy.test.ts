@@ -30,9 +30,10 @@ import {
   requestPayPlayer,
   sinkToWorld,
 } from '../src/domain/ledger/index.js';
-import { demote, generateIndividuals, moveCell, moveCitizen, openEvent, seedPopulationMvp } from '../src/domain/population/index.js';
+import { demote, generateIndividuals, migrateIndividuals, moveCell, moveCitizen, openEvent, seedPopulationMvp } from '../src/domain/population/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { seedCarlos } from '../src/seed/carlos.js';
+import { dueWeek } from '../src/domain/economy/close.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 });
@@ -119,7 +120,8 @@ async function mkHousehold(p: Pool, spec: HouseholdSpec): Promise<Household> {
          VALUES ($1, 'npc', $2, 'Economia', $3, 'm', $4, 'individual', $5)`,
         [id, `Pessoa${i}`, person.birth ?? '1990-01-01', region, person.locked ?? null],
       );
-      await c.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, $3)`, [hh, id, i === 0 ? 'head' : 'relative']);
+      // Entrada em hora virtual (0032), como no gerador: a mesma hora do evento do livro.
+      await c.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, $3, $4)`, [hh, id, i === 0 ? 'head' : 'relative', vt]);
       await moveCitizen(c, ev!, id, region, 1);
       if (spec.cause?.startsWith('event:')) {
         // Promoção: a pessoa sai de uma célula agregada da região (o evento fecha a conta da região).
@@ -150,7 +152,7 @@ async function addPerson(p: Pool, hh: string, vt: Date, region = 'los_santos'): 
        VALUES ($1, 'npc', 'Chegada', 'Economia', '1995-05-05', 'f', $2, 'individual')`,
       [id, region],
     );
-    await c.query(`INSERT INTO household_members (household_id, citizen_id, role) VALUES ($1, $2, 'relative')`, [hh, id]);
+    await c.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, 'relative', $3)`, [hh, id, vt]);
     const ev = await openEvent(c, { idempotency_key: `seed:eco:add:${id}`, type: 'seed', caused_by: 'seed:eco', virtual_time: vt });
     await moveCitizen(c, ev!, id, region, 1);
     return id;
@@ -415,7 +417,7 @@ describe('domicílio de mortos sem semana qualificável (não bloqueante da revi
     await markCitizenDead(pool, { citizenId: h.ids[0]!, causedBy: 'tick:demographic:ecodd', virtualTime: at(0, 3) });
     await markCitizenDead(pool, { citizenId: h.ids[1]!, causedBy: 'tick:demographic:ecodd', virtualTime: at(0, 4) });
     expect(await listed(h.hh)).toBe(true);
-    expect(await placeOf(h.hh)).toBe(h.place);
+    expect((await pool.query('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0].place_id).toBe(h.place);
     await pass(pool, at(3), [h.unit]);
     expect((await markers(pool, h.hh)).map((x) => [x.period, x.status, x.summary.frozen, x.summary.members, x.summary.eviction])).toEqual([
       [P(2), 'frozen', 'extinct', 0, 'done'],
@@ -872,6 +874,164 @@ async function dump(p: Pool): Promise<unknown> {
   const endow = await p.query(`SELECT citizen_id, household_id, amount_cents, period FROM economy_endowments ORDER BY citizen_id`);
   return { tx: tx.rows, debts: debtRows.rows, payments: payments.rows, memories: mem.rows, markers: marks.rows, arrears: arrears.rows, endow: endow.rows };
 }
+
+describe('filiação em hora virtual (0030 + 0032): troca de domicílio no meio da recuperação', () => {
+  /** Semanas da unidade: período, status e resumo (o resumo não tem ids). */
+  const weeks = async (key: string) => (await markers(pool, key)).map((k) => ({ period: k.period, status: k.status, summary: k.summary }));
+  const members = async (key: string) => (await markers(pool, key)).map((k) => [k.period, k.summary.members]);
+  /** Fecha cada unidade até `now`, na ordem dada (várias passadas, se preciso). */
+  const closeAll = async (units: EconomyUnit[], now: Date) => {
+    for (const u of units) for (let i = 0; i < 4; i++) await pass(pool, now, [u]);
+  };
+
+  it('saída em vida na migração interna: o domicílio antigo conta a pessoa até a semana anterior à saída, e o "domicílio de um" dela começa na semana da saída, em tempo real e na recuperação', async () => {
+    const rt = await mkHousehold(pool, { people: [{ salary: 40_000 }, { salary: 30_000 }] });
+    const rec = await mkHousehold(pool, { people: [{ salary: 40_000 }, { salary: 30_000 }] });
+    // Saída parcial (só o segundo membro) na quarta da P(4); left_virtual_at = hora da migração (0030).
+    const leave = (h: Household) =>
+      withTransaction(pool, (c) =>
+        migrateIndividuals(c, { citizenIds: [h.ids[1]!], toRegion: 'sandy_shores', idempotencyKey: `ecojv:mig:${h.hh}`, causedBy: 'tick:ecojv', virtualTime: at(3, 2) }),
+      );
+    const solo = (h: Household): EconomyUnit => ({ key: h.ids[1]!, kind: 'solo' });
+
+    // Tempo real: P(2) e P(3) fecham antes da migração; o resto depois.
+    await closeAll([rt.unit], at(3));
+    expect((await leave(rt)).membersLeft).toEqual([rt.ids[1]]);
+    await closeAll([rt.unit, solo(rt)], at(6));
+    // Recuperação: a migração já está gravada quando nada foi fechado; o "domicílio de um" fecha antes do domicílio.
+    expect((await leave(rec)).membersLeft).toEqual([rec.ids[1]]);
+    await closeAll([solo(rec), rec.unit], at(6));
+
+    expect(await members(rt.hh)).toEqual([[P(2), 2], [P(3), 2], [P(4), 1], [P(5), 1], [P(6), 1]]);
+    expect(await members(rt.ids[1]!)).toEqual([[P(4), 1], [P(5), 1], [P(6), 1]]);
+    expect(await weeks(rec.hh)).toEqual(await weeks(rt.hh));
+    expect(await weeks(rec.ids[1]!)).toEqual(await weeks(rt.ids[1]!));
+    // Os salários de quem saiu (períodos pagos, de que conta e com que causa) são os mesmos nos dois modos.
+    const wagesOf = async (h: Household) =>
+      (
+        await pool.query<{ n: string; caused_by: string; to_solo: boolean }>(
+          `SELECT split_part(x.idempotency_key, ':', 4) AS n, x.caused_by,
+                  bool_or(a.owner_kind = 'citizen') AS to_solo
+             FROM ledger_transactions x JOIN ledger_entries e ON e.transaction_id = x.id AND e.amount_cents > 0
+             JOIN accounts a ON a.id = e.account_id
+            WHERE x.idempotency_key LIKE $1 GROUP BY x.id ORDER BY split_part(x.idempotency_key, ':', 4)::int`,
+          [`econ:wage:${h.occs[1]}:%`],
+        )
+      ).rows;
+    const paid = await wagesOf(rt);
+    expect(paid.length).toBeGreaterThan(0);
+    expect(await wagesOf(rec)).toEqual(paid);
+  });
+
+  it('troca de domicílio (sai de um, entra em outro na mesma hora virtual): cada semana conta a pessoa numa unidade só, igual em tempo real e na recuperação', async () => {
+    const make = async () => ({ from: await mkHousehold(pool, { people: [{}, { salary: 30_000 }] }), to: await mkHousehold(pool, { people: [{}] }) });
+    const rt = await make();
+    const rec = await make();
+    // A segunda pessoa de `from` vai para `to` na quarta da P(4): saída e entrada em hora virtual.
+    const swap = (x: { from: Household; to: Household }) =>
+      withTransaction(pool, async (c) => {
+        const who = x.from.ids[1]!;
+        await c.query(`UPDATE household_members SET left_at = now(), left_virtual_at = $3 WHERE household_id = $1 AND citizen_id = $2`, [x.from.hh, who, at(3, 2)]);
+        await c.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, 'relative', $3)`, [x.to.hh, who, at(3, 2)]);
+      });
+
+    await closeAll([rt.from.unit, rt.to.unit], at(3));
+    await swap(rt);
+    await closeAll([rt.from.unit, rt.to.unit], at(6));
+    await swap(rec);
+    await closeAll([rec.to.unit, rec.from.unit], at(6));
+
+    expect(await members(rt.from.hh)).toEqual([[P(2), 2], [P(3), 2], [P(4), 1], [P(5), 1], [P(6), 1]]);
+    expect(await members(rt.to.hh)).toEqual([[P(2), 1], [P(3), 1], [P(4), 2], [P(5), 2], [P(6), 2]]);
+    expect(await weeks(rec.from.hh)).toEqual(await weeks(rt.from.hh));
+    expect(await weeks(rec.to.hh)).toEqual(await weeks(rt.to.hh));
+  });
+
+  it('domicílio novo formado por quem já estava no mundo começa na semana da entrada (sem buraco entre a unidade antiga e a nova)', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    const hh = randomUUID();
+    await withTransaction(pool, async (c) => {
+      await c.query(`INSERT INTO households (id, address, region) VALUES ($1, 'Rua Nova', 'los_santos')`, [hh]);
+      await c.query(`UPDATE household_members SET left_at = now(), left_virtual_at = $2 WHERE household_id = $1`, [h.hh, at(2, 3)]);
+      await c.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, 'head', $3)`, [hh, h.ids[0], at(2, 3)]);
+    });
+    await closeAll([{ key: hh, kind: 'household' }, h.unit], at(6));
+    // A pessoa está no livro desde a P(1) e trocou de domicílio na quinta da P(3): o antigo a conta na
+    // P(2); o novo, a partir da P(3), a semana da troca.
+    expect((await members(h.hh))[0]).toEqual([P(2), 1]);
+    expect(await members(hh)).toEqual([[P(3), 1], [P(4), 1], [P(5), 1], [P(6), 1]]);
+    expect((await markers(pool, h.hh)).filter((k) => k.period === P(3) && k.summary.members > 0)).toEqual([]);
+  });
+
+  it('quem sai em vida na primeira semana inteira do domicílio recebe o dote na unidade nova (revisão do #76)', async () => {
+    for (const order of ['rt', 'rec'] as const) {
+      const h = await mkHousehold(pool, { people: [{}, {}] }); // entrada at(0,2): o domicílio começa na P(2)
+      const solo: EconomyUnit = { key: h.ids[1]!, kind: 'solo' };
+      const leave = () =>
+        withTransaction(pool, (c) =>
+          migrateIndividuals(c, { citizenIds: [h.ids[1]!], toRegion: 'sandy_shores', idempotencyKey: `ecojv:dote:${h.hh}`, causedBy: 'tick:ecojv', virtualTime: at(1, 2) }),
+        ); // sai na quarta da P(2): não pertence a nenhuma semana do domicílio
+      if (order === 'rt') {
+        await leave();
+        await closeAll([h.unit, solo], at(4));
+      } else {
+        await leave();
+        await closeAll([solo, h.unit], at(4));
+      }
+      const e = await pool.query<{ citizen_id: string; household_id: string; period: string }>(
+        'SELECT citizen_id, household_id, period FROM economy_endowments WHERE citizen_id = ANY($1::uuid[]) ORDER BY citizen_id',
+        [h.ids],
+      );
+      expect(new Map(e.rows.map((r) => [r.citizen_id, [r.household_id, r.period]]))).toEqual(
+        new Map([
+          [h.ids[0]!, [h.hh, P(2)]],
+          [h.ids[1]!, [h.ids[1]!, P(2)]],
+        ]),
+      );
+      expect(await members(h.hh)).toEqual([[P(2), 1], [P(3), 1], [P(4), 1]]);
+    }
+  });
+
+  it('o "já estava no mundo" do início do domicílio é o último +1 até a entrada: quem volta ao mundo junto com o domicílio novo começa na primeira semana inteira', async () => {
+    const h = await mkHousehold(pool, { people: [{}] }); // +1 em at(0,2)
+    const hh = randomUUID();
+    await withTransaction(pool, async (c) => {
+      await c.query(`UPDATE household_members SET left_at = now(), left_virtual_at = $2 WHERE household_id = $1`, [h.hh, at(2, 3)]);
+      await c.query(`INSERT INTO households (id, address, region) VALUES ($1, 'Rua Nova', 'los_santos')`, [hh]);
+      // Emigra na quinta da P(3) (-1 no livro) e volta (+1, imigração) junto com o domicílio novo, na quarta da P(5).
+      const out = await openEvent(c, { idempotency_key: `ecojv:sai:${hh}`, type: 'emigration', caused_by: 'seed:eco', virtual_time: at(2, 3) });
+      await moveCitizen(c, out!, h.ids[0]!, 'los_santos', -1);
+      const ev = await openEvent(c, { idempotency_key: `ecojv:volta:${hh}`, type: 'immigration', caused_by: 'seed:eco', virtual_time: at(4, 2) });
+      await moveCitizen(c, ev!, h.ids[0]!, 'los_santos', 1);
+      await c.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, 'head', $3)`, [hh, h.ids[0], at(4, 2)]);
+    });
+    const due = await dueWeek(pool, { key: hh, kind: 'household' }, [h.ids[0]!], at(9));
+    expect(due?.week.period).toBe(P(6));
+  });
+
+  it('domicílio vazio numa semana e com entrada depois dela: congela como "empty", sem liberar a casa, e volta na semana da entrada', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    const g = await mkHousehold(pool, { people: [{}] });
+    // O morador sai em vida na quinta da P(3); quem estava em g entra em h na quarta da P(5).
+    await withTransaction(pool, async (c) => {
+      await c.query(`UPDATE household_members SET left_at = now(), left_virtual_at = $2 WHERE household_id = $1`, [h.hh, at(2, 3)]);
+      await c.query(`UPDATE household_members SET left_at = now(), left_virtual_at = $2 WHERE household_id = $1`, [g.hh, at(4, 2)]);
+      await c.query(`INSERT INTO household_members (household_id, citizen_id, role, joined_virtual_at) VALUES ($1, $2, 'head', $3)`, [h.hh, g.ids[0], at(4, 2)]);
+    });
+    await closeAll([h.unit], at(7));
+    expect((await markers(pool, h.hh)).map((k) => [k.period, k.status, k.summary.frozen ?? null, k.summary.members])).toEqual([
+      [P(2), 'closed', null, 1],
+      [P(3), 'frozen', 'empty', 0],
+      [P(5), 'closed', null, 1],
+      [P(6), 'closed', null, 1],
+      [P(7), 'closed', null, 1],
+    ]);
+    expect((await pool.query<{ place_id: string | null }>('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0]!.place_id).toBe(h.place);
+    expect((await markers(pool, h.hh)).find((k) => k.period === P(3))?.summary.eviction).toBe('none');
+    // Nada mais a fechar até a P(7): a unidade não volta sem gravar nada.
+    expect(await pass(pool, at(7), [h.unit])).toMatchObject({ closed: 0, frozen: 0, failed: 0 });
+  });
+});
 
 describe('ECO-15: recuperação de 8 semanas igual ao tempo real', () => {
   let a: TestDatabase;
