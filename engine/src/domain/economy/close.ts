@@ -25,10 +25,14 @@ import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from './weeks.
  * qualquer ordem de jobs) grava o mesmo.
  * O congelamento (extinto × rebaixado × vazio) também vem do histórico (última saída de cada
  * membro no livro demográfico), não do status atual.
- * Limites conhecidos (estado atual, não histórico): a filiação ao domicílio usa household_members
- * aberto (left_at nulo; a saída com hora virtual é de outro PR, 0024); a casa (households.place_id);
- * a proteção do recorte (demotion_locked_reason); o "ocupado" que adia o despejo (inerente: é o
- * estado do jogo agora); e o disponível do repasse e das despesas é limitado pelas reservas atuais.
+ * Filiação: a 0024 fecha o vínculo do morto (left_at em hora REAL, left_reason = 'death') no
+ * COMMIT do óbito. Para a semana W, a unidade tem os vínculos abertos e os fechados por morte com
+ * a morte (livro demográfico) a partir do início de W: o morto pertence às semanas em que viveu.
+ * Limites conhecidos (estado atual, não histórico): a saída por outro motivo (a migração interna
+ * grava left_at real sem left_reason) tira a pessoa do domicílio antigo já nas semanas ainda não
+ * fechadas antes da saída; a casa (households.place_id); a proteção do recorte
+ * (demotion_locked_reason); o "ocupado" que adia o despejo (inerente: é o estado do jogo agora); e
+ * o disponível do repasse e das despesas é limitado pelas reservas atuais.
  *
  * Ordem de travas (§5.3): cidadãos do domicílio (id) → domicílio → contas (pessoais em ordem de
  * id; a do domicílio pelo ledger) → casa (só no despejo) → relógio no COMMIT.
@@ -82,6 +86,10 @@ interface Member {
   status: string;
   population_tier: string | null;
   demotion_locked_reason: string | null;
+  /** Vínculo aberto (left_at nulo). */
+  open: boolean;
+  /** Hora virtual da morte (livro demográfico), se o vínculo foi fechado por morte. */
+  death_vt: Date | null;
 }
 
 export interface WeekSummary {
@@ -130,27 +138,75 @@ function rentFor(region: string, size: number, p: EconomyPrices): number {
   return row[size <= 1 ? 0 : size === 2 ? 1 : size <= 4 ? 2 : 3];
 }
 
-/** Membros (travados em ordem de id). */
-async function lockMembers(client: PoolClient, unit: EconomyUnit): Promise<Member[]> {
-  const sql =
-    unit.kind === 'household'
-      ? `SELECT c.id, c.birth_date::text AS birth_date, c.status, c.population_tier, c.demotion_locked_reason
-           FROM household_members m JOIN citizens c ON c.id = m.citizen_id
-          WHERE m.household_id = $1 AND m.left_at IS NULL AND c.kind = 'npc'
-          ORDER BY c.id FOR UPDATE OF c`
-      : `SELECT id, birth_date::text AS birth_date, status, population_tier, demotion_locked_reason
-           FROM citizens WHERE id = $1 AND kind = 'npc' FOR UPDATE`;
-  return (await client.query<Member>(sql, [unit.key])).rows;
+/**
+ * Hora virtual da morte de m.citizen_id pelo livro demográfico (evento 'death'), ou NULL.
+ * A 0024 fecha o vínculo do morto (left_at em hora REAL, left_reason = 'death') no COMMIT do
+ * óbito; a filiação da semana W vem do histórico: vínculo aberto, ou fechado por morte com a
+ * morte a partir do início de W (o morto ainda pertence às semanas em que viveu).
+ */
+const DEATH_VT_SQL = `(SELECT max(de.virtual_time) FROM demographic_moves dm JOIN demographic_events de ON de.id = dm.event_id
+                        WHERE dm.citizen_id = m.citizen_id AND de.type = 'death')`;
+
+/** Filiação de household_members `m` a partir do instante $2 (NULL = desde sempre). */
+export const MEMBER_SINCE_SQL = `(m.left_at IS NULL OR (m.left_reason = 'death' AND ($2::timestamptz IS NULL OR ${DEATH_VT_SQL} >= $2::timestamptz)))`;
+
+/** Início da próxima semana da unidade (a seguinte à última fechada), ou null sem semana fechada. */
+async function nextWeekStart(client: Pick<PoolClient, 'query'>, unit: EconomyUnit): Promise<Date | null> {
+  const last = (
+    await client.query<{ period: string }>(`SELECT period FROM economy_household_weeks WHERE household_id = $1 ORDER BY seq DESC LIMIT 1`, [unit.key])
+  ).rows[0];
+  return last ? nextWeek(weekByPeriod(last.period)).start : null;
 }
 
-/** Ids dos membros, sem trava (pré-checagem barata do worker). */
+/**
+ * Membros candidatos às próximas semanas (travados em ordem de id, inclusive mortos): vínculos
+ * abertos e os fechados por morte a partir do início da próxima semana da unidade. O chamador
+ * filtra depois pela semana devida (memberOf).
+ */
+async function lockMembers(client: PoolClient, unit: EconomyUnit): Promise<Member[]> {
+  if (unit.kind === 'solo') {
+    return (
+      await client.query<Member>(
+        `SELECT id, birth_date::text AS birth_date, status, population_tier, demotion_locked_reason, true AS open, NULL::timestamptz AS death_vt
+           FROM citizens WHERE id = $1 AND kind = 'npc' FOR UPDATE`,
+        [unit.key],
+      )
+    ).rows;
+  }
+  const since = await nextWeekStart(client, unit);
+  // FOR UPDATE não aceita DISTINCT: um cidadão com mais de um vínculo no domicílio (saiu e voltou)
+  // vem em mais de uma linha; fica a do vínculo aberto, se houver.
+  const rows = (
+    await client.query<Member>(
+      `SELECT c.id, c.birth_date::text AS birth_date, c.status, c.population_tier, c.demotion_locked_reason,
+              (m.left_at IS NULL) AS open, ${DEATH_VT_SQL} AS death_vt
+         FROM household_members m JOIN citizens c ON c.id = m.citizen_id
+        WHERE m.household_id = $1 AND c.kind = 'npc' AND ${MEMBER_SINCE_SQL}
+        ORDER BY c.id, (m.left_at IS NULL) DESC FOR UPDATE OF c`,
+      [unit.key, since],
+    )
+  ).rows;
+  return rows.filter((r, i) => i === 0 || rows[i - 1]!.id !== r.id);
+}
+
+/** Pertence à unidade na semana W: vínculo aberto, ou fechado por morte a partir do início de W. */
+function memberOf(m: Member, w: Week): boolean {
+  return m.open || (m.death_vt !== null && m.death_vt.getTime() >= w.start.getTime());
+}
+
+/** Ids dos membros candidatos, sem trava (pré-checagem barata do worker). */
 export async function memberIdsOf(client: Pick<PoolClient, 'query'>, unit: EconomyUnit): Promise<string[]> {
-  const sql =
-    unit.kind === 'household'
-      ? `SELECT c.id FROM household_members m JOIN citizens c ON c.id = m.citizen_id
-          WHERE m.household_id = $1 AND m.left_at IS NULL AND c.kind = 'npc' ORDER BY c.id`
-      : `SELECT id FROM citizens WHERE id = $1 AND kind = 'npc'`;
-  return (await client.query<{ id: string }>(sql, [unit.key])).rows.map((r) => r.id);
+  if (unit.kind === 'solo') {
+    return (await client.query<{ id: string }>(`SELECT id FROM citizens WHERE id = $1 AND kind = 'npc'`, [unit.key])).rows.map((r) => r.id);
+  }
+  const since = await nextWeekStart(client, unit);
+  return (
+    await client.query<{ id: string }>(
+      `SELECT DISTINCT c.id FROM household_members m JOIN citizens c ON c.id = m.citizen_id
+        WHERE m.household_id = $1 AND c.kind = 'npc' AND ${MEMBER_SINCE_SQL} ORDER BY c.id`,
+      [unit.key, since],
+    )
+  ).rows.map((r) => r.id);
 }
 
 /**
@@ -425,13 +481,16 @@ function emptySummary(version: string): WeekSummary {
  * Devolve null se não há semana devida.
  */
 export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: Date, o: EconomyOptions): Promise<{ week: Week; summary: WeekSummary } | null> {
-  const members = await lockMembers(client, unit);
+  const candidates = await lockMembers(client, unit);
   if (unit.kind === 'household') await client.query('SELECT 1 FROM households WHERE id = $1 FOR UPDATE', [unit.key]);
-  if (members.length === 0) return null;
-  const ids = members.map((m) => m.id);
-  const due = await dueWeek(client, unit, ids, now);
+  if (candidates.length === 0) return null;
+  const due = await dueWeek(client, unit, candidates.map((m) => m.id), now);
   if (!due) return null;
   const w = due.week;
+  // Filiação de W pelo histórico: o morto pertence às semanas em que viveu (inclusive a da morte).
+  const members = candidates.filter((m) => memberOf(m, w));
+  if (members.length === 0) return null;
+  const ids = members.map((m) => m.id);
   const cause = causeOf(w);
   const vt = weekInstant(w);
   const version = optionsVersion(o);

@@ -195,7 +195,9 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
   const qbox = Number(flows.qbox);
   const delta = Number(flows.delta);
   // ΔM_ativo = emitido + qbox − absorvido − Δcongelado (§9): o movimento das contas ativas mais o
-  // das congeladas tem de fechar exatamente com os fluxos do mundo e do jogador.
+  // das congeladas tem de fechar exatamente com os fluxos do mundo e do jogador. O Δcongelado cancela
+  // dos dois lados (other = delta − issued − qbox + sunk): o balanço exato não depende da partição;
+  // o congelado só pesa na faixa per capita, abaixo.
   const activeDelta = delta - frozenDelta;
   const other = activeDelta - (issued + qbox - sunk - frozenDelta);
   const endowment = Number(flows.endowment);

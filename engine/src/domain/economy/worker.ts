@@ -1,7 +1,7 @@
 import type { Logger } from 'pino';
 import { withTransaction, type Pool } from '../../db.js';
 import { computeEconomyCheck } from './checks.js';
-import { closeNextWeek, dueWeek, memberIdsOf, type EconomyOptions, type EconomyUnit } from './close.js';
+import { closeNextWeek, dueWeek, MEMBER_SINCE_SQL, memberIdsOf, type EconomyOptions, type EconomyUnit } from './close.js';
 import { closeCohortWeek } from './cohorts.js';
 import { nextWeek, weekByPeriod, weekOf } from './weeks.js';
 
@@ -26,9 +26,20 @@ export interface EconomyPassReport {
 }
 
 async function units(pool: Pool): Promise<EconomyUnit[]> {
+  // Domicílios com vínculo aberto, e os que têm membro que saiu por MORTE (0024) a partir do início
+  // da próxima semana deles: a semana da morte ainda é deles (salário do período anterior à morte;
+  // congelar e extinguir quando o último membro morre). Mesma filiação de close.ts (MEMBER_SINCE_SQL).
+  // nx.start: início da semana seguinte à última fechada do domicílio (rótulo ISO 'IYYY-"W"IW').
+  const since = MEMBER_SINCE_SQL.replaceAll('$2::timestamptz', 'nx.start');
   const hh = await pool.query<{ id: string }>(
-    `SELECT DISTINCT m.household_id AS id FROM household_members m JOIN citizens c ON c.id = m.citizen_id
-      WHERE m.left_at IS NULL AND c.kind = 'npc' ORDER BY 1`,
+    `SELECT DISTINCT m.household_id AS id
+       FROM household_members m JOIN citizens c ON c.id = m.citizen_id
+       LEFT JOIN LATERAL (
+         SELECT (to_date(k.period, 'IYYY-"W"IW')::timestamp AT TIME ZONE 'UTC') + interval '7 days' AS start
+           FROM economy_household_weeks k WHERE k.household_id = m.household_id ORDER BY k.seq DESC LIMIT 1
+       ) nx ON true
+      WHERE c.kind = 'npc' AND ${since}
+      ORDER BY 1`,
   );
   const solo = await pool.query<{ id: string }>(
     `SELECT c.id FROM citizens c
