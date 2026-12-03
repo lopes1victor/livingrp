@@ -447,6 +447,39 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
   alerta `position_jump` (evento `task.position_jump`) e fica a âncora do materialize.
 - A rotina (C4) não move quem tem a tarefa ativa (gancho `RoutineGuards`).
 
+### Densidade física por região (F3-08, `src/tasks/density.ts`)
+
+- Teto de NPCs fisicamente materializados por região: `LW_PHYS_MAX_PER_REGION` (padrão 15, faixa
+  10–20, documento §5.5). Ocupa vaga quem a tarefa mais recente com situação física marca como
+  `materialize_sent`, `materialized` ou `dematerialize_sent` (o pedido em voo já conta; terminal
+  encerrada há mais de 24 h não conta), mais os NPCs do ponto de extensão `PhysicalAmbient`
+  (ambientação da camada A do ADR 0007, vazio por ora). A região é a do ponto do `npc.materialize`
+  (`params.physical_region`, herdada pelos sucessores); o padrão de região por ponto é ilustrativo
+  (ao norte de y = 1300 é `sandy_shores`) e trocável (`regionOf`).
+- Sem vaga, o pedido **não falha**: fica adiado com `params.materialize_deferred` (código
+  `region_density_cap`) e um evento `task.materialize_deferred` no primeiro adiamento. O PICKUP
+  segue a viagem abstrata e pede de novo a cada tick rápido no raio; os outros esperam em
+  `queued` e o tick rápido (`tasks:density_retry`) reavalia.
+- Prioridade: tarefa com jogador, depois `slice_protagonist`, depois o mais perto do jogador
+  (empate pelo id). Pedido adiado fresco (reavaliado há ≤ 180 s virtuais) e de prioridade maior
+  segura a vez. Sem vaga, o de menor prioridade da extensão que não esteja em tarefa ativa de
+  PICKUP/DRIVE_TO recebe o pedido de sair (sempre fora da visão: `npc.dematerialize` `when_hidden`).
+  O teto nunca tira NPC de tarefa: um episódio físico em curso (retry, entidade herdada) mantém a vaga.
+- Episódio que acaba sem entidade sai da conta na hora: `npc.materialize` que falha de vez grava
+  `physical: 'none'`; `npc.dematerialize` que falha numa tarefa encerrada também, com `system_alerts`
+  `physical.dematerialize_failed`.
+- **O teto do motor manda.** O `lw_npc_max_physical` da ponte é rede de segurança (padrão 30, regra
+  `≥ LW_PHYS_MAX_PER_REGION × regiões com jogador`). Um `rejected capacity` da ponte vira adiamento
+  (`region_density_cap`, `reason: 'bridge_capacity'`), sem gastar tentativa; pede de novo depois de 15 s reais.
+- Índices parciais da contagem e da fila dos adiados: migração 0027.
+- Trava: advisory `physical:region:<r>` tomada sem esperar (`pg_try_advisory_xact_lock`); ocupada,
+  o pedido fica para o próximo tick. Dois pedidos nunca passam juntos e não há ciclo de travas
+  com o tick que percorre vários cidadãos.
+- `/v1/admin/metrics` → `physical`: `max_per_region`, `physical_npcs` (por região, do banco),
+  `deferred_requests` e `full_since` (do líder). O tick rápido (`tasks:density_watch`) grava um
+  `system_alerts` `physical.region_density_full` por episódio quando o teto fica cheio por mais de
+  `LW_PHYS_FULL_ALERT_MIN` minutos reais.
+
 ## Camadas de atividade A/B/C (ADR 0007, F3-07)
 
 - **Estado**: `citizen_activity` (camada, relevância, `next_a_at`, `next_b_at`), `citizen_activity_log`

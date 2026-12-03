@@ -14,6 +14,7 @@ import { EventHandlerRegistry } from '../src/events/registry.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
+import { PhysicalDensity } from '../src/tasks/density.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 import { insertNpc } from './helpers/npc.js';
@@ -50,7 +51,9 @@ const HOSPITAL: ResolvedLocation = {
 /** Monta engine + registros (como o runtime faz). `fresh` = "reinício": instâncias novas, mesmo banco. */
 async function boot(): Promise<void> {
   clock = await VirtualClock.resume(db.pool, { scale: 60, realNow: () => real.t });
-  engine = new TaskEngine({ clock, logger });
+  // Os NPCs físicos dos casos se acumulam no mesmo banco (ninguém limpa a ponte de mentira): o
+  // teto por região (F3-08, padrão 15) não é o assunto daqui.
+  engine = new TaskEngine({ clock, logger, density: new PhysicalDensity({ maxPerRegion: 1000 }) });
   outbox = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
   events = new EventHandlerRegistry();
   ticks = new TickRegistry();

@@ -61,6 +61,10 @@ export const configFields = z
     LW_POP_DEMOTION_RECENT_DAYS: z.coerce.number().int().min(1).max(365).default(30),
     // Raio (m) entre a posição lógica do NPC e o jogador em que o PICKUP fora de cena materializa.
     LW_MATERIALIZE_RADIUS_M: z.coerce.number().positive().max(2000).default(300),
+    // Densidade física (F3-08, documento §5.5): teto de NPCs materializados por região (10–20) e
+    // minutos reais de teto cheio até virar alerta (system_alerts physical.region_density_full).
+    LW_PHYS_MAX_PER_REGION: z.coerce.number().int().min(10).max(20).default(15),
+    LW_PHYS_FULL_ALERT_MIN: z.coerce.number().int().min(1).max(1440).default(5),
     // Validade (s reais) do último player.position do jogador para o raio de materialização.
     LW_PLAYER_POSITION_TTL_S: z.coerce.number().positive().max(3600).default(30),
     // Folga somada ao deadline (prazo para COMEÇAR) e ao teto de execução antes de o motor
