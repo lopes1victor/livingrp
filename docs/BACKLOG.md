@@ -95,6 +95,11 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
     A IA só explica o voto ou dá o tom da fala; ela nunca decide o voto.
   - **Lobby e negociação política por conversa:** o jogador conversa com políticos NPC (telefone ou presencial) para pedir apoio, oferecer cargo, emenda ou apoio em troca de voto, ou pressionar. A IA classifica a fala em atos políticos tipados (`ask_support`, `offer_appointment`, `offer_amendment`, `threat`, `promise`...). As regras avaliam se o NPC aceita, conforme interesses, relacionamento e temperamento, e registram o acordo como **compromisso rastreável**: promessa cumprida ou quebrada mexe no relacionamento e no carma.
   - **Corrupção e investigação:** ofertas ilegais (propina) são atos possíveis, mas deixam rastro no ledger e em eventos, e podem ser descobertas (documento §10). Nenhum atalho fora das regras.
+- **Fase 5, ordem de prisão executada no mundo (decisão do usuário, 03/12/2026):** uma prisão é cumprida de fato por NPCs policiais. Viaturas vão até o alvo, procuram, abordam, perseguem se ele fugir, prendem e levam à delegacia ou prisão. Usa a mesma base física do Carlos: `npc.materialize`, `npc.drive_to`, spawn fora da visão, stuck e recuperação, e encadeamento por resultado.
+  - **Base legal obrigatória:** o governador não prende ninguém diretamente. A ordem só vira tarefa policial com mandado judicial (juiz NPC decide por regras e provas) ou com flagrante registrado. O validador recusa uma ordem sem base (`no_legal_basis`).
+  - **Abuso de poder:** se o governador pressionar a polícia a prender sem base, a pressão é um ato político possível, mas gera escândalo, custo de aprovação e carma, e pode virar investigação ou impeachment (documento §10).
+  - **Alvo fora de cena:** com o alvo offline ou longe de jogadores, a captura é resolvida pela simulação abstrata (chance por regras, conforme esconderijo, ajuda de terceiros e recursos da polícia), com o mesmo resultado registrado. Com o alvo jogador online, a abordagem é física e ele pode reagir, fugir ou se entregar.
+  - **Resultado sempre rastreável:** mandado, tarefa, tentativas, prisão ou fuga são eventos com `caused_by`, e a custódia entra no estado do cidadão.
 
 ## Pendências registradas
 
