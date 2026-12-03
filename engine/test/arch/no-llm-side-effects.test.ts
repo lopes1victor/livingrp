@@ -29,7 +29,18 @@ function buildGraph(): Map<string, Set<string>> {
       const spec = m[1] ?? m[2] ?? m[3];
       if (!spec) continue;
       if (spec.startsWith('.')) {
-        const target = resolve(dirname(file), spec).replace(/\.js$/, '.ts');
+        let target = resolve(dirname(file), spec).replace(/\.js$/, '.ts');
+        // import de diretório ('../ledger') → '../ledger/index.ts'
+        if (!target.endsWith('.ts')) {
+          const isDir = (() => {
+            try {
+              return statSync(target).isDirectory();
+            } catch {
+              return false;
+            }
+          })();
+          target = isDir ? join(target, 'index.ts') : `${target}.ts`;
+        }
         deps.add(relative(SRC, target).split(sep).join('/'));
       } else {
         // pacote: '@scope/pkg/sub' → '@scope/pkg'; 'pkg/sub' → 'pkg'; 'node:x' fica igual
@@ -64,6 +75,8 @@ function isForbidden(node: string): boolean {
     node === 'ioredis' ||
     node === 'redis' ||
     node === 'fastify' ||
+    node === 'undici' ||
+    /^(?:node:)?(?:http|https|http2|net|tls|dgram|child_process|worker_threads|cluster)$/.test(node) ||
     node === 'db.ts' ||
     node === 'migrate.ts' ||
     /(^|\/)(db|repo|repository|repositories|ledger|bridge|outbox|commands|http)(\/|\.ts$)/.test(node) ||
@@ -100,6 +113,16 @@ describe('ARC-01: módulos com LLM não têm efeito colateral', () => {
     ]);
     expect([...reach(fake, 'a.ts')].filter(isForbidden).sort()).toEqual(['db.ts', 'pg']);
     expect(isForbidden('http/routes/bridge.ts')).toBe(true);
+    for (const n of ['node:http', 'https', 'node:net', 'child_process', 'node:child_process', 'undici']) {
+      expect(isForbidden(n)).toBe(true);
+    }
     expect(isForbidden('domain/agent/intent.ts')).toBe(false);
+    expect(isForbidden('node:path')).toBe(false);
+  });
+
+  it('nenhum arquivo do agente nem que alcança o SDK chama fetch direto', () => {
+    const files = new Set([...llmFiles, ...[...graph.keys()].filter((f) => f.startsWith('domain/agent/'))]);
+    const offenders = [...files].filter((f) => /(?<![.\w])fetch\s*\(|globalThis\.fetch|XMLHttpRequest|WebSocket/.test(readFileSync(join(SRC, f), 'utf8')));
+    expect(offenders).toEqual([]);
   });
 });

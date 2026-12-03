@@ -105,6 +105,8 @@ export interface ValidatorConfig {
   deadlineSlackMinutes: number;
   /** Veículo `damaged` ainda serve (regra de C6). */
   allowDamagedVehicle: boolean;
+  /** Teto de salário diário (regra de C5): acima disso, só com confirmação. */
+  maxWageCentsPerDay: number;
 }
 
 export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
@@ -118,6 +120,7 @@ export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
   walkToVehicleMinutes: 2,
   deadlineSlackMinutes: 120,
   allowDamagedVehicle: true,
+  maxWageCentsPerDay: 200_000,
 };
 
 export type Outcome = 'accept' | 'decline' | 'negotiate' | 'clarify' | 'reply_only';

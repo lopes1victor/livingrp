@@ -346,16 +346,42 @@ export function toThirdPerson(raw: string): string {
   return g.slice(0, 200);
 }
 
-/** "R$ 150", "r$1.500,00", "200 reais" → centavos. */
-export function parseMoneyCents(c: string): number | undefined {
-  const m = /r\$\s?(\d[\d.,]*)/.exec(c) ?? /(\d[\d.,]*)\s?reais\b/.exec(c);
-  if (!m?.[1]) return undefined;
-  let raw = m[1].replace(/[.,]$/, '');
+/** "1.500,00" / "150,50" / "300" → centavos. */
+function toCents(numeral: string): number | undefined {
+  let raw = numeral.replace(/[.,]$/, '');
   if (raw.includes(',')) raw = raw.replace(/\./g, '').replace(',', '.');
   else if (/^\d{1,3}(?:\.\d{3})+$/.test(raw)) raw = raw.replace(/\./g, '');
   const value = Number(raw);
   if (!Number.isFinite(value) || value < 0) return undefined;
   return Math.round(value * 100);
+}
+
+/** "R$ 150", "r$1.500,00", "200 reais" → centavos (primeiro valor do texto normalizado). */
+export function parseMoneyCents(c: string): number | undefined {
+  const m = /r\$\s?(\d[\d.,]*)/.exec(c) ?? /(\d[\d.,]*)\s?reais\b/.exec(c);
+  return m?.[1] ? toCents(m[1]) : undefined;
+}
+
+const AMOUNT_RES: readonly RegExp[] = [
+  /r\$\s?(\d[\d.,]*)/g,
+  /(\d[\d.,]*)\s?(?:reais|real|conto|pila)\b/g,
+  /(\d[\d.,]*)\s?(?:por dia|ao dia|\/dia|diarios?|a diaria)\b/g,
+];
+
+/**
+ * Todos os valores monetários escritos literalmente na mensagem (texto CRU do jogador; a
+ * função normaliza). Âncora para salário vindo do parser: só vale número que o jogador disse.
+ */
+export function moneyAmountsInText(text: string): Set<number> {
+  const c = normalizeText(text);
+  const out = new Set<number>();
+  for (const re of AMOUNT_RES) {
+    for (const m of c.matchAll(re)) {
+      const cents = m[1] ? toCents(m[1]) : undefined;
+      if (cents !== undefined) out.add(cents);
+    }
+  }
+  return out;
 }
 
 export { stripAccents };

@@ -123,9 +123,10 @@ export class InMemoryAiBudget implements AiBudget {
     if (!rec || rec.status !== 'reserved') return;
     const cacheRead = usage.cache_read_input_tokens ?? 0;
     const cacheWrite = usage.cache_creation_input_tokens ?? 0;
-    // Escrita de cache é cobrada aqui pelo preço de entrada (estimativa conservadora).
+    // Escrita de cache custa mais que a entrada base (1,25× no TTL de 5 min, 2× no de 1 h):
+    // contamos 2× o preço de entrada como teto conservador.
     const tokens = usage.input_tokens + usage.output_tokens + cacheRead + cacheWrite;
-    const micro = estimateMicroUsd(this.opts.prices, usage.input_tokens + cacheWrite, usage.output_tokens, cacheRead);
+    const micro = estimateMicroUsd(this.opts.prices, usage.input_tokens + 2 * cacheWrite, usage.output_tokens, cacheRead);
     this.adjust(res.scopes, tokens - rec.tokens, micro - rec.microUsd);
     Object.assign(rec, { status: 'committed', tokens, microUsd: micro, usage });
   }

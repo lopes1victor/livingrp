@@ -3,6 +3,7 @@
 // recusado/inválido gera plano vazio (zero tarefas, zero comandos físicos).
 import type { ClarifyField, Intent, IntentKind } from '../intent.js';
 import { addMinutes, driveMinutes, etaMinutes, minutesBetween } from './eta.js';
+import { moneyAmountsInText } from '../parser/rules/RuleBasedIntentParser.js';
 import { guardGist } from './GistGuard.js';
 import {
   ACTIVE_STATUSES,
@@ -46,6 +47,16 @@ interface ValidateArgs {
   req: RequesterSnapshot;
   clock: VirtualClock;
   cfg: ValidatorConfig;
+  turn: TurnInput;
+}
+
+/** Dados do turno que as regras conferem contra a proposta do parser. */
+export interface TurnInput {
+  /**
+   * Texto CRU recebido do jogador. Valor monetário proposto pelo parser (possivelmente o LLM)
+   * só é aceito se aparecer literalmente aqui. Ausente = nada ancorado (fail-closed).
+   */
+  message_text?: string;
 }
 
 export function validate(
@@ -54,6 +65,7 @@ export function validate(
   req: RequesterSnapshot,
   clock: VirtualClock,
   cfg: ValidatorConfig,
+  turn: TurnInput = {},
 ): Decision {
   const first = intents[0]?.intent.kind ?? 'ASK_CLARIFICATION';
   if (intents.length === 0) {
@@ -63,7 +75,7 @@ export function validate(
   if (req.turns_last_minute > cfg.maxTurnsPerMinute) {
     return { outcome: 'reply_only', reasons: ['R11_RATE_LIMITED'], plan: [], reply_facts: {}, primary_intent: first };
   }
-  return new TurnValidator({ intents, snap, req, clock, cfg }).run();
+  return new TurnValidator({ intents, snap, req, clock, cfg, turn }).run();
 }
 
 class TurnValidator {
@@ -168,7 +180,11 @@ class TurnValidator {
       case 'ACCEPT_JOB': {
         if (snap.employer_citizen_id !== null) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
         const wage = it.offered_wage_cents_per_day;
-        if (wage === undefined) {
+        // Salário do parser é só proposta: vale apenas se o jogador o escreveu literalmente
+        // (mesma extração das regras) e está dentro dos limites. Senão, pede confirmação com
+        // o valor calculado pelas regras (salário de reserva). O contrato nasce em C5.
+        const anchored = wage !== undefined && moneyAmountsInText(this.a.turn.message_text ?? '').has(wage);
+        if (wage === undefined || !anchored || wage > cfg.maxWageCentsPerDay) {
           return {
             outcome: 'negotiate',
             reason: 'R14_JOB_RULES',

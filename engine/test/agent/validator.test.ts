@@ -56,7 +56,7 @@ function fakeResolve(turn: ParsedTurn, known: { home?: boolean; wife?: boolean }
 
 function run(text: string, snapOver = {}, reqOver = {}, known?: { home?: boolean; wife?: boolean }): Decision {
   const turn = rules.parseText(text, { now: NOW, npcName: 'Carlos' });
-  return validate(fakeResolve(turn, known), makeSnap(snapOver), makeReq(reqOver), clock, CFG);
+  return validate(fakeResolve(turn, known), makeSnap(snapOver), makeReq(reqOver), clock, CFG, { message_text: text });
 }
 
 function replyOf(d: Decision): string {
@@ -237,7 +237,14 @@ describe('Validator: um caso por código de recusa', () => {
       outcome: 'accept',
       job_action: { kind: 'accept_job', wage_cents_per_day: 30_000 },
     });
-    expect(run('quer trabalhar pra mim? pago R$ 100 por dia', free).reasons).toEqual(['R14_JOB_RULES']);
+    expect(run('quer trabalhar pra mim? pago R$ 100 por dia', free)).toMatchObject({ outcome: 'decline', reasons: ['R14_JOB_RULES'] });
+  });
+
+  it('R14: salário sem o texto da mensagem (não ancorado) nunca vira aceite (fail-closed)', () => {
+    const job = resolved({ kind: 'ACCEPT_JOB', role: 'driver', offered_wage_cents_per_day: 30_000 });
+    const d = validate([job], makeSnap({ employer_citizen_id: null }), makeReq(), clock, CFG);
+    expect(d).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'salary', amount_cents: 20_000 } });
+    expect(d.job_action).toBeUndefined();
   });
 
   it('QUIT_JOB do empregador é aceito como fim de contrato', () => {

@@ -257,6 +257,47 @@ describe('CAU-05: fallback para regras, decisão idêntica', () => {
   });
 });
 
+describe('Salário do LLM ancorado na mensagem do jogador', () => {
+  const text = 'quer trabalhar pra mim? pago R$ 300 por dia';
+  const decideJob = async (amount: number, message = text) => {
+    const wire: LlmTurnWire = { intents: [blankWire({ kind: 'ACCEPT_JOB', amount_cents: amount })], confidence: 1 };
+    const { parser } = setup(async () => fakeResponse({ parsed_output: { ok: true, value: wire } }));
+    const turn = await parser.parse(input(message));
+    expect(turn.parser).toBe('llm');
+    return validate(
+      turn.intents.map((intent) => ({ intent })),
+      makeSnap({ employer_citizen_id: null }),
+      makeReq(),
+      { now: NOW },
+      CFG,
+      { message_text: message },
+    );
+  };
+
+  it('número inventado pelo LLM (não está na mensagem) → negotiate com o valor das regras, sem job_action', async () => {
+    const d = await decideJob(3_000_000);
+    expect(d).toMatchObject({ outcome: 'negotiate', reasons: ['R14_JOB_RULES'], counter_offer: { topic: 'salary', amount_cents: 20_000 } });
+    expect(d.job_action).toBeUndefined();
+    expect(JSON.stringify(d)).not.toContain('3000000');
+  });
+
+  it('número presente literalmente na mensagem → accept com esse salário', async () => {
+    const d = await decideJob(30_000);
+    expect(d).toMatchObject({ outcome: 'accept', job_action: { kind: 'accept_job', wage_cents_per_day: 30_000 } });
+  });
+
+  it('"200 por dia" sem R$ também ancora', async () => {
+    const d = await decideJob(20_000, 'te contrato, pago 200 por dia');
+    expect(d).toMatchObject({ outcome: 'accept', job_action: { wage_cents_per_day: 20_000 } });
+  });
+
+  it('presente na mensagem mas acima do teto da regra → negotiate', async () => {
+    const d = await decideJob(500_000, 'quer trabalhar pra mim? pago R$ 5000 por dia');
+    expect(d).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'salary', amount_cents: 20_000 } });
+    expect(d.job_action).toBeUndefined();
+  });
+});
+
 describe('Orçamento (BUD) e circuit breaker', () => {
   it('BUD-01: orçamento do NPC esgotado → cliente não é chamado, fallback budget_exhausted', async () => {
     const budget = new InMemoryAiBudget({ tokensPerNpcPerDay: 1000, monthlyTokens: 0, monthlyMicroUsd: 0, prices: PRICES });
@@ -413,22 +454,51 @@ describe('prompt e configuração', () => {
     expect(errors[0]).toMatch(/LW_LLM_MODEL/);
   });
 
+  // Teto global efetivo por preços (USD) — exigido com o LLM ligado.
+  const PRICED = { LW_LLM_PRICE_IN_PER_MTOK_USD: '1', LW_LLM_PRICE_OUT_PER_MTOK_USD: '5' };
+
   it('effort é validado contra LW_LLM_EFFORT_ALLOWED', () => {
-    expect(loadLlmEnv({ LW_LLM_ENABLED: 'true', LW_LLM_MODEL: 'm', LW_LLM_EFFORT: 'turbo' })).toMatchObject({ enabled: false });
-    expect(loadLlmEnv({ LW_LLM_ENABLED: 'true', LW_LLM_MODEL: 'm', LW_LLM_EFFORT: 'turbo', LW_LLM_EFFORT_ALLOWED: 'low,turbo' })).toMatchObject({
-      enabled: true,
-      settings: { llm: { effort: 'turbo' } },
-    });
+    expect(loadLlmEnv({ LW_LLM_ENABLED: 'true', LW_LLM_MODEL: 'm', LW_LLM_EFFORT: 'turbo', ...PRICED })).toMatchObject({ enabled: false });
+    expect(
+      loadLlmEnv({ LW_LLM_ENABLED: 'true', LW_LLM_MODEL: 'm', LW_LLM_EFFORT: 'turbo', LW_LLM_EFFORT_ALLOWED: 'low,turbo', ...PRICED }),
+    ).toMatchObject({ enabled: true, settings: { llm: { effort: 'turbo' } } });
   });
 
-  it('com modelo e cliente injetado, o factory monta o LlmIntentParser com os padrões do ADR', () => {
-    const env = loadLlmEnv({ LW_LLM_ENABLED: '1', LW_LLM_MODEL: 'modelo-ficticio-de-teste' });
+  it('com modelo, teto global e cliente injetado, o factory monta o LlmIntentParser com os padrões do ADR', () => {
+    const env = loadLlmEnv({ LW_LLM_ENABLED: '1', LW_LLM_MODEL: 'modelo-ficticio-de-teste', ...PRICED });
     expect(env).toMatchObject({
       enabled: true,
-      settings: { llm: { model: 'modelo-ficticio-de-teste', maxTokens: 2048, timeoutMs: 8000, maxRetries: 1 }, breaker: { failureThreshold: 5, openMs: 300_000 } },
+      settings: {
+        llm: { model: 'modelo-ficticio-de-teste', maxTokens: 2048, timeoutMs: 8000, maxRetries: 1 },
+        breaker: { failureThreshold: 5, openMs: 300_000 },
+        budget: { monthlyMicroUsd: 10_000_000 },
+      },
     });
     const { client } = fakeClient(async () => fakeResponse());
-    expect(createIntentParser({ env: { LW_LLM_ENABLED: '1', LW_LLM_MODEL: 'modelo-ficticio-de-teste' }, client }).name).toBe('llm');
+    expect(createIntentParser({ env: { LW_LLM_ENABLED: '1', LW_LLM_MODEL: 'modelo-ficticio-de-teste', ...PRICED }, client }).name).toBe('llm');
+  });
+
+  it.each([
+    ['preços zerados (padrão)', {}],
+    ['só preço de entrada', { LW_LLM_PRICE_IN_PER_MTOK_USD: '1' }],
+    ['preços sem orçamento mensal', { ...PRICED, LW_AI_MONTHLY_BUDGET_USD: '0' }],
+    ['teto de tokens zerado', { LW_AI_MONTHLY_TOKENS: '0' }],
+  ])('LLM ligado sem teto global efetivo (%s) é recusado: loga e sobe só com regras', (_n, extra) => {
+    const env = { LW_LLM_ENABLED: 'true', LW_LLM_MODEL: 'modelo-ficticio-de-teste', ...extra };
+    expect(loadLlmEnv(env)).toMatchObject({ enabled: false, error: expect.stringMatching(/teto global/) });
+    const errors: string[] = [];
+    const { client, parse } = fakeClient(async () => fakeResponse());
+    const parser = createIntentParser({ env, client, log: { warn: () => {}, error: (_o, m) => errors.push(m) } });
+    expect(parser.name).toBe('rules');
+    expect(errors[0]).toMatch(/teto global/);
+    expect(parse).not.toHaveBeenCalled();
+  });
+
+  it('teto global só em tokens (LW_AI_MONTHLY_TOKENS > 0) é aceito mesmo sem preços', () => {
+    expect(loadLlmEnv({ LW_LLM_ENABLED: 'true', LW_LLM_MODEL: 'm', LW_AI_MONTHLY_TOKENS: '5000000' })).toMatchObject({
+      enabled: true,
+      settings: { budget: { monthlyTokens: 5_000_000 } },
+    });
   });
 
   it('o turno do fallback continua um ParsedTurn válido', async () => {

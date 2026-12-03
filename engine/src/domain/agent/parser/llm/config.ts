@@ -68,6 +68,19 @@ export function loadLlmEnv(env: NodeJS.ProcessEnv = process.env): LlmEnvResult {
   if (!e.LW_LLM_MODEL) {
     return { enabled: false, notifyEtaMinutes, error: 'LW_LLM_ENABLED=true exige LW_LLM_MODEL (sem valor padrão); usando só regras' };
   }
+  // Teto global efetivo é obrigatório (ADR §10.2): em dinheiro (preços > 0 e orçamento > 0)
+  // ou em tokens. Com preços 0, o teto em USD nunca dispararia.
+  const moneyCap =
+    e.LW_LLM_PRICE_IN_PER_MTOK_USD > 0 && e.LW_LLM_PRICE_OUT_PER_MTOK_USD > 0 && e.LW_AI_MONTHLY_BUDGET_USD > 0;
+  if (!moneyCap && e.LW_AI_MONTHLY_TOKENS <= 0) {
+    return {
+      enabled: false,
+      notifyEtaMinutes,
+      error:
+        'LW_LLM_ENABLED=true exige teto global efetivo: LW_LLM_PRICE_IN/OUT_PER_MTOK_USD > 0 com ' +
+        'LW_AI_MONTHLY_BUDGET_USD > 0, ou LW_AI_MONTHLY_TOKENS > 0; usando só regras',
+    };
+  }
   let effort: LlmEffort | undefined;
   if (e.LW_LLM_EFFORT) {
     const allowed = (e.LW_LLM_EFFORT_ALLOWED || DEFAULT_EFFORT_ALLOWED).split(',').map((s) => s.trim()).filter(Boolean);
