@@ -24,6 +24,14 @@ let carlosAccount: string;
 
 const asAdmin = { authorization: `Bearer ${ADMIN_TOKEN}` };
 
+async function adminActions(targetId: string) {
+  const { rows } = await db.pool.query<{ action: string; operator: string; caused_by: string; note: string; changed: boolean; detail: Record<string, unknown> }>(
+    'SELECT action, operator, caused_by, note, changed, detail FROM admin_actions WHERE target_id = $1 ORDER BY id',
+    [targetId],
+  );
+  return rows;
+}
+
 async function countTransactions(): Promise<number> {
   const { rows } = await db.pool.query<{ n: string }>('SELECT count(*) AS n FROM ledger_transactions');
   return Number(rows[0]!.n);
@@ -71,6 +79,8 @@ beforeAll(async () => {
     config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
     pool: db.pool,
     logger: pino({ level: 'silent' }),
+    // Os testes de 401 erram o token de propósito muitas vezes; o freio tem teste próprio.
+    adminRateLimit: { windowMs: 60_000, maxRequests: 10_000, maxAuthFailures: 10_000 },
   });
   await app.ready();
 });
@@ -121,6 +131,41 @@ describe('autenticação do painel', () => {
     expect(wrong.statusCode).toBe(401);
     const basic = await app.inject({ method: 'GET', url: '/v1/admin/citizens', headers: { authorization: `Basic ${ADMIN_TOKEN}` } });
     expect(basic.statusCode).toBe(401);
+  });
+
+  it('buildApp recusa token admin igual ao da ponte', async () => {
+    await expect(
+      buildApp({
+        config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: BRIDGE_TOKEN },
+        pool: db.pool,
+        logger: pino({ level: 'silent' }),
+      }),
+    ).rejects.toThrow(/diferente de LW_BRIDGE_TOKEN/);
+  });
+
+  it('freio por IP: tokens errados demais bloqueiam até a janela acabar; excesso de requisições dá 429', async () => {
+    let now = 1_000_000;
+    const limited = await buildApp({
+      config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
+      pool: db.pool,
+      logger: pino({ level: 'silent' }),
+      adminRateLimit: { windowMs: 60_000, maxRequests: 6, maxAuthFailures: 3, now: () => now },
+    });
+    try {
+      const get = (authorization: string) =>
+        limited.inject({ method: 'GET', url: '/v1/admin/places', headers: { authorization } });
+      for (let i = 0; i < 3; i++) expect((await get('Bearer errado')).statusCode).toBe(401);
+      const blocked = await get(`Bearer ${ADMIN_TOKEN}`);
+      expect(blocked.statusCode).toBe(429);
+      expect(blocked.json()).toEqual({ error: 'rate_limited' });
+      expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+
+      now += 60_001; // nova janela
+      for (let i = 0; i < 6; i++) expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
+      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(429);
+    } finally {
+      await limited.close();
+    }
   });
 
   it('sem LW_ADMIN_TOKEN o painel não existe (404)', async () => {
@@ -234,6 +279,24 @@ describe('conciliar money_request uncertain', () => {
     const opposite = await app.inject({ method: 'POST', url, headers: asAdmin, payload: { ...payload, resolution: 'failed' } });
     expect(opposite.statusCode).toBe(409);
     expect(await countTransactions()).toBe(before + 1);
+
+    // Auditoria no banco: a ação e a repetição; a resolução recusada (409) não deixa linha.
+    const actions = await adminActions(id);
+    expect(actions).toEqual([
+      expect.objectContaining({
+        action: 'money_request.resolve',
+        operator: 'ana',
+        caused_by: 'admin:ana',
+        note: 'conferi o banco do jogador no Qbox',
+        changed: true,
+        detail: expect.objectContaining({ resolution: 'confirmed', transaction_id: first.json().transaction.id }),
+      }),
+      expect.objectContaining({ action: 'money_request.resolve', changed: false }),
+    ]);
+    await expect(db.pool.query(`UPDATE admin_actions SET note = 'apagado' WHERE target_id = $1`, [id])).rejects.toThrow(
+      /só de inserção/,
+    );
+    await expect(db.pool.query('DELETE FROM admin_actions WHERE target_id = $1', [id])).rejects.toThrow(/só de inserção/);
   });
 
   it('falha sem lançar nada e libera a reserva', async () => {
@@ -303,6 +366,20 @@ describe('corrigir posição de cidadão', () => {
       [CARLOS],
     );
     expect(Number(after.rows[0]!.n)).toBe(1);
+
+    // A nota fica no banco (admin_actions), com a posição de antes e de depois.
+    const actions = await adminActions(CARLOS);
+    expect(actions).toEqual([
+      expect.objectContaining({
+        action: 'citizen.position',
+        operator: 'ana',
+        caused_by: 'admin:ana',
+        note: 'NPC preso fora do mapa',
+        changed: true,
+        detail: expect.objectContaining({ from, to }),
+      }),
+      expect.objectContaining({ action: 'citizen.position', changed: false, note: 'NPC preso fora do mapa' }),
+    ]);
   });
 
   it('posição mudou desde que o operador olhou: 409', async () => {

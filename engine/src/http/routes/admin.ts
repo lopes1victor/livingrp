@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { Pool } from '../../db.js';
+import { withTransaction, type Pool } from '../../db.js';
 import {
   CitizenInvariantError,
   getCitizen,
@@ -28,7 +28,7 @@ import {
   listPlaces,
   MONEY_REQUEST_STATUSES,
 } from '../admin/queries.js';
-import { requireAdminToken } from '../plugins/admin-auth.js';
+import { requireAdminToken, type AdminRateLimitOptions } from '../plugins/admin-auth.js';
 
 /**
  * Painel admin mínimo (F1-15 / D3).
@@ -43,8 +43,11 @@ import { requireAdminToken } from '../plugins/admin-auth.js';
  * money_requests (ênfase nos 'uncertain').
  * Escrita (só duas, pelos serviços de domínio, com causa 'admin:<operador>'):
  *   POST /v1/admin/money-requests/:id/resolve  → resolveUncertainMoneyRequest
- *   POST /v1/admin/citizens/:id/position       → moveCitizen (salto direto autorizado pela causa admin:)
- * As duas são idempotentes: repetir a mesma ação devolve changed=false e não grava nada.
+ *   POST /v1/admin/citizens/:id/position       → moveCitizen com directJump autorizado pelo operador
+ *                                                (desde o #16 a causa admin: sozinha não autoriza salto)
+ * As duas são idempotentes: repetir a mesma ação devolve changed=false e não muda o domínio.
+ * Toda ação (inclusive a repetição) grava uma linha em admin_actions com operador, causa e nota.
+ * Freio por IP (429) antes do token: ver requireAdminToken.
  *
  * Ganchos para o PR #10 (world_events, tasks, bridge_commands): passe `extensions`
  * com plugins de rota extra; eles herdam o token e o tratamento de erro deste escopo.
@@ -56,6 +59,21 @@ export interface AdminRoutesOptions {
   token: string;
   pool: Pool;
   extensions?: readonly AdminExtension[];
+  rateLimit?: AdminRateLimitOptions;
+}
+
+type AdminAction = 'citizen.position' | 'money_request.resolve';
+
+/** Grava a ação em admin_actions (só inserção). `db` pode ser o client da transação da própria ação. */
+async function recordAction(
+  db: Pick<Pool, 'query'>,
+  entry: { action: AdminAction; operator: string; targetId: string; note: string; changed: boolean; detail: object },
+): Promise<void> {
+  await db.query(
+    `INSERT INTO admin_actions (action, operator, caused_by, target_id, note, changed, detail)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [entry.action, entry.operator, `admin:${entry.operator}`, entry.targetId, entry.note, entry.changed, JSON.stringify(entry.detail)],
+  );
 }
 
 /** Registra a API e a UI. Uma linha no app.ts, só quando LW_ADMIN_TOKEN existe. */
@@ -176,7 +194,7 @@ function audit(request: FastifyRequest, entry: Record<string, unknown>): void {
 // ---------------------------------------------------------------------------
 
 export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOptions): Promise<void> {
-  requireAdminToken(app, opts.token);
+  requireAdminToken(app, opts.token, opts.rateLimit);
   const { pool } = opts;
 
   app.addHook('onSend', async (_request, reply, payload) => {
@@ -232,30 +250,39 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
       throw new CitizenInvariantError('invalid_input', 'só a posição de NPC é corrigida pelo painel');
     }
 
+    // moveCitizen abre a própria transação (recebe Pool), então a linha de auditoria é gravada
+    // logo depois. Se essa gravação falhar, a resposta é 500 e repetir a ação é seguro: a
+    // posição já está certa (changed=false) e a auditoria é gravada nessa repetição.
+    const done = async (changed: boolean, citizen: typeof before, vehicleMoved: string | null) => {
+      const entry = {
+        action: 'citizen.position' as const,
+        operator: body.operator,
+        targetId: id,
+        note: body.note,
+        changed,
+        detail: { from: before.logical_position, to: body.to, vehicle_moved: vehicleMoved },
+      };
+      await recordAction(pool, entry);
+      audit(request, { ...entry, caused_by: causedBy });
+      return { changed, citizen, vehicle_moved: vehicleMoved, caused_by: causedBy };
+    };
+
     try {
       const result = await moveCitizen(pool, {
         citizenId: id,
         to: body.to,
         causedBy,
+        // Desde o #16 a causa admin: sozinha não autoriza salto direto: o operador autoriza
+        // explicitamente, e o domínio registra o salto em log (authorized_by).
+        directJump: { authorizedBy: body.operator, logger: request.log },
         ...(body.expected_from !== undefined ? { expectedFrom: body.expected_from } : {}),
       });
-      audit(request, {
-        action: 'citizen.position',
-        operator: body.operator,
-        citizen_id: id,
-        changed: result.changed,
-        note: body.note,
-        vehicle_moved: result.vehicleMoved,
-      });
-      return { changed: result.changed, citizen: result.citizen, vehicle_moved: result.vehicleMoved, caused_by: causedBy };
+      return await done(result.changed, result.citizen, result.vehicleMoved);
     } catch (error) {
       // Repetição da mesma correção: a posição já é a pedida, então nada a fazer (idempotente).
       if (error instanceof CitizenInvariantError && error.code === 'position_conflict') {
         const now = await getCitizen(pool, id);
-        if (now && samePosition(now.logical_position, body.to)) {
-          audit(request, { action: 'citizen.position', operator: body.operator, citizen_id: id, changed: false, note: body.note });
-          return { changed: false, citizen: now, vehicle_moved: null, caused_by: causedBy };
-        }
+        if (now && samePosition(now.logical_position, body.to)) return await done(false, now, null);
       }
       throw error;
     }
@@ -293,23 +320,28 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
     const { id } = parse(idParams, request.params, 'id');
     const body = parse(resolveBody, request.body, 'corpo');
     const causedBy = `admin:${body.operator}`;
-    const result = await resolveUncertainMoneyRequest(pool, {
-      request_id: id,
-      resolution: body.resolution,
-      caused_by: causedBy,
-      note: body.note,
-      virtual_time: await currentVirtualTime(pool),
+    const virtualTime = await currentVirtualTime(pool);
+    // A conciliação e a linha de auditoria entram na MESMA transação: ou as duas, ou nenhuma.
+    return withTransaction(pool, async (client) => {
+      const result = await resolveUncertainMoneyRequest(client, {
+        request_id: id,
+        resolution: body.resolution,
+        caused_by: causedBy,
+        note: body.note,
+        virtual_time: virtualTime,
+      });
+      const entry = {
+        action: 'money_request.resolve' as const,
+        operator: body.operator,
+        targetId: id,
+        note: body.note,
+        changed: result.changed,
+        detail: { resolution: body.resolution, transaction_id: result.transaction?.id ?? null },
+      };
+      await recordAction(client, entry);
+      audit(request, { ...entry, caused_by: causedBy });
+      return result;
     });
-    audit(request, {
-      action: 'money_request.resolve',
-      operator: body.operator,
-      request_id: id,
-      resolution: body.resolution,
-      changed: result.changed,
-      transaction_id: result.transaction?.id ?? null,
-      note: body.note,
-    });
-    return result;
   });
 
   // --- Ganchos (PR #10: world_events, tasks, bridge_commands) ---------------

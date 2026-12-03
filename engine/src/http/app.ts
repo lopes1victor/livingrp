@@ -6,6 +6,7 @@ import { CommandOutbox } from '../commands/outbox.js';
 import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
 import { EventHandlerRegistry } from '../events/registry.js';
+import type { AdminRateLimitOptions } from './plugins/admin-auth.js';
 import { adminRoutes } from './routes/admin.js';
 import { bridgeCommandsRoutes } from './routes/bridge-commands.js';
 import { bridgeEventsRoutes } from './routes/bridge-events.js';
@@ -28,9 +29,16 @@ export interface AppDeps {
    * conexões que sobraram são derrubadas. Padrão 2000. Ver comentário em buildApp.
    */
   closeGraceMs?: number;
+  /** Freio por IP do painel admin (padrão em DEFAULT_ADMIN_RATE_LIMIT); testes ajustam. */
+  adminRateLimit?: AdminRateLimitOptions;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
+  // A config já recusa; aqui vale também para quem monta o app sem loadConfig (testes, CLI).
+  if (deps.config.LW_ADMIN_TOKEN !== undefined && deps.config.LW_ADMIN_TOKEN === deps.config.LW_BRIDGE_TOKEN) {
+    throw new Error('LW_ADMIN_TOKEN tem de ser diferente de LW_BRIDGE_TOKEN');
+  }
+
   const app = Fastify({
     loggerInstance: deps.logger as FastifyBaseLogger,
     bodyLimit: 1024 * 1024,
@@ -79,7 +87,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
   await app.register(bridgeCommandsRoutes, { prefix: '/v1/bridge', token, outbox });
   if (deps.config.LW_ADMIN_TOKEN) {
-    await app.register(adminRoutes, { token: deps.config.LW_ADMIN_TOKEN, pool: deps.pool });
+    await app.register(adminRoutes, {
+      token: deps.config.LW_ADMIN_TOKEN,
+      pool: deps.pool,
+      ...(deps.adminRateLimit ? { rateLimit: deps.adminRateLimit } : {}),
+    });
   }
 
   return app;
