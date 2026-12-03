@@ -215,16 +215,18 @@ export type LegalBasis = { kind: 'warrant'; id: string } | { kind: 'flagrante'; 
 
 export type ArrestOrderDecision =
   | { outcome: 'accept'; basis: LegalBasis }
-  | { outcome: 'decline'; reasons: Extract<ReasonCode, 'R17_NO_LEGAL_BASIS'>[]; detail: 'no_legal_basis' | 'target_is_player' | 'citizen_dead' };
+  | { outcome: 'decline'; reasons: Extract<ReasonCode, 'R17_NO_LEGAL_BASIS'>[]; detail: 'no_legal_basis' | 'target_is_player' | 'citizen_dead' | 'target_absent' };
 
 /**
  * Regra pura sobre o snapshot. Ordem: jogador nunca é alvo (§7, `target_is_player`); alvo morto
  * não tem o que prender; depois a primeira base válida: mandado concedido e vigente, flagrante
- * aberto dentro da janela, ordem de recaptura. Sem nenhuma: `decline/R17_NO_LEGAL_BASIS`.
+ * aberto dentro da janela, ordem de recaptura. Alvo emigrado ou desaparecido: `target_absent`. Sem nenhuma: `decline/R17_NO_LEGAL_BASIS`.
  */
 export function checkLegalBasis(s: LegalBasisSnapshot, now: Date): ArrestOrderDecision {
   if (s.target.kind === 'player') return { outcome: 'decline', reasons: [], detail: 'target_is_player' };
   if (s.target.status === 'dead') return { outcome: 'decline', reasons: [], detail: 'citizen_dead' };
+  // Emigrado ou desaparecido não está no mundo: nenhuma base vale contra ele.
+  if (s.target.status !== 'alive') return { outcome: 'decline', reasons: [], detail: 'target_absent' };
   const t = s.target.citizen_id;
   const w = s.warrants
     .filter((x) => x.target_citizen_id === t && x.status === 'granted' && x.expires_at_virtual !== null && x.expires_at_virtual > now)

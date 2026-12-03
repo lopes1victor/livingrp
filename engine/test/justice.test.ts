@@ -89,6 +89,21 @@ async function witness(incidentId: string, observer: string, identified: string 
   );
 }
 
+/** Posição gravada do jogador (player.position) ou do NPC materializado (npc.entity.state). */
+async function seenAt(who: { npc: string } | { citizenid: string }, dx: number, when: Date): Promise<void> {
+  const coords = { x: PLACE.x + dx, y: PLACE.y, z: PLACE.z };
+  const [type, payload] =
+    'npc' in who
+      ? ['npc.entity.state', { citizen_id: who.npc, task_id: randomUUID(), state: 'idle', coords, heading: 0 }]
+      : ['player.position', { citizenid: who.citizenid, coords, heading: 0 }];
+  await db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, $2, $3, now(), $4)`, [
+    randomUUID(),
+    type,
+    JSON.stringify(payload),
+    when,
+  ]);
+}
+
 async function count(sql: string, params: unknown[] = []): Promise<number> {
   return (await db.pool.query<{ n: number }>(`SELECT count(*)::int AS n FROM (${sql}) s`, params)).rows[0]!.n;
 }
@@ -138,6 +153,10 @@ describe('regras puras', () => {
     const w = { id: 'w1', target_citizen_id: t, status: 'granted', expires_at_virtual: later };
     expect(checkLegalBasis({ ...base, warrants: [w] }, T0)).toEqual({ outcome: 'accept', basis: { kind: 'warrant', id: 'w1' } });
     expect(checkLegalBasis({ ...base, target: { ...base.target, kind: 'player' }, warrants: [w] }, T0)).toMatchObject({ detail: 'target_is_player' });
+    for (const status of ['emigrated', 'missing'] as const) {
+      expect(checkLegalBasis({ ...base, target: { ...base.target, status }, warrants: [w] }, T0)).toEqual({ outcome: 'decline', reasons: [], detail: 'target_absent' });
+    }
+    expect(isKnownDetail('target_absent')).toBe(true);
     expect(checkLegalBasis({ ...base, escaped_custody_ids: ['c1'] }, T0)).toEqual({ outcome: 'accept', basis: { kind: 'custody_order', id: 'c1' } });
   });
 });
@@ -189,6 +208,16 @@ describe('ocorrência e percepção', () => {
     await expect(db.pool.query(`UPDATE incidents SET crime = 'theft' WHERE id = $1`, [id])).rejects.toThrow(/só de acréscimo/);
     await expect(db.pool.query('DELETE FROM incidents WHERE id = $1', [id])).rejects.toThrow(/só de acréscimo/);
     await expect(db.pool.query('TRUNCATE case_evidence')).rejects.toThrow(/só de acréscimo/);
+    // I3: a versão das regras nunca muda (replay)
+    await tx((c) => ensureJusticeRules(c, rules));
+    await expect(db.pool.query(`UPDATE justice_rules SET config = '{}'::jsonb`)).rejects.toThrow(/só de acréscimo/);
+    await expect(db.pool.query('DELETE FROM justice_rules')).rejects.toThrow(/só de acréscimo/);
+  });
+
+  it('I2: percepção com horário anterior ao da ocorrência é recusada', async () => {
+    const inc = await incident(await npc(), 'theft', at(10));
+    await expect(witness(inc, await npc(), undefined, 90, at(9))).rejects.toThrow(/antes da ocorrência/);
+    await expect(witness(inc, await npc(), undefined, 90, at(10))).resolves.toMatchObject({ created: true });
   });
 });
 
@@ -243,6 +272,15 @@ describe('notícia do crime, caso e mandado (teste 3)', () => {
     for (const w of [g, d]) {
       const recorded = await tx((c) => justiceRulesOf(c, w.rules_version));
       expect(replayWarrantDecision(recorded, w.decision_inputs).granted).toBe(w.status === 'granted');
+      // as entradas gravadas são as evidências do caso (ids e pesos) até a decisão
+      const ev = await db.pool.query<{ evidence_id: string; weight: number }>(
+        `SELECT e.id::text AS evidence_id, e.weight FROM case_evidence e JOIN perceptions p ON p.id = e.perception_id
+          JOIN warrants w ON w.case_id = e.case_id
+          WHERE w.id = $1 AND p.identified_citizen_id = w.target_citizen_id AND e.added_at_virtual <= w.decided_at_virtual
+          ORDER BY e.id`,
+        [w.id],
+      );
+      expect(w.decision_inputs.evidence).toEqual(ev.rows);
     }
     expect(await count(`SELECT 1 FROM world_events WHERE type = 'justice.warrant_decided' AND payload->>'warrant_id' = $1`, [granted])).toBe(1);
   });
@@ -342,29 +380,23 @@ describe('base legal da ordem de prisão (testes 1, 2, 5, 6 e 8)', () => {
     expect(r3.flagrante_id).toBeNull();
   });
 
-  it('teste 6: o jogador que estava lá denuncia → flagrante; sem ter estado lá → told com confiança baixa', async () => {
+  it('teste 6: o jogador que estava lá denuncia quem também estava → flagrante; sem ter estado lá → told com confiança baixa', async () => {
     const author = await npc();
     const gov = await player();
     const inc = await incident(author);
-    // posição gravada do jogador a 20 m, 2 min depois da ocorrência
-    await db.pool.query(
-      `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, 'player.position', $2, now(), $3)`,
-      [randomUUID(), JSON.stringify({ citizenid: gov.citizenid, coords: { x: PLACE.x + 20, y: PLACE.y, z: PLACE.z }, heading: 0 }), at(2)],
-    );
+    await seenAt({ citizenid: gov.citizenid }, 20, at(2)); // jogador a 20 m, 2 min depois
+    await seenAt({ npc: author }, 5, at(-1)); // autor materializado no lugar, 1 min antes
     const present = await tx((c) =>
       reportByPlayer(c, { key: `report:${randomUUID()}`, incident_id: inc, player_citizen_id: gov.id, identified_citizen_id: author, at: at(15), caused_by: 'test:player_report' }),
     );
-    expect(present.present).toBe(true);
+    expect(present).toMatchObject({ present: true, accused_present: true });
     expect(present.report.flagrante_id).not.toBeNull();
     // o jogador não ganha memória (é pessoa, não NPC)
     expect(await count('SELECT 1 FROM memories WHERE citizen_id = $1', [gov.id])).toBe(0);
 
     const away = await player();
     const inc2 = await incident(author);
-    await db.pool.query(
-      `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, 'player.position', $2, now(), $3)`,
-      [randomUUID(), JSON.stringify({ citizenid: away.citizenid, coords: { x: PLACE.x + 900, y: PLACE.y, z: PLACE.z }, heading: 0 }), at(1)],
-    );
+    await seenAt({ citizenid: away.citizenid }, 900, at(1));
     const absent = await tx((c) =>
       reportByPlayer(c, { key: `report:${randomUUID()}`, incident_id: inc2, player_citizen_id: away.id, identified_citizen_id: author, at: at(15), caused_by: 'test:player_report' }),
     );
@@ -372,6 +404,48 @@ describe('base legal da ordem de prisão (testes 1, 2, 5, 6 e 8)', () => {
     expect(absent.report.flagrante_id).toBeNull();
     const p = await db.pool.query('SELECT channel, confidence FROM perceptions WHERE id = $1', [absent.perception_id]);
     expect(p.rows[0]).toEqual({ channel: 'told', confidence: rules.hearsayConfidence });
+  });
+
+  it('I1: o governador lá, mas o apontado sem posição gravada perto → told, sem identificado, sem flagrante nem base', async () => {
+    const author = await npc();
+    const innocent = await npc('Inocente');
+    const gov = await player();
+    const inc = await incident(author);
+    await seenAt({ citizenid: gov.citizenid }, 10, at(1));
+    await seenAt({ npc: innocent }, 2000, at(1)); // materializado, mas longe
+    const r = await tx((c) =>
+      reportByPlayer(c, { key: `report:${randomUUID()}`, incident_id: inc, player_citizen_id: gov.id, identified_citizen_id: innocent, at: at(5), caused_by: 'test:player_report' }),
+    );
+    expect(r).toMatchObject({ present: true, accused_present: false, report: { flagrante_id: null } });
+    const p = await db.pool.query('SELECT channel, confidence, identified_citizen_id FROM perceptions WHERE id = $1', [r.perception_id]);
+    expect(p.rows[0]).toEqual({ channel: 'told', confidence: rules.hearsayConfidence, identified_citizen_id: null });
+    expect(await order(innocent, at(6))).toMatchObject({ outcome: 'decline', detail: 'no_legal_basis' });
+    // apontado sem nenhuma posição gravada: o mesmo
+    const nobody = await npc();
+    const r2 = await tx((c) =>
+      reportByPlayer(c, { key: `report:${randomUUID()}`, incident_id: inc, player_citizen_id: gov.id, identified_citizen_id: nobody, at: at(7), caused_by: 'test:player_report' }),
+    );
+    expect(r2).toMatchObject({ accused_present: false, report: { flagrante_id: null } });
+  });
+
+  it('B1: reentrega da mesma chave devolve a decisão gravada; outra chave com outro alvo é erro', async () => {
+    // (a) decline gravado; depois o mandado é concedido; a reentrega continua decline
+    const a = await npc();
+    const keyA = randomUUID();
+    expect(await order(a, at(0), keyA)).toMatchObject({ outcome: 'decline', detail: 'no_legal_basis' });
+    await grantedWarrant(a);
+    expect(await order(a, at(500))).toMatchObject({ outcome: 'accept' }); // chave nova vê o mandado
+    expect(await order(a, at(500), keyA)).toEqual({ outcome: 'decline', reasons: ['R17_NO_LEGAL_BASIS'], detail: 'no_legal_basis' });
+    // (b) accept com flagrante na janela; reentrega depois da janela continua accept
+    const b = await npc();
+    const inc = await incident(b);
+    const f = (await witness(inc, await police(), b, 95, at(1))).report!.flagrante_id!;
+    const keyB = randomUUID();
+    expect(await order(b, at(30), keyB)).toEqual({ outcome: 'accept', basis: { kind: 'flagrante', id: f } });
+    expect(await order(b, at(120), keyB)).toEqual({ outcome: 'accept', basis: { kind: 'flagrante', id: f } });
+    // (c) a mesma chave com outro alvo
+    await expect(order(await npc(), at(30), keyB)).rejects.toThrow(/outro alvo/);
+    expect(await count(`SELECT 1 FROM world_events WHERE type = 'justice.arrest_order' AND payload->>'target_citizen_id' = $1`, [b])).toBe(1);
   });
 
   it('teste 8: jogador como alvo → target_is_player, mesmo com flagrante contra ele', async () => {
@@ -386,14 +460,30 @@ describe('base legal da ordem de prisão (testes 1, 2, 5, 6 e 8)', () => {
 
 describe('privacidade dos eventos (§8)', () => {
   it('os eventos justice.* levam só ids, estados e códigos', async () => {
-    const { rows } = await db.pool.query<{ payload: Record<string, unknown> }>(`SELECT payload FROM world_events WHERE type LIKE 'justice.%'`);
-    expect(rows.length).toBeGreaterThan(0);
+    // cenário próprio: caso, evidências, flagrante, pedido e decisão do mandado, ordem de prisão
+    const author = await npc();
+    const inc = await incident(author, 'theft');
+    const cop = await witness(inc, await police(), author, 95, at(1));
+    const other = await witness(inc, await npc(), author, 80, at(1));
+    const caseId = cop.report!.case_id;
+    await tx((c) => reportPerception(c, { perception_id: other.id, institution: 'police', at: at(10), caused_by: 'test:report' }));
+    const req = await tx((c) => requestWarrant(c, { case_id: caseId, target_citizen_id: author, institution: 'police', at: at(20), caused_by: 'test:req' }));
+    if (!req.requested) throw new Error('não pediu');
+    await tx((c) => decideWarrant(c, { warrant_id: req.warrant_id, at: at(30), decided_by: 'job:warrant_decide:p' }));
+    await order(author, at(40));
+    const { rows } = await db.pool.query<{ type: string; payload: Record<string, unknown> }>(
+      `SELECT type, payload FROM world_events
+        WHERE type LIKE 'justice.%' AND (payload->>'case_id' = $1 OR payload->>'target_citizen_id' = $2)`,
+      [caseId, author],
+    );
+    expect(new Set(rows.map((r) => r.type))).toEqual(
+      new Set(['justice.case_opened', 'justice.evidence_added', 'justice.flagrante_opened', 'justice.warrant_requested', 'justice.warrant_decided', 'justice.arrest_order']),
+    );
     const allowed = new Set([
       'case_id', 'crime', 'institution', 'evidence_id', 'perception_id', 'channel', 'flagrante_id', 'warrant_id', 'status',
       'rules_version', 'target_citizen_id', 'requester_citizen_id', 'outcome', 'basis_kind', 'basis_id', 'reasons', 'detail',
     ]);
     for (const r of rows) for (const k of Object.keys(r.payload)) expect(allowed.has(k), k).toBe(true);
-    const text = JSON.stringify(rows);
-    expect(text).not.toMatch(/Teste|Governador|Policial|LW[0-9A-F]{8}|215\.5/);
+    expect(JSON.stringify(rows)).not.toMatch(/Teste|Governador|Policial|LW[0-9A-F]{8}|215\.5/);
   });
 });

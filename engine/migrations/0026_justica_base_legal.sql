@@ -49,6 +49,12 @@ BEGIN
   RAISE EXCEPTION '% é só de acréscimo (% recusado)', TG_TABLE_NAME, TG_OP USING ERRCODE = 'restrict_violation';
 END $$;
 
+-- Uma versão gravada nunca muda: o replay das decisões depende dela.
+CREATE TRIGGER justice_rules_no_update_delete BEFORE UPDATE OR DELETE ON justice_rules
+  FOR EACH ROW EXECUTE FUNCTION lw_justice_append_only();
+CREATE TRIGGER justice_rules_no_truncate BEFORE TRUNCATE ON justice_rules
+  FOR EACH STATEMENT EXECUTE FUNCTION lw_justice_append_only();
+
 -- Lista fechada dos crimes (gravidade, ADR 0009 §3.3).
 CREATE FUNCTION lw_justice_crime_ok(c text) RETURNS boolean
 LANGUAGE sql IMMUTABLE AS $$

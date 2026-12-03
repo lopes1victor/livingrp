@@ -27,6 +27,7 @@ import {
   type EvidenceInput,
   type Institution,
   type JusticeRules,
+  type LegalBasis,
   type PerceptionChannel,
   type Vec3,
 } from './rules.js';
@@ -63,12 +64,20 @@ export async function justiceRulesOf(client: PoolClient, version: number): Promi
 }
 
 /** Evento interno idempotente (id estável pela chave). Payload só com ids e códigos. */
-async function emit(client: PoolClient, eventKey: string, type: string, payload: Record<string, unknown>, at: Date, cause: string) {
-  await client.query(
+async function emit(
+  client: PoolClient,
+  eventKey: string,
+  type: string,
+  payload: Record<string, unknown>,
+  at: Date,
+  cause: string,
+): Promise<boolean> {
+  const r = await client.query(
     `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, caused_by)
      VALUES ($1, $2, $3, now(), $4, $5) ON CONFLICT (id) DO NOTHING`,
     [stableUuid(`justice:${eventKey}`), type, JSON.stringify(payload), at, cause],
   );
+  return (r.rowCount ?? 0) > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -191,8 +200,11 @@ export async function recordPerception(
   const existing = await client.query<{ id: string }>('SELECT id FROM perceptions WHERE idempotency_key = $1', [p.key]);
   if (existing.rows[0]) return { id: existing.rows[0].id, created: false };
 
-  const inc = await client.query<{ crime: Crime }>('SELECT crime FROM incidents WHERE id = $1', [p.incident_id]);
+  const inc = await client.query<{ crime: Crime; occurred_at_virtual: Date }>('SELECT crime, occurred_at_virtual FROM incidents WHERE id = $1', [
+    p.incident_id,
+  ]);
   if (!inc.rows[0]) throw new Error('justice: ocorrência inexistente');
+  if (p.at < inc.rows[0].occurred_at_virtual) throw new Error('justice: percepção antes da ocorrência');
   const observer = await citizenOf(client, p.observer_citizen_id);
   if (observer.status !== 'alive') throw new Error('justice: observador não está vivo');
   const version = await ensureJusticeRules(client, rules);
@@ -362,14 +374,44 @@ export async function reportPerception(
 
 export interface PlayerReportResult {
   perception_id: string;
+  /** O jogador estava no lugar e na hora (posições gravadas dele). */
   present: boolean;
+  /** O apontado como autor estava no lugar e na hora (posições gravadas dele). */
+  accused_present: boolean;
   report: ReportResult;
 }
 
 /**
- * O jogador denuncia à polícia. A presença é conferida pelas posições gravadas do jogador
- * (`player.position`) perto do lugar e da hora da ocorrência. Presente: percepção `witnessed`
- * (pode virar flagrante). Ausente: percepção `told` com confiança baixa, nunca flagrante.
+ * Posições GRAVADAS de um cidadão numa janela virtual: `player.position` do jogador ou
+ * `npc.entity.state` do NPC materializado (ponte). Nunca a palavra de quem denuncia.
+ */
+async function recordedPositions(client: PoolClient, citizenId: string, from: Date, to: Date): Promise<{ coords: Vec3; at: Date }[]> {
+  const c = await citizenOf(client, citizenId);
+  const { rows } =
+    c.kind === 'player'
+      ? await client.query<{ coords: unknown; virtual_time: Date }>(
+          `SELECT payload->'coords' AS coords, virtual_time FROM world_events
+            WHERE type = 'player.position' AND virtual_time BETWEEN $2 AND $3 AND payload->>'citizenid' = $1`,
+          [c.qbox_citizenid, from, to],
+        )
+      : await client.query<{ coords: unknown; virtual_time: Date }>(
+          `SELECT payload->'coords' AS coords, virtual_time FROM world_events
+            WHERE type = 'npc.entity.state' AND payload->>'citizen_id' = $1 AND virtual_time BETWEEN $2 AND $3`,
+          [citizenId, from, to],
+        );
+  return rows.flatMap((r) => {
+    const v = coords.safeParse(r.coords);
+    return v.success ? [{ coords: v.data, at: r.virtual_time }] : [];
+  });
+}
+
+/**
+ * O jogador denuncia à polícia (o governador não manda prender, decisão 4 do ADR). Tudo é
+ * conferido pelas posições gravadas perto do lugar e da hora da ocorrência:
+ * - o apontado só conta como identificado se a posição gravada dele estava lá;
+ * - percepção `witnessed` (pode virar flagrante) só com o jogador lá E, se apontou alguém, o
+ *   apontado também lá;
+ * - fora disso, percepção `told` com confiança baixa, nunca flagrante.
  */
 export async function reportByPlayer(
   client: PoolClient,
@@ -384,34 +426,31 @@ export async function reportByPlayer(
   );
   if (!inc.rows[0]) throw new Error('justice: ocorrência inexistente');
   const at = inc.rows[0].occurred_at_virtual;
+  const scene = { coords: { x: inc.rows[0].x, y: inc.rows[0].y, z: inc.rows[0].z }, at };
   const win = rules.playerPresenceWindowMin * MINUTE;
-  const pos = await client.query<{ coords: Vec3; virtual_time: Date }>(
-    `SELECT payload->'coords' AS coords, virtual_time FROM world_events
-      WHERE type = 'player.position' AND virtual_time BETWEEN $2 AND $3 AND payload->>'citizenid' = $1`,
-    [player.qbox_citizenid, new Date(at.getTime() - win), new Date(at.getTime() + win)],
-  );
-  const present = playerWasPresent(
-    rules,
-    { coords: { x: inc.rows[0].x, y: inc.rows[0].y, z: inc.rows[0].z }, at },
-    pos.rows.filter((r) => coords.safeParse(r.coords).success).map((r) => ({ coords: r.coords, at: r.virtual_time })),
-  );
+  const from = new Date(at.getTime() - win);
+  const to = new Date(at.getTime() + win);
+  const present = playerWasPresent(rules, scene, await recordedPositions(client, input.player_citizen_id, from, to));
+  const accused = input.identified_citizen_id;
+  const accusedPresent = accused !== undefined && playerWasPresent(rules, scene, await recordedPositions(client, accused, from, to));
+  const witnessed = present && (accused === undefined || accusedPresent);
   const perception = await recordPerception(
     client,
     {
       key: input.key,
       incident_id: input.incident_id,
       observer_citizen_id: input.player_citizen_id,
-      channel: present ? 'witnessed' : 'told',
-      ...(input.identified_citizen_id ? { identified_citizen_id: input.identified_citizen_id } : {}),
-      confidence: present ? (input.confidence ?? 80) : Math.min(input.confidence ?? 100, rules.hearsayConfidence),
-      // Ausente, o jogador não viu: a percepção é feita no instante em que ele soube (a denúncia).
-      at: present ? at : input.at,
+      channel: witnessed ? 'witnessed' : 'told',
+      ...(accusedPresent ? { identified_citizen_id: accused } : {}),
+      confidence: witnessed ? (input.confidence ?? 80) : Math.min(input.confidence ?? 100, rules.hearsayConfidence),
+      // Sem ter visto, a percepção é do instante em que ele soube (a denúncia).
+      at: witnessed ? at : input.at,
       caused_by: input.caused_by,
     },
     rules,
   );
   const report = await reportPerception(client, { perception_id: perception.id, institution: 'police', at: input.at, caused_by: input.caused_by }, rules);
-  return { perception_id: perception.id, present, report };
+  return { perception_id: perception.id, present, accused_present: accusedPresent, report };
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +598,22 @@ export async function evaluateArrestOrder(
   input: { key: string; target_citizen_id: string; requester_citizen_id?: string; at: Date; caused_by: string },
 ): Promise<ArrestOrderDecision> {
   const cause = causedBy.parse(input.caused_by);
+  const eventKey = `arrest_order:${key.parse(input.key)}`;
+  // Reentrega: vale a decisão já gravada, nunca uma recalculada com o estado de agora.
+  const stored = async (): Promise<ArrestOrderDecision | undefined> => {
+    const { rows } = await client.query<{ payload: StoredArrestOrder }>(
+      `SELECT payload FROM world_events WHERE id = $1 AND type = 'justice.arrest_order'`,
+      [stableUuid(`justice:${eventKey}`)],
+    );
+    const p = rows[0]?.payload;
+    if (!p) return undefined;
+    if (p.target_citizen_id !== input.target_citizen_id) throw new Error('justice: chave da ordem de prisão já usada para outro alvo');
+    return p.outcome === 'accept'
+      ? { outcome: 'accept', basis: { kind: p.basis_kind!, id: p.basis_id! } }
+      : { outcome: 'decline', reasons: p.reasons ?? [], detail: p.detail! };
+  };
+  const previous = await stored();
+  if (previous) return previous;
   const target = await citizenOf(client, input.target_citizen_id);
   const warrants = await client.query<{ id: string; target_citizen_id: string; status: string; expires_at_virtual: Date | null }>(
     `SELECT id, target_citizen_id, status, expires_at_virtual FROM warrants WHERE target_citizen_id = $1 AND status = 'granted'`,
@@ -577,9 +632,9 @@ export async function evaluateArrestOrder(
     input.at,
   );
   const ids = { target_citizen_id: input.target_citizen_id, requester_citizen_id: input.requester_citizen_id ?? null };
-  await emit(
+  const written = await emit(
     client,
-    `arrest_order:${key.parse(input.key)}`,
+    eventKey,
     'justice.arrest_order',
     decision.outcome === 'accept'
       ? { ...ids, outcome: 'accept', basis_kind: decision.basis.kind, basis_id: decision.basis.id }
@@ -587,5 +642,15 @@ export async function evaluateArrestOrder(
     input.at,
     cause,
   );
-  return decision;
+  // Corrida com outra entrega da mesma chave: vale a que gravou primeiro.
+  return written ? decision : ((await stored()) ?? decision);
+}
+
+interface StoredArrestOrder {
+  target_citizen_id: string;
+  outcome: 'accept' | 'decline';
+  basis_kind?: LegalBasis['kind'];
+  basis_id?: string;
+  reasons?: Extract<ArrestOrderDecision, { outcome: 'decline' }>['reasons'];
+  detail?: Extract<ArrestOrderDecision, { outcome: 'decline' }>['detail'];
 }
