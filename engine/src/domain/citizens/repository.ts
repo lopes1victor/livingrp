@@ -3,7 +3,7 @@ import type { z } from 'zod';
 import type { Pool, PoolClient } from '../../db.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { withTransaction } from '../../db.js';
-import { endEmploymentOnDeath } from '../employment/death.js';
+import { applyDeathConsequencesTx, type DeathConsequences } from './death.js';
 import {
   causedBySchema,
   logicalPositionSchema,
@@ -798,9 +798,9 @@ export async function markCitizenDeadTx(client: PoolClient, input: MarkCitizenDe
     // Livro demográfico (ADR 0006): a morte de um individualizado é um evento 'death' com −1
     // na região dele, na mesma transação (R3 conferida no COMMIT).
     await recordIndividualDeath(client, citizen.id, causedBy.data, input.virtualTime);
-    // Emprego (revisão do #45): contratos encerrados por 'death' e cobranças ainda não entregues
-    // à ponte canceladas, na mesma transação do óbito.
-    await endEmploymentOnDeath(client, {
+    // Consequências (revisão do #45 e F3-03 parte 1): ocupações encerradas por 'death', cobranças
+    // não entregues canceladas, vagas, sucessão de negócio e saída do domicílio, no mesmo COMMIT.
+    await applyDeathConsequencesTx(client, {
       citizenId: citizen.id,
       causedBy: causedBy.data,
       virtualTime: input.virtualTime ?? (await worldVirtualTime(client)),
@@ -817,6 +817,29 @@ export async function markCitizenDeadTx(client: PoolClient, input: MarkCitizenDe
     const updated = await client.query<CitizenRow>(`SELECT ${CITIZEN_COLUMNS} FROM citizens WHERE id = $1`, [citizen.id]);
     return { changed: true, citizen: toCitizen(updated.rows[0]!), vehicleMoved };
   }
+}
+
+/**
+ * Reprocessa as consequências da morte de quem JÁ está morto (ex.: óbitos anteriores à 0024, ou
+ * depois de corrigir um dado). Idempotente: só fecha o que ainda está aberto e as vagas e
+ * sucessões têm chave única. Causa padrão: a do próprio óbito (status_caused_by).
+ */
+export async function reprocessDeathConsequences(
+  pool: Pool,
+  input: { citizenId: string; causedBy?: string },
+): Promise<DeathConsequences> {
+  return withTransaction(pool, async (client) => {
+    const { rows } = await client.query<{ status: string; status_caused_by: string | null }>(
+      'SELECT status, status_caused_by FROM citizens WHERE id = $1 FOR UPDATE',
+      [input.citizenId],
+    );
+    const c = rows[0];
+    if (!c) throw new CitizenInvariantError('not_found', `cidadão ${input.citizenId} não existe`);
+    if (c.status !== 'dead') throw new CitizenInvariantError('invalid_input', `cidadão ${input.citizenId} não está morto (${c.status})`);
+    const causedBy = causedBySchema.safeParse(input.causedBy ?? c.status_caused_by ?? '');
+    if (!causedBy.success) throw new CitizenInvariantError('invalid_input', 'caused_by inválido para o reprocessamento');
+    return applyDeathConsequencesTx(client, { citizenId: input.citizenId, causedBy: causedBy.data, virtualTime: await worldVirtualTime(client) });
+  });
 }
 
 /** Evento 'death' (−1 na região) para npc individual contado; nada para os demais. */

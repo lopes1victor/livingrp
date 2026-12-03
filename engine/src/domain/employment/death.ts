@@ -5,9 +5,16 @@ import type { PoolClient } from '../../db.js';
  * óbito (markCitizenDeadTx), com a linha do cidadão já travada (ordem: cidadão → ocupação →
  * cobrança/comando).
  *
- *  1. Todo contrato aberto do NPC é encerrado com `ended_reason = 'death'`, sem cobrança de
- *     rescisão nem do período parcial. A folha só cobra contrato aberto, então nada novo é cobrado.
+ *  1. Toda ocupação aberta do NPC (contrato com jogador, emprego comum e ocupação autônoma) é
+ *     encerrada com `ended_reason = 'death'`, sem cobrança de rescisão nem do período parcial. A
+ *     folha só cobra contrato aberto, então nada novo é cobrado.
  *  2. A ocupação autônoma deixa de oferecer o NPC (`available_for_hire = false`).
+ *  2a. Vaga (0024): cada posto de EMPREGADO encerrado pela morte vira uma linha em job_vacancies
+ *     ('open', chave `vacancy:death:<occupation_id>`), com cargo, salário, agenda, empregador e
+ *     região; nunca o nome de quem ocupava. Não é preenchida automaticamente.
+ *  2b. Sucessão (0024): ocupação autônoma encerrada → business_successions 'self_employment';
+ *     se o morto empregava outros cidadãos (ocupações vigentes com employer_citizen_id = ele),
+ *     uma sucessão 'employer' com essas ocupações, que seguem abertas até a herança (ADR 0008).
  *  3. Cobranças de salário ainda abertas (`requested`) que NÃO chegaram à ponte são canceladas:
  *     os comandos money.charge_player ainda pendentes e nunca entregues (delivered_at nulo) são
  *     finalizados pelo motor como `failed`/`citizen_dead`, sem handlers; o pedido é desligado
@@ -16,10 +23,15 @@ import type { PoolClient } from '../../db.js';
  *  4. Cobrança que já foi entregue à ponte (ou já tem resultado `uncertain`) segue o fluxo normal
  *     de resultado e conciliação: a ponte pode já ter cobrado o jogador.
  *
- * Herança, vaga de emprego e saída do domicílio ficam para depois (docs/BACKLOG.md).
+ * Tudo é idempotente (só mexe no que ainda está aberto; vagas e sucessões por chave única), então
+ * pode ser reprocessado (reprocessDeathConsequences). Herança fica para o ADR 0008 (docs/BACKLOG.md).
  */
 export interface DeathEmploymentResult {
   contractsEnded: string[];
+  /** Ocupações sem contrato (emprego comum, autônoma) encerradas pela morte. */
+  occupationsEnded: string[];
+  vacanciesOpened: string[];
+  successionsOpened: string[];
   chargesCancelled: number;
   chargesInFlight: number;
 }
@@ -28,10 +40,23 @@ export async function endEmploymentOnDeath(
   client: PoolClient,
   input: { citizenId: string; causedBy: string; virtualTime: Date },
 ): Promise<DeathEmploymentResult> {
-  const out: DeathEmploymentResult = { contractsEnded: [], chargesCancelled: 0, chargesInFlight: 0 };
-  const open = await client.query<{ id: string; valid_from: Date }>(
-    `SELECT id, valid_from FROM occupations
-      WHERE citizen_id = $1 AND job_offer_id IS NOT NULL AND valid_to IS NULL
+  const out: DeathEmploymentResult = {
+    contractsEnded: [],
+    occupationsEnded: [],
+    vacanciesOpened: [],
+    successionsOpened: [],
+    chargesCancelled: 0,
+    chargesInFlight: 0,
+  };
+  await client.query(
+    `UPDATE occupations SET available_for_hire = false
+      WHERE citizen_id = $1 AND employment_type = 'self_employed' AND valid_to IS NULL AND available_for_hire`,
+    [input.citizenId],
+  );
+  // Ordem de locks: cidadão (já travado pelo óbito) → ocupações dele, em ordem de id.
+  const open = await client.query<{ id: string; valid_from: Date; job_offer_id: string | null }>(
+    `SELECT id, valid_from, job_offer_id FROM occupations
+      WHERE citizen_id = $1 AND valid_to IS NULL
       ORDER BY id FOR UPDATE`,
     [input.citizenId],
   );
@@ -42,13 +67,52 @@ export async function endEmploymentOnDeath(
       end,
       input.causedBy,
     ]);
-    out.contractsEnded.push(o.id);
+    (o.job_offer_id ? out.contractsEnded : out.occupationsEnded).push(o.id);
   }
-  await client.query(
-    `UPDATE occupations SET available_for_hire = false
-      WHERE citizen_id = $1 AND employment_type = 'self_employed' AND valid_to IS NULL AND available_for_hire`,
+
+  // Vagas: postos de empregado encerrados pela morte deste cidadão (inclusive num processamento anterior).
+  const vac = await client.query<{ id: string }>(
+    `INSERT INTO job_vacancies (idempotency_key, vacated_occupation_id, previous_citizen_id, title, salary_cents, pay_period,
+                                schedule, employer_citizen_id, employer_business_id, region, reason, caused_by, virtual_time)
+     SELECT 'vacancy:death:' || o.id, o.id, o.citizen_id, o.title, o.salary_cents, o.pay_period, o.schedule,
+            o.employer_citizen_id, o.employer_business_id, c.region, 'death', $2, o.valid_to
+       FROM occupations o JOIN citizens c ON c.id = o.citizen_id
+      WHERE o.citizen_id = $1 AND o.employment_type = 'employee' AND o.ended_reason = 'death'
+      ORDER BY o.id
+     ON CONFLICT (idempotency_key) DO NOTHING
+     RETURNING id`,
+    [input.citizenId, input.causedBy],
+  );
+  out.vacanciesOpened.push(...vac.rows.map((r) => r.id));
+
+  // Sucessão do negócio próprio (ocupação autônoma encerrada pela morte).
+  const self = await client.query<{ id: string }>(
+    `INSERT INTO business_successions (idempotency_key, deceased_citizen_id, kind, occupation_id, caused_by, virtual_time)
+     SELECT 'succession:death:' || o.citizen_id || ':self_employment:' || o.id, o.citizen_id, 'self_employment', o.id, $2, o.valid_to
+       FROM occupations o
+      WHERE o.citizen_id = $1 AND o.employment_type = 'self_employed' AND o.ended_reason = 'death'
+      ORDER BY o.id
+     ON CONFLICT (idempotency_key) DO NOTHING
+     RETURNING id`,
+    [input.citizenId, input.causedBy],
+  );
+  out.successionsOpened.push(...self.rows.map((r) => r.id));
+
+  // Sucessão de empregador: quem trabalhava para o morto continua com a ocupação aberta até a herança.
+  const staff = await client.query<{ id: string }>(
+    `SELECT id FROM occupations WHERE employer_citizen_id = $1 AND valid_to IS NULL ORDER BY id FOR UPDATE`,
     [input.citizenId],
   );
+  if (staff.rows.length > 0) {
+    const emp = await client.query<{ id: string }>(
+      `INSERT INTO business_successions (idempotency_key, deceased_citizen_id, kind, employee_occupation_ids, caused_by, virtual_time)
+       VALUES ('succession:death:' || $1::text || ':employer', $1::uuid, 'employer', $2::uuid[], $3, $4)
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING id`,
+      [input.citizenId, staff.rows.map((r) => r.id), input.causedBy, input.virtualTime],
+    );
+    out.successionsOpened.push(...emp.rows.map((r) => r.id));
+  }
 
   const periods = await client.query<{ occupation_id: string; period_no: number; money_request_id: string; command_id: string | null }>(
     `SELECT p.occupation_id, p.period_no, p.money_request_id, mr.command_id
