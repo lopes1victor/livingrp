@@ -178,6 +178,10 @@ O alvo aparece no payload só por `target_citizen_id`. A ponte só o encontra se
 | `npc.flee` (alvo) | `{ citizen_id, task_id, away_from:{x,y,z}, mode:"vehicle"\|"foot", timeout_s }` | `{ coords, out_of_sight: bool }` | `caught`, `ped_dead`, `stuck`, `superseded` |
 | `npc.surrender` (alvo) | `{ citizen_id, task_id, toward_citizen_id }` | `{ surrendered: true }` | `ped_dead`, `superseded` |
 | `npc.idle_at` (preso, visita) | `{ citizen_id, task_id, coords, heading, walk: bool, scenario?: código da lista fechada, timeout_s? }` | `{ coords }` (chegou e ficou até o fim do `timeout_s`) | `stuck`, `ped_dead`, `superseded` / `not_materialized` |
+| `player.jail` (jogador condenado, §7 Emenda 1) | `{ citizenid, custody_id, cell:{x,y,z,heading}, remaining_s }` | `{ jailed: true, moved: bool }` (`moved:false` quando ele já estava na cela: sem novo teleporte, só atualiza o timer) | `player_dropped`, `deadline`, `superseded` / `player_offline`, `invalid_state` |
+| `player.release` (§7 Emenda 1) | `{ citizenid, custody_id, coords:{x,y,z}, heading }` | `{ released: true, moved: bool }` (`moved:false` quando ele não estava confinado, por exemplo depois de um reinício da ponte; o timer some da tela do mesmo jeito) | `player_dropped`, `deadline`, `superseded` / `player_offline` |
+
+`player.jail` e `player.release` são comandos **curtos**, não de longa duração: não têm `timeout_s`, e o `deadline` é de 30 s para executar. Valem exatamente um resultado, `detail` estável e dedupe em KVP por id. "Um ativo por cidadão" vale por `citizenid`: um comando `player.*` novo encerra o anterior com `superseded`. O confinamento na cela (devolver o jogador se ele sair da área) dura do `player.jail ok` até o `player.release` e não sobrevive a um reinício da ponte. Quem o restaura é o motor, com um `player.jail` novo no `player.loaded` reemitido.
 
 `npc.idle_at` com `walk: true` **anda** até o ponto (navegação a pé do jogo) e só então começa o cenário. Com `walk: false`, ele só vale quando o ped já está a menos de 2 m do ponto, senão `failed stuck`: a ponte nunca teleporta à vista.
 
@@ -382,15 +386,17 @@ A decisão de custódia provisória (`custody_review`) leva o preso para `remand
 
 O MP pode abrir caso contra o governador (`abuse_of_power`, `corruption`) pelo mesmo fluxo de evidência do §3. A dúvida é o que acontece se o alvo é o único jogador.
 
+Opções avaliadas (histórico, substituído pela Emenda 1):
+
 | Opção | Como funciona | A favor | Contra |
 |---|---|---|---|
 | **A. Só impeachment ou cassação** | o caso alimenta o processo político da Fase 5 (assembleia vota impeachment; Justiça Eleitoral cassa), com perda do cargo, inelegibilidade e escândalo; nunca há mandado de prisão contra o jogador | cabe no documento §10.4; não trava o jogo do único jogador; reaproveita a tramitação na assembleia | um crime comum grave do governador fica sem consequência penal |
 | **B. Consequência abstrata** | a condenação existe no motor (`custody` com o jogador como titular), mas o tempo de pena é cumprido "fora de cena": o jogo salta para a soltura, com perda do cargo, ficha e efeitos na rede de relações | consequência penal real sem cena de cárcere jogável; uma regra só, a mesma de NPC | o salto de tempo mexe com o mundo inteiro, ou o jogador fica parado enquanto o mundo anda; precisa de UX de "pena cumprida" |
 | **C. Prisão física do jogador** | operação policial contra o jogador e cela real no Qbox, com tempo comprimido | o mais imersivo | exige um recurso próprio de cárcere de jogador (não podemos editar `qbx_police`), compressão de tempo só para ele e risco de prender o único jogador num estado chato; o NPC policial confrontar o jogador fisicamente pede regras de força contra jogador |
 
-**Recomendação:** A no MVP da Fase 5, porque o processo político já está no plano e não trava o jogo. B pode entrar depois como agravante para crime comum grave. C só se o usuário quiser a experiência de cárcere jogável.
+**Recomendação (histórico, substituída pela Emenda 1):** A no MVP da Fase 5, porque o processo político já está no plano e não trava o jogo. B pode entrar depois como agravante para crime comum grave. C só se o usuário quiser a experiência de cárcere jogável.
 
-**Até a decisão:** `ARREST_ORDER` e operações com `target_citizen_id` de jogador são recusadas com `target_is_player`, um código da lista fechada.
+**Regra vigente:** `ARREST_ORDER` e operações com `target_citizen_id` de jogador são recusadas com `target_is_player`, um código da lista fechada. O jogador só vai para a cela pela condenação, conforme a Emenda 1.
 
 ### Emenda 1 (03/12/2026): pena curta do jogador, cumprida na cela
 
@@ -399,57 +405,79 @@ O MP pode abrir caso contra o governador (`abuse_of_power`, `corruption`) pelo m
 **Caminho até a cela (MVP):**
 
 - O caso contra o jogador segue o fluxo do §3 até o julgamento (§3.8), sem prisão antes da sentença e sem operação policial contra ele. `ARREST_ORDER` com alvo jogador continua recusado com `target_is_player`.
-- Na condenação com trânsito em julgado (no MVP, a própria sentença, porque ainda não há recurso), o motor abre a custódia do jogador em `serving`, com `release_mode = 'player_timer'`, e emite o comando de ponte `player.jail` (contrato v0.3, proposta). A ponte escurece a tela, põe o jogador numa cela da penitenciária e mostra o timer. A soltura usa `player.release`, que o leva ao portão.
-- Com o jogador offline na condenação, a custódia nasce do mesmo jeito, e o `player.jail` sai no próximo `player.loaded`.
+- Na condenação com trânsito em julgado (no MVP, a própria sentença, porque ainda não há recurso), o motor abre a custódia do jogador em `serving`, com `release_mode = 'player_timer'`, e emite o comando de ponte `player.jail` (contrato v0.3, §4.2). A ponte escurece a tela, põe o jogador numa cela da penitenciária e mostra o timer. A soltura usa `player.release`, que o leva ao portão.
+- **Quem reemite é o motor:** a ponte não guarda estado de pena. A cada `player.loaded` com custódia `serving` e `release_mode = 'player_timer'`, o motor emite um `player.jail` novo com o saldo atual. Com o jogador offline na condenação, a custódia nasce do mesmo jeito, e o `player.jail` sai no próximo `player.loaded`.
 - Na cela, a ponte só confina e mostra o timer. Quem conta o tempo e decide a soltura é o motor. Não há sorteio de fuga para o jogador.
 
 **Conversão da pena em minutos reais (determinística):**
 
 ```
-real_minutes = clamp(ceil(sentence_days / 30 × LW_PLAYER_JAIL_MIN_PER_MONTH),
+real_minutes = clamp((sentence_days × LW_PLAYER_JAIL_TENTHS_PER_MONTH + 299) div 300,
                      LW_PLAYER_JAIL_MIN_MINUTES, LW_PLAYER_JAIL_MAX_MINUTES)
 ```
 
+- Só aritmética inteira: `div` é a divisão inteira, e o `+ 299` faz o arredondamento para cima. Nenhum ponto flutuante entra na conta.
 - `sentence_days` é a pena da sentença (§3.8). Com os padrões, 1 mês dá 5 min (piso), 1 ano dá 13 min e 4 anos dão 30 min (teto).
 - O valor é calculado uma vez, na abertura da custódia, e gravado com a versão da regra (`decision_inputs`, `rules_version`). Mudar a configuração depois não altera uma pena em curso.
 
 | Variável | Padrão | Faixa | Uso |
 |---|---|---|---|
-| `LW_PLAYER_JAIL_MIN_PER_MONTH` | 1 | 0.1–10 | minutos reais por mês de pena |
+| `LW_PLAYER_JAIL_TENTHS_PER_MONTH` | 10 | 1–100 | décimos de minuto real por mês de pena (10 = 1 min/mês) |
 | `LW_PLAYER_JAIL_MIN_MINUTES` | 5 | 1–30 | piso |
 | `LW_PLAYER_JAIL_MAX_MINUTES` | 30 | piso–120 | teto |
+| `LW_PLAYER_JAIL_BEAT_CAP_S` | 15 | 5–60 | teto do desconto entre dois batimentos |
 
 **Timer que sobrevive a reinício:**
 
-- A custódia guarda `jail_remaining_s`. O motor desconta o tempo real entre batimentos de presença do jogador (`player.loaded`, `player.position`) e grava o saldo no Postgres a cada batimento, na mesma transação da custódia.
-- O timer só corre com o jogador online. Com `player.dropped`, ele para. No `player.loaded` seguinte, a ponte recoloca o jogador na cela e o timer continua do saldo gravado.
-- Um reinício do motor ou da ponte perde no máximo um intervalo de batimento, a favor do jogador. Nenhum reinício zera nem recomeça o timer.
+- A custódia guarda `jail_remaining_s` e `jail_last_beat_at` (relógio de parede do motor). As colunas novas (`release_mode`, `jail_remaining_s`, `jail_last_beat_at`) entram na migração da tarefa F5 da pena do jogador, sem número reservado agora. Elas não fazem parte da 0026.
+- **Desconto:** a cada `player.position` recebido, `Δ = min(t_recebido − jail_last_beat_at, LW_PLAYER_JAIL_BEAT_CAP_S)`, com `t_recebido` no relógio do motor, nunca o `occurred_at` da ponte, que chega atrasado quando a fila junta mensagens. O motor grava `jail_remaining_s − Δ` e o novo `jail_last_beat_at` na mesma transação da custódia.
+- **Segmentos:** o `player.loaded` abre um segmento novo, grava só `jail_last_beat_at` e não desconta nada. O `player.dropped` fecha o segmento. Como o `player.dropped` pode se perder, o teto garante que um intervalo sem batimento (motor fora, ponte caída, jogador que saiu sem aviso) desconte no máximo `LW_PLAYER_JAIL_BEAT_CAP_S`.
+- O timer só corre com o jogador online. Nenhum reinício zera nem recomeça o timer.
 - Com `jail_remaining_s ≤ 0`, o motor enfileira `custody_release:<custody_id>`, o mesmo job do §6.6, com `release_reason = 'sentence_served'`.
+- **Fora do tick lento:** a custódia `player_timer` não tem `sentence_end_virtual`, e o tick lento do §6.6 só olha `release_mode = 'virtual'`. O tempo virtual nunca solta o jogador antes do timer.
 
-**Soltura idempotente:** a soltura é o evento `custody_release`, com dedupe por `custody_id`. Reentregar o job ou o resultado do `player.release` não solta duas vezes nem gera um segundo evento. Se a ponte não confirmar o `player.release`, o motor o reemite no próximo `player.loaded`, porque a custódia já está `released`.
+**Soltura idempotente:**
+
+- A soltura é o evento `custody_release`, com dedupe por `custody_id`. Reentregar o job não solta duas vezes nem gera um segundo evento.
+- O `player.release` é reemitido, com id novo a cada vez, só enquanto a custódia estiver `released` **e** o último `player.release` dela não tiver resultado `ok`. Depois do `ok`, nenhum login leva o jogador ao portão de novo.
+- Se o saldo zera e o jogador cai antes de o comando chegar, o `player.release` termina em `rejected player_offline` ou `failed player_dropped`. A custódia já está `released`, e o motor emite um `player.release` novo no próximo `player.loaded`, no lugar do `player.jail`.
+
+**Ponte antiga:** com `LW_BRIDGE_CONTRACT_VERSION` < 0.3, o motor não emite `player.jail` nem `player.release` e grava o alerta `custody.player_jail_unsupported`. A custódia, o afastamento e o timer seguem iguais, mas sem confinamento: o timer corre pelos batimentos, e a soltura só grava `released`, sem `player.release` pendente.
 
 **Cargo (padrão do guardião, revisável pelo usuário):**
 
 - Até o trânsito em julgado, o governador continua no cargo.
 - Com o trânsito em julgado, o motor registra o afastamento (`office_removed`, motivo `criminal_conviction`, `caused_by` = a sentença) e a posse do vice (`office_succession`) no mesmo COMMIT. O mandato segue com o vice até a data original.
+- Sem vice apto (morto, em custódia ou já afastado), assume o presidente da assembleia estadual, pela mesma regra. O detalhe da linha de sucessão fica para o F5.
 - O jogador não volta ao cargo ao sair da cela. Ele pode disputar a próxima eleição normalmente.
 - Se o jogador já não tiver cargo na condenação, nada muda no governo.
 
 **Elegibilidade nunca bloqueada (regra E1):**
 
 - A candidatura do jogador não lê condenação, custódia, ficha nem carma, e não existe `ReasonCode` de inelegibilidade para ele. Impeachment e cassação (Fase 5) tiram o cargo, mas não o tornam inelegível.
-- A condenação pesa pela percepção (notícias, memória dos NPCs, aprovação e carma), nunca como barreira no registro.
+- A condenação pesa pela percepção dos fatos (notícias, testemunho, memória dos NPCs, `known_reputation` e aprovação), nunca como barreira no registro. O carma só entra pelo caminho de notícias do ADR 0010 §7.3.
+- A candidatura também não lê custódia aberta. Se o registro cair durante a pena, ele é aceito do mesmo jeito.
 - Inelegibilidade de NPC fica para o ADR da Fase 5 que tratar de eleições.
 
 **Fora do escopo:** pular a pena inteira com a simulação avançando pelo tempo da pena. Precisa de um avanço rápido da simulação e ficou como item futuro do BACKLOG.
 
 **Testes de aceitação da emenda:**
 
-32. **Conversão:** Then: com os padrões, `sentence_days` 30, 365 e 1460 dão 5, 13 e 30 minutos. O valor gravado não muda quando a configuração muda depois.
-33. **Cargo:** Given: o governador condenado com trânsito em julgado. Then: `office_removed` e `office_succession` no mesmo COMMIT, o vice é o titular e o mandato termina na data original. Reprocessar a sentença não gera um segundo afastamento.
-34. **Timer e reinício:** Given: 10 minutos de pena, 4 cumpridos, e o motor reiniciado. Then: o saldo é de 6 minutos, com erro de no máximo um intervalo de batimento a favor do jogador, e ele volta à cela no `player.loaded`. Com o jogador desconectado, o saldo não cai.
-35. **Soltura idempotente:** Then: `custody_release` reentregue gera um só evento e um só `player.release`, e a custódia fica `released` com `sentence_served`.
-36. **Elegibilidade (E1):** Given: o jogador com condenação, ficha e cassação registradas. Then: o registro de candidatura na eleição seguinte é aceito, sem código de recusa.
+32. **Conversão:** Then: com os padrões, `sentence_days` 30, 365 e 1460 dão 5, 13 e 30 minutos. Com `LW_PLAYER_JAIL_TENTHS_PER_MONTH` = 11 e 1500 dias, o resultado é 55 (inteiro, sem ponto flutuante) antes do teto. O valor gravado não muda quando a configuração muda depois.
+33. **Cargo:** Given: o governador condenado com trânsito em julgado. Then: `office_removed` e `office_succession` no mesmo COMMIT, o vice é o titular e o mandato termina na data original. Reprocessar a sentença não gera um segundo afastamento. Sem vice apto, o titular passa a ser o presidente da assembleia.
+34. **Timer e reinício:**
+    - Given: 10 minutos de pena, 4 cumpridos, e o motor reiniciado. Then: o saldo continua de 6 minutos, e o motor emite `player.jail` com esse saldo no `player.loaded`.
+    - Given: o motor fora por 10 min com o jogador na cela. Then: o primeiro batimento depois da volta desconta no máximo `LW_PLAYER_JAIL_BEAT_CAP_S`.
+    - Given: um `player.loaded` repetido (reinício da ponte) com o jogador já na cela. Then: `player.jail` volta `ok {moved:false}`, sem novo teleporte, e o `player.loaded` não desconta nada.
+    - Given: o jogador desconectado. Then: o saldo não cai.
+35. **Soltura:**
+    - Then: `custody_release` reentregue gera um só evento, e a custódia fica `released` com `sentence_served`.
+    - Given: o `player.release` com resultado `ok`. Then: um login depois disso não emite `player.release`.
+    - Given: o saldo zera e o jogador cai antes do comando (`rejected player_offline`). Then: a custódia fica `released`, e o próximo `player.loaded` emite um só `player.release`, com id novo, e nenhum `player.jail`.
+    - Given: `sentence_end_virtual` de qualquer NPC vencido no tick lento. Then: a custódia `player_timer` não é solta por ele.
+36. **Elegibilidade (E1):**
+    - Given: o jogador com condenação, ficha e cassação registradas. Then: o registro de candidatura na eleição seguinte é aceito, sem código de recusa.
+    - Given: o jogador com a custódia `serving` ainda aberta no período de registro. Then: a candidatura também é aceita.
 
 ## 8. Privacidade
 
@@ -460,7 +488,7 @@ real_minutes = clamp(ceil(sentence_days / 30 × LW_PLAYER_JAIL_MIN_PER_MONTH),
 - **`/metrics` (#40):** só contagens globais por código da lista fechada.
   - Os contadores são operações por estado, tentativas por desfecho e modo, custódias ativas por status, visitas por estado e mandados por estado.
   - Ficam de fora nome, `citizenid`, coordenadas, crime por pessoa e contagem por região. Com um só jogador e uma penitenciária, uma contagem por região pode identificar alguém.
-  - Os códigos novos (`no_legal_basis`, `target_is_player`, `target_not_materialized`, `target_fled`, `target_lost`, `target_resisted`, `too_far`, `prisoner_lost`, `prisoner_not_restrained`, `caught`, `leader_lost`, `recipient_in_custody`, `custody.no_cell_available` e os da tabela do §4.2) entram em `KNOWN_DETAIL_CODES`.
+  - Os códigos novos (`no_legal_basis`, `target_is_player`, `target_not_materialized`, `target_fled`, `target_lost`, `target_resisted`, `too_far`, `prisoner_lost`, `prisoner_not_restrained`, `caught`, `leader_lost`, `recipient_in_custody`, `custody.no_cell_available`, `player_offline`, `custody.player_jail_unsupported` e os da tabela do §4.2) entram em `KNOWN_DETAIL_CODES`.
 - **Logs:** só ids e códigos. Nenhum nome, `citizenid`, coordenada, crime ou texto de evidência no `logger` do motor nem nos logs da ponte. O teste da ponte que varre `detail` (`detail_codes_spec.lua`) cobre os comandos novos, e um teste do motor confere que os logs da operação não contêm os valores do caso.
 - **Ponte:** recebe só a área conhecida e o `target_citizen_id`. Ela vê a entidade do alvo só quando ela existe no mundo, como já vê qualquer NPC materializado.
 - **O que o NPC sabe:** a existência do mandado é conhecida pelo juiz, pelo delegado, pelo promotor e pelos policiais da operação. A custódia é conhecida por quem viu a prisão ou soube dela.
@@ -672,7 +700,7 @@ Todas as tabelas de fato (`incidents`, `perceptions`, `case_evidence`, `target_s
   3. Contrato v0.3 na ponte (`npc.search_area` … `npc.idle_at`, `npc.walk_to`, `npc.follow`, `exact_hidden`, `npc.perceived`) e operação física com o teto, com os testes 9–13, 11a e 16–19a.
   4. Presença na penitenciária e visita, com os testes 22–23.
   5. Privacidade do painel, `/metrics` e logs, com os testes 29–31. Cada etapa já entra com a parte dela da lista de campos.
-- **Contrato:** sobe para a v0.3. A ponte que não conhece um comando responde `rejected unknown_command_type`, como hoje. O motor só emite comandos v0.3 com `LW_BRIDGE_CONTRACT_VERSION` ≥ 0.3 configurado. Com a ponte antiga, a operação fica só abstrata e a custódia não materializa.
+- **Contrato:** sobe para a v0.3. A ponte que não conhece um comando responde `rejected unknown_command_type`, como hoje. O motor só emite comandos v0.3 com `LW_BRIDGE_CONTRACT_VERSION` ≥ 0.3 configurado. Com a ponte antiga, a operação fica só abstrata e a custódia não materializa. O mesmo portão vale para `player.jail` e `player.release`: com a ponte antiga, a pena do jogador corre sem confinamento (§7, Emenda 1).
 - **ADR 0004:** ganha `R17_NO_LEGAL_BASIS`, a intenção `ARREST_ORDER` e a leitura de custódia no R04. A tabela de precedência põe o R17 logo depois do R12.
 - **ADR 0007:** ganha a fonte `custody` em `citizen_activity` e os jobs `police_op`, `capture_resolve`, `custody_arrive`, `warrant_decide`, `custody_review`, `custody_release` e `custody_escape`.
 - **F3-02 e F3-04:** a seleção de rebaixamento, `migrateIndividuals` e a emigração ganham a exclusão por custódia ativa (§6.2).
