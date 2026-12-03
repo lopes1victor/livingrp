@@ -148,8 +148,8 @@ Com `LW_VOICE_TTS_ENABLED=false` (padrão), a sessão mínima reserva **só STT*
 ```
 candidatos = entradas de nearby_npcs cujo citizen_id, no estado do PRÓPRIO motor,
     é NPC com entidade materializada (último npc.entity.state ∉ {dematerialized, left_relevance, ped_dead})
-  ∧ é o dono dessa entidade (a entidade é deste citizen_id no registro do motor; o mesmo citizen_id
-    não aparece duas vezes)
+  ∧ o mesmo citizen_id não aparece duas vezes em nearby_npcs (o motor não guarda handles: a posse
+    da entidade é a da ponte, e o motor confia só no próprio estado de materialização)
   ∧ status vivo
   ∧ distância(player_coords, coords da entrada) ≤ LW_VOICE_PROX_RADIUS_M (padrão 4 m)
   ∧ ângulo entre o heading do jogador e a direção ao NPC ≤ LW_VOICE_PROX_CONE_DEG / 2 (cone padrão de 60°)
@@ -167,7 +167,7 @@ alvo = o candidato de menor distância (empate: menor citizen_id)
 
 - Abre ⇒ grava `voice_sessions` (`mode = 'proximity'`, `citizen_id` = alvo) e emite `voice.session.open` com `capture: "ptt"` (ou `"none"`).
 - A captação só começa **depois** de `voice.session.open` chegar. O áudio do primeiro aperto anterior a isso não é enviado.
-- **Fecha** (`voice.session.close`) quando: a distância entre o jogador e o NPC alvo, **ambos medidos pelo servidor da ponte** (ped do `source` e `handles[citizen_id]`, a cada 1 s), fica **maior que `2 × LW_VOICE_PROX_RADIUS_M`** por mais de `LW_VOICE_PROX_LEAVE_S` (padrão 3 s). Os dois valores vão no `voice.session.open`, e a ponte só mede e avisa com `voice.session.state` `out_of_range`. Quem fecha é o motor. Também fecha quando chega `npc.entity.state` `dematerialized`, `left_relevance` ou `ped_dead`; passam `LW_VOICE_PROX_IDLE_S` (padrão 30 s) sem fala; ou vale qualquer regra de fim do §2.4 passo 7.
+- **Fecha** (`voice.session.close`) quando: a distância entre o jogador e o NPC alvo, **ambos medidos pelo servidor da ponte** (ped do `source` e `handles[citizen_id]`, a cada 1 s), fica **maior que `2 × LW_VOICE_PROX_RADIUS_M`** por mais de `LW_VOICE_PROX_LEAVE_S` (padrão 3 s). Os dois valores vão no `voice.session.open`, e a ponte só mede e avisa com `voice.session.state` `out_of_range`, **uma vez por sessão** (o motor deduplica por `session_id`). Quem fecha é o motor. Também fecha quando chega `npc.entity.state` `dematerialized`, `left_relevance` ou `ped_dead`; passam `LW_VOICE_PROX_IDLE_S` (padrão 30 s) sem fala; ou vale qualquer regra de fim do §2.4 passo 7.
 - Cada fala dentro da sessão segue o §2.2 (roteamento por `session_id`). O alvo não é recalculado no meio da sessão.
 
 ### 2.4 Fluxo de um turno (V1)
@@ -340,7 +340,7 @@ Versão sugerida: v0.2, quando o V1 for implementado.
 
 | type | payload | data no resultado |
 |---|---|---|
-| `voice.session.open` | `{ session_id, citizen_id, citizenid, mode: "phone" \| "proximity", display_name, gateway_url, session_token, expires_at, capture: "none" | "ptt", leave_radius_m?, leave_after_s? }` (os dois últimos só em `proximity`: `2 × LW_VOICE_PROX_RADIUS_M` e `LW_VOICE_PROX_LEAVE_S`)\| "ptt" }` — `deadline` obrigatório (abertura + 10 s) | `{ opened: bool }`; `rejected` `player_offline`, `invalid_gateway_url`; `failed` `deadline` |
+| `voice.session.open` | `{ session_id, citizen_id, citizenid, mode: "phone" \| "proximity", display_name, gateway_url, session_token, expires_at, capture: "none" \| "ptt", leave_radius_m?, leave_after_s? }` (os dois últimos só em `proximity`: `2 × LW_VOICE_PROX_RADIUS_M` e `LW_VOICE_PROX_LEAVE_S`) — `deadline` obrigatório (abertura + 10 s) | `{ opened: bool }`; `rejected` `player_offline`, `invalid_gateway_url`; `failed` `deadline` |
 | `voice.play` | `{ session_id, utterance_id, text, audio_url?, duration_ms? }` — sem `audio_url` = só legenda | `{ shown: bool }` |
 | `voice.session.close` | `{ session_id, reason }` | `{ closed: bool }` |
 
