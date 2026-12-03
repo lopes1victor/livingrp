@@ -44,7 +44,7 @@ describe('ordem de locks (world_clock → advisory do seq)', () => {
     registry.on('player.position', 'carga', async (event, ctx) => {
       ctx.enqueueCommand({
         type: 'phone.send_message',
-        payload: { from_number: '5550100001', to_citizenid: event.payload.citizenid, text: 'carga' },
+        payload: { from_number: '5550100001', to_citizenid: event.payload.citizenid, to_number: '5551234567', text: 'carga' },
         causedBy: `event:${event.id}`,
       });
     });
@@ -53,7 +53,7 @@ describe('ordem de locks (world_clock → advisory do seq)', () => {
     ticks.register('fast', 'carga', async (ctx) => {
       ctx.enqueueCommand({
         type: 'phone.send_message',
-        payload: { from_number: '5550100001', to_citizenid: 'TICK', text: `tick ${ctx.tickNo}` },
+        payload: { from_number: '5550100001', to_citizenid: 'TICK', to_number: '5551234567', text: `tick ${ctx.tickNo}` },
         causedBy: ctx.causedBy,
       });
       tickCommands++;
