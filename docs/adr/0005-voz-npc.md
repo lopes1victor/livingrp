@@ -3,6 +3,7 @@
 - Status: **proposto** (spike para F2-07; item D5 do `docs/BACKLOG.md`, opcional no MVP)
 - Data: 2026-12-03 (revisão 2, após a revisão independente do PR #12)
 - Contexto no plano: PLAN.md §1 passo 3 ("voz fica para depois"), §3 (IA propõe, regras validam; custo de IA limitado), §5; documento §8 ("voz natural é desejável; texto pode servir de fallback"; "transcrição, IA, voz sintetizada e controle do FiveM devem ser componentes separados"), §15 (orçamento mensal de IA), §18 (custo de voz e latência), §20 (política de privacidade de gravações de voz); ADR 0003 (telefonia via npwd, ligação auto-recusada no MVP); ADR 0004 (pipeline de entrada, `Validator`, `ReplyGuard`, orçamento de IA).
+- **Emenda 1 (PR #56, decisão do usuário, 03/12/2026):** o padrão passa a ser o **jogador falar** (push-to-talk + STT) e o **NPC responder em texto ou legenda**, no celular e cara a cara. A voz sintetizada (TTS) fica opcional e desligada (`LW_VOICE_TTS_ENABLED=false`). Seções alteradas: §2 (degrau **V2-texto** e §2.0), §2.3 (reserva só de STT), §2.3b (sessão cara a cara, nova), §2.4, §2.5, §2.6 (fallback sem TTS), §4 (configuração), §5 itens 3, 4, 6 e 7, §6 (evento `voice.proximity.request`) e §10 (testes 10, 13 e 14).
 - Decisões da guardiã já incorporadas: (1) a tela de ligação é UI própria da `lw_bridge`, sem editar `config.json` nem código do npwd; (2) com voz ligada a ponte usa `phone.call.inbound` com `outcome: "voice_requested"` no lugar do SMS fixo; sem voz, mantém o SMS.
 
 ## 1. Contexto
@@ -59,17 +60,6 @@ Consequências:
 
 O npwd não deixa um número não jogador "atender" (ADR 0003: `onCall` só tem `reply`/`next`/`exit`/`forward`, e `forward` vai só para número de jogador). **Decisão da guardiã:** tela própria da `lw_bridge`, aberta quando o motor decide atender (o npwd mostra "indisponível" e fecha; a nossa tela abre em seguida). App externo do npwd exigiria editar `config.json` (`"apps": [...]`) e está fora. O spike S1 testa o foco (`SetNuiFocus`) com o celular do npwd aberto.
 
-## Emenda 1 (03/12/2026): padrão de voz decidido pelo usuário
-
-**Decisão do usuário:** o padrão é o **jogador falar** (captação por push-to-talk, transcrição por STT) e o **NPC responder em texto ou legenda**. Vale **no celular** (tela de ligação da `lw_bridge`) **e cara a cara** (NPC materializado perto do jogador, com legenda sobre ele ou na tela). A **voz sintetizada (TTS) sai do padrão** e vira opcional futuro, desligada por padrão.
-
-Efeito sobre os degraus do §2:
-- **Novo degrau padrão, "V2-texto":** o jogador fala em PTT pelo caminho A, o motor recebe a transcrição em `/v1/voice/events` pelo mesmo pipeline do ADR 0004, e o NPC responde em texto. Precisa do spike S1, consentimento e maioridade, como o V2. **Não exige TTS nem orçamento de TTS.**
-- **Cara a cara:** a fala só chega ao NPC que está perto do jogador e materializado. A legenda é desenhada pela `lw_bridge`. Uma fala dirigida a um NPC sem alvo claro é ignorada, e o NPC escolhido é o mais próximo à frente do jogador.
-- **V0 continua:** escrever no npwd e receber SMS segue funcionando como alternativa.
-- **V1 e o TTS do V2:** continuam descritos, mas ficam **opcionais e desligados** (`LW_VOICE_TTS_ENABLED=false` por padrão). O `voice-gateway` pode subir só com STT.
-- **Privacidade e custo:** o áudio fica só em memória e nada é gravado. O orçamento de STT tem teto global obrigatório, como o do LLM.
-
 ## 2. Decisão
 
 Voz entra em **degraus**, cada um com portão de custo e de experiência. A voz **não cria um caminho paralelo de decisão**: toda fala vira um evento em `world_events` e passa pelo mesmo pipeline do ADR 0004.
@@ -77,9 +67,19 @@ Voz entra em **degraus**, cada um com portão de custo e de experiência. A voz 
 | Degrau | O jogador | O NPC | Captação | Pré-requisito |
 |---|---|---|---|---|
 | **V0 (MVP, já decidido)** | escreve no npwd | responde por SMS | nenhuma | ADR 0003 |
-| **V1 — NPC fala** | escreve na tela de ligação (ou no npwd) | **fala** (TTS) com legenda | nenhuma | `voice-gateway` com TTS; orçamento |
+| **V2-texto (padrão, Emenda 1)** | **fala** em push-to-talk: na tela de ligação (celular) ou cara a cara com o NPC materializado (§2.3b) | responde em **texto/legenda** (sem TTS) | caminho A (NUI da `lw_bridge`, tecla própria) | spike S1; consentimento; maioridade; `voice-gateway` só com STT; orçamento de STT. **Não depende de V1 nem de TTS.** |
+| **V1 — NPC fala (opcional)** | escreve na tela de ligação (ou no npwd) | **fala** (TTS) com legenda | nenhuma | `LW_VOICE_TTS_ENABLED=true`; `voice-gateway` com TTS; orçamento de TTS |
 | **V1.5 (opcional) — nota de voz** | manda nota de voz no npwd | responde por texto ou nota | **do npwd** (fivemanage) | política de privacidade cobrindo o npwd; `NPWD_AUDIO_TOKEN`; STT |
-| **V2 — conversa falada** | **fala** em push-to-talk na tela | fala | caminho A | V1 estável; spike S1; consentimento; maioridade |
+| **V2 — conversa falada (opcional)** | **fala** em push-to-talk | **fala** (TTS) com legenda | caminho A | V2-texto; `LW_VOICE_TTS_ENABLED=true`; orçamento de TTS |
+
+### 2.0 Padrão: V2-texto (Emenda 1)
+
+- **Celular:** o fluxo do §2.4 com o passo 3 do V2 (PTT → `voice-gateway` → `voice.transcript`) e **sem o passo 5** (TTS). O NPC responde com `voice.play` só com texto (legenda na tela de ligação).
+- **Cara a cara:** sessão `mode: "proximity"`, aberta pela regra do §2.3b. A legenda é desenhada pela `lw_bridge` sobre o ped ou na tela.
+- **Entrada:** a transcrição entra em `/v1/voice/events` pelo mesmo pipeline do ADR 0004 (§2.2). Nada de caminho paralelo.
+- **Percepção (ADR 0004 §1 item 5):** a fala vira memória **só do NPC alvo** da sessão, com `source = 'conversation:<event>'` e o jogador como interlocutor. Outros NPCs materializados por perto **não** "ouvem" por este caminho. Uma regra futura de testemunha pode mudar isso, em ADR próprio.
+- **V0 continua:** escrever no npwd e receber SMS segue funcionando como alternativa.
+- O `voice-gateway` pode subir só com o `SttProvider`. O orçamento de STT usa os tetos de voz que já existem (`voice:global` e `voice:player`, com falha fechada sem preço; §4, nota da F2-12).
 
 ### 2.1 Componentes
 
@@ -128,9 +128,39 @@ atende ⇔ LW_VOICE_ENABLED
        ∧ reserva de orçamento de voz para a sessão mínima (§4) bem-sucedida
 ```
 
+Com `LW_VOICE_TTS_ENABLED=false` (padrão), a sessão mínima reserva **só STT** (§4). Sem consentimento, sem maioridade ou sem microfone, a sessão abre com `capture: "none"` (texto; §2.6) e não reserva STT.
+
 - Atende ⇒ cria `voice_sessions` e emite `voice.session.open`.
 - Não atende ⇒ emite `phone.send_message` com o template "não posso atender agora" (o mesmo efeito visível do V0).
 - Evento velho (além de `LW_VOICE_ANSWER_MAX_AGE_S`) ⇒ **nunca abre sessão**; responde por `phone.send_message`.
+
+### 2.3b Sessão cara a cara (`mode: "proximity"`)
+
+**O que abre:** o jogador aperta a tecla de PTT da `lw_bridge` (tecla própria, diferente da do pma-voice; §5 item 6) sem sessão aberta. A ponte emite `voice.proximity.request`:
+- `citizenid`, a posição e o heading do jogador são derivados **no servidor da ponte** a partir do `source` (`GetPlayerPed(source)`), nunca da NUI;
+- `suggested_citizen_id` é opcional: a ponte pode sugerir o NPC mais próximo, porque isso é consulta física. **A sugestão não decide nada** (ADR 0002: Lua não decide negócio).
+
+**Alvo, por regra determinística no motor** (função pura, testada, sem LLM):
+
+```
+candidatos = NPCs com
+    último npc.entity.state ∉ {dematerialized, left_relevance, ped_dead}  (está materializado)
+  ∧ esse estado recebido há ≤ LW_VOICE_PROX_POS_MAX_AGE_S (padrão 5 s)
+  ∧ camada C do ADR 0007 (materializado) e status vivo
+  ∧ distância(posição do jogador, última posição registrada do NPC) ≤ LW_VOICE_PROX_RADIUS_M (padrão 4 m)
+  ∧ ângulo entre o heading do jogador e a direção ao NPC ≤ LW_VOICE_PROX_CONE_DEG / 2 (cone padrão de 60°)
+alvo = o candidato de menor distância (empate: menor citizen_id)
+```
+
+- **Nenhum candidato:** a fala é **ignorada** (`agent.inbound_ignored`, motivo `no_proximity_target`). Não abre sessão, não capta áudio, não há resposta.
+- **Mais de um candidato:** vale o mais próximo. Se a sugestão da ponte for outro NPC, ela é descartada e o motor registra a divergência só em métrica.
+
+**Abre** ⇔ `LW_VOICE_ENABLED` ∧ alvo definido ∧ nenhuma sessão de voz aberta para este jogador nem para o alvo ∧ disponibilidade do NPC (mesmas regras R0x do §2.3) ∧ reserva da sessão mínima de STT (§4). Para o modo texto (`capture: "none"`), basta a mesma regra sem a reserva de STT.
+
+- Abre ⇒ grava `voice_sessions` (`mode = 'proximity'`, `citizen_id` = alvo) e emite `voice.session.open` com `capture: "ptt"` (ou `"none"`).
+- A captação só começa **depois** de `voice.session.open` chegar. O áudio do primeiro aperto anterior a isso não é enviado.
+- **Fecha** (`voice.session.close`) quando: o alvo sai do raio por mais de `2 × LW_VOICE_PROX_RADIUS_M`; chega `npc.entity.state` `dematerialized`, `left_relevance` ou `ped_dead`; passam `LW_VOICE_PROX_IDLE_S` (padrão 30 s) sem fala; ou vale qualquer regra de fim do §2.4 passo 7.
+- Cada fala dentro da sessão segue o §2.2 (roteamento por `session_id`). O alvo não é recalculado no meio da sessão.
 
 ### 2.4 Fluxo de um turno (V1)
 
@@ -142,7 +172,8 @@ atende ⇔ LW_VOICE_ENABLED
 3. Jogador escreve; a ponte emite `voice.utterance { session_id, utterance_id, text }` (com `citizenid` derivado do `source`).
 4. Pipeline do ADR 0004 (§2.2) grava a `Decision`; `ReplyComposer` + `ReplyGuard` produzem o texto final.
 5. Motor reserva orçamento de TTS (§4), chama `POST /tts { session_id, utterance_id, text }` no gateway e recebe `{ audio_url, duration_ms, chars }`; confirma a reserva com os caracteres reais.
-6. Motor emite `voice.play { session_id, utterance_id, text, audio_url }`; a NUI toca e mostra a legenda.
+   Com `LW_VOICE_TTS_ENABLED=false` (padrão), **este passo não existe**: não há reserva de TTS nem chamada a `/tts`.
+6. Motor emite `voice.play { session_id, utterance_id, text, audio_url }`; a NUI toca e mostra a legenda. Com TTS desligado, `voice.play { session_id, utterance_id, text }` sem `audio_url` (só legenda).
 7. Fim (jogador, NPC, `LW_VOICE_MAX_SESSION_S`, orçamento, expiração do token) ⇒ `voice.session.close`.
 
 V2 troca o passo 3: a NUI manda o áudio PTT ao gateway (`wss://.../stt`, com o token); o gateway transcreve e envia `voice.transcript { id, session_id, utterance_id, text, confidence, audio_seconds }` ao motor.
@@ -157,6 +188,7 @@ V2 troca o passo 3: a NUI manda o áudio PTT ao gateway (`wss://.../stt`, com o 
 | on | off | ponte manda `voice_requested`; motor responde com `phone.send_message` (o jogador recebe **um** SMS, do motor) e loga `voice.disabled_in_engine` uma vez por hora |
 | on | on | V1/V2 |
 
+- **TTS:** `LW_VOICE_TTS_ENABLED` (env do motor, padrão `false`). Desligado ⇒ o motor nunca chama `/tts`, o `voice.play` sai sem `audio_url` e o `voice-gateway` pode subir sem `TtsProvider`. Ligar o TTS não muda nenhuma outra regra deste ADR.
 - **`session_token`:** JWT curto assinado pelo motor (`LW_VOICE_TOKEN_SECRET`, compartilhado só com o gateway), com `session_id`, `citizenid`, `utterance_seq_max`, `exp` = abertura + `LW_VOICE_MAX_SESSION_S` (padrão 180 s). Como `voice.session.open` fica persistido em `bridge_commands.payload`, o token **expira antes de qualquer reentrega útil**: o comando tem `deadline` = abertura + 10 s, e após reinício a ponte recebe `failed deadline` em vez de abrir uma sessão velha. Reabrir exige nova ligação.
 - **Logs:** nem a ponte, nem o motor, nem o gateway logam `session_token`, `audio_url` assinada, texto de fala ou áudio. Logs têm `session_id`, `utterance_id`, durações, caracteres e custo. O payload persistido em `bridge_commands` é a única cópia do token e já expirou quando alguém o lê.
 
@@ -166,12 +198,13 @@ V2 troca o passo 3: a NUI manda o áudio PTT ao gateway (`wss://.../stt`, com o 
 |---|---|
 | Motor fora ou lento, visto pela ponte (último `GET /v1/health` falhou, ou fila de eventos > `lw_voice_max_queue`, padrão 5, ou evento mais velho na fila > 5 s) | Ponte manda o SMS fixo e `auto_declined` (V0), sem `voice_requested` |
 | Motor recebe `voice_requested` velho (> `LW_VOICE_ANSWER_MAX_AGE_S`) | `phone.send_message` com o template; nunca abre sessão |
-| TTS falha ou passa de `LW_VOICE_TTS_TIMEOUT_MS` (4000) | `voice.play` sem `audio_url` (só legenda) |
+| TTS desligado (`LW_VOICE_TTS_ENABLED=false`, padrão) | comportamento normal, não é falha: `voice.play` só com texto, sem chamar `/tts` |
+| TTS ligado, mas falha ou passa de `LW_VOICE_TTS_TIMEOUT_MS` (4000) | `voice.play` sem `audio_url` (só legenda) |
 | STT falha, vazia ou `confidence` < `LW_VOICE_STT_MIN_CONFIDENCE` (V2) | "Não entendi, pode repetir ou escrever?" (template) |
 | Orçamento de voz esgotado | não abre sessão; abertas são fechadas no próximo turno com legenda "a ligação caiu" e o resto segue por SMS |
-| Sem consentimento ou sem declaração de maioridade (V2) | V1 |
-| Microfone indisponível (V2) | V1, aviso uma vez |
-| Gateway fora | sessão não abre (reserva de sessão mínima inclui um `GET /health` do gateway) |
+| Sem consentimento ou sem declaração de maioridade | **texto, sem TTS**: no celular, escrever na tela de ligação e receber legenda (sessão com `capture: "none"`) ou o V0 no npwd; **cara a cara**, uma caixa de texto da `lw_bridge` (`voice.utterance`, `channel: "voice_text"`, alvo pela regra do §2.3b) ou o V0 no npwd |
+| Microfone indisponível | o mesmo fallback de texto acima, com aviso uma vez |
+| Gateway fora | sessão com captação não abre (a reserva da sessão mínima inclui um `GET /health` do gateway); o fallback de texto acima continua disponível |
 
 A conversa (o texto) é sempre gravada pelo motor como memória do NPC, seja qual for o canal.
 
@@ -239,13 +272,18 @@ ALTER TABLE ai_usage
 
 Conversão (preços por env, sem tabela no código, como no ADR 0004): `LW_TTS_PRICE_PER_KCHAR_USD`, `LW_STT_PRICE_PER_MIN_USD`. `est_micro = ceil(chars × preço/1000 × 1e6)` ou `ceil(audio_ms/60000 × preço × 1e6)`.
 
-Reserva **antes** de cada chamada, na mesma transação e na ordem `global` → `voice:global` → `voice:player` (evita deadlock), com o `UPDATE … WHERE used + est <= cap` do ADR 0004 §10.1. Qualquer escopo sem saldo ⇒ rollback e fallback (§2.6). Estados `reserved` → `committed` (com `units_used` reais) | `released`, iguais ao ADR 0004. Para abrir sessão, reserva-se a **sessão mínima** (saudação + 1 resposta de pior caso = 360 caracteres); cada turno reserva o seu.
+Reserva **antes** de cada chamada, na mesma transação e na ordem `global` → `voice:global` → `voice:player` (evita deadlock), com o `UPDATE … WHERE used + est <= cap` do ADR 0004 §10.1. Qualquer escopo sem saldo ⇒ rollback e fallback (§2.6). Estados `reserved` → `committed` (com `units_used` reais) | `released`, iguais ao ADR 0004. Para abrir sessão, reserva-se a **sessão mínima** (saudação + 1 resposta de pior caso = 360 caracteres); cada turno reserva o seu. Com `LW_VOICE_TTS_ENABLED=false` (padrão), a sessão mínima é **só de STT**: 30 s de áudio (duas falas de PTT de até 15 s), e cada fala reserva os seus segundos.
 
 Padrões **conservadores** (o voz cabe dentro do teto de IA existente, não o multiplica):
 
 | Env | Padrão | Efeito |
 |---|---|---|
 | `LW_VOICE_ENABLED` | `false` | desligado por padrão |
+| `LW_VOICE_TTS_ENABLED` | `false` | TTS opcional (Emenda 1); desligado ⇒ reserva só de STT e o turno pula o `/tts` |
+| `LW_VOICE_PROX_RADIUS_M` | `4` | raio do alvo cara a cara (§2.3b) |
+| `LW_VOICE_PROX_CONE_DEG` | `60` | cone à frente do jogador (§2.3b) |
+| `LW_VOICE_PROX_POS_MAX_AGE_S` | `5` | idade máxima da posição registrada do NPC (§2.3b) |
+| `LW_VOICE_PROX_IDLE_S` | `30` | sessão cara a cara fecha sem fala (§2.3b) |
 | `LW_VOICE_MONTHLY_BUDGET_USD` | `3` | teto mensal de voz (escopo `voice:global`) |
 | `LW_AI_MONTHLY_BUDGET_USD` | `10` (ADR 0004) | teto total; voz consome dele também |
 | `LW_VOICE_PLAYER_DAILY_USD` | `0.25` | teto por jogador por dia (~5 min no pior caso com Flash) |
@@ -264,14 +302,15 @@ A voz do jogador é dado pessoal; vira dado sensível (biométrico) se usada par
 
 1. **V1 não capta voz do jogador.** Só o texto que ele escreve, como no V0.
 2. **Notas de voz do npwd (já existentes):** com `NPWD_AUDIO_TOKEN` preenchido, as notas de **todos** os jogadores vão para a fivemanage. Isso é anterior a este ADR e precisa constar na política de privacidade do servidor antes de ligar o token. O V1.5 só pode ser ativado depois disso.
-3. **V2 é opt-in explícito:** aviso destacado na primeira ligação de voz (o que é captado, para qual provedor e país, que o áudio não é guardado, como revogar). O motor grava `player_voice_consents (citizenid, policy_version, given_at, revoked_at)`. Sem consentimento ⇒ V1.
-4. **Menores (art. 14):** consentimento de criança exige um dos pais ou responsável, o que o servidor não tem como verificar. Por isso o V2 só é oferecido a quem **declarou ser maior de 18** na regra do servidor/whitelist; sem essa declaração registrada, V1. A forma da declaração é decisão do dono do servidor (pendência §9).
+3. **V2-texto e V2 são opt-in explícito:** aviso destacado na primeira sessão de voz (o que é captado, para qual provedor e país, que **nenhum áudio é gravado**, que a **transcrição é gravada** como memória do NPC alvo, como revogar). Vale para os dois modos, celular e cara a cara. O motor grava `player_voice_consents (citizenid, policy_version, given_at, revoked_at)`. Sem consentimento ⇒ texto (§2.6).
+4. **Menores (art. 14):** consentimento de criança exige um dos pais ou responsável, o que o servidor não tem como verificar. Por isso o V2 só é oferecido a quem **declarou ser maior de 18** na regra do servidor/whitelist; sem essa declaração registrada, texto (§2.6). A forma da declaração é decisão do dono do servidor (pendência §9).
 5. **Transferência internacional (art. 33):** os provedores candidatos processam nos EUA. A transferência precisa de uma das hipóteses do art. 33 (na prática, cláusulas-padrão contratuais da [Resolução CD/ANPD nº 19/2024](https://www.gov.br/anpd/pt-br/assuntos/assuntos-internacionais/transferencia-internacional-de-dados/international-affairs) nos termos do provedor, ou consentimento específico e destacado do art. 33, VIII). O aviso do item 3 cita o país e o provedor. Whisper local elimina a transferência no STT.
-6. **Só push-to-talk dentro da tela.** Nunca captar a voz de proximidade do pma-voice; nunca captar outros jogadores.
-7. **Áudio não é armazenado** pelo gateway (só em memória durante a transcrição). A transcrição vira memória do NPC com a mesma retenção das mensagens.
+6. **Captação só por push-to-talk da NUI da `lw_bridge` (caminho A)**, nos dois modos: na tela de ligação (celular) e na sessão `proximity` (cara a cara, §2.3b). A tecla de PTT é **própria da `lw_bridge` e diferente da do pma-voice**. A captação só acontece com sessão aberta pelo motor e só com consentimento e maioridade registrados (itens 3 e 4). **Nunca** usar a voz de proximidade do pma-voice nem o canal de chamada dele; nunca captar outros jogadores.
+7. **Nenhum áudio é gravado**: o gateway mantém o áudio só em memória durante a transcrição. A **transcrição é gravada** como memória do NPC alvo (§2.0), com a mesma retenção das mensagens.
 8. **Provedor:** usar as opções de não retenção disponíveis (`mip_opt_out=true` na Deepgram; na ElevenLabs, o Zero Retention Mode **não** está disponível fora do enterprise, então o texto do TTS pode ser retido — aceitável porque é texto do NPC, mas registrado). Registrar no runbook o que foi ativado.
 9. **Áudio do NPC (TTS):** URLs assinadas expiram em `LW_VOICE_AUDIO_URL_TTL_S` (padrão 120 s); cache só durante a sessão.
 10. **Revogar:** comando no celular/painel; efeito na próxima sessão.
+11. **Servidor de um único jogador (#54):** o risco de captar outros jogadores (item 6) quase some, mas **consentimento (item 3), maioridade (item 4) e transferência internacional (item 5) continuam valendo** para o próprio usuário. A Emenda 1 não muda nenhum deles.
 
 ## 6. Ajustes propostos ao CONTRACT (não editado aqui)
 
@@ -285,7 +324,8 @@ Versão sugerida: v0.2, quando o V1 for implementado.
 | type | payload |
 |---|---|
 | `voice.session.state` | `{ session_id, citizenid, state, detail? }` — `state` ∈ `opened`, `closed_by_player`, `ui_error`, `mic_unavailable`, `consent_given`, `consent_denied`. `citizenid` derivado pela ponte do `source`. |
-| `voice.utterance` | `{ session_id, utterance_id, citizenid, text, channel: "voice_text" }` — V1. `citizenid` derivado pela ponte; `utterance_id` = sequência por sessão (1, 2, ...). Texto 1 a 500 caracteres. Idempotente pelo `id` do evento. |
+| `voice.proximity.request` | `{ citizenid, player_coords:{x,y,z}, player_heading, suggested_citizen_id? }` — Emenda 1, §2.3b. `citizenid`, posição e heading derivados pela ponte do `source` no servidor; `suggested_citizen_id` é só dica. O motor decide o alvo e responde com `voice.session.open` (`mode: "proximity"`) ou ignora. |
+| `voice.utterance` | `{ session_id, utterance_id, citizenid, text, channel: "voice_text" }` — V1 e caixa de texto do fallback (§2.6), inclusive cara a cara. `citizenid` derivado pela ponte; `utterance_id` = sequência por sessão (1, 2, ...). Texto 1 a 500 caracteres. Idempotente pelo `id` do evento. |
 
 **Comandos (motor → ponte)**
 
@@ -348,9 +388,11 @@ Pré-requisitos: servidor de teste com `npwd`, `pma-voice`, `lw_bridge`; motor e
 7. **Orçamento:** esgotar `LW_VOICE_PLAYER_DAILY_USD`. A ligação seguinte vira V0.
 8. **Identidade:** forjar no cliente um `voice.utterance` com `session_id` de outro jogador. O motor ignora (`agent.inbound_ignored`).
 9. **Reinício:** reiniciar o motor e a ponte durante uma sessão. A sessão fecha com motivo; o `voice.session.open` pendente volta `failed deadline`; nenhuma sessão velha reabre.
-10. **(V2) Consentimento, maioridade e PTT:** sem declaração de maioridade ⇒ V1; primeira ligação mostra o aviso; recusar ⇒ V1; aceitar ⇒ PTT só com a tecla e só na tela; outro jogador falando ao lado não aparece na transcrição.
+10. **(V2) Consentimento, maioridade e PTT:** sem declaração de maioridade ⇒ texto (§2.6); primeira ligação mostra o aviso; recusar ⇒ texto; aceitar ⇒ PTT só com a tecla da `lw_bridge` e só com sessão aberta (tela de ligação ou cara a cara); outro jogador falando ao lado não aparece na transcrição.
 11. **(V2) Sem armazenamento:** o gateway não grava arquivos; logs sem áudio, texto, token ou URL.
 12. **pma-voice intacto:** dois jogadores conversando por proximidade e por chamada npwd durante uma sessão de voz de um deles: nada muda para eles.
+13. **(V2-texto) Cara a cara, alvo:** com dois NPCs materializados no cone, a 2 m e a 3 m, o PTT abre a sessão com o de 2 m. Com um NPC a 3 m, mas fora do cone (atrás do jogador), ou a 5 m, a fala é ignorada (`no_proximity_target`) e nada é captado. A sugestão da ponte apontando outro NPC não muda o alvo.
+14. **(V2-texto) Cara a cara, resposta e memória:** a fala vira memória só do NPC alvo, e o NPC ao lado não a recebe. A resposta aparece como legenda, sem `/tts` (contador de TTS zerado). Sem consentimento, abre a caixa de texto da `lw_bridge`. A tecla de PTT do pma-voice não abre sessão.
 
 ## 11. Consequências
 
