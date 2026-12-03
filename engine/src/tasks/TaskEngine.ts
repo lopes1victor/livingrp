@@ -13,7 +13,7 @@ import type { Logger } from 'pino';
 import { vehicleConditionSchema, type EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
 import type { TickRegistry } from '../clock/scheduler.js';
-import { enqueueCommand, type CommandOutbox, type CommandResultContext, type EnqueueInput } from '../commands/outbox.js';
+import { enqueueCommand, logEnqueued, type CommandOutbox, type CommandResultContext, type EnqueueInput } from '../commands/outbox.js';
 import type { PoolClient } from '../db.js';
 import { notifyText } from '../domain/agent/index.js';
 import {
@@ -395,6 +395,18 @@ export class TaskEngine {
         [id, t.initial_status, input.transition_caused_by, vt],
       );
     }
+    this.deps.logger.info(
+      {
+        citizen_id: input.npc_citizen_id,
+        requester_citizen_id: input.requester_citizen_id,
+        decision_id: input.decision_id,
+        caused_by: input.caused_by,
+        chain_id: chainId,
+        task_ids: ordered.map((t) => ids[t.seq]!),
+        task_types: ordered.map((t) => t.type),
+      },
+      'tarefas: plano gravado',
+    );
     for (const t of ordered) {
       if (t.initial_status === 'accepted') await this.signal(client, ids[t.seq]!, { kind: 'start' }, `task:${ids[t.seq]}:accepted`);
     }
@@ -728,7 +740,9 @@ export class TaskEngine {
       const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
       if (!npc.coords) r = { steps: ['failed'], failure: 'no_logical_position', effects: [{ kind: 'cancel_successors' }] };
     }
+    const logFields = { task_id: taskId, task_type: task.type, citizen_id: task.assignee_citizen_id, caused_by: causedBy, signal: signal.kind };
     if ('ignored' in r) {
+      this.deps.logger.debug({ ...logFields, status: task.status, reason: r.ignored }, 'tarefas: sinal ignorado');
       await u.client.query(`UPDATE task_signals SET outcome = 'ignored' WHERE task_id = $1 AND caused_by = $2`, [taskId, causedBy]);
       await this.recordEvent(u.client, u.vt, 'task.signal_ignored', causedBy, {
         task_id: taskId,
@@ -763,6 +777,11 @@ export class TaskEngine {
       from = to;
     }
     task.status = from;
+    if (r.steps.length > 0) {
+      const fields = { ...logFields, steps: r.steps, status: from, ...(r.failure ? { failure: r.failure } : {}) };
+      if (from === 'failed') this.deps.logger.warn(fields, 'tarefas: tarefa falhou');
+      else this.deps.logger.info(fields, 'tarefas: transição');
+    }
 
     // 2) Efeitos. Falhar outras tarefas do NPC fica por último (depois de cancelar sucessores).
     const patch: Partial<TaskParams> = {};
@@ -1100,7 +1119,7 @@ export class TaskEngine {
     if (u.commands.length === 0) return;
     // Relógio antes dos comandos (world_clock → advisory do seq).
     await this.deps.clock.stamp(u.client, u.vt);
-    for (const c of u.commands.splice(0)) await enqueueCommand(u.client, c);
+    for (const c of u.commands.splice(0)) logEnqueued(this.deps.logger, c, await enqueueCommand(u.client, c));
   }
 
   // -------------------------------------------------------------------------

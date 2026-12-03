@@ -9,6 +9,8 @@ import {
 import { DeferredCommands } from '../commands/outbox.js';
 import type { VirtualClock } from '../clock/clock.js';
 import { withTransaction, type Pool } from '../db.js';
+import { correlationFromPayload } from '../observability/log-fields.js';
+import type { EngineMetrics } from '../observability/metrics.js';
 import type { EventHandlerRegistry, StoredEvent } from './registry.js';
 
 export interface IngestResult {
@@ -28,7 +30,12 @@ export interface IngestDeps {
    * (trava world_clock só agora) → comandos (advisory do seq). Sem relógio: virtual_time NULL.
    */
   clock?: Pick<VirtualClock, 'peek' | 'stamp'>;
+  /** Contadores em memória da ingestão (GET /v1/admin/metrics). */
+  metrics?: Pick<EngineMetrics, 'recordIngest'>;
 }
+
+// Eventos frequentes e sem efeito de negócio: log de aceite em debug (o resto em info).
+const NOISY_EVENTS = new Set<string>(['player.position']);
 
 type Validated = { ok: true; event: Omit<StoredEvent, 'ingest_seq' | 'virtual_time'> } | { ok: false; id: string | null; reason: string };
 
@@ -64,9 +71,16 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
     const v = validateEvent(raw);
     if (!v.ok) {
       result.rejected.push({ id: v.id, reason: v.reason });
+      deps.logger.warn({ event_id: v.id, reason: v.reason }, 'evento recusado (payload fora do contrato)');
       continue;
     }
     const event = v.event;
+    const log = deps.logger.child({
+      event_id: event.id,
+      event_type: event.type,
+      caused_by: `event:${event.id}`,
+      ...correlationFromPayload(event.payload),
+    });
     const inserted = await withTransaction(deps.pool, async (client) => {
       const virtualTime = deps.clock ? await deps.clock.peek(client) : null;
       const { rows } = await client.query<{ ingest_seq: string }>(
@@ -85,15 +99,23 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
         causedBy: `event:${event.id}`,
         replay: false,
         enqueueCommand: (input) => deferred.add(input),
-        log: deps.logger.child({ event_id: event.id, event_type: event.type }),
+        log,
       });
       // Relógio ANTES dos comandos (ordem de locks única: world_clock → advisory do seq).
       if (deps.clock && virtualTime) await deps.clock.stamp(client, virtualTime);
-      await deferred.flush(client);
+      const commands = await deferred.flush(client, log);
+      const fields = { ingest_seq: seq, commands: commands.length };
+      if (NOISY_EVENTS.has(event.type)) log.debug(fields, 'evento aceito');
+      else log.info(fields, 'evento aceito');
       return true;
     });
-    (inserted ? result.accepted : result.duplicates).push(event.id);
+    if (inserted) result.accepted.push(event.id);
+    else {
+      result.duplicates.push(event.id);
+      log.debug('evento duplicado (já gravado)');
+    }
   }
+  deps.metrics?.recordIngest(result.accepted.length, result.duplicates.length, result.rejected.length);
   return result;
 }
 

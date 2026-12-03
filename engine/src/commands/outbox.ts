@@ -11,6 +11,7 @@ import {
   type CommandType,
 } from '../bridge/contract.js';
 import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from '../db.js';
+import { commandLogFields } from '../observability/log-fields.js';
 import type { PgCommandNotifier } from './notifier.js';
 
 export class InvalidCommandError extends Error {
@@ -126,11 +127,27 @@ export class DeferredCommands {
     return this.items.length;
   }
 
-  async flush(client: PoolClient): Promise<EnqueuedCommand[]> {
+  async flush(client: PoolClient, log?: Pick<Logger, 'info' | 'debug'>): Promise<EnqueuedCommand[]> {
     const out: EnqueuedCommand[] = [];
-    for (const item of this.items.splice(0)) out.push(await enqueueCommand(client, item));
+    for (const item of this.items.splice(0)) {
+      const cmd = await enqueueCommand(client, item);
+      out.push(cmd);
+      logEnqueued(log, item, cmd);
+    }
     return out;
   }
+}
+
+/** Log de comando enfileirado (ids e causa; nunca o payload, que pode ter texto do jogador). */
+export function logEnqueued(log: Pick<Logger, 'info' | 'debug'> | undefined, item: EnqueueInput, cmd: EnqueuedCommand): void {
+  if (!log) return;
+  const fields = {
+    ...commandLogFields({ id: cmd.id, type: item.type, caused_by: item.causedBy, payload: item.payload }),
+    seq: cmd.seq.toString(),
+    ...(item.idempotencyKey ? { idempotency_key: item.idempotencyKey } : {}),
+  };
+  if (cmd.created) log.info(fields, 'comando enfileirado');
+  else log.debug(fields, 'comando já existia (mesma chave de idempotência)');
 }
 
 export interface WireCommand {
@@ -324,11 +341,17 @@ export class CommandOutbox {
             SET delivered_at = coalesce(c.delivered_at, now()), delivery_count = c.delivery_count + 1
            FROM picked
           WHERE c.id = picked.id
-          RETURNING c.seq, c.id, c.type, c.issued_at, c.deadline, c.payload, c.caused_by`,
+          RETURNING c.seq, c.id, c.type, c.issued_at, c.deadline, c.payload, c.caused_by, c.delivery_count`,
         [after.toString(), this.pageSize, MONEY_TYPES, this.moneyRetentionDays, this.graceS],
       );
       return r.rows;
     });
+    for (const row of rows as (CommandRow & { delivery_count: number })[]) {
+      const fields = { ...commandLogFields(row), seq: row.seq, delivery_count: row.delivery_count };
+      // Reentrega (ponte reiniciou ou resposta perdida) é o caso interessante; a primeira, debug.
+      if (row.delivery_count > 1) this.deps.logger.info(fields, 'comando reentregue à ponte');
+      else this.deps.logger.debug(fields, 'comando entregue à ponte');
+    }
     return rows.sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1)).map(toWire);
   }
 
@@ -389,7 +412,7 @@ export class CommandOutbox {
         // data fora do contrato v0.2 não impede gravar (o efeito já aconteceu no jogo): só loga.
         const dataIssue = checkResultData(row.type as CommandType, result.status, result.data);
         if (dataIssue) {
-          this.deps.logger.warn({ command_id: row.id, command_type: row.type, issue: dataIssue }, 'data do resultado fora do contrato');
+          this.deps.logger.warn({ ...commandLogFields(row), issue: dataIssue }, 'data do resultado fora do contrato');
         }
         const handlerError = await this.finalize(client, row, result);
         return { outcome: 'recorded', status: result.status, ...(handlerError ? { handlerError } : {}) } as const;
@@ -402,7 +425,7 @@ export class CommandOutbox {
         } else {
           await client.query('UPDATE bridge_commands SET reconciliation = $2 WHERE id = $1', [row.id, JSON.stringify(result)]);
           this.deps.logger.info(
-            { command_id: row.id, command_type: row.type, previous, reported: result },
+            { ...commandLogFields(row), status: result.status, detail: result.detail, previous_status: previous.status, previous_detail: previous.detail },
             'resultado da ponte reconcilia final incerto',
           );
           const handlerError = await this.runHandlers(client, row, result, true);
@@ -411,7 +434,7 @@ export class CommandOutbox {
       }
       // Não sobrescreve (triggers de imutabilidade), mas deixa rastro.
       this.deps.logger.warn(
-        { command_id: row.id, command_type: row.type, stored: previous, reported: result },
+        { ...commandLogFields(row), stored_status: previous.status, stored_detail: previous.detail, status: result.status, detail: result.detail },
         'resultado diferente para comando já finalizado (409)',
       );
       return { outcome: 'conflict', status: previous.status } as const;
@@ -429,6 +452,15 @@ export class CommandOutbox {
       `UPDATE bridge_commands SET status = $2, result = $3, completed_at = now() WHERE id = $1`,
       [row.id, result.status, JSON.stringify(result)],
     );
+    const fields = {
+      ...commandLogFields(row),
+      status: result.status,
+      detail: result.detail,
+      source: result.source,
+      ...(result.data.uncertain === true ? { uncertain: true } : {}),
+    };
+    if (result.status === 'ok') this.deps.logger.info(fields, 'comando finalizado');
+    else this.deps.logger.warn(fields, 'comando finalizado sem sucesso');
     return opts.handlers === false ? undefined : this.runHandlers(client, row, result, false);
   }
 
@@ -458,7 +490,7 @@ export class CommandOutbox {
       result,
       resultClass: classifyResult(result),
       reconciliation,
-      log: this.deps.logger.child({ command_id: row.id, command_type: row.type }),
+      log: this.deps.logger.child(commandLogFields(row)),
     };
     const errors: string[] = [];
     for (const h of this.resultHandlers.get(row.type) ?? []) {
@@ -558,7 +590,7 @@ export class CommandOutbox {
    */
   private async recordFinalizeFailure(row: CommandRow & { reason: string }, err: unknown): Promise<void> {
     const message = `finalize(${row.reason}): ${(err as Error)?.message ?? String(err)}`.slice(0, 1000);
-    this.deps.logger.error({ err, command_id: row.id, command_type: row.type }, 'falha ao finalizar comando pelo motor');
+    this.deps.logger.error({ err, ...commandLogFields(row) }, 'falha ao finalizar comando pelo motor');
     try {
       await withTransaction(this.deps.pool, async (client) => {
         const { rows } = await client.query<{ finalize_failures: number; status: string }>(

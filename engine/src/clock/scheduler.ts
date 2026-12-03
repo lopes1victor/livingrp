@@ -2,6 +2,7 @@ import type { Logger } from 'pino';
 import type { CommandType } from '../bridge/contract.js';
 import { DeferredCommands, type EnqueueInput } from '../commands/outbox.js';
 import { withTransaction, type Pool, type PoolClient } from '../db.js';
+import type { EngineMetrics } from '../observability/metrics.js';
 import type { VirtualClock } from './clock.js';
 
 export const TICK_KINDS = ['fast', 'medium', 'slow', 'demographic'] as const;
@@ -68,6 +69,8 @@ export interface SchedulerOptions {
   checkpointMs?: number;
   /** Maior espera entre passadas, em ms reais (padrão 1000). */
   maxSleepMs?: number;
+  /** Duração e atraso de cada tick (GET /v1/admin/metrics). */
+  metrics?: Pick<EngineMetrics, 'recordTick'>;
 }
 
 const toMs = (seconds: number) => BigInt(Math.round(seconds * 1000));
@@ -161,7 +164,38 @@ export class TickScheduler {
 
   private async runTick(kind: TickKind, tickNo: bigint, expectedPrev: bigint | null, intervalMs: bigint): Promise<TickRun | null> {
     const virtualTime = new Date(Number(tickNo * intervalMs));
-    const log = this.opts.logger.child({ tick: kind, tick_no: tickNo.toString() });
+    const causedBy = `tick:${kind}:${tickNo}`;
+    const log = this.opts.logger.child({ tick: kind, tick_no: tickNo.toString(), caused_by: causedBy });
+    // Atraso: quanto tempo REAL depois do limite do tick a execução começou (catch-up incluso).
+    const lagMs = Math.max(0, (this.opts.clock.nowMs() - Number(tickNo * intervalMs)) / this.opts.clock.scale);
+    const started = performance.now();
+    let run: TickRun | null;
+    try {
+      run = await this.runTickTx(kind, tickNo, expectedPrev, virtualTime, causedBy, log);
+    } catch (err) {
+      this.opts.metrics?.recordTick(kind, tickNo, performance.now() - started, lagMs, false);
+      log.error({ err, lag_ms: Math.round(lagMs) }, 'tick falhou (refeito na próxima passada)');
+      throw err;
+    }
+    if (run) {
+      const durationMs = performance.now() - started;
+      this.opts.metrics?.recordTick(kind, tickNo, durationMs, lagMs, true);
+      const fields = { duration_ms: Math.round(durationMs), lag_ms: Math.round(lagMs) };
+      // Atraso maior que o próprio intervalo (em tempo real): o motor não está dando conta.
+      if (lagMs > Number(intervalMs) / this.opts.clock.scale) log.warn(fields, 'tick atrasado');
+      else log.debug(fields, 'tick executado');
+    }
+    return run;
+  }
+
+  private async runTickTx(
+    kind: TickKind,
+    tickNo: bigint,
+    expectedPrev: bigint | null,
+    virtualTime: Date,
+    causedBy: string,
+    log: Logger,
+  ): Promise<TickRun | null> {
     return withTransaction(this.opts.pool, async (client) => {
       const claimed = await client.query(
         `UPDATE world_ticks
@@ -176,7 +210,7 @@ export class TickScheduler {
         kind,
         tickNo,
         virtualTime,
-        causedBy: `tick:${kind}:${tickNo}`,
+        causedBy,
         enqueueCommand: (input) => deferred.add(input),
         log,
       };
@@ -185,8 +219,7 @@ export class TickScheduler {
       }
       // Ordem de locks única: relógio (checkpoint) ANTES dos comandos (advisory do seq).
       await this.opts.clock.checkpoint(client);
-      await deferred.flush(client);
-      log.debug('tick executado');
+      await deferred.flush(client, log);
       return { kind, tickNo, virtualTime };
     });
   }
