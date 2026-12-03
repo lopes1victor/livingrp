@@ -62,8 +62,10 @@ const VOICE = new Set(['stt', 'tts']);
  */
 export function hasEffectiveCap(o: Omit<PgAiBudgetOptions, 'now' | 'logger'>, purpose: AiReservation['purpose']): boolean {
   const priced = o.prices.inputPerMTokUsd > 0 && o.prices.outputPerMTokUsd > 0;
-  if (purpose === 'tts') return o.voicePrices.ttsPerKCharUsd > 0 && o.voiceMonthlyMicroUsd > 0;
-  if (purpose === 'stt') return o.voicePrices.sttPerMinUsd > 0 && o.voiceMonthlyMicroUsd > 0;
+  // Voz: o preço é conferido JÁ em µUSD (o mesmo valor que entra na conta); um preço tão pequeno
+  // que arredonda para 0 µUSD deixaria o teto de voz inerte.
+  if (purpose === 'tts') return Math.round(o.voicePrices.ttsPerKCharUsd * 1_000_000) > 0 && o.voiceMonthlyMicroUsd > 0;
+  if (purpose === 'stt') return Math.round(o.voicePrices.sttPerMinUsd * 1_000_000) > 0 && o.voiceMonthlyMicroUsd > 0;
   const global = o.monthlyTokens > 0 || (priced && o.monthlyMicroUsd > 0);
   if (purpose !== 'plan') return global;
   return global && (o.planMonthlyTokens > 0 || (priced && o.planMonthlyMicroUsd > 0));
@@ -240,16 +242,16 @@ export class PgAiBudget implements AiBudget {
 
   /**
    * Reservas órfãs (o processo morreu entre `tryReserve` e `commit`): as `reserved` mais velhas
-   * que `olderThanMs` (relógio real) ficam `committed` pelo estimado — a mesma postura do
-   * timeout (ADR 0004 §10.2). Os contadores já seguram o estimado, então nada muda neles.
+   * que `olderThanMs` ficam `committed` pelo estimado — a mesma postura do timeout (ADR 0004
+   * §10.2). Os contadores já seguram o estimado, então nada muda neles. A idade é medida pelo
+   * now() DO BANCO, o mesmo relógio que gravou `created_at` (sem depender do relógio do app).
    * Chamado no tick lento; usa o índice parcial ai_usage_open_idx. Devolve quantas fechou.
    */
   async expireStale(olderThanMs: number, db: Pool | PoolClient = this.pool): Promise<number> {
-    const cutoff = new Date(this.now().getTime() - olderThanMs);
     const { rowCount } = await db.query(
       `UPDATE ai_usage SET status = 'committed', resolved_at = now(), cost_micro_usd = est_cost_micro_usd
-        WHERE status = 'reserved' AND created_at < $1`,
-      [cutoff],
+        WHERE status = 'reserved' AND created_at < now() - ($1::bigint * interval '1 millisecond')`,
+      [Math.max(0, Math.floor(olderThanMs))],
     );
     return rowCount ?? 0;
   }

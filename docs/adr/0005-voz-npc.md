@@ -243,6 +243,8 @@ Padrões **conservadores** (o voz cabe dentro do teto de IA existente, não o mu
 
 Com US$ 3/mês e o pior caso de US$ 0,05/min (Flash), são ~60 min de voz por mês; com Multilingual, ~30 min. Subir o teto é decisão do dono do servidor depois do S2.
 
+**Nota de implementação (F2-12, PR #27):** a voz debita o escopo `global:<YYYY-MM>` só em **dinheiro** (µUSD); ela reserva 0 tokens. Se o teto global do ADR 0004 estiver configurado só em tokens (`LW_AI_MONTHLY_TOKENS > 0` e `LW_AI_MONTHLY_BUDGET_USD = 0`), a voz **não consome** esse total, e o limite da voz fica sendo só o `voice:global` (e o `voice:player`). Para a voz caber dentro do teto total, como descrito acima, configure o teto global em dinheiro (preços de LLM > 0 e `LW_AI_MONTHLY_BUDGET_USD > 0`). A reserva de voz exige sempre preço da unidade > 0 (já convertido em µUSD) e `LW_VOICE_MONTHLY_BUDGET_USD > 0`; sem isso, falha fechada.
+
 Métricas (padrão do ADR 0004 §10.2): `voice_cost_micro_usd_total{purpose}`, `voice_chars_total`, `voice_audio_seconds_total`, `voice_sessions_total{outcome}`, `voice_turn_latency_ms` (histograma), `voice_fallback_total{reason}`, e custo por NPC e por dia virtual (documento §15).
 
 ## 5. Privacidade

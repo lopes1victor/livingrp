@@ -369,3 +369,24 @@ describe('N1: reservas órfãs', () => {
     expect(ticks.handlersFor('slow').map((h) => h.name)).toEqual(['ai_budget:expire_stale']);
   });
 });
+
+describe('revisão final do #27', () => {
+  it('preço de voz que arredonda para 0 µUSD não conta como teto efetivo', async () => {
+    const npc = await newNpc();
+    const tiny = budget({ voicePrices: { ttsPerKCharUsd: 0.0000001, sttPerMinUsd: 0.0000004 } });
+    expect(await tiny.tryReserve({ citizenId: npc, purpose: 'tts', estimatedInput: 0, maxOutput: 0, units: 1000 })).toBeNull();
+    expect(await tiny.tryReserve({ citizenId: npc, purpose: 'stt', estimatedInput: 0, maxOutput: 0, units: 60_000 })).toBeNull();
+  });
+
+  it('expireStale usa o now() do banco, não o relógio do app', async () => {
+    const npc = await newNpc();
+    // relógio do app muito no futuro: não pode fazer uma reserva recém-criada parecer velha
+    const b = budget({ tokensPerNpcPerDay: 10_000, now: () => new Date('2099-01-01T00:00:00Z') });
+    const r = (await b.tryReserve(intent(npc)))!;
+    await b.expireStale(60 * 60 * 1000);
+    expect(await usage(r.id)).toMatchObject({ status: 'reserved' });
+    await db.pool.query(`UPDATE ai_usage SET created_at = now() - interval '2 hours' WHERE id = $1`, [r.id]);
+    await b.expireStale(60 * 60 * 1000);
+    expect(await usage(r.id)).toMatchObject({ status: 'committed' });
+  });
+});
