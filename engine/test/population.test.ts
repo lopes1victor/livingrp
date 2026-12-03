@@ -27,7 +27,7 @@ import {
 import { markCitizenDead } from '../src/domain/citizens/repository.js';
 import { DEFAULT_MIGRATIONS_DIR, runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
-import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { createTestDatabase, createTestDatabaseFrom, type TestDatabase } from './helpers/db.js';
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T12:00:00.000Z');
@@ -43,9 +43,16 @@ async function freshDb(name: string): Promise<TestDatabase> {
 
 /** Mundo do MVP: Carlos e família + coortes até 1.000 + residências. */
 async function mvpDb(name: string): Promise<TestDatabase> {
-  const db = await freshDb(name);
-  await seedCarlos(db.pool);
-  await seedPopulationMvp(db.pool);
+  // Clonado de um modelo montado uma vez por execução (ver createTestDatabaseFrom).
+  const db = await createTestDatabaseFrom(name, {
+    key: 'population_mvp',
+    build: async (pool) => {
+      await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [VT]);
+      await seedCarlos(pool);
+      await seedPopulationMvp(pool);
+    },
+  });
+  dbs.push(db);
   return db;
 }
 

@@ -195,6 +195,21 @@ Cada arquivo de teste cria um banco `lw_test_*` próprio no Postgres do compose,
 migrações do zero e o remove no fim. Outra instância pode ser usada com `LW_TEST_DATABASE_URL`.
 O Redis dos testes pode ser trocado com `LW_TEST_REDIS_URL`.
 
+A suíte roda em duas fases (`vitest.config.ts`), para não estourar prazo quando várias suítes
+dividem o mesmo Postgres:
+
+1. `rapidos` + `migracoes`, em paralelo (`LW_TEST_MAX_WORKERS`, padrão 4). `migracoes` são os
+   arquivos que aplicam/reaplicam migrações dentro do teste (prazo de 90 s).
+2. `mundo`, depois da fase 1: testes de mundo inteiro (população de 1.000, motor completo em
+   HTTP, CLIs como processo filho, replay), no máximo 3 arquivos por vez, prazo de 180 s.
+
+`LW_TEST_HEAVY` escolhe as fases: `on` (padrão), `off` (só a fase 1, para o ciclo rápido de
+desenvolvimento) ou `only` (só a fase 2). No PowerShell: `$env:LW_TEST_HEAVY='off'; npm test`.
+
+Testes que montam o mesmo mundo várias vezes usam `createTestDatabaseFrom` (`test/helpers/db.ts`):
+migrações e seed rodam uma vez por execução num banco-modelo (`lw_test_tpl_*`) e cada teste
+ganha uma cópia (`CREATE DATABASE ... TEMPLATE`). Os modelos são apagados no fim da execução.
+
 ## Ponta a ponta sem FXServer (`test/e2e/`)
 
 `FakeBridge` (`test/e2e/fake-bridge.ts`) simula a `lw_bridge` falando o `docs/CONTRACT.md` por HTTP
