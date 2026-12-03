@@ -240,3 +240,21 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
 - Não move quem tem tarefa de deslocamento ativa (`accepted`/`en_route`/`arrived`/
   `in_progress`, ADR 0004) nem quem está materializado (último `npc.entity.state` ≠
   `dematerialized`). Ganchos em `RoutineGuards` (`guards.ts`) para C3/C6 trocarem a consulta.
+
+## Emprego jogador ↔ NPC (C5)
+
+- `src/domain/employment/` + migração `0008`. Contratação em **dois turnos**: o NPC propõe
+  e o DecisionCommitter (C3) grava a oferta (`createJobOffer`: `job_offers` `pending` com
+  valor em centavos, unidade `daily`/`weekly`, expiração em hora virtual e
+  `idempotency_key`); o jogador confirma (`confirmJobOffer`), que consome a oferta e cria o
+  contrato em `occupations` (empregado do jogador) com o valor **da oferta**. Oferta vencida,
+  substituída ou recusada não vira contrato; confirmar de novo devolve o mesmo contrato.
+- Quem decide aceitar na confirmação é um `HireDecider` (o Validator do #17 entra aqui);
+  regras duras (NPC vivo, disponível, sem contrato) valem sempre.
+- Folha (`payroll`, **tick lento**): cada período vencido vira `requestChargePlayer`
+  (`salary:<ocupação>:<n>`) + comando `money.charge_player` ligado ao pedido; o dinheiro só
+  entra na conta do NPC quando a ponte confirma. Falha → aviso do NPC por mensagem; 2 falhas
+  seguidas → demissão por regra (`nonpayment`).
+- `endContract` (demissão pelo empregador, pedido do NPC, falta de pagamento, admin): o NPC
+  perde a renda e volta a `available_for_hire`.
+- Ordem de travas: NPC → oferta/contrato.

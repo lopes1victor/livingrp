@@ -5,6 +5,7 @@ import { VirtualClock, type MonotonicNow } from './clock/clock.js';
 import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
+import { registerPayroll } from './domain/employment/payroll.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
 import { CommandOutbox } from './commands/outbox.js';
@@ -74,6 +75,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const tickRegistry = new TickRegistry();
   // Rotina fora de cena (C4) no tick médio.
   registerRoutine(tickRegistry);
+  // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
+  registerPayroll(tickRegistry);
 
   const notifier = new PgCommandNotifier(pool, logger);
   await notifier.start();
