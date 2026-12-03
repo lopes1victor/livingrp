@@ -1,7 +1,7 @@
 import { globSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { HEAVY, MIGRATIONS_HEAVY, parseHeavyMode, parseMaxWorkers, TIMEOUTS } from './helpers/suite-groups.js';
+import { HEAVY, MIGRATIONS_HEAVY, parseExcludes, parseHeavyMode, parseMaxWorkers, TIMEOUTS } from './helpers/suite-groups.js';
 
 /** Configuração da suíte (vitest.config.ts): grupos, prazos e variáveis. Revisão do #47. */
 
@@ -56,5 +56,14 @@ describe('variáveis da suíte', () => {
     expect(parseHeavyMode('off')).toBe('off');
     expect(parseHeavyMode('only')).toBe('only');
     expect(() => parseHeavyMode('sim')).toThrow(/LW_TEST_HEAVY/);
+  });
+
+  it('LW_TEST_EXCLUDE: globs de test/ separados por vírgula; vazio = nada; resto recusado', () => {
+    expect(parseExcludes(undefined)).toEqual([]);
+    expect(parseExcludes(' ')).toEqual([]);
+    expect(parseExcludes('test/a.test.ts, test/e2e/**')).toEqual(['test/a.test.ts', 'test/e2e/**']);
+    for (const bad of ['src/x.ts', 'test/a.test.ts,,test/b.test.ts', 'test/../src/x.ts']) {
+      expect(() => parseExcludes(bad), bad).toThrow(/LW_TEST_EXCLUDE/);
+    }
   });
 });

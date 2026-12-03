@@ -29,7 +29,16 @@
 
 ## Portões até o merge
 
-1. **Testes verdes** localmente (`npm test` no `engine/` com o docker-compose; `busted` da ponte via Docker) e no CI quando existir.
+1. **Testes verdes** localmente (`npm test` no `engine/` com o docker-compose; `busted` da ponte via Docker) **e no CI** (GitHub Actions), quando o PR dispara o workflow:
+
+   | Workflow | Check (job) | Dispara quando o PR muda | O que roda |
+   |---|---|---|---|
+   | `.github/workflows/engine.yml` | `engine (lint, build, test)` | `engine/**`, `docker-compose.yml`, o próprio workflow | `npm ci`, `npm run lint`, `npm run build`, `npm test` (Postgres 16 + Redis 7 como services, portas 55432/56379; testes de tempo de parede ficam de fora via `LW_TEST_EXCLUDE`) |
+   | `.github/workflows/lw_bridge.yml` | `lw_bridge (luac -p, busted)` | `resources/[livingworld]/lw_bridge/**`, o próprio workflow | `lw_bridge/tests/run.sh`: `luac -p` em todos os `.lua` + `busted` (Lua 5.4 via Docker) |
+
+   - Todo check que aparecer no PR tem de estar **verde** antes da revisão aprovar e da guardiã mergear; vermelho ou cancelado bloqueia. Confira com `gh pr checks <n>`.
+   - PR que não toca esses caminhos não dispara o workflow; valem só os testes locais pertinentes. Por isso não marque os checks como "required" na proteção de branch (o PR ficaria preso em "Expected").
+   - Os workflows não usam segredos: credenciais de teste fixas no job e `LW_BRIDGE_TOKEN` aleatório a cada execução.
 2. **Revisão**: o revisor comenta no PR uma linha começando com `REVISÃO: APROVADO` ou `REVISÃO: MUDANÇAS NECESSÁRIAS`, seguida dos achados. (O GitHub não permite aprovar PR do próprio dono; por isso o veredito é um comentário.)
 3. **Check de produto** pela guardiã contra `PLAN.md §5` e o documento: comentário `CHECK DE PRODUTO: OK` ou `CHECK DE PRODUTO: AJUSTAR`.
 4. **Merge**: só a guardiã, `gh pr merge --squash --delete-branch`, depois remove a worktree.

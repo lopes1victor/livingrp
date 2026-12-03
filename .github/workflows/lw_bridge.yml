@@ -1,0 +1,34 @@
+# CI da ponte FiveM (resources/[livingworld]/lw_bridge): luac -p em todos os .lua e busted,
+# pelo mesmo script e imagem do uso local (tests/run.sh + tests/Dockerfile, Lua 5.4 em Alpine).
+name: lw_bridge
+
+on:
+  pull_request:
+    paths:
+      - 'resources/\[livingworld\]/lw_bridge/**'
+      - '.github/workflows/lw_bridge.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'resources/\[livingworld\]/lw_bridge/**'
+      - '.github/workflows/lw_bridge.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lw_bridge-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lw_bridge:
+    name: lw_bridge (luac -p, busted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: luac -p + busted (Docker, Lua 5.4)
+        run: sh "resources/[livingworld]/lw_bridge/tests/run.sh"
