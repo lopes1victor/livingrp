@@ -67,10 +67,17 @@ export interface AdminRoutesOptions {
   rateLimit?: AdminRateLimitOptions;
 }
 
-type AdminAction = 'citizen.position' | 'money_request.resolve' | 'citizen.reveal' | 'citizen.search' | 'money_request.reveal';
+export type AdminAction =
+  | 'citizen.position'
+  | 'money_request.resolve'
+  | 'citizen.reveal'
+  | 'citizen.search'
+  | 'money_request.reveal'
+  | 'population.adjustment'
+  | 'population.demotion';
 
 /** Grava a ação em admin_actions (só inserção). `db` pode ser o client da transação da própria ação. */
-async function recordAction(
+export async function recordAction(
   db: Pick<Pool, 'query'>,
   entry: { action: AdminAction; operator: string; targetId: string | null; note: string; changed: boolean; detail: object },
 ): Promise<void> {

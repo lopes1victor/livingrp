@@ -54,7 +54,7 @@ const HOUSEHOLD_WEIGHTS: Array<[HouseholdType, number]> = [
 
 const ADULT_BANDS: AgeBand[] = ['15_24', '25_34', '35_44', '45_54', '55_64'];
 const CHILD_BANDS: AgeBand[] = ['0_4', '5_14'];
-const AGE_RANGE: Record<AgeBand, [number, number]> = {
+export const AGE_RANGE: Record<AgeBand, [number, number]> = {
   '0_4': [0, 4],
   '5_14': [5, 14],
   '15_24': [15, 24],
@@ -65,17 +65,17 @@ const AGE_RANGE: Record<AgeBand, [number, number]> = {
   '65_plus': [65, 90],
 };
 
-const FIRST_F = ['Ana', 'Beatriz', 'Carla', 'Daniela', 'Elisa', 'Fernanda', 'Gabriela', 'Helena', 'Isabel', 'Joana', 'Larissa', 'Mariana', 'Natália', 'Paula', 'Renata', 'Sofia', 'Tatiana', 'Vera'];
-const FIRST_M = ['André', 'Bruno', 'Caio', 'Diego', 'Eduardo', 'Felipe', 'Gustavo', 'Henrique', 'Igor', 'João', 'Leonardo', 'Marcos', 'Nicolas', 'Otávio', 'Pedro', 'Rafael', 'Sérgio', 'Tiago'];
-const LAST = ['Almeida', 'Barbosa', 'Cardoso', 'Dias', 'Esteves', 'Ferreira', 'Gomes', 'Lima', 'Martins', 'Nunes', 'Oliveira', 'Pereira', 'Rocha', 'Santos', 'Teixeira', 'Vieira'];
-const JOBS: Record<IncomeBand, string[]> = {
+export const FIRST_F = ['Ana', 'Beatriz', 'Carla', 'Daniela', 'Elisa', 'Fernanda', 'Gabriela', 'Helena', 'Isabel', 'Joana', 'Larissa', 'Mariana', 'Natália', 'Paula', 'Renata', 'Sofia', 'Tatiana', 'Vera'];
+export const FIRST_M = ['André', 'Bruno', 'Caio', 'Diego', 'Eduardo', 'Felipe', 'Gustavo', 'Henrique', 'Igor', 'João', 'Leonardo', 'Marcos', 'Nicolas', 'Otávio', 'Pedro', 'Rafael', 'Sérgio', 'Tiago'];
+export const LAST = ['Almeida', 'Barbosa', 'Cardoso', 'Dias', 'Esteves', 'Ferreira', 'Gomes', 'Lima', 'Martins', 'Nunes', 'Oliveira', 'Pereira', 'Rocha', 'Santos', 'Teixeira', 'Vieira'];
+export const JOBS: Record<IncomeBand, string[]> = {
   none: ['Bico'],
   low: ['Atendente', 'Entregador', 'Faxineiro', 'Frentista', 'Vendedor'],
   mid: ['Técnico', 'Motorista', 'Eletricista', 'Professor', 'Enfermeiro'],
   high: ['Engenheiro', 'Médico', 'Advogado', 'Gerente'],
 };
 /** Salário semanal (centavos) por faixa de renda. */
-const WEEKLY_WAGE: Record<IncomeBand, number> = { none: 0, low: 45_000, mid: 90_000, high: 200_000 };
+export const WEEKLY_WAGE: Record<IncomeBand, number> = { none: 0, low: 45_000, mid: 90_000, high: 200_000 };
 
 class GenerationStop extends Error {
   constructor(
@@ -86,7 +86,7 @@ class GenerationStop extends Error {
   }
 }
 
-interface Cell {
+export interface Cell {
   id: string;
   age_band: AgeBand;
   sex: Sex;
@@ -124,7 +124,7 @@ async function pickCell(client: PoolClient, region: string, bands: AgeBand[], se
   return weightedPick(rnd, rows, (c) => c.size);
 }
 
-async function regionState(client: Pick<PoolClient, 'query'>, region: string): Promise<{ total: number; individuals: number }> {
+export async function regionState(client: Pick<PoolClient, 'query'>, region: string): Promise<{ total: number; individuals: number }> {
   const { rows } = await client.query<{ total: string; individuals: string }>(
     `SELECT coalesce((SELECT total FROM population_totals WHERE region_code = $1), 0) AS total,
             (SELECT count(*) FROM citizens
@@ -143,7 +143,7 @@ async function nextHouseholdNo(client: Pick<PoolClient, 'query'>, seed: string, 
   return (rows[0]?.n ?? 0) + 1;
 }
 
-function birthDate(band: AgeBand, at: Date, rnd: () => number): string {
+export function birthDate(band: AgeBand, at: Date, rnd: () => number): string {
   const [lo, hi] = AGE_RANGE[band];
   const age = lo + Math.floor(rnd() * (hi - lo + 1));
   const d = new Date(Date.UTC(at.getUTCFullYear() - age - 1, at.getUTCMonth(), at.getUTCDate()));

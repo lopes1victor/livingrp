@@ -31,6 +31,7 @@ const EXPECTED_TABLES = [
   'places',
   'population_cohorts',
   'population_reconciliations',
+  'promotion_requests',
   'regions',
   'schema_migrations',
   'system_alerts',

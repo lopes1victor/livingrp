@@ -7,6 +7,7 @@ import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
+import { PromotionWorker } from './domain/population/promotion.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { registerRoutine } from './domain/routine/handler.js';
 import { PgCommandNotifier } from './commands/notifier.js';
@@ -149,6 +150,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   scheduler.start();
   const reconciliations = new ReconciliationWorker(pool, logger);
   reconciliations.start();
+  const promotions = new PromotionWorker(pool, logger);
+  promotions.start();
 
   const app = await buildApp({ config, pool, logger, clock, eventRegistry, outbox, metrics });
   app.addHook('preClose', () => notifier.close());
@@ -173,6 +176,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       stopped = true;
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
+      await promotions.stop();
       outbox.stopExpiry();
       await app.close();
       redis.disconnect();

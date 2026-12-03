@@ -405,4 +405,23 @@ que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP
   o `ReconciliationWorker` roda fora do tick (REPEATABLE READ READ ONLY). Divergência →
   `ok = false` + alerta `population.reconciliation_failed`; erro → alerta, nunca derruba o tick.
   O job nunca corrige: correção é evento `adjustment` com `admin:` e motivo.
-- Fora deste PR: promoção/rebaixamento em jogo (F3-06) e a API admin (§10).
+- **Promoção por importância (F3-06, migração 0019):** o gatilho chama `requestPromotion` (pontos
+  por tipo: hire/family/office 100, offender 80, witness 60, story 50, role 20 por dia virtual
+  distinto). O `PromotionWorker` avalia cada `subject_key` sob `pg_advisory_xact_lock`: limiar 50
+  na janela de 14 dias virtuais; pedido ≥ 100 é obrigatório; abaixo disso respeita a meta
+  (10% × 1,2) e a cota de 10 por região e dia, senão fica `deferred` até o próximo tick
+  `demographic`. Evento `promote:<subject_key>:<id do pedido que cruzou>`; o mesmo `subject_key`
+  re-promove o MESMO cidadão depois de um rebaixamento. Sem célula: `failed` + alerta. O promovido
+  novo nasce sem casa e sem posição conhecida.
+- **Rebaixamento:** domicílio inteiro num evento `demotion` (`demote:<household>:tick:<N>` ou
+  `demote:<household>:admin:<request_id>`; sem domicílio, `citizen:<id>`), nunca apaga. Proteções:
+  emprego com jogador, tarefa aberta, saldo ≠ 0, memória importante ou citação recente, pedido de
+  promoção aberto/recente, `demotion_locked_reason`, jogador no domicílio. O tick rebaixa até 5
+  domicílios por região acima de meta × 1,2. Agregado sai da rotina.
+- O banco exige `demotion`/`adjustment` para virar `aggregated` e `promotion`/`adjustment` para
+  voltar a `individual`.
+- **API admin (§10):** `GET /v1/admin/population/summary` (só números),
+  `POST /v1/admin/population/adjustments` e `POST /v1/admin/population/demotions` (idempotentes por
+  `request_id`, nota obrigatória, `admin_actions` na mesma transação; jogador nunca aparece).
+- A rotina e o agente toleram NPC sem casa ("casa" sem resposta vira pergunta; sem posição, a
+  rotina ignora).
