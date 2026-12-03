@@ -23,6 +23,7 @@ import {
   endpointXyz,
   getCitizen,
   moveCitizenTx,
+  type MoveCitizenInput,
   positionXyzAt,
   syncFromPhysicalTx,
   transitProgress,
@@ -126,6 +127,8 @@ export interface TaskParams {
   /** Último npc.materialize: âncora e hora virtual (base do limite de salto ao desmaterializar). */
   materialize_anchor?: Xyz;
   materialized_at_virtual?: string;
+  /** A entidade chegou a existir no mundo (materialize ok / estado materialized) nesta tarefa. */
+  ever_materialized?: boolean;
   /** Depois de perder a entidade: não rematerializa antes disto (virtual e real, ms) e exige histerese. */
   rematerialize_not_before?: string;
   rematerialize_not_before_real_ms?: number;
@@ -531,7 +534,7 @@ export class TaskEngine {
     if (pos.kind === 'in_transit' && citizen.position_caused_by === cause) {
       if (transitProgress(pos, now) >= 1) {
         const arrival: LogicalPosition = typeof pos.to === 'string' ? { kind: 'at_place', place_id: pos.to } : { kind: 'coords', ...pos.to };
-        pos = (await moveCitizenTx(u.client, { citizenId: citizen.id, to: arrival, causedBy: cause, expectedFrom: pos, at: now })).citizen
+        pos = (await this.move(u.client, { citizenId: citizen.id, to: arrival, causedBy: cause, expectedFrom: pos, at: now })).citizen
           .logical_position!;
         arrivedNow = true;
       } else {
@@ -630,7 +633,7 @@ export class TaskEngine {
     // Em outro trajeto (rotina, ou o próprio trajeto antes de materializar): parte do ponto atual.
     if (pos.kind === 'in_transit') {
       const point: LogicalPosition = { kind: 'coords', ...here };
-      pos = (await moveCitizenTx(u.client, { citizenId: citizen.id, to: point, causedBy: cause, expectedFrom: pos, at: u.vt })).citizen
+      pos = (await this.move(u.client, { citizenId: citizen.id, to: point, causedBy: cause, expectedFrom: pos, at: u.vt })).citizen
         .logical_position!;
     }
     const current = pos!;
@@ -641,7 +644,7 @@ export class TaskEngine {
     const carId = await usableCarHere(u.client, { ...citizen, logical_position: current });
     const seconds = travelSeconds(here, targetXyz, carId !== undefined ? 'car' : 'walk', this.cfg.travel);
     const eta = new Date(u.vt.getTime() + seconds * 1000);
-    await moveCitizenTx(u.client, {
+    await this.move(u.client, {
       citizenId: citizen.id,
       to: {
         kind: 'in_transit',
@@ -772,6 +775,7 @@ export class TaskEngine {
       physical = await this.applyEffect(u, task, e, causedBy, physical);
     }
     if (physical !== view.physical) patch.physical = physical;
+    if (physical === 'materialized' && !task.params.ever_materialized) patch.ever_materialized = true;
     if (task.params.current_cmd !== currentBefore && task.params.current_cmd) patch.current_cmd = task.params.current_cmd;
     if ((task.params.retrying === true) !== view.retrying) patch.retrying = task.params.retrying === true;
     if (Object.keys(patch).length > 0) {
@@ -1215,19 +1219,19 @@ export class TaskEngine {
         let cur = citizen?.logical_position ?? null;
         if (cur && same(cur, final)) return;
         if (!cur) {
-          await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: null, at: vt });
+          await this.move(client, { citizenId, to: final, causedBy, expectedFrom: null, at: vt });
           return;
         }
         const departedMs = Math.min(await this.physicalStartMs(client, taskId, vt), vt.getTime() - 1000);
         if (cur.kind === 'in_transit') {
           if (final.kind === 'at_place' && cur.to === final.place_id && transitProgress(cur, vt) >= 1) {
-            await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: cur, at: vt });
+            await this.move(client, { citizenId, to: final, causedBy, expectedFrom: cur, at: vt });
             return;
           }
           // Sai do trajeto pelo ponto interpolado na partida física (nunca antes da partida dele).
           const exitAt = new Date(Math.max(departedMs, Date.parse(cur.departed_at_virtual)));
           const point = await positionXyzAt(client, cur, exitAt);
-          cur = (await moveCitizenTx(client, { citizenId, to: { kind: 'coords', ...point }, causedBy, expectedFrom: cur, at: exitAt }))
+          cur = (await this.move(client, { citizenId, to: { kind: 'coords', ...point }, causedBy, expectedFrom: cur, at: exitAt }))
             .citizen.logical_position!;
           if (same(cur, final)) return;
         }
@@ -1235,7 +1239,7 @@ export class TaskEngine {
         const from = cur.kind === 'at_place' ? cur.place_id : { x: cur.x, y: cur.y, z: cur.z };
         const to = final.kind === 'at_place' ? final.place_id : target.xyz;
         if (same(from, to)) {
-          if (!same(cur, final)) await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: cur, at: vt });
+          if (!same(cur, final)) await this.move(client, { citizenId, to: final, causedBy, expectedFrom: cur, at: vt });
           return;
         }
         const vehicle = await client.query<{ id: string }>(
@@ -1251,8 +1255,8 @@ export class TaskEngine {
           eta_virtual: vt.toISOString(),
           ...(vehicle.rows[0] ? { vehicle_id: vehicle.rows[0].id } : {}),
         };
-        const r = await moveCitizenTx(client, { citizenId, to: transit, causedBy, expectedFrom: cur, at: vt });
-        await moveCitizenTx(client, { citizenId, to: final, causedBy, expectedFrom: r.citizen.logical_position, at: vt });
+        const r = await this.move(client, { citizenId, to: transit, causedBy, expectedFrom: cur, at: vt });
+        await this.move(client, { citizenId, to: final, causedBy, expectedFrom: r.citizen.logical_position, at: vt });
       })();
       await client.query('RELEASE SAVEPOINT lw_end_position');
     } catch (err) {
@@ -1295,7 +1299,8 @@ export class TaskEngine {
       await this.recordEndPosition(u.client, task.assignee_citizen_id, task.id, { xyz: point }, u.vt);
       return;
     }
-    if (task.params.materialize_anchor) {
+    // Âncora só se a entidade existiu (materialize_failed: nunca saiu de onde estava).
+    if (task.params.materialize_anchor && task.params.ever_materialized) {
       await this.recordEndPosition(u.client, task.assignee_citizen_id, task.id, { xyz: task.params.materialize_anchor }, u.vt);
       return;
     }
@@ -1303,7 +1308,7 @@ export class TaskEngine {
     const pos = citizen?.logical_position;
     if (pos?.kind === 'in_transit' && citizen!.position_caused_by === `task:${task.id}`) {
       const point = await positionXyzAt(u.client, pos, u.vt);
-      await moveCitizenTx(u.client, {
+      await this.move(u.client, {
         citizenId: citizen!.id,
         to: { kind: 'coords', ...point },
         causedBy: `task:${task.id}`,
@@ -1313,9 +1318,18 @@ export class TaskEngine {
       return;
     }
     // Sem episódio físico nem viagem abstrata própria: o NPC nunca saiu de onde estava.
-    if (!task.params.current_cmd) return;
+    if (!task.params.ever_materialized) return;
     this.deps.logger.error({ alert: 'end_position_unknown', task_id: task.id, citizen_id: task.assignee_citizen_id }, 'tarefas: posição final desconhecida');
     await this.recordEvent(u.client, u.vt, 'task.end_position_unknown', causedBy, { task_id: task.id, citizen_id: task.assignee_citizen_id });
+  }
+
+  /**
+   * moveCitizenTx com o instante do movimento já persistido no relógio (clock.stamp): o domínio
+   * de cidadão limita `at` ao relógio persistido + folga (MOVE_AT_TOLERANCE_MS).
+   */
+  private async move(client: PoolClient, input: MoveCitizenInput) {
+    if (input.at) await this.deps.clock.stamp(client, input.at);
+    return moveCitizenTx(client, input);
   }
 
   /** Início da parte física da tarefa (ms virtuais): materialize; senão, a entrada em en_route; senão, agora. */

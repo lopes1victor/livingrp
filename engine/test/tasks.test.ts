@@ -749,3 +749,43 @@ describe('follow-up do #37: trilha de posição', () => {
     expect(unknown.rowCount).toBe(0);
   });
 });
+
+describe('follow-up do #37: alerta end_position_unknown', () => {
+  it('entidade existiu, mas não há coords da ponte, nem npc.entity.state, nem âncora: alerta', async () => {
+    const npc = await newNpc();
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
+    await db.pool.query(`UPDATE tasks SET params = params - 'materialize_anchor' WHERE id = $1`, [d]); // tarefa legada
+    const before = (await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position;
+    await withTransaction(db.pool, (c) => engine.cancelTasks(c, [d!], 'requester_cancel', `decision:${randomUUID()}`));
+    await outbox.report((await lastCommand(d!, 'npc.dematerialize')).id, { status: 'ok', data: { hidden: true } });
+    const ev = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'task.end_position_unknown' AND payload->>'task_id' = $1`, [d]);
+    expect(ev.rowCount).toBe(1);
+    expect((await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position).toEqual(before);
+  });
+
+  it('tarefa pendente cancelada (nunca começou) não alerta nem move o NPC', async () => {
+    const npc = await newNpc();
+    const [p, d] = await insertPlan(npc, [pickup(), driveTo(1)]);
+    const before = (await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position;
+    await withTransaction(db.pool, (c) => engine.cancelTasks(c, [d!], 'requester_cancel', `decision:${randomUUID()}`));
+    expect(await status(d!)).toMatchObject({ status: 'cancelled' });
+    const ev = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'task.end_position_unknown' AND payload->>'task_id' = $1`, [d]);
+    expect(ev.rowCount).toBe(0);
+    expect((await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position).toEqual(before);
+    expect(p).toBeTypeOf('string');
+  });
+
+  it('materialize_failed: a entidade nunca existiu; o NPC fica onde estava, sem alerta', async () => {
+    const npc = await newNpc();
+    const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    const before = (await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position;
+    for (let i = 0; i < 3; i++) {
+      await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'rejected', detail: 'no_hidden_spawn' });
+    }
+    expect(await status(d!)).toMatchObject({ status: 'failed', failure_reason: 'materialize_failed' });
+    expect((await db.pool.query('SELECT logical_position FROM citizens WHERE id = $1', [npc])).rows[0].logical_position).toEqual(before);
+    const ev = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'task.end_position_unknown' AND payload->>'task_id' = $1`, [d]);
+    expect(ev.rowCount).toBe(0);
+  });
+});

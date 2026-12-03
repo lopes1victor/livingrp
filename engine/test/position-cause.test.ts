@@ -48,6 +48,8 @@ beforeAll(async () => {
   db = await createTestDatabase('poscause');
   pool = db.pool;
   await runMigrations(pool);
+  // Relógio do mundo depois dos trajetos fixos dos testes (2026-12-03): chegada só com o ETA cumprido.
+  await pool.query("UPDATE world_clock SET virtual_time = '2026-12-05T00:00:00Z' WHERE id");
   await seedCarlos(pool);
 });
 
