@@ -1,5 +1,6 @@
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { AGE_BANDS, moveCell, moveCitizen, openEvent, type AgeBand, type IncomeBand, type Sex, type WorkStatus } from './ledger.js';
+import { populationConfig } from './config.js';
 import { prng, weightedPick } from './random.js';
 
 /**
@@ -19,7 +20,7 @@ import { prng, weightedPick } from './random.js';
 export interface GeneratorOptions {
   seed: string;
   region: string;
-  /** Meta de individualizados sobre o total da região (padrão 0,10; meta, não limite). */
+  /** Meta de individualizados sobre o total da região (padrão LW_POP_INDIVIDUAL_RATIO, 0,10; meta, não limite). */
   targetRatio?: number;
   /** Teto de domicílios nesta execução. */
   maxHouseholds?: number;
@@ -250,7 +251,7 @@ async function generateHousehold(pool: Pool, opts: GeneratorOptions, ratio: numb
 }
 
 export async function generateIndividuals(pool: Pool, opts: GeneratorOptions): Promise<GeneratorReport> {
-  const ratio = opts.targetRatio ?? 0.1;
+  const ratio = opts.targetRatio ?? populationConfig().ratio; // LW_POP_INDIVIDUAL_RATIO
   const report: GeneratorReport = { households: 0, citizens: 0, stopped: 'target_reached' };
   for (;;) {
     if (opts.maxHouseholds !== undefined && report.households >= opts.maxHouseholds) {

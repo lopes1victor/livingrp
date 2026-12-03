@@ -11,8 +11,8 @@ import { ensureCell, moveCell, moveCitizen, openEvent, REGIONS } from './ledger.
  *
  * Rebaixa-se o DOMICÍLIO inteiro num evento só (ou ninguém). Proteções (qualquer uma impede):
  * ocupação vigente com jogador; qualquer contrato vigente (empregado ou empregador cidadão);
- * conversa com jogador nos últimos `recentDays` (memória com fonte told_by/conversation de
- * jogador, ou decisão do agente pedida por jogador); tarefa não terminada; conta pessoal com saldo ≠ 0; memória
+ * conversa com jogador nos últimos `recentDays` (memória 'told_by:<jogador>' ou
+ * 'conversation:<inbound de jogador>', ou decisão do agente pedida por jogador); tarefa não terminada; conta pessoal com saldo ≠ 0; memória
  * importance ≥ 8 nos últimos 30 dias virtuais ou citado (nome completo) em memória recente de
  * outro individualizado; pedido de promoção aberto, ou promovido nos últimos 30 dias;
  * `demotion_locked_reason`; jogador no domicílio.
@@ -85,8 +85,15 @@ export async function demotionLocks(
         CASE WHEN EXISTS (SELECT 1 FROM occupations o WHERE (o.citizen_id = c.id OR o.employer_citizen_id = c.id)
                              AND o.employer_citizen_id IS NOT NULL AND o.valid_from <= $2
                              AND (o.valid_to IS NULL OR o.valid_to > $2)) THEN 'active_contract' END,
-        CASE WHEN EXISTS (SELECT 1 FROM memories m JOIN citizens p ON p.kind = 'player'
-                                AND m.source IN ('told_by:' || p.id::text, 'conversation:' || p.id::text)
+        -- Fontes reais do agente (DecisionCommitter): 'told_by:<citizen_id do jogador>' e
+        -- 'conversation:<id do phone.message.inbound>', cujo payload traz o citizenid Qbox de quem escreveu.
+        CASE WHEN EXISTS (SELECT 1 FROM memories m JOIN citizens p ON p.kind = 'player' AND m.source = 'told_by:' || p.id::text
+                           WHERE m.citizen_id = c.id AND m.virtual_time >= $2::timestamptz - make_interval(days => $3))
+               OR EXISTS (SELECT 1 FROM memories m
+                            JOIN world_events w ON m.source LIKE 'conversation:%'
+                                 AND w.id::text = substr(m.source, length('conversation:') + 1)
+                                 AND w.type = 'phone.message.inbound'
+                            JOIN citizens p ON p.kind = 'player' AND p.qbox_citizenid = w.payload->>'from_citizenid'
                            WHERE m.citizen_id = c.id AND m.virtual_time >= $2::timestamptz - make_interval(days => $3))
                OR EXISTS (SELECT 1 FROM agent_decisions d JOIN citizens p ON p.id = d.requester_citizen_id AND p.kind = 'player'
                            WHERE d.citizen_id = c.id AND d.virtual_time >= $2::timestamptz - make_interval(days => $3))

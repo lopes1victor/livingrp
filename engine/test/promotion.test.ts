@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { pino } from 'pino';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { IntentResolver } from '../src/agent/IntentResolver.js';
 import type { TickContext } from '../src/clock/scheduler.js';
 import { withTransaction, type Pool } from '../src/db.js';
@@ -33,6 +33,9 @@ import { buildApp } from '../src/http/app.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+// Cada teste monta um mundo (migração + seed de 1.000); sob carga do Postgres compartilhado, 30 s não bastam.
+vi.setConfig({ testTimeout: 180_000 });
 
 const logger = pino({ level: 'silent' });
 const VT = new Date('2026-12-03T06:45:00.000Z');
@@ -670,7 +673,7 @@ describe('revisão do #44', () => {
     const db = await world('protect44');
     const rows = await generated(db, 20);
     const singles = rows.filter((r) => r.members.length === 1).map((r) => r.members[0]!);
-    expect(singles.length).toBeGreaterThanOrEqual(4);
+    expect(singles.length).toBeGreaterThanOrEqual(5);
     const [emp, boss, talk, old] = singles as [string, string, string, string];
     await db.pool.query(
       `INSERT INTO occupations (citizen_id, employer_citizen_id, title, salary_cents, pay_period, valid_from, caused_by)
@@ -680,9 +683,14 @@ describe('revisão do #44', () => {
     const player = (
       await db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'P', 'PRT00001') RETURNING id`)
     ).rows[0]!.id;
+    const inboundId = randomUUID();
+    await db.pool.query(
+      `INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'phone.message.inbound', $2::jsonb, now())`,
+      [inboundId, JSON.stringify({ from_citizenid: 'PRT00001', from_number: '5551234', to_number: '5550000001', text: 'oi', has_embed: false })],
+    );
     await db.pool.query(`INSERT INTO memories (citizen_id, content, source, importance, virtual_time) VALUES ($1, 'pediu corrida', $2, 3, $3)`, [
       talk,
-      `told_by:${player}`,
+      `conversation:${inboundId}`,
       new Date(VT.getTime() - 5 * 86_400_000),
     ]);
     await db.pool.query(`INSERT INTO memories (citizen_id, content, source, importance, virtual_time) VALUES ($1, 'pediu corrida', $2, 3, $3)`, [
@@ -697,6 +705,13 @@ describe('revisão do #44', () => {
     expect(await lockOf(emp)).toEqual(['active_contract']);
     expect(await lockOf(boss)).toEqual(['active_contract']);
     expect(await lockOf(talk)).toEqual(['player_conversation']);
+    const told = singles[4]!;
+    await db.pool.query(`INSERT INTO memories (citizen_id, content, source, importance, virtual_time) VALUES ($1, 'fato', $2, 3, $3)`, [
+      told,
+      `told_by:${player}`,
+      VT,
+    ]);
+    expect(await lockOf(told)).toEqual(['player_conversation']);
     expect(await lockOf(old)).toBe('demoted');
     await ok(db.pool);
   });
@@ -724,6 +739,15 @@ describe('revisão do #44', () => {
         outs.push((await processPromotion(db.pool, s)).outcome);
       }
       expect(outs).toEqual(['promoted', 'deferred']);
+      // O gerador (e o seed) seguem LW_POP_INDIVIDUAL_RATIO.
+      configurePopulation({ ratio: 0.05 });
+      await generateIndividuals(db.pool, { seed: 'cfg', region: 'los_santos', virtualTime: VT });
+      const n = (
+        await db.pool.query(
+          `SELECT count(*)::int AS n FROM citizens WHERE kind = 'npc' AND population_tier = 'individual' AND region = 'los_santos'`,
+        )
+      ).rows[0].n;
+      expect(n).toBe(Math.round(0.05 * 803));
     } finally {
       configurePopulation(POPULATION_ADR_DEFAULTS);
     }
