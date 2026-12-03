@@ -1,0 +1,374 @@
+import type { Logger } from 'pino';
+import { withTransaction, type Pool, type PoolClient } from '../db.js';
+import type { AiBudget, AiReservation } from '../domain/agent/budget/AiBudget.js';
+import type { ActivityConfig } from './config.js';
+import { runLayerA, runLayerC, runRelevance, type JobContext, type JobRow } from './jobs.js';
+import { planDueEventId, RulePlanner, type Planner } from './plan.js';
+import { runLayerBPlan, type PlanHooks } from './planJob.js';
+import { getActivity } from './store.js';
+
+/**
+ * Worker das camadas (ADR 0007 §4.3). Roda em TODAS as instâncias, com lease por job:
+ * - claim numa transação curta (FOR UPDATE SKIP LOCKED; nunca dois jobs do mesmo tipo do mesmo
+ *   cidadão rodando);
+ * - trabalho numa transação separada, que trava citizen_activity do cidadão e só fecha o job se
+ *   o lease ainda é dele (0 linhas ⇒ rollback de tudo);
+ * - falha ⇒ pending com backoff, ou dead após N tentativas (+ world_events activity.job_dead);
+ *   o relógio do mundo não para;
+ * - reaper: running com lease vencido volta a pending (ou dead), em qualquer instância;
+ * - retenção: apaga done/skipped/dead antigos em lotes, fora do tick.
+ */
+
+export type JobKind = JobRow['kind'];
+
+const PRIORITY: Record<JobKind, number> = { layer_c_step: 0, relevance: 1, layer_a: 2, layer_b_plan: 3 };
+
+export interface VirtualNow {
+  now(): Date;
+}
+
+export interface WorkerDeps {
+  pool: Pool;
+  clock: VirtualNow;
+  cfg: ActivityConfig;
+  logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  /** Orçamento de IA (PgAiBudget) para o plano com LLM; sem ele, plano só por regras. */
+  budget?: AiBudget;
+  /** Planner com LLM (só usado com LW_ACTIVITY_B_USE_LLM e reserva válida). */
+  llmPlanner?: Planner;
+  /** Ganchos de teste (falha simulada em pontos do plano). */
+  planHooks?: PlanHooks;
+  /** Runner substituto por tipo (testes: job que sempre falha, ACT-04). */
+  overrideRunners?: Partial<Record<JobKind, (ctx: JobContext) => Promise<void>>>;
+}
+
+export class LeaseLost extends Error {
+  override readonly name = 'LeaseLost';
+}
+
+export interface WorkerStats {
+  done: number;
+  skipped: number;
+  failed: number;
+  dead: number;
+}
+
+export class ActivityWorker {
+  readonly workerId: string;
+  private timer: NodeJS.Timeout | undefined;
+  private running = false;
+  private stopped = false;
+  private loop: Promise<void> | undefined;
+  readonly rules = new RulePlanner();
+
+  constructor(
+    private readonly deps: WorkerDeps,
+    n = 0,
+  ) {
+    this.workerId = `${deps.cfg.instanceId}:${n}`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Claim e execução
+  // -------------------------------------------------------------------------
+
+  async claim(kinds: readonly JobKind[], limit: number): Promise<JobRow[]> {
+    const { rows } = await this.deps.pool.query<JobRow>(
+      `UPDATE activity_jobs j
+          SET status = 'running', attempts = j.attempts + 1,
+              locked_by = $1, locked_until = now() + make_interval(secs => $2)
+        WHERE j.id IN (
+          SELECT p.id FROM activity_jobs p
+           WHERE p.status = 'pending' AND p.not_before <= now() AND p.kind = ANY($3::text[])
+             AND NOT EXISTS (SELECT 1 FROM activity_jobs r
+                              WHERE r.citizen_id = p.citizen_id AND r.kind = p.kind AND r.status = 'running')
+           ORDER BY CASE p.kind WHEN 'layer_c_step' THEN 0 WHEN 'relevance' THEN 1 WHEN 'layer_a' THEN 2 ELSE 3 END,
+                    p.virtual_time, p.id
+           LIMIT $4
+           FOR UPDATE SKIP LOCKED)
+        RETURNING j.id::text AS id, j.dedupe_key, j.citizen_id, j.kind, j.virtual_time, j.caused_by, j.attempts`,
+      [this.workerId, this.deps.cfg.jobLeaseS, kinds, limit],
+    );
+    return rows.sort((a, b) => PRIORITY[a.kind] - PRIORITY[b.kind]);
+  }
+
+  /** Fecha o job se o lease ainda é deste worker; senão LeaseLost (rollback do trabalho). */
+  async finish(client: Pick<PoolClient, 'query'>, jobId: string, status: 'done' | 'skipped'): Promise<void> {
+    const r = await client.query(
+      `UPDATE activity_jobs SET status = $3, finished_at = now(), locked_by = NULL, locked_until = NULL
+        WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+      [jobId, this.workerId, status],
+    );
+    if ((r.rowCount ?? 0) === 0) throw new LeaseLost(`lease do job ${jobId} perdido`);
+  }
+
+  /** Renova o lease (heartbeat) de um job longo. */
+  async heartbeat(jobId: string): Promise<boolean> {
+    const r = await this.deps.pool.query(
+      `UPDATE activity_jobs SET locked_until = now() + make_interval(secs => $3)
+        WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+      [jobId, this.workerId, this.deps.cfg.jobLeaseS],
+    );
+    return (r.rowCount ?? 0) > 0;
+  }
+
+  async execute(job: JobRow): Promise<'done' | 'skipped' | 'failed' | 'dead' | 'lease_lost'> {
+    const log = this.deps.logger;
+    try {
+      if (job.kind === 'layer_b_plan') {
+        const r = await runLayerBPlan(this, job, {
+          pool: this.deps.pool,
+          clock: this.deps.clock,
+          cfg: this.deps.cfg,
+          log,
+          rules: this.rules,
+          ...(this.deps.budget ? { budget: this.deps.budget } : {}),
+          ...(this.deps.llmPlanner ? { llmPlanner: this.deps.llmPlanner } : {}),
+          ...(this.deps.planHooks ? { hooks: this.deps.planHooks } : {}),
+        });
+        return r;
+      }
+      const result = await withTransaction(this.deps.pool, async (client) => {
+        // Relevância pode subir para C: a trava das promoções vem ANTES da linha (mesma ordem
+        // da promoção por evento), para não haver deadlock entre os dois caminhos.
+        if (job.kind === 'relevance') await client.query(`SELECT pg_advisory_xact_lock(hashtext('lw:activity:c'))`);
+        const activity = await getActivity(client, job.citizen_id, true);
+        if (!activity) {
+          await this.finish(client, job.id, 'skipped'); // rebaixado: sem linha, sem trabalho
+          return 'skipped' as const;
+        }
+        const ctx: JobContext = { client, job, activity, now: this.deps.clock.now(), cfg: this.deps.cfg, log };
+        const runner = this.deps.overrideRunners?.[job.kind] ?? RUNNERS[job.kind];
+        await runner(ctx);
+        await this.finish(client, job.id, 'done');
+        return 'done' as const;
+      });
+      return result;
+    } catch (err) {
+      if (err instanceof LeaseLost) {
+        log.warn({ job_id: job.id, kind: job.kind, citizen_id: job.citizen_id }, 'camadas: lease perdido; trabalho desfeito');
+        return 'lease_lost';
+      }
+      return this.fail(job, err);
+    }
+  }
+
+  /** Falha: pending com backoff (ou skipped se já há outro pendente), ou dead após N tentativas. */
+  async fail(job: Pick<JobRow, 'id' | 'citizen_id' | 'kind' | 'dedupe_key' | 'attempts'>, err: unknown): Promise<'failed' | 'dead'> {
+    const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
+    const dead = job.attempts >= this.deps.cfg.jobMaxAttempts;
+    const outcome = await withTransaction(this.deps.pool, async (client) => {
+      const cur = await client.query(`SELECT 1 FROM activity_jobs WHERE id = $1 AND status = 'running' AND locked_by = $2 FOR UPDATE`, [
+        job.id,
+        this.workerId,
+      ]);
+      if ((cur.rowCount ?? 0) === 0) return null; // lease perdido: quem tem o job decide
+      return this.markFailed(client, job, message, dead);
+    });
+    if (outcome === 'dead') await this.afterDead(job);
+    this.deps.logger[dead ? 'error' : 'warn'](
+      { err, job_id: job.id, kind: job.kind, citizen_id: job.citizen_id, attempts: job.attempts, alert: dead ? 'activity_job_dead' : undefined },
+      dead ? 'ALERTA camadas: job morto após tentativas' : 'camadas: job falhou; nova tentativa com backoff',
+    );
+    return dead ? 'dead' : 'failed';
+  }
+
+  private async markFailed(
+    client: PoolClient,
+    job: Pick<JobRow, 'id' | 'citizen_id' | 'kind' | 'dedupe_key' | 'attempts'>,
+    message: string,
+    dead: boolean,
+  ): Promise<'dead' | 'failed' | 'skipped'> {
+    if (dead) {
+      await client.query(
+        `UPDATE activity_jobs SET status = 'dead', finished_at = now(), locked_by = NULL, locked_until = NULL, last_error = $2
+          WHERE id = $1`,
+        [job.id, message],
+      );
+      const vt = this.deps.clock.now();
+      await client.query(
+        `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, caused_by)
+         VALUES (gen_random_uuid(), 'activity.job_dead', $1, now(), $2, $3)`,
+        [JSON.stringify({ job_id: job.id, citizen_id: job.citizen_id, kind: job.kind, attempts: job.attempts }), vt, `job:${job.id}`],
+      );
+      if (job.kind === 'layer_b_plan') {
+        // Plano morto: a vaga seguinte precisa de chave nova (§4.3).
+        await client.query(
+          `UPDATE citizen_activity SET next_b_at = $2, updated_at = now() WHERE citizen_id = $1`,
+          [job.citizen_id, new Date(vt.getTime() + this.deps.cfg.bRetryAfterMs)],
+        );
+      }
+      return 'dead';
+    }
+    const other = await client.query(
+      `SELECT 1 FROM activity_jobs WHERE citizen_id = $1 AND kind = $2 AND status = 'pending' AND id <> $3 LIMIT 1`,
+      [job.citizen_id, job.kind, job.id],
+    );
+    if ((other.rowCount ?? 0) > 0) {
+      await client.query(
+        `UPDATE activity_jobs SET status = 'skipped', finished_at = now(), locked_by = NULL, locked_until = NULL, last_error = $2
+          WHERE id = $1`,
+        [job.id, message],
+      );
+      return 'skipped';
+    }
+    const backoffS = Math.min(300, 2 ** Math.max(0, job.attempts - 1));
+    await client.query(
+      `UPDATE activity_jobs SET status = 'pending', locked_by = NULL, locked_until = NULL, last_error = $2,
+              not_before = now() + make_interval(secs => $3)
+        WHERE id = $1`,
+      [job.id, message, backoffS],
+    );
+    return 'failed';
+  }
+
+  /** Plano morto: devolve a reserva de IA aberta da vaga (senão ficaria presa até o expireStale). */
+  private async afterDead(job: Pick<JobRow, 'kind' | 'dedupe_key' | 'citizen_id'>): Promise<void> {
+    if (job.kind !== 'layer_b_plan' || !this.deps.budget) return;
+    const eventId = planDueEventId(job.dedupe_key);
+    const { rows } = await this.deps.pool.query<{ id: string; scopes: string[] }>(
+      `SELECT id, scopes FROM ai_usage WHERE purpose = 'plan' AND inbound_event_id = $1 AND status = 'reserved'`,
+      [eventId],
+    );
+    for (const r of rows) {
+      const res: AiReservation = { id: r.id, citizenId: job.citizen_id, purpose: 'plan', reservedTokens: 0, reservedMicroUsd: 0, scopes: r.scopes };
+      try {
+        await this.deps.budget.release(res);
+      } catch (err) {
+        this.deps.logger.error({ err, reservation_id: r.id }, 'camadas: não consegui liberar a reserva do plano morto');
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Manutenção
+  // -------------------------------------------------------------------------
+
+  /** Running com lease vencido volta a pending (ou dead / skipped). Qualquer instância. */
+  async reap(limit = 100): Promise<number> {
+    let n = 0;
+    const deadJobs: Pick<JobRow, 'kind' | 'dedupe_key' | 'citizen_id'>[] = [];
+    await withTransaction(this.deps.pool, async (client) => {
+      const { rows } = await client.query<JobRow>(
+        `SELECT id::text AS id, dedupe_key, citizen_id, kind, virtual_time, caused_by, attempts
+           FROM activity_jobs WHERE status = 'running' AND locked_until < now()
+          ORDER BY locked_until LIMIT $1 FOR UPDATE SKIP LOCKED`,
+        [limit],
+      );
+      for (const job of rows) {
+        const dead = job.attempts >= this.deps.cfg.jobMaxAttempts;
+        const r = await this.markFailed(client, job, 'lease vencido (reaper)', dead);
+        if (r === 'dead') deadJobs.push(job);
+        n++;
+      }
+    });
+    for (const j of deadJobs) await this.afterDead(j);
+    if (n > 0) this.deps.logger.warn({ reaped: n }, 'camadas: jobs com lease vencido devolvidos');
+    return n;
+  }
+
+  /** Retenção em lotes (§6.3). Nunca no tick. */
+  async retention(): Promise<number> {
+    const cfg = this.deps.cfg;
+    const a = await this.deps.pool.query(
+      `DELETE FROM activity_jobs WHERE id IN (
+         SELECT id FROM activity_jobs WHERE status IN ('done', 'skipped')
+            AND finished_at < now() - make_interval(hours => $1) LIMIT 5000)`,
+      [cfg.jobRetentionH],
+    );
+    const b = await this.deps.pool.query(
+      `DELETE FROM activity_jobs WHERE id IN (
+         SELECT id FROM activity_jobs WHERE status = 'dead' AND finished_at < now() - make_interval(days => $1) LIMIT 5000)`,
+      [cfg.deadRetentionD],
+    );
+    const c = await this.deps.pool.query(
+      `DELETE FROM citizen_activity_log WHERE id IN (
+         SELECT id FROM citizen_activity_log WHERE changed_at < now() - make_interval(days => $1) LIMIT 5000)`,
+      [cfg.logRetentionD],
+    );
+    return (a.rowCount ?? 0) + (b.rowCount ?? 0) + (c.rowCount ?? 0);
+  }
+
+  /**
+   * Uma passada: reaper e, para cada grupo de tipos com workers configurados, claim + execução.
+   * Devolve quantos jobs executou. Testes chamam direto (ou `drain`).
+   */
+  async runOnce(): Promise<WorkerStats> {
+    const stats: WorkerStats = { done: 0, skipped: 0, failed: 0, dead: 0 };
+    await this.reap();
+    const w = this.deps.cfg.workers;
+    const groups: { kinds: JobKind[]; n: number }[] = [
+      { kinds: ['layer_c_step', 'relevance'], n: w.C },
+      { kinds: ['layer_a'], n: w.A },
+      { kinds: ['layer_b_plan'], n: this.deps.cfg.bEnabled ? w.B : 0 },
+    ];
+    for (const g of groups) {
+      if (g.n <= 0) continue;
+      const jobs = await this.claim(g.kinds, g.n);
+      const results = await Promise.all(jobs.map((j) => this.execute(j)));
+      for (const r of results) {
+        if (r === 'done') stats.done++;
+        else if (r === 'skipped') stats.skipped++;
+        else if (r === 'dead') stats.dead++;
+        else if (r === 'failed') stats.failed++;
+      }
+    }
+    return stats;
+  }
+
+  /** Roda passadas até não sobrar job pronto (testes). */
+  async drain(maxPasses = 100): Promise<WorkerStats> {
+    const total: WorkerStats = { done: 0, skipped: 0, failed: 0, dead: 0 };
+    for (let i = 0; i < maxPasses; i++) {
+      const s = await this.runOnce();
+      total.done += s.done;
+      total.skipped += s.skipped;
+      total.failed += s.failed;
+      total.dead += s.dead;
+      if (s.done + s.skipped + s.failed + s.dead === 0) break;
+    }
+    return total;
+  }
+
+  start(): void {
+    if (this.loop || this.stopped) return;
+    let lastRetention = 0;
+    const tick = async () => {
+      if (this.stopped || this.running) return;
+      this.running = true;
+      try {
+        await this.runOnce();
+        if (Date.now() - lastRetention > 60_000) {
+          lastRetention = Date.now();
+          await this.retention();
+        }
+      } catch (err) {
+        this.deps.logger.error({ err }, 'camadas: falha na passada do worker');
+      } finally {
+        this.running = false;
+      }
+    };
+    this.loop = Promise.resolve();
+    this.timer = setInterval(() => {
+      this.loop = tick();
+    }, this.deps.cfg.pollMs);
+    this.timer.unref();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) clearInterval(this.timer);
+    await this.loop;
+  }
+}
+
+const RUNNERS: Record<Exclude<JobKind, 'layer_b_plan'>, (ctx: JobContext) => Promise<void>> & {
+  layer_b_plan: (ctx: JobContext) => Promise<void>;
+} = {
+  layer_a: runLayerA,
+  relevance: runRelevance,
+  layer_c_step: runLayerC,
+  layer_b_plan: async () => {
+    throw new Error('layer_b_plan roda por runLayerBPlan');
+  },
+};

@@ -7,11 +7,14 @@ import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 const EXPECTED_TABLES = [
   'accounts',
+  'activity_jobs',
   'admin_actions',
   'agent_decisions',
   'ai_budget_counters',
   'ai_usage',
   'bridge_commands',
+  'citizen_activity',
+  'citizen_activity_log',
   'citizen_position_log',
   'citizen_status_log',
   'citizens',

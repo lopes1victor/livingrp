@@ -89,9 +89,12 @@ async function lockIfFree(
   return true;
 }
 
+/** O que um passo da rotina precisa do chamador (tick médio ou job layer_a das camadas). */
+export type RoutineStepContext = Pick<TickContext, 'virtualTime' | 'causedBy' | 'log'>;
+
 async function processCitizen(
   client: PoolClient,
-  ctx: TickContext,
+  ctx: RoutineStepContext,
   citizenId: string,
   travel: TravelParams,
   guards: RoutineGuards,
@@ -99,7 +102,8 @@ async function processCitizen(
 ): Promise<void> {
   if (!(await lockIfFree(client, citizenId, guards, stats))) return;
   let citizen = await getCitizen(client, citizenId);
-  if (!citizen || citizen.status !== 'alive' || citizen.schedule === null) return;
+  // Chegada não depende de agenda (trajeto sem agenda também termina no ETA); a partida, sim.
+  if (!citizen || citizen.status !== 'alive') return;
   if (citizen.position_caused_by === ctx.causedBy) {
     stats.skippedAlreadyProcessed++;
     return;
@@ -123,7 +127,8 @@ async function processCitizen(
   }
 
   // 2. Partida para o alvo da agenda.
-  const target = routineTargetAt(citizen.schedule!, now);
+  if (citizen.schedule === null) return;
+  const target = routineTargetAt(citizen.schedule, now);
   if (target === null) return;
   if (pos.kind === 'at_place' && pos.place_id === target.place_id) return;
 
@@ -161,6 +166,27 @@ async function processCitizen(
     { citizen_id: citizenId, to: target.place_id, activity: target.entry.activity, mode, travel_s: seconds },
     'rotina: partiu',
   );
+}
+
+export function emptyRoutineStats(): RoutineStats {
+  return { considered: 0, departed: 0, arrived: 0, skippedBusy: 0, skippedMaterialized: 0, skippedAlreadyProcessed: 0, failed: 0 };
+}
+
+/**
+ * Um passo da rotina para UM cidadão, na transação do chamador (job layer_a do ADR 0007):
+ * mesmas regras e guardas do tick (trava do cidadão, tarefa de deslocamento, materializado),
+ * pela hora virtual de `ctx.virtualTime` e com a causa do chamador ('job:<id>').
+ */
+export async function routineStep(
+  client: PoolClient,
+  citizenId: string,
+  ctx: RoutineStepContext,
+  opts: RoutineOptions = {},
+): Promise<RoutineStats> {
+  const stats = emptyRoutineStats();
+  stats.considered = 1;
+  await processCitizen(client, ctx, citizenId, opts.travel ?? DEFAULT_TRAVEL, opts.guards ?? pgRoutineGuards, stats);
+  return stats;
 }
 
 /** Executa a rotina para todos os NPCs elegíveis no tick dado. */

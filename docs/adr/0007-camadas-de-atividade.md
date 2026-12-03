@@ -25,8 +25,8 @@ NPCs sobem e descem de camada sem perder identidade nem memória.
 | **Exatamente uma vez** por `(tipo, número)` | `UPDATE world_ticks ... WHERE last_tick_no = N-1` e **todos os handlers na mesma transação** | Um handler que falha desfaz o tick inteiro e o tick é tentado de novo na próxima passada: **um NPC com problema travaria o relógio de todos**. Um handler que espera um lock segura o relógio pelo mesmo motivo. |
 | Contexto do handler | `ctx.virtualTime`, `ctx.causedBy = 'tick:<kind>:<n>'` | Toda causa gerada por tick usa esse formato. |
 | Recuperação de ticks atrasados em ordem, até `maxCatchUp=100` por passada | `runDue` | Depois de o motor ficar parado, centenas de ticks rodam em sequência rápida; handler caro vira gargalo. |
-| Um agendador ativo entre instâncias | lease no Redis | Os **handlers de tick** não precisam de trava contra outra instância. O **worker** desta ADR roda em todas as instâncias e precisa de lease próprio (§4.3). |
-| Handlers de evento com `replay` | `EventRegistry.on(type, name, fn, { replay })`, padrão `false` | Handlers desta ADR que gravam estado de camada são registrados com `replay: false` (§6). |
+| Um agendador ativo entre instâncias | `PgLeaderLock` (advisory lock do Postgres, por mundo/banco; o Redis não participa) | Os **handlers de tick** não precisam de trava contra outra instância. O **worker** desta ADR roda em todas as instâncias e precisa de lease próprio (§4.3). |
+| Handlers de evento com `replay` | `EventHandlerRegistry.on(type, name, fn, { replay })`, padrão `false` | Handlers desta ADR que gravam estado de camada são registrados com `replay: false` (§6). |
 
 ### 1.3 Detalhe do esquema que limita escrita em lote
 
@@ -232,7 +232,7 @@ ON CONFLICT DO NOTHING;   -- cobre dedupe_key E activity_jobs_one_pending_per_ki
 
 ### 4.2 Subida imediata por evento (`promoteToC`)
 
-Registrado com `EventRegistry.on(type, 'activity.promote', fn, { replay: false })` para: `phone.message.inbound`/`phone.call.inbound` para número de NPC, criação de tarefa com jogador, `npc.entity.state = materialized`, `voice.session.state = opened`. Roda na transação do próprio evento:
+Registrado com `EventHandlerRegistry.on(type, 'activity.promote', fn, { replay: false })` para: `phone.message.inbound`/`phone.call.inbound` para número de NPC, criação de tarefa com jogador, `npc.entity.state = materialized`, `voice.session.state = opened`. Roda na transação do próprio evento:
 
 1. `SELECT pg_advisory_xact_lock(hashtext('lw:activity:c'))` — serializa só as promoções para C (curtas), para duas promoções simultâneas não lerem a mesma vaga.
 2. Conta C. Com vaga: upsert em `C`, `layer_caused_by = 'event:<id>'`, `signal_at` atualizado, log.
@@ -301,7 +301,7 @@ O pipeline do ADR 0004 é guiado por um evento de entrada (`agent_decisions.inbo
 - `id = uuidv5(LW_UUID_NS_PLAN, dedupe_key)`, com `dedupe_key = 'b:<citizen_id>:<due>'` (§3.2). O namespace é uma constante fixa no código. Mesma vaga ⇒ mesmo id, em qualquer tentativa e em qualquer instância.
 - `payload = { citizen_id, due_virtual_time, channel: "plan" }`, `caused_by` = o `caused_by` do job (`tick:slow:<n>`), `virtual_time` = `due`.
 - `INSERT ... ON CONFLICT (id) DO NOTHING`.
-- Registrado no `EventRegistry` **sem handler** (só o tipo e o schema zod). No replay, nada roda para ele.
+- **Não** é tipo da ponte: fica fora de `EVENT_TYPES`/`eventPayloadSchemas` (`src/bridge/contract.ts`), então `POST /v1/bridge/events` o recusa como `unknown_type`. Não tem handler no `EventHandlerRegistry` (o schema zod fica em `src/activity/plan.ts`). No replay, nada roda para ele.
 
 Assim a idempotência do ADR 0004 vale sem mudança: `agent_decisions.inbound_event_id UNIQUE` impede duas decisões para a mesma vaga, e as tarefas que o plano criar ficam com `caused_by = 'event:<id do agent.plan_due>'`, no formato do ADR 0004 §4.5. `agent_decisions.channel = 'plan'` (coluna do delta do ADR 0005; o valor `'plan'` entra no `CHECK` dela).
 
@@ -383,6 +383,16 @@ Os jobs `done` e `skipped` são apagados depois de `LW_ACTIVITY_JOB_RETENTION_H`
 3. **ADR 0004**: `Validator` ganha `mode` e `R16_NO_REQUESTER`; intenções de plano no schema zod do modo `plan`; `ReplyComposer` não roda com `channel = 'plan'`. Nenhuma mudança em `agent_decisions` além do valor `'plan'` em `channel`.
 4. **CONTRACT**: nada muda. Camada é assunto interno do motor; a ponte continua recebendo só comandos.
 5. **BACKLOG**: C4 (rotina fora de cena) passa a ser implementada como `layer_a`; F2-12 (orçamento) ganha o escopo `plan:global` e o índice de reserva única.
+
+## 7b. Implementação (F3-07, PR da migração 0022)
+
+O que entrou e onde difere do texto acima:
+
+- **Migração 0022** (`engine/migrations/0022_camadas_atividade.sql`): as três tabelas, os índices, o trigger "só NPC individualizado" e `agent_decisions.channel` (`turn`/`voice`/`plan`). As linhas nascem e morrem por trigger `AFTER INSERT OR UPDATE OF population_tier ON citizens` (0017): `individual` ganha linha em A; `aggregated` perde a linha, os pendentes viram `skipped` e o log grava `none`. A causa é `demographic:<id>` do evento demográfico da transação (promoção/rebaixamento do #41/#44), senão `citizen:<id>`. O backfill usa `migration:0022_camadas_atividade`.
+- **Rotina (C4) vira `layer_a`**: com `LW_ACTIVITY_ENABLED` (padrão `true`) o runtime não registra mais a rotina no tick médio; o job `layer_a` chama `routineStep` (mesmas guardas) por cidadão, com causa `job:<id>`, e agenda `next_a_at` no ETA ou no próximo ponto da agenda. Diferença: `layer_a` também é enfileirado no tick **rápido** (`a:<cidadão>:fast:<n>`), para a chegada não esperar 15 min virtuais (o `routine:arrivals` fazia isso).
+- **Camada B desligada por padrão** (`LW_ACTIVITY_B_ENABLED=false`) enquanto não houver LLM nem worker de turno. A infraestrutura está pronta com o planner por regras (`RulePlanner`, sem rede): desempregado ⇒ `SEEK_JOB`, senão `NOOP`. O Validator do plano é `validatePlan` (`src/activity/plan.ts`), separado do Validator do turno; as intenções aceitas ficam registradas na decisão, e aplicar os efeitos (procurar emprego, pedir demissão) fica para o worker de turno.
+- **Orçamento**: com `LW_ACTIVITY_B_USE_LLM` e um planner LLM injetado, o job reserva no `PgAiBudget` (`purpose = 'plan'`, escopos `global` → `plan:global` → `npc`), reusa a reserva aberta da mesma vaga na retentativa e **libera** a reserva quando o job vira `dead`. O commit do uso real acontece logo depois da T2 (não dentro dela); uma queda entre as duas deixa a reserva para o `expireStale`.
+- **Ordem de travas**: promoção para C e job `relevance` pegam primeiro o advisory `lw:activity:c` e depois a linha de `citizen_activity`; na transação do evento, a camada roda antes do agente (camada → cidadão).
 
 ## 8. Casos de teste (Given / When / Then)
 
