@@ -520,23 +520,30 @@ describe('regra de movimento endurecida (revisão do #39)', () => {
     eta_virtual: '2026-12-05T00:30:00Z', // depois do relógio
   });
 
-  it('B2: coords → coords limitado pela velocidade implícita (60 m/s) desde a última posição; ajuste fino; admin pode', async () => {
+  it('B2: parado há 1 dia não salta 7 km (referência estável, teto 150 m); admin pode', async () => {
     const id = await walker({ kind: 'coords', x: 0, y: 0, z: 0 });
-    await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5000, y: 5000, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
-    // saltos encadeados de 140 m no mesmo instante não passam (antes: 40 × 140 m = 5,6 km)
-    await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 140, y: 0, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
-    await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5, y: 0, z: 0 }, causedBy: 'event:ajuste' }); // ajuste fino
-    // 1 s real com escala 10 = 10 s virtuais: até 10 + 60 × 10 = 610 m
-    await pool.query('UPDATE world_clock SET time_scale = 10 WHERE id');
-    try {
-      await new Promise((r) => setTimeout(r, 1000));
-      await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 500, y: 0, z: 0 }, causedBy: 'event:andou' });
-      // logo em seguida, outro salto grande: velocidade implícita alta
-      await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5500, y: 0, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
-    } finally {
-      await pool.query('UPDATE world_clock SET time_scale = 1 WHERE id');
+    // "parado há 1 dia": o histórico mostra a posição registrada 1 dia atrás (hora real, escala 1)
+    await pool.query(`UPDATE citizen_position_log SET changed_at = changed_at - interval '1 day' WHERE citizen_id = $1`, [id]);
+    await expectInvariant(moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 7000, y: 0, z: 0 }, causedBy: 'event:x' }), 'teleport_forbidden');
+    await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 7000, y: 0, z: 0 }, causedBy: 'admin:corrige', directJump: ADMIN });
+  });
+
+  it('B2: 40 passos de 9 m são recusados quando a soma passa de 150 m na janela', async () => {
+    const id = await walker({ kind: 'coords', x: 0, y: 0, z: 0 });
+    let accepted = 0;
+    let refusedAt: number | null = null;
+    for (let i = 1; i <= 40; i++) {
+      try {
+        await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 9 * i, y: 0, z: 0 }, causedBy: 'event:passo' });
+        accepted++;
+      } catch (err) {
+        expect(err).toMatchObject({ code: 'teleport_forbidden' });
+        refusedAt = 9 * i;
+        break;
+      }
     }
-    await moveCitizen(pool, { citizenId: id, to: { kind: 'coords', x: 5000, y: 5000, z: 0 }, causedBy: 'admin:corrige', directJump: ADMIN });
+    expect(accepted).toBe(16); // 16 × 9 = 144 m ≤ 150
+    expect(refusedAt).toBe(153);
   });
 
   it('B1: `at` além do relógio (+5 s) ou antes da partida é invalid_at; dentro da janela, ponto interpolado', async () => {
