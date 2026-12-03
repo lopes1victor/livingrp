@@ -1,0 +1,157 @@
+// Leitura do estado para o Validator (ADR 0004 §4.4): snapshot do NPC e do solicitante,
+// lido na transação do turno (com a linha do NPC travada FOR UPDATE).
+import type { PoolClient } from '../db.js';
+import { activityAt, minutesOf, weeklyScheduleSchema } from '../domain/citizens/schemas.js';
+import type { ActiveTaskSnapshot, NpcSnapshot, RequesterSnapshot, TaskStatus, Vec3 } from '../domain/agent/index.js';
+
+export interface SnapshotConfig {
+  /** Salário de reserva padrão (C5) quando o NPC não tem traits.reservation_wage_cents_per_day. */
+  defaultReservationWageCents: number;
+}
+
+export interface NpcState {
+  snapshot: NpcSnapshot;
+  phone_number: string | null;
+}
+
+function endOfBlock(now: Date, end: string): string {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  return new Date(d.getTime() + minutesOf(end) * 60_000).toISOString();
+}
+
+export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Date, cfg: SnapshotConfig): Promise<NpcState> {
+  const { rows } = await client.query<{
+    first_name: string;
+    status: NpcSnapshot['status'];
+    schedule: unknown;
+    phone_number: string | null;
+    reservation: string | null;
+    x: number | null;
+    y: number | null;
+    z: number | null;
+    place_label: string | null;
+    place_kind: string | null;
+  }>(
+    `SELECT c.first_name, c.status, c.schedule, c.phone_number,
+            c.traits->>'reservation_wage_cents_per_day' AS reservation,
+            coalesce(p.x, (c.logical_position->>'x')::float8) AS x,
+            coalesce(p.y, (c.logical_position->>'y')::float8) AS y,
+            coalesce(p.z, (c.logical_position->>'z')::float8) AS z,
+            p.name AS place_label, p.kind AS place_kind
+       FROM citizens c
+       LEFT JOIN places p ON c.logical_position->>'kind' = 'at_place' AND p.id = (c.logical_position->>'place_id')::uuid
+      WHERE c.id = $1 AND c.kind = 'npc'
+      FOR UPDATE OF c`,
+    [npcId],
+  );
+  const c = rows[0];
+  if (!c) throw new Error(`NPC ${npcId} não encontrado`);
+
+  const parsed = weeklyScheduleSchema.safeParse(c.schedule);
+  const block = parsed.success ? activityAt(parsed.data, now) : null;
+  const onShift = block?.activity === 'work';
+
+  const vehicle = await client.query<{ id: string; state: string }>(
+    `SELECT id, state FROM vehicles WHERE owner_citizen_id = $1
+      ORDER BY (state IN ('ok', 'damaged')) DESC, created_at LIMIT 1`,
+    [npcId],
+  );
+  const v = vehicle.rows[0];
+  const tasks = await client.query<{
+    id: string;
+    type: string;
+    status: TaskStatus;
+    is_movement: boolean;
+    requester_citizen_id: string | null;
+    chain_id: string | null;
+  }>(
+    `SELECT id, type, status, is_movement, requester_citizen_id, chain_id FROM tasks
+      WHERE assignee_citizen_id = $1 AND status NOT IN ('completed', 'failed', 'cancelled')
+      ORDER BY created_at`,
+    [npcId],
+  );
+  const employer = await client.query<{ employer_citizen_id: string }>(
+    `SELECT employer_citizen_id FROM occupations
+      WHERE citizen_id = $1 AND employer_citizen_id IS NOT NULL
+        AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2)
+      ORDER BY valid_from DESC LIMIT 1`,
+    [npcId, now],
+  );
+
+  const position: Vec3 = c.x !== null && c.y !== null && c.z !== null ? { x: c.x, y: c.y, z: c.z } : { x: 0, y: 0, z: 0 };
+  const snapshot: NpcSnapshot = {
+    citizen_id: npcId,
+    display_name: c.first_name,
+    status: c.status,
+    // Dormir não é interrompível; demais atividades da agenda são (C4 refina).
+    activity: { name: block?.activity ?? 'free', interruptible: block?.activity !== 'sleep' },
+    on_shift: onShift,
+    ...(onShift && block ? { shift_ends_at: endOfBlock(now, block.end) } : {}),
+    logical_position: position,
+    // Só lugar público é citado na resposta (residência é privada).
+    ...(c.place_label && c.place_kind !== 'residence' ? { logical_place_label: c.place_label } : {}),
+    vehicle: v ? { vehicle_id: v.id, state: v.state as NonNullable<NpcSnapshot['vehicle']>['state'] } : null,
+    tasks: tasks.rows.map(
+      (t): ActiveTaskSnapshot => ({
+        task_id: t.id,
+        type: t.type,
+        status: t.status,
+        is_movement: t.is_movement,
+        requester_citizen_id: t.requester_citizen_id,
+        chain_id: t.chain_id,
+      }),
+    ),
+    employer_citizen_id: employer.rows[0]?.employer_citizen_id ?? null,
+    reservation_wage_cents_per_day: c.reservation ? Number(c.reservation) : cfg.defaultReservationWageCents,
+  };
+  return { snapshot, phone_number: c.phone_number };
+}
+
+/**
+ * Solicitante como o NPC o conhece. No slice (antes do C5/C1):
+ * - contrato vigente = ocupação vigente do NPC com employer_citizen_id = solicitante;
+ * - contato conhecido = é jogador registrado (escreveu para o número do NPC);
+ * - online = último player.loaded sem player.dropped depois;
+ * - rótulo = "chefe" para o empregador, senão "amigo" (nunca o nome Qbox).
+ */
+export async function readRequesterSnapshot(
+  client: PoolClient,
+  npc: NpcSnapshot,
+  requesterId: string,
+  now: Date,
+): Promise<RequesterSnapshot & { qbox_citizenid: string | null }> {
+  const { rows } = await client.query<{ qbox_citizenid: string | null; kind: string }>(
+    'SELECT qbox_citizenid, kind FROM citizens WHERE id = $1',
+    [requesterId],
+  );
+  const r = rows[0];
+  const presence = r?.qbox_citizenid
+    ? await client.query<{ type: string }>(
+        `SELECT type FROM world_events
+          WHERE type IN ('player.loaded', 'player.dropped') AND payload->>'citizenid' = $1
+          ORDER BY ingest_seq DESC LIMIT 1`,
+        [r.qbox_citizenid],
+      )
+    : { rows: [] as { type: string }[] };
+  const turns = await client.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM agent_decisions
+      WHERE citizen_id = $1 AND requester_citizen_id = $2 AND created_at > now() - interval '1 minute'`,
+    [npc.citizen_id, requesterId],
+  );
+  const contract = await client.query(
+    `SELECT 1 FROM occupations
+      WHERE citizen_id = $1 AND employer_citizen_id = $2 AND valid_from <= $3 AND (valid_to IS NULL OR valid_to > $3)
+      LIMIT 1`,
+    [npc.citizen_id, requesterId, now],
+  );
+  const isEmployer = (contract.rowCount ?? 0) > 0;
+  return {
+    citizen_id: requesterId,
+    label: isEmployer ? 'chefe' : 'amigo',
+    known_contact: r?.kind === 'player',
+    has_active_contract: isEmployer,
+    online: presence.rows[0]?.type === 'player.loaded',
+    turns_last_minute: (turns.rows[0]?.n ?? 0) + 1,
+    qbox_citizenid: r?.qbox_citizenid ?? null,
+  };
+}
