@@ -26,11 +26,11 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0020 | Contrato encerrado por morte: `death` no CHECK de `occupations.ended_reason` | #45 | 0008 | main |
 | 0021 | Migração (F3-04): a guarda `lw_citizens_population_guard` confere o tipo do evento (`dead` só com `death`, `emigrated` só com `emigration`, troca de região só com `internal_migration`/`immigration`; `adjustment` sempre) | F3-04 | 0017, 0019 | main |
 | 0022 | Camadas de atividade A/B/C: `citizen_activity`, `citizen_activity_log`, `activity_jobs`, `agent_decisions.channel` (ADR 0007) | #46 | 0010, 0017 | em revisão |
-| 0023 | Economia dos NPCs (ADR 0008): emissão `tick:` só para `econ:wage:`/`econ:endow:` em `lw_ledger_check_restricted`, dote por pessoa, semanas fechadas em sequência, dívidas e pagamentos (só acréscimo), atraso de salário abstrato, consumo das coortes, conferências, `shelter` em `places.kind` | F4-01 (ADR no #48) | 0004, 0008, 0017, 0020 | reservada |
+| 0023 | Economia dos NPCs (ADR 0008): emissão `tick:` só para `econ:wage:`/`econ:endow:` em `lw_ledger_check_restricted`, dote por pessoa, semanas fechadas em sequência, dívidas e pagamentos (só acréscimo), atraso de salário abstrato, consumo das coortes, conferências, `shelter` em `places.kind` (CHECK com a lista inteira, incluindo `police_station` e `prison` da 0026; ADR 0009 §10) | F4-01 (ADR no #48) | 0004, 0008, 0017, 0020 | reservada |
 | 0025 | Worker de turno do agente: `agent_decisions.decision`/`reply_target`/`replied_at`, índices da fila de `phone.message.inbound` e dos marcadores `agent.*` (ADR 0004 §4.1/§4.5, PER-04) | feat/C3-turn-worker | 0002, 0010 | em revisão |
-| 0026 | Polícia, mandado e custódia (ADR 0009): `incidents`, `perceptions`, `legal_cases`, `case_evidence`, `warrants`, `flagrante_records`, `police_operations` (+ membros, avistamentos), `capture_attempts`, `custody_slots`, `custody`, `prison_visits`, `justice_rules`; `police_station` e `prison` em `places.kind`; tipos de tarefa policiais em `tasks_movement_types` | ADR 0009 | 0003, 0010, 0017, 0022, 0023 | reservada |
+| 0026 | Polícia, mandado e custódia (ADR 0009): `incidents`, `perceptions`, `legal_cases`, `case_evidence`, `warrants`, `flagrante_records`, `police_operations` (+ membros, avistamentos), `capture_attempts`, `custody_slots`, `custody`, `prison_visits`, `justice_rules`; `police_station` e `prison` em `places.kind` (CHECK com a lista inteira, igual na 0023); `custody_arrests` (desfecho único); tipos de tarefa policiais em `tasks_movement_types` | ADR 0009 | 0003, 0010, 0017, 0022, 0023 | reservada |
 
-Próximo livre: 0026.
+Próximo livre: 0028 (a 0027 está reservada pelo #55, F3-08).
 
 ## Regras
 
