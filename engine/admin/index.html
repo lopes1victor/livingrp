@@ -29,9 +29,10 @@
   <main id="app" hidden>
     <section id="tab-citizens">
       <form id="citizen-filter" class="filters">
-        <input name="q" placeholder="nome, telefone ou id">
+        <input name="q" placeholder="nome/telefone (NPC) ou id/citizenid">
         <select name="kind"><option value="">todos</option><option value="npc">NPC</option><option value="player">jogador</option></select>
         <select name="status"><option value="">qualquer status</option><option>alive</option><option>dead</option><option>missing</option><option>emigrated</option></select>
+        <label title="Busca também nome e telefone de jogador; pede um motivo e fica registrada"><input type="checkbox" name="reveal" value="1"> incluir nome/telefone de jogador</label>
         <button type="submit">Filtrar</button>
       </form>
       <table>

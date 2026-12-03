@@ -160,8 +160,23 @@ function openDialog(title, bodyNodes, onConfirm) {
 // ---------------------------------------------------------------------------
 
 async function loadCitizens() {
+  const fields = Object.fromEntries(new FormData($('#citizen-filter')));
+  let request;
+  if (fields.reveal === '1' && fields.q) {
+    // Nome/telefone de jogador só por POST com motivo (registrado em admin_actions).
+    const note = (window.prompt('Motivo para buscar por nome/telefone de jogador (vai para admin_actions):') || '').trim();
+    if (!note) return setStatus('Sem motivo, a busca não inclui jogadores por nome/telefone.', true);
+    const body = { q: fields.q, operator: state.operator, note };
+    if (fields.kind) body.kind = fields.kind;
+    if (fields.status) body.status = fields.status;
+    request = api('/citizens/search/reveal', { method: 'POST', body });
+  } else {
+    const params = new URLSearchParams();
+    for (const key of ['q', 'kind', 'status']) if (fields[key]) params.set(key, fields[key]);
+    request = api(`/citizens?${params}`);
+  }
   try {
-    const data = await api(`/citizens?${formQuery($('#citizen-filter'))}`);
+    const data = await request;
     $('#citizens-body').replaceChildren(
       ...data.items.map((c) =>
         el(
@@ -395,6 +410,19 @@ async function resolveMoney(row, resolution) {
       el('pre', {}, JSON.stringify({ status: detail.bridge_status, data: detail.bridge_data }, null, 2)),
       el('p', { class: 'uncertain' }, verb),
       el('p', { class: 'muted' }, 'Confira o banco do jogador no Qbox antes de confirmar.'),
+      el('button', {
+        type: 'button',
+        onclick: async (event) => {
+          const note = (window.prompt('Motivo para ver o citizenid e o motivo do pedido (vai para admin_actions):') || '').trim();
+          if (!note) return;
+          try {
+            const shown = (await api(`/money-requests/${row.id}/reveal`, { method: 'POST', body: { operator: state.operator, note } })).request;
+            event.target.replaceWith(el('p', {}, `jogador ${shown.citizenid} · ${shown.reason}`));
+          } catch (error) {
+            setStatus(error.message, true);
+          }
+        },
+      }, 'Mostrar jogador e motivo (registra)'),
     ],
     async (note) => {
       const result = await api(`/money-requests/${row.id}/resolve`, {

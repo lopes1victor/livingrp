@@ -634,7 +634,7 @@ describe('privacidade do jogador na ficha de cidadãos', () => {
     player = r.rows[0]!.id;
   });
 
-  it('lista, ficha e contas mascaram nome e telefone do jogador; NPC aparece', async () => {
+  it('lista e ficha mascaram nome, telefone, posição, domicílio e histórico do jogador; NPC aparece', async () => {
     const list = await app.inject({ method: 'GET', url: '/v1/admin/citizens?kind=player', headers: asAdmin });
     expect(list.statusCode).toBe(200);
     expect(list.body).not.toContain('Joana');
@@ -645,25 +645,87 @@ describe('privacidade do jogador na ficha de cidadãos', () => {
     const detail = await app.inject({ method: 'GET', url: `/v1/admin/citizens/${player}`, headers: asAdmin });
     expect(detail.body).not.toContain('Joana');
     expect(detail.body).not.toContain('Personagem');
-    expect(detail.json().citizen.phone_number).toBe('•••99');
+    const d = detail.json();
+    expect(d.citizen.phone_number).toBe('•••99');
+    expect(d.citizen.logical_position === null || d.citizen.logical_position === '[oculto]').toBe(true);
 
     const npc = (await app.inject({ method: 'GET', url: `/v1/admin/citizens/${CARLOS}`, headers: asAdmin })).json();
     expect(npc.citizen.first_name).toBe('Carlos');
-
-    // Busca por nome continua funcionando (o servidor filtra), mas o nome não volta.
-    const search = await app.inject({ method: 'GET', url: '/v1/admin/citizens?q=Joana', headers: asAdmin });
-    expect((search.json().items as { id: string }[]).map((c) => c.id)).toEqual([player]);
-    expect(search.body).not.toContain('Joana');
+    expect(npc.household).not.toBe('[oculto]');
   });
 
-  it('POST /citizens/:id/reveal mostra tudo e grava citizen.reveal com a nota', async () => {
+  it('busca não é oráculo: nome/telefone de jogador não casam; id e citizenid exatos casam', async () => {
+    for (const q of ['Joana', 'Jo', 'Personagem', 'Joana Personagem', '415555019', '4155550199']) {
+      const res = (await app.inject({ method: 'GET', url: `/v1/admin/citizens?q=${encodeURIComponent(q)}`, headers: asAdmin })).json();
+      expect((res.items as { id: string }[]).some((c) => c.id === player), q).toBe(false);
+      expect(res.total, q).toBe(0);
+    }
+    for (const q of [player, 'QBXPRIV1']) {
+      const res = (await app.inject({ method: 'GET', url: `/v1/admin/citizens?q=${q}`, headers: asAdmin })).json();
+      expect((res.items as { id: string }[]).map((c) => c.id)).toEqual([player]);
+      expect(JSON.stringify(res)).not.toContain('Joana');
+    }
+    // NPC continua buscável por nome e telefone.
+    const npc = (await app.inject({ method: 'GET', url: '/v1/admin/citizens?q=Carlos', headers: asAdmin })).json();
+    expect((npc.items as { id: string }[]).map((c) => c.id)).toContain(CARLOS);
+  });
+
+  it('jogadores são ordenados por id (a ordem não entrega o sobrenome)', async () => {
+    await db.pool.query(
+      `INSERT INTO citizens (kind, first_name, last_name, qbox_citizenid) VALUES ('player', 'Ana', 'Aaaa', 'QBXORD1'), ('player', 'Zé', 'Zzzz', 'QBXORD2')`,
+    );
+    const res = (await app.inject({ method: 'GET', url: '/v1/admin/citizens?kind=player&limit=200', headers: asAdmin })).json();
+    const ids = (res.items as { id: string }[]).map((c) => c.id);
+    expect(ids).toEqual([...ids].sort());
+  });
+
+  it('busca por nome de jogador só por POST com nota, registrada como citizen.search', async () => {
+    const url = '/v1/admin/citizens/search/reveal';
+    expect((await app.inject({ method: 'POST', url, headers: asAdmin, payload: { q: 'Joana', operator: 'ana' } })).statusCode).toBe(400);
+    const res = await app.inject({ method: 'POST', url, headers: asAdmin, payload: { q: 'Joana', operator: 'ana', note: 'ticket 77' } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ revealed: true, total: 1 });
+    expect(res.json().items[0]).toMatchObject({ id: player, display_name: 'Joana Personagem', phone_number: '4155550199' });
+    const { rows } = await db.pool.query(
+      `SELECT operator, target_id, note, detail FROM admin_actions WHERE action = 'citizen.search' ORDER BY id DESC LIMIT 1`,
+    );
+    expect(rows[0]).toMatchObject({ operator: 'ana', target_id: null, note: 'ticket 77', detail: { q: 'Joana', total: 1 } });
+  });
+
+  it('POST /citizens/:id/reveal mostra a ficha inteira e grava citizen.reveal com a nota', async () => {
     const url = `/v1/admin/citizens/${player}/reveal`;
     expect((await app.inject({ method: 'POST', url, headers: asAdmin, payload: { operator: 'ana' } })).statusCode).toBe(400);
     const res = await app.inject({ method: 'POST', url, headers: asAdmin, payload: { operator: 'ana', note: 'ticket 42' } });
     expect(res.statusCode).toBe(200);
     expect(res.json().citizen).toMatchObject({ first_name: 'Joana', last_name: 'Personagem', phone_number: '4155550199' });
+    expect(res.json()).toHaveProperty('position_history');
     expect(await adminActions(player)).toEqual([
       expect.objectContaining({ action: 'citizen.reveal', operator: 'ana', caused_by: 'admin:ana', note: 'ticket 42', changed: false }),
     ]);
   });
 });
+
+describe('privacidade nos pedidos de dinheiro e no extrato', () => {
+  it('citizenid e motivo mascarados; reveal por POST registrado; extrato sem citizenid', async () => {
+    const id = await uncertainCharge();
+    const list = await app.inject({ method: 'GET', url: '/v1/admin/money-requests?status=', headers: asAdmin });
+    expect(list.body).not.toContain('QBX00001');
+    expect(list.body).not.toContain('aeroporto');
+    const one = (await app.inject({ method: 'GET', url: `/v1/admin/money-requests/${id}`, headers: asAdmin })).json();
+    expect(one.request).toMatchObject({ citizenid: expect.stringMatching(/^\[oculto/), reason: expect.stringMatching(/^\[oculto/) });
+
+    const url = `/v1/admin/money-requests/${id}/reveal`;
+    expect((await app.inject({ method: 'POST', url, headers: asAdmin, payload: { operator: 'ana' } })).statusCode).toBe(400);
+    const shown = await app.inject({ method: 'POST', url, headers: asAdmin, payload: { operator: 'ana', note: 'conferir no Qbox' } });
+    expect(shown.json().request).toMatchObject({ citizenid: 'QBX00001', reason: 'Corrida até o aeroporto' });
+    expect(await adminActions(id)).toEqual([expect.objectContaining({ action: 'money_request.reveal', note: 'conferir no Qbox' })]);
+
+    // Conciliar como confirmado gera a liquidação "charge_player QBX00001: ..." no extrato.
+    await app.inject({ method: 'POST', url: `/v1/admin/money-requests/${id}/resolve`, headers: asAdmin, payload: { operator: 'ana', resolution: 'confirmed', note: 'moveu' } });
+    const st = await app.inject({ method: 'GET', url: `/v1/admin/accounts/${carlosAccount}/statement`, headers: asAdmin });
+    expect(st.statusCode).toBe(200);
+    expect(st.body).not.toContain('QBX00001');
+    expect(st.body).not.toContain('aeroporto');
+  });
+});
+

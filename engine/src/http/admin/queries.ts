@@ -13,6 +13,12 @@ export interface CitizenListFilter {
   q?: string | undefined;
   limit: number;
   offset: number;
+  /**
+   * false (padrão): `q` casa nome/telefone só de NPC; jogador só por id ou citizenid EXATOS,
+   * para a busca (e o `total`) não servir de oráculo do nome/telefone mascarado.
+   * true: busca por nome/telefone também de jogador (só via POST com nota, auditado).
+   */
+  matchPlayerPersonal?: boolean;
 }
 
 export interface CitizenListItem {
@@ -49,8 +55,11 @@ export async function listCitizens(pool: Pool, f: CitizenListFilter): Promise<{ 
   }
   if (f.q) {
     params.push(`%${f.q.replace(/[\\%_]/g, (m) => `\\${m}`)}%`);
+    const like = params.length;
+    const personal = `((c.first_name || ' ' || c.last_name) ILIKE $${like} OR c.phone_number ILIKE $${like})`;
     where.push(
-      `((c.first_name || ' ' || c.last_name) ILIKE $${params.length} OR c.phone_number ILIKE $${params.length} OR c.id::text = $${params.length + 1})`,
+      `(${f.matchPlayerPersonal ? personal : `(c.kind = 'npc' AND ${personal})`}
+        OR c.id::text = $${like + 1} OR c.qbox_citizenid = $${like + 1})`,
     );
     params.push(f.q);
   }
@@ -84,7 +93,11 @@ export async function listCitizens(pool: Pool, f: CitizenListFilter): Promise<{ 
        FROM citizens c
        LEFT JOIN places pl ON pl.id::text = coalesce(c.logical_position ->> 'place_id', c.logical_position ->> 'to')
        ${whereSql}
-      ORDER BY c.kind, c.last_name, c.first_name, c.id
+      -- Jogador por id (a ordem alfabética do sobrenome também vazaria o nome mascarado).
+      ORDER BY c.kind,
+               CASE WHEN c.kind = 'npc' THEN c.last_name END,
+               CASE WHEN c.kind = 'npc' THEN c.first_name END,
+               c.id
       LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params,
   );

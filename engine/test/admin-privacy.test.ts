@@ -9,6 +9,7 @@ import {
   maskCommandResult,
   maskEventPayload,
   maskPlayer,
+  maskSettlementDescription,
   maskTaskParams,
   type FieldPolicy,
 } from '../src/http/admin/privacy.js';
@@ -68,8 +69,20 @@ describe('máscara', () => {
     expect(maskCommandPayload('npc.speak', { line: 'olá' })).toEqual({ line: '[oculto: 3 caracteres]' });
   });
 
-  it('detail: código de máquina aparece, texto livre não', () => {
-    expect(maskEventPayload('npc.entity.state', { state: 'FAILED', detail: 'stuck:timeout' })).toMatchObject({ detail: 'stuck:timeout' });
+  it('detail: só código conhecido (lista fechada) aparece; texto com cara de código não', () => {
+    expect(maskEventPayload('npc.entity.state', { state: 'stuck', detail: 'recover:3:skipped' })).toMatchObject({ detail: 'recover:3:skipped' });
+    expect(maskEventPayload('npc.entity.state', { state: 'stuck', detail: 'route_blocked' })).toMatchObject({ detail: 'route_blocked' });
+    expect(maskCommandResult('npc.materialize', { status: 'failed', detail: 'spawn_error:vehicle' })).toMatchObject({ detail: 'spawn_error:vehicle' });
+    // Ataque do revisor: snake_case com sufixo, mas fora da lista.
+    expect(maskEventPayload('npc.entity.state', { detail: 'marcela_quintanilha:minha_senha_1234' })).toMatchObject({
+      detail: expect.stringMatching(/^\[oculto/),
+    });
+    expect(maskCommandResult('npc.materialize', { status: 'failed', detail: 'spawn_error:marcela' })).toMatchObject({
+      detail: expect.stringMatching(/^\[oculto/),
+    });
+    // reason do player.dropped (texto do cliente FiveM) e do dinheiro: sempre mascarado, mesmo com cara de código.
+    expect(maskEventPayload('player.dropped', { citizenid: 'ABC', reason: 'player_offline' })).toEqual({ citizenid: 'ABC', reason: '[oculto: 14 caracteres]' });
+    expect(maskCommandPayload('money.pay_player', { citizenid: 'ABC', reason: 'salario' })).toMatchObject({ reason: '[oculto: 7 caracteres]' });
     expect(maskEventPayload('npc.entity.state', { state: 'FAILED', detail: { msg: 'x' } })).toMatchObject({ detail: '[oculto]' });
     const result = maskCommandResult('money.pay_player', {
       status: 'rejected',
@@ -97,6 +110,11 @@ describe('máscara', () => {
       contact: '[oculto]',
       eta_minutes: 5,
     });
+  });
+
+  it('liquidação no extrato perde citizenid e motivo', () => {
+    expect(maskSettlementDescription('charge_player QBX00001: corrida da Joana')).toBe('charge_player [oculto]');
+    expect(maskSettlementDescription('abertura de conta do sistema')).toBe('abertura de conta do sistema');
   });
 
   it('maskPlayer só toca jogador', () => {

@@ -20,15 +20,53 @@ export interface FieldPolicy {
   hide: readonly string[];
 }
 
-/** Código de máquina (snake_case, com sufixos `:x`): não carrega texto de pessoa. */
-const CODE = /^[a-z0-9_]{1,64}(:[a-z0-9_.-]{1,64}){0,3}$/;
+/**
+ * Códigos de `detail` CONHECIDOS (lista fechada, docs/CONTRACT.md §1 e §2 + os que o motor
+ * grava). Só eles aparecem em claro; qualquer outro texto, mesmo com cara de código
+ * (`fulano_tal:senha_123`), sai mascarado. Código novo da ponte: inclua aqui.
+ */
+export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
+  // comuns (envelope, ponte)
+  'invalid_command', 'invalid_command_id', 'invalid_seq', 'invalid_type', 'invalid_payload', 'invalid_deadline',
+  'not_implemented', 'unknown_command_type', 'bridge_internal_error', 'deadline',
+  // finalizados pelo motor
+  'execution_timeout', 'money_retention', 'handler_error',
+  // físicos (npc.*) e npc.entity.state
+  'superseded', 'not_materialized', 'invalid_state', 'bridge_restart', 'entity_lost', 'ped_left_vehicle', 'dropped',
+  'safety_ttl', 'forced', 'now', 'double_parked', 'recover', 'stuck', 'route_blocked', 'vehicle_disabled',
+  'vehicle_destroyed', 'ped_dead', 'player_dropped', 'player_unreachable', 'no_vehicle', 'passenger_aboard',
+  'already_gone', 'spawn_error', 'no_hidden_spawn', 'probe_timeout', 'missing_coords', 'coords_out_of_map',
+  'destination_coords_out_of_map', 'model_not_allowed', 'plate_conflict', 'plate_check_unavailable',
+  'vehicle_type_unknown', 'capacity', 'invalid_citizen_id', 'invalid_task_id', 'invalid_coords', 'invalid_heading',
+  'invalid_max_snap_m', 'invalid_vehicle', 'invalid_plate', 'invalid_color', 'invalid_condition',
+  'invalid_relevant_citizenid', 'invalid_arrive_radius_m', 'invalid_driving_style', 'invalid_target_citizenid',
+  'invalid_passenger_citizenid', 'invalid_park', 'invalid_timeout_s', 'invalid_seats', 'invalid_mode',
+  // dinheiro
+  'invalid_citizenid', 'invalid_account', 'invalid_amount', 'amount_not_multiple_of_100', 'amount_over_limit',
+  'invalid_reason', 'invalid_idempotency_key', 'idempotency_key_conflict', 'player_offline', 'insufficient_funds',
+  'balance_unavailable', 'qbx_refused', 'unknown_after_restart', 'adapter_error',
+  // telefone
+  'unknown_from_number', 'invalid_to_number', 'to_number_mismatch', 'text_empty', 'text_too_long', 'text_invalid',
+  'npwd_unavailable', 'npwd_error', 'unknown_number', 'invalid_display_name', 'invalid_avatar_url', 'client_timeout',
+]);
 
-/** Campos que só aparecem se forem código de máquina (senão, mascarados como texto). */
-const CODE_ONLY = new Set(['detail', 'reason']);
+/** Sufixos `:<sub>` conhecidos (spawn_error:vehicle, recover:3:skipped) além de dígitos. */
+const KNOWN_DETAIL_SUFFIXES: ReadonlySet<string> = new Set(['vehicle', 'plate', 'ped', 'seat', 'skipped']);
+
+/** `detail` só aparece se o código base E cada sufixo forem conhecidos. */
+export function isKnownDetail(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 100) return false;
+  const [base, ...suffixes] = value.split(':');
+  if (!base || !KNOWN_DETAIL_CODES.has(base)) return false;
+  return suffixes.every((s) => /^[0-9]{1,3}$/.test(s) || KNOWN_DETAIL_SUFFIXES.has(s));
+}
+
+/** Campos que aparecem só quando são código conhecido (senão, mascarados como texto). */
+const CODE_ONLY = new Set(['detail']);
 
 export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
   'player.loaded': { show: ['citizenid', 'coords', 'heading'], hide: ['name', 'phone_number'] },
-  // reason vem do FiveM (texto livre do cliente): só código passa.
+  // reason vem do FiveM (texto livre do cliente): sempre mascarado.
   'player.dropped': { show: ['citizenid'], hide: ['reason'] },
   'player.position': { show: ['citizenid', 'coords', 'heading', 'in_vehicle_net_id'], hide: [] },
   'phone.message.inbound': {
@@ -51,7 +89,7 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
       'seat',
       'jump',
     ],
-    // detail é código da ponte (stuck:..., recover:...): aparece só se for código.
+    // detail aparece só se for código conhecido (KNOWN_DETAIL_CODES).
     hide: ['detail'],
   },
 };
@@ -80,7 +118,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   // from_number é número de NPC (§4), público no jogo; o do jogador e o texto não.
   'phone.send_message': { show: ['from_number', 'to_citizenid'], hide: ['to_number', 'text'] },
   'phone.suggest_contact': { show: ['to_citizenid', 'number', 'display_name', 'avatar_url'], hide: [] },
-  // reason é texto do motor (ex.: "salário"), mas pode citar pessoa: só código passa.
+  // reason é texto (ex.: "salário de Fulano"): sempre mascarado.
   'money.charge_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
 };
@@ -97,7 +135,7 @@ export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
   'money.pay_player': { show: ['paid', 'uncertain'], hide: [] },
 };
 
-/** Envelope do resultado gravado (StoredResult). `detail` é texto livre da ponte: só código passa. */
+/** Envelope do resultado gravado (StoredResult). `detail` aparece só se for código conhecido. */
 export const RESULT_ENVELOPE_FIELDS: FieldPolicy = { show: ['status', 'reported_at', 'source'], hide: ['detail'] };
 
 /** Parâmetros de tarefa (TaskParams em src/tasks/TaskEngine.ts). */
@@ -139,7 +177,7 @@ export function applyPolicy(value: unknown, policy: FieldPolicy | undefined): un
   const out: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(value)) {
     if (show.has(key)) out[key] = v;
-    else if (CODE_ONLY.has(key) && typeof v === 'string' && CODE.test(v)) out[key] = v;
+    else if (CODE_ONLY.has(key) && isKnownDetail(v)) out[key] = v;
     else if (isPhoneKey(key)) out[key] = maskPhone(v);
     else out[key] = maskValue(v);
   }
@@ -172,15 +210,42 @@ export function maskTaskParams(params: unknown): unknown {
   return applyPolicy(params, TASK_PARAM_FIELDS);
 }
 
-/** Campos de pessoa de um JOGADOR (dados do Qbox). NPC é personagem do motor: aparece. */
-export const PLAYER_PERSONAL_FIELDS = ['first_name', 'last_name', 'display_name', 'phone_number', 'birth_date'] as const;
+/**
+ * Campos de pessoa de um JOGADOR (dados do Qbox). NPC é personagem do motor: aparece.
+ * A posição do jogador também é dele (vem do jogo): mascarada na lista e na ficha.
+ */
+export const PLAYER_PERSONAL_FIELDS = [
+  'first_name',
+  'last_name',
+  'display_name',
+  'phone_number',
+  'birth_date',
+  'logical_position',
+  'position_label',
+] as const;
 
 export function maskPlayer<T extends { kind?: string }>(citizen: T): T {
   if (citizen.kind !== 'player') return citizen;
   const out: Record<string, unknown> = { ...citizen };
   for (const key of PLAYER_PERSONAL_FIELDS) {
     if (!(key in out)) continue;
-    out[key] = key === 'phone_number' ? maskPhone(out[key]) : key === 'display_name' ? 'jogador (oculto)' : maskValue(out[key]);
+    out[key] =
+      key === 'phone_number'
+        ? maskPhone(out[key])
+        : key === 'display_name'
+          ? 'jogador (oculto)'
+          : key === 'logical_position'
+            ? (out[key] === null ? null : '[oculto]')
+            : maskValue(out[key]);
   }
   return out as T;
+}
+
+/**
+ * Liquidação de pedido ao jogador no extrato: "<kind> <citizenid>: <reason>" (ledger
+ * money-requests.ts) vira "<kind> [oculto]". Descrições do sistema passam como estão.
+ */
+export function maskSettlementDescription(description: string): string {
+  const m = /^(\S+) [A-Za-z0-9]{1,32}: /.exec(description);
+  return m ? `${m[1]} [oculto]` : description;
 }
