@@ -149,10 +149,15 @@ function rentFor(region: string, size: number, p: EconomyPrices): number {
  * alcança essa semana. A saída por morte alcança a semana da morte (o morto pertence às semanas em
  * que viveu); a saída em vida (migração interna, troca de domicílio) só alcança as semanas que
  * terminaram antes dela: a semana da saída já é da unidade nova (sem contar a pessoa duas vezes).
- * Vínculo fechado sem hora virtual (saída antiga fora do livro) não pertence a mais nenhuma semana.
+ * Vínculo fechado sem hora virtual (saída antiga fora do livro) não pertence a mais nenhuma semana;
+ * o fechado por MORTE sem hora virtual (morto sem evento `death` no livro, #72) ainda é listado enquanto
+ * a unidade não tem semana fechada: não pertence a nenhuma semana (memberOf), e a unidade congela
+ * pelo caminho dos mortos.
  * A entrada (0032) é conferida por semana em memberOf. Mesma regra de memberOf.
  */
-export const MEMBER_SINCE_SQL = `(m.left_at IS NULL OR (m.left_virtual_at IS NOT NULL AND ($2::timestamptz IS NULL
+export const MEMBER_SINCE_SQL = `(m.left_at IS NULL
+  OR (m.left_reason = 'death' AND m.left_virtual_at IS NULL AND $2::timestamptz IS NULL)
+  OR (m.left_virtual_at IS NOT NULL AND ($2::timestamptz IS NULL
   OR m.left_virtual_at >= $2::timestamptz + CASE WHEN m.left_reason = 'death' THEN interval '0' ELSE interval '7 days' END)))`;
 
 /** Início da próxima semana da unidade (a seguinte à última fechada), ou null sem semana fechada. */
