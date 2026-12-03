@@ -180,7 +180,9 @@ export type ReasonCode =
   | 'R14_JOB_RULES'
   | 'R15_NOTIFY_CONTENT'
   /** R-REL-01 (ADR 0010 §8.1): com raiva `furious`, o NPC recusa pedidos não urgentes. */
-  | 'R16_UPSET';
+  | 'R16_UPSET'
+  /** ADR 0009 §3.6: ordem de prisão sem mandado vigente, flagrante na janela nem ordem de recaptura. */
+  | 'R17_NO_LEGAL_BASIS';
 
 /** Categoria fechada de aviso a terceiros (§7.4). O `gist` nunca sai daqui. */
 export type NotifyTopic = 'arriving_home' | 'on_the_way' | 'running_late' | 'arrived' | 'generic_heads_up';

@@ -15,6 +15,7 @@ const EXPECTED_TABLES = [
   'ai_usage',
   'bridge_commands',
   'business_successions',
+  'case_evidence',
   'citizen_activity',
   'citizen_activity_log',
   'citizen_position_log',
@@ -29,19 +30,24 @@ const EXPECTED_TABLES = [
   'economy_checks',
   'economy_endowments',
   'economy_household_weeks',
+  'flagrante_records',
   'household_debt_payments',
   'household_debts',
   'household_members',
   'households',
+  'incidents',
   'job_offers',
   'job_vacancies',
+  'justice_rules',
   'karma_entries',
   'ledger_entries',
   'ledger_transactions',
+  'legal_cases',
   'memories',
   'money_request_commands',
   'money_requests',
   'occupations',
+  'perceptions',
   'place_aliases',
   'places',
   'population_cohorts',
@@ -59,6 +65,7 @@ const EXPECTED_TABLES = [
   'tasks',
   'vehicle_position_log',
   'vehicles',
+  'warrants',
   'world_clock',
   'world_events',
   'world_snapshots',
@@ -143,6 +150,40 @@ describe('runner de migrações', () => {
     await expect(
       db.pool.query(`INSERT INTO world_clock (id, virtual_time) VALUES (true, now())`),
     ).rejects.toMatchObject({ code: '23505' });
+  });
+
+  it('0026 fora de ordem (regra 3): aplicada depois da 0032 dá o mesmo esquema da ordem normal', async () => {
+    // Banco existente com tudo até a 0032, menos a 0026 (que entra depois, pelo runner).
+    const late = await createTestDatabase('migrate_0026');
+    const dir = await mkdtemp(join(tmpdir(), 'lw-migrations-'));
+    try {
+      await cp(DEFAULT_MIGRATIONS_DIR, dir, { recursive: true });
+      await rm(join(dir, '0026_justica_base_legal.sql'));
+      await runMigrations(late.pool, { dir });
+      await late.pool.query(
+        `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
+      );
+      const second = await runMigrations(late.pool);
+      expect(second.applied).toEqual(['0026_justica_base_legal.sql']);
+      const shape = async (pool: TestDatabase['pool']) =>
+        (
+          await pool.query<{ t: string }>(
+            `SELECT string_agg(x, E'
+' ORDER BY x) AS t FROM (
+               SELECT r.relname || ':' || c.conname || ':' || pg_get_constraintdef(c.oid) AS x
+                 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid
+                WHERE r.relname IN ('places', 'incidents', 'perceptions', 'legal_cases', 'case_evidence', 'warrants', 'flagrante_records', 'justice_rules')
+               UNION ALL
+               SELECT tablename || ':' || indexname || ':' || indexdef FROM pg_indexes
+                WHERE schemaname = 'public' AND tablename IN ('incidents', 'perceptions', 'legal_cases', 'case_evidence', 'warrants', 'flagrante_records')) s`,
+          )
+        ).rows[0]!.t;
+      expect(await shape(late.pool)).toBe(await shape(db.pool));
+      expect(await shape(db.pool)).toMatch(/places_kind_check:CHECK .*'shelter'.*'police_station'.*'prison'/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+      await late.drop();
+    }
   });
 
   it('recusa migração já aplicada cujo arquivo foi alterado', async () => {

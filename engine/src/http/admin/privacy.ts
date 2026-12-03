@@ -48,6 +48,8 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   // telefone
   'unknown_from_number', 'invalid_to_number', 'to_number_mismatch', 'text_empty', 'text_too_long', 'text_invalid',
   'npwd_unavailable', 'npwd_error', 'unknown_number', 'invalid_display_name', 'invalid_avatar_url', 'client_timeout',
+  // justiça (ADR 0009, etapa 1)
+  'no_legal_basis', 'target_is_player', 'below_request_min', 'case_not_open',
 ]);
 
 /** Sufixos `:<sub>` conhecidos (spawn_error:vehicle, recover:3:skipped) além de dígitos. */
