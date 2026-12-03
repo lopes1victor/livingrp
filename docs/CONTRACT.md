@@ -1,8 +1,9 @@
-# Contrato motor ↔ ponte (v0.1)
+# Contrato motor ↔ ponte (v0.2)
 
-Versão: **v0.1** (rascunho da guardiã do plano; mudanças entram por PR que altere este arquivo e os dois lados).
+Versão: **v0.2** (rascunho da guardiã do plano; mudanças entram por PR que altere este arquivo e os dois lados).
 
 - v0.1: telefonia do NPC via npwd (ADR 0003): `phone.message.inbound` ajustado, evento `phone.call.inbound`, `phone.send_message` com `to_number` e dedupe persistente, comando `phone.suggest_contact`, formato dos números de NPC em §4.
+- v0.2: orquestrador físico do NPC (ADR 0002): comandos `npc.*` e evento `npc.entity.state` (linhas marcadas **v0.2**), regras físicas em §2.
 
 ## Decisão de transporte
 
@@ -32,13 +33,23 @@ Idempotente por `id`: reenviar não tem efeito. A ponte reenvia com backoff até
 | `player.position` | `{ citizenid, coords:{x,y,z}, heading, in_vehicle_net_id? }` (no máx. 1 a cada `lw_position_interval_ms`, padrão 5000) |
 | `phone.message.inbound` | `{ from_citizenid, from_number, to_number, text, npwd_conversation_id?, has_embed }` — jogador escreveu para um número de NPC. `from_number` vem do Qbox (`charinfo.phone`), não do cliente. O npwd não entrega o id da mensagem; a idempotência é o `id` do evento, gerado uma vez pela ponte. `text` pode ser vazio só quando `has_embed` |
 | `phone.call.inbound` | `{ from_citizenid, from_number, to_number, outcome: "auto_declined" }` — jogador ligou para um número de NPC; no MVP a ponte responde com SMS fixo (convar `lw_phone_call_reply`) e a ligação cai como indisponível. `answered`/`missed` reservados para quando houver voz |
-| `npc.entity.state` | `{ citizen_id, task_id, command_id?, state, coords:{x,y,z}, heading, detail? }` onde `state` ∈ `materialized`, `dematerialized`, `en_route`, `arrived`, `player_entered_vehicle`, `player_left_vehicle`, `stuck`, `vehicle_destroyed`, `ped_dead`, `player_unreachable` |
+| `npc.entity.state` (v0.2) | `{ citizen_id, task_id, command_id?, state, coords:{x,y,z}, heading, detail?, state_seq, speed_mps?, distance_remaining_m?, citizenid?, seat?, jump? }` onde `state` ∈ `materialized`, `dematerialized`, `en_route`, `arrived`, `player_entered_vehicle`, `player_left_vehicle`, `stuck`, `vehicle_destroyed`, `ped_dead`, `player_unreachable`, `left_relevance` (ver notas abaixo) |
 
 Notas sobre `player.loaded`:
 - `phone_number` está sempre presente (string). Personagem sem número vem como `""`.
 - `coords` e `heading` só vêm quando o ped já existe. A ponte espera até 15 s e não envia posição inventada. Sem eles, use o primeiro `player.position`.
 - Quando a ponte reinicia com jogadores em jogo, ela **reemite** `player.loaded` (com novo `id`) para cada um. O motor deve tratar isso como **ressincronização** (idempotente por `citizenid`), não como novo login. Um `player.loaded` para quem já está online no motor não é erro.
 - Se o jogador sai antes de o `player.loaded` ser emitido, a ponte não emite nenhum dos dois.
+
+Notas sobre `npc.entity.state` (v0.2):
+- `state_seq`: inteiro crescente por `citizen_id` (continua crescendo após reinício da ponte; base no relógio em ms). O motor ordena por ele e ignora `state_seq` menor que o último visto. (Não confundir com o `seq` de comandos do §2.)
+- `coords`/`heading`: posição física da entidade (ou a última conhecida, se ela já não existe).
+- `left_relevance`: a entidade saiu do escopo de todos os jogadores (sem dono OneSync por mais de `lw_npc_orphan_grace_ms`) e está congelada; volta a ser possível dirigir quando alguém se aproximar. Falha de spawn não vira estado (está no resultado do `npc.materialize`).
+- `en_route` sai no máximo a cada `lw_position_interval_ms`, com `distance_remaining_m`; com o motor fora, a fila guarda só o mais recente por cidadão.
+- `player_entered_vehicle` / `player_left_vehicle` trazem `citizenid` e (na entrada) `seat`. Quando o último jogador sai, a ponte tranca o carro.
+- `detail` padronizado: `entity_lost` (entidade sumiu sem a ponte apagar), `ped_left_vehicle`, `dropped`, `bridge_restart`, `safety_ttl`, `forced`, `now`; reservados para a F2-09: `recover:N`, `route_blocked`, `vehicle_disabled`, `double_parked` e `jump:{from,to,distance_m}` no salto anti-stuck.
+- Safety TTL: entidade sem comando ativo por mais de `lw_npc_idle_ttl_s` é desmaterializada quando escondida (`dematerialized {detail:"safety_ttl"}`).
+- Depois de `ped_dead`/`vehicle_destroyed`/`stuck` a entidade é **terminal**: fica parada e só `npc.dematerialize` é aceito. Se o dematerialize não apagar (prazo ou `passenger_aboard`), ela continua terminal; só um dematerialize bem-sucedido seguido de novo `npc.materialize` volta a permitir `npc.drive_to`.
 
 ## 2. Comandos (motor → ponte)
 
@@ -62,10 +73,10 @@ A ponte guarda o maior `seq` processado. Ao reiniciar começa com `after=0`; o m
 
 | type | payload | data no resultado |
 |---|---|---|
-| `npc.materialize` | `{ citizen_id, task_id, ped_model, vehicle?:{ model, plate, color? }, coords, heading }` | `{ ped_net_id, vehicle_net_id? }` |
-| `npc.drive_to` | `{ citizen_id, task_id, destination:{x,y,z}, arrive_radius_m, driving_style: "normal" \| "careful", target_citizenid? }` | `{ coords }` |
-| `npc.wait_for_player` | `{ citizen_id, task_id, citizenid, timeout_s }` | `{ entered: bool }` |
-| `npc.dematerialize` | `{ citizen_id, task_id }` | `{ coords }` (última posição física) |
+| `npc.materialize` (v0.2) | `{ citizen_id, task_id, ped_model, relevant_citizenid, coords, heading, max_snap_m?, vehicle?:{ model, plate, color?:{primary,secondary}, condition?:{ fuel_pct, engine_health, body_health } } }` — `coords`/`heading` = âncora lógica | `{ ped_net_id, vehicle_net_id?, coords, heading, snapped_m }` |
+| `npc.drive_to` (v0.2) | `{ citizen_id, task_id, destination:{x,y,z}, arrive_radius_m?, driving_style?: "normal" \| "careful", target_citizenid?, passenger_citizenid?, park?: bool, timeout_s? }` | `{ coords, heading, parked: bool, distance_m }` |
+| `npc.wait_for_player` (v0.2, F2-09) | `{ citizen_id, task_id, citizenid, timeout_s, seats?: number[] }` | `{ entered: bool, seat? }` (`entered:false` por timeout é `ok`) |
+| `npc.dematerialize` (v0.2) | `{ citizen_id, task_id, mode?: "when_hidden" \| "now", timeout_s?, away_hint?:{x,y,z} }` | `{ coords, heading, hidden: bool, vehicle_condition?:{ fuel_pct, engine_health, body_health } }` (última posição física) |
 | `phone.send_message` | `{ from_number, to_citizenid, to_number, text }` — `from_number` precisa estar na lista de §4; `to_number` obrigatório (o npwd endereça pelo número); `text` com 1 a 500 caracteres | `{ delivered: bool, online: bool }` — `delivered` = aceito pelo npwd (`emitMessage` não confirma entrega); `online` = jogador estava em jogo |
 | `phone.suggest_contact` | `{ to_citizenid, number, display_name, avatar_url? }` — `number` da lista de §4; `display_name` 1 a 64 caracteres; `avatar_url` só `https://` | `{ shown: bool }` — `false` se o jogador não tem celular; `rejected` `player_offline` se offline; `failed` `client_timeout` se o cliente não responder em `lw_phone_contact_timeout_ms` (padrão 10 s) |
 | `money.charge_player` | `{ citizenid, account: "bank", amount_cents, reason, idempotency_key }` | `{ charged: bool }` |
@@ -77,6 +88,20 @@ Regras:
 - Comandos de dinheiro: a ponte guarda as `idempotency_key` já aplicadas (KVP do servidor) para não cobrar duas vezes após reinício.
 - Comando com `deadline` vencido → resultado `failed` com `detail: "deadline"`. **Exceção:** se o handler tem estado persistido para o comando (ex.: a `idempotency_key` de dinheiro já aplicada ou incerta), o resultado gravado **sempre vence o deadline**, porque o efeito já aconteceu. Um comando reentregue após reinício devolve o resultado original, nunca `deadline`.
 - Tolerância de relógio: a ponte considera o comando vencido quando `deadline + lw_deadline_grace_s <= agora` (relógio do servidor FiveM; padrão 2 s, máx. 60). O motor deve dar ao `deadline` folga maior que a defasagem esperada entre os relógios.
+
+Regras físicas (`npc.*`, **v0.2**; ADR `docs/adr/0002-orquestrador-fisico-npc.md`):
+- Comandos `npc.*` são de **longa duração**: o resultado só é enviado quando a ação física termina. O progresso vai por `npc.entity.state`. Reentregar um comando em execução não o reexecuta (e não gera resultado novo).
+- No máximo **um comando físico ativo por `citizen_id`**. Um novo `npc.*` aceito para o mesmo cidadão encerra o anterior com `failed {detail:"superseded"}`. Não existe `npc.abort`: para cancelar, envie outro comando (ex.: `npc.dematerialize`).
+- **Todo comando recebe exatamente um resultado.** Comando que não faz sentido no estado atual → `rejected` com `detail` `not_materialized` (nada no mundo) ou `invalid_state` (ex.: `npc.materialize` com o cidadão já materializado; qualquer comando além de `npc.dematerialize` depois de ped morto/carro destruído/stuck).
+- **Dedupe persistido:** a ponte guarda em KVP os `id` de comandos físicos aceitos e seus resultados. Após reinício, um comando reentregue devolve o resultado gravado (vence o `deadline`); um comando que estava **em execução** quando a ponte caiu recebe `failed {detail:"bridge_restart"}` e nunca é reexecutado.
+- **Startup da ponte:** a ponte apaga as entidades físicas remanescentes e emite `npc.entity.state` `dematerialized {detail:"bridge_restart"}` para cada cidadão que tinha no mundo. `citizen_id`, `task_id`, `command_id` e `coords` vêm **só do registro do servidor em KVP**: state bags de entidade podem ser escritos por clientes e servem apenas para achar o que apagar (entidade marcada fora do registro é apagada sem evento). O motor trata como volta ao deslocamento abstrato e reemite o que ainda precisar.
+- Segurança: `ped_model` e `vehicle.model` só da lista permitida (`lw_npc_ped_models`, `lw_npc_vehicle_models`); coordenadas fora dos limites do mapa → `rejected`; `vehicle.plate` 1–8 caracteres `[A-Z0-9 ]`.
+- Parâmetros físicos da ponte (convars, não de negócio): `lw_npc_min_spawn_m` (120), `lw_npc_max_spawn_m` (350, sempre < 424), `lw_npc_max_snap_m` (250), `lw_npc_orphan_grace_ms` (10000), `lw_npc_idle_ttl_s` (300), `lw_npc_max_physical` (10), `lw_npc_probe_timeout_ms` (3000), `lw_npc_dematerialize_timeout_s` (120).
+
+Detalhe dos comandos físicos:
+- **`npc.materialize`** — `coords`/`heading` são a **âncora lógica** (posição na rota abstrata); a ponte escolhe um nó de estrada **fora da visão** do jogador relevante, entre `lw_npc_min_spawn_m` e `lw_npc_max_spawn_m` dele e a até `max_snap_m` da âncora, e nunca relaxa a regra de invisibilidade. `relevant_citizenid` é obrigatório (jogador cujo escopo/bucket usar). `vehicle.condition.fuel_pct` vira o state bag `fuel` (ox_fuel). Falhas: `no_hidden_spawn`, `probe_timeout`, `spawn_error:vehicle\|plate\|ped\|seat`, `player_unreachable`, `plate_check_unavailable`, `deadline`, `superseded`. Recusas: `capacity`, `plate_conflict` (placa de veículo de jogador em `player_vehicles`), `vehicle_type_unknown`, `invalid_state`.
+- **`npc.drive_to`** — `target_citizenid` = seguir a posição atual do jogador (destino atualizado a cada 5 s se ele andou > 30 m). `park` e `passenger_citizenid` são aceitos e validados; estacionar entra na F2-09 (até lá `parked:false`). Falhas: `stuck`, `vehicle_destroyed`, `ped_dead`, `player_dropped`, `deadline` (inclui `timeout_s`), `superseded`. Recusas: `not_materialized`, `invalid_state`, `no_vehicle`.
+- **`npc.dematerialize`** — aceito em qualquer estado com entidade (inclusive após falha). `when_hidden`: apaga quando nenhum jogador do bucket está a menos de `lw_npc_min_spawn_m` e nenhum cliente no escopo vê a entidade; enquanto isso o NPC sai dirigindo (`away_hint` ou vaguear). Estourou `timeout_s`: apaga assim que o critério de distância passar, com `detail:"forced"`. `now`: apaga na hora mesmo que alguém veja (`detail:"now"`, decisão do motor). Órfã (fora do escopo de todos) ou quebrada (ped morto/carro destruído): apaga direto. **Jogador dentro do carro**: `rejected {detail:"passenger_aboard"}` nos dois modos; se um jogador entrar durante a espera, a ponte espera ele sair e, se estourar `timeout_s`, responde `failed {detail:"passenger_aboard"}`. Sem entidade: `ok {detail:"already_gone"}` com `data: { hidden: true, coords?, heading? }` — `coords`/`heading` só vêm quando a ponte ainda lembra a última posição física (mesma execução da ponte); senão ficam ausentes. `vehicle_condition.fuel_pct` é sempre um número de 0 a 100.
 
 Regras de dinheiro (`money.charge_player` / `money.pay_player`):
 - `amount_cents`: inteiro positivo e **múltiplo de 100**. O Qbox guarda dinheiro em unidades inteiras; a ponte não arredonda, e um valor quebrado volta `rejected`. A ponte também recusa acima de `lw_money_max_cents`.

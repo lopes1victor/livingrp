@@ -1,0 +1,175 @@
+-- lw_bridge (cliente): sondas de spawn/visibilidade e aplicação da direção do NPC (ADR 0002).
+-- O cliente só MEDE (nós de estrada, câmera, linha de visão) e APLICA a intenção publicada pelo
+-- servidor no state bag 'lw:drive' quando é o dono do ped. Não decide nada e não cria entidades.
+-- Tudo o que ele devolve é revalidado no servidor (distâncias, limites do mapa).
+
+local MAX_NODES = 30
+-- GetNthClosestVehicleNodeWithHeading: nodeFlags 4 = sem slip lanes; sem a flag 1, nós desligados
+-- (trilhas, vias fechadas) ficam de fora (revisão do ADR: 1 = INCLUDE_SWITCHED_OFF_NODES).
+local NODE_FLAGS = 4
+local LOS_FLAGS = 1 | 16 | 256 -- mundo + objetos + vegetação
+
+local function cam_forward()
+    local r = GetGameplayCamRot(2)
+    local rx, rz = math.rad(r.x), math.rad(r.z)
+    local c = math.abs(math.cos(rx))
+    return vector3(-math.sin(rz) * c, math.cos(rz) * c, math.sin(rx))
+end
+
+local function angle_deg(a, b)
+    local la, lb = #a, #b
+    if la == 0 or lb == 0 then return 0.0 end
+    local d = (a.x * b.x + a.y * b.y + a.z * b.z) / (la * lb)
+    if d > 1 then d = 1 elseif d < -1 then d = -1 end
+    return math.deg(math.acos(d))
+end
+
+local function los_blocked(from, to)
+    local h = StartShapeTestLosProbe(from.x, from.y, from.z, to.x, to.y, to.z, LOS_FLAGS, cache.ped, 7)
+    for _ = 1, 50 do
+        local status, hit = GetShapeTestResult(h)
+        if status ~= 1 then return hit == 1 or hit == true end
+        Wait(0)
+    end
+    return false -- sem resposta: conservador (não bloqueado = visível)
+end
+
+---Mede o ponto do ponto de vista da câmera deste jogador.
+local function measure(pt)
+    local cam = GetGameplayCamCoord()
+    local target = vector3(pt.x, pt.y, pt.z + 1.5)
+    return {
+        cam_angle_deg = angle_deg(cam_forward(), target - cam),
+        fov_deg = GetGameplayCamFov(),
+        los_blocked = los_blocked(cam, target),
+        sphere_visible = IsSphereVisible(pt.x, pt.y, pt.z + 1.0, 3.0),
+    }
+end
+
+-- Candidatos de spawn ao redor da âncora (o servidor filtra com modules/physical/spawnpick.lua).
+lib.callback.register('lw_bridge:physical:probe', function(req)
+    if type(req) ~= 'table' or type(req.anchor) ~= 'table' then return {} end
+    local a = req.anchor
+    local n = math.min(tonumber(req.n) or MAX_NODES, MAX_NODES)
+    local out, seen = {}, {}
+    for i = 1, n do
+        local found, pos, heading = GetNthClosestVehicleNodeWithHeading(a.x + 0.0, a.y + 0.0, a.z + 0.0, i, NODE_FLAGS, 3.0, 0.0)
+        if found and pos then
+            local key = ('%d:%d'):format(math.floor(pos.x / 5), math.floor(pos.y / 5))
+            if not seen[key] then
+                seen[key] = true
+                local m = measure(pos)
+                m.x, m.y, m.z, m.heading = pos.x, pos.y, pos.z, heading
+                m.occupied = IsPositionOccupied(pos.x, pos.y, pos.z, 6.0, false, true, true, false, false, 0, false)
+                out[#out + 1] = m
+            end
+        end
+    end
+    return out
+end)
+
+-- Algum dos pontos está visível para este jogador? (desmaterialização "when_hidden")
+lib.callback.register('lw_bridge:physical:visible', function(points)
+    if type(points) ~= 'table' then return true end
+    for _, pt in ipairs(points) do
+        if type(pt) == 'table' and pt.x and pt.y and pt.z then
+            local m = measure(pt)
+            local out_of_cone = m.cam_angle_deg > m.fov_deg / 2 + 20.0
+            local hidden = out_of_cone or (m.los_blocked and not m.sphere_visible)
+            if not hidden then return true end
+        end
+    end
+    return false
+end)
+
+---------------------------------------------------------------------------
+-- Direção: o dono do ped aplica 'lw:drive' (reaplica quando a posse migra ou rev muda)
+---------------------------------------------------------------------------
+local tracked = {} -- net id do ped -> true
+local applied = {} -- net id do ped -> rev aplicada por este cliente
+
+local function entity_from_net(net)
+    if not net or not NetworkDoesEntityExistWithNetworkId(net) then return 0 end
+    return NetworkGetEntityFromNetworkId(net)
+end
+
+local function apply(ped, st)
+    local veh = entity_from_net(st.veh)
+    if veh == 0 then veh = GetVehiclePedIsIn(ped, false) end
+    SetBlockingOfNonTemporaryEvents(ped, true)
+    SetPedKeepTask(ped, true)
+    SetPedCanBeDraggedOut(ped, false)
+    SetPedConfigFlag(ped, 32, false) -- não sair pelo para-brisa
+    SetDriverAbility(ped, tonumber(st.ability) or 1.0)
+    SetDriverAggressiveness(ped, tonumber(st.aggressiveness) or 0.0)
+    if veh == 0 or not DoesEntityExist(veh) then return end
+    local fuel = tonumber(Entity(veh).state.fuel)
+    if fuel then SetVehicleFuelLevel(veh, fuel + 0.0) end -- combustível nativo segue o state bag (ox_fuel)
+    if st.op == 'longrange' then
+        SetVehicleEngineOn(veh, true, true, false)
+        SetVehicleIndicatorLights(veh, 0, false)
+        SetVehicleIndicatorLights(veh, 1, false)
+        TaskVehicleDriveToCoordLongrange(ped, veh, st.x + 0.0, st.y + 0.0, st.z + 0.0, st.speed + 0.0, st.flags, st.stop_range + 0.0)
+    elseif st.op == 'wander' then
+        SetVehicleEngineOn(veh, true, true, false)
+        TaskVehicleDriveWander(ped, veh, st.speed + 0.0, st.flags)
+    elseif st.op == 'stop' then
+        TaskVehicleTempAction(ped, veh, 27, 10000) -- frear até parar
+        SetVehicleIndicatorLights(veh, 0, true)     -- pisca-alerta
+        SetVehicleIndicatorLights(veh, 1, true)
+    end
+    -- 'hold': só o perfil do ped (recém-materializado, parado)
+end
+
+local function bag_net(bag)
+    return tonumber(bag:match('^entity:(%d+)$'))
+end
+
+AddStateBagChangeHandler('lw:drive', nil, function(bag, _, value)
+    local net = bag_net(bag)
+    if not net then return end
+    tracked[net] = value ~= nil or nil
+    if value == nil then applied[net] = nil end
+end)
+
+-- Plano B do servidor para colocar o ped no banco (SetPedIntoVehicle é RPC e pode falhar).
+AddStateBagChangeHandler('lw:seat', nil, function(bag, _, value)
+    local net = bag_net(bag)
+    if not net or type(value) ~= 'table' then return end
+    local ped = entity_from_net(net)
+    local veh = entity_from_net(value.veh)
+    if ped ~= 0 and veh ~= 0 and NetworkGetEntityOwner(ped) == PlayerId() then
+        SetPedIntoVehicle(ped, veh, tonumber(value.seat) or -1)
+    end
+end)
+
+CreateThread(function()
+    local last_scan = 0
+    while true do
+        Wait(500)
+        local now = GetGameTimer()
+        -- varredura periódica: pega peds que entraram no escopo sem disparar o handler
+        if now - last_scan >= 2000 then
+            last_scan = now
+            for _, ped in ipairs(GetGamePool('CPed')) do
+                if NetworkGetEntityIsNetworked(ped) and Entity(ped).state['lw:drive'] then
+                    tracked[NetworkGetNetworkIdFromEntity(ped)] = true
+                end
+            end
+        end
+        for net in pairs(tracked) do
+            local ped = entity_from_net(net)
+            if ped == 0 or not DoesEntityExist(ped) then
+                applied[net] = nil
+            elseif NetworkGetEntityOwner(ped) == PlayerId() then
+                local st = Entity(ped).state['lw:drive']
+                if type(st) == 'table' and applied[net] ~= st.rev then
+                    applied[net] = st.rev
+                    apply(ped, st)
+                end
+            else
+                applied[net] = nil -- perdeu a posse: reaplica quando voltar
+            end
+        end
+    end
+end)

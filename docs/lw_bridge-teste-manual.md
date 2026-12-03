@@ -90,7 +90,7 @@ Conferir:
 | Centavos quebrados | `amount_cents: 2550` | `rejected` "múltiplo de 100" |
 | Jogador offline | `citizenid` de alguém fora do jogo | `rejected` "jogador offline" |
 | Deadline | `"deadline_s": -1` no corpo do `/mock/commands` | `failed` "deadline" |
-| Não implementado | `{"type":"npc.drive_to","payload":{}}` | `rejected` "não implementado" |
+| Não implementado | `{"type":"npc.wait_for_player","payload":{}}` | `rejected` "não implementado" (F2-09) |
 | Tipo desconhecido | `{"type":"server.exec","payload":{}}` | `rejected` "tipo de comando desconhecido" |
 
 ### Celular (npwd): mensagens e ligações para NPC
@@ -162,6 +162,53 @@ Para trocar a lista: `curl -s -H "$H" -H "Content-Type: application/json" $B/moc
 14. **Grupo:** conversa em grupo com o Carlos e outro jogador. Esperado: nenhum evento (o npwd só chama o
     `onMessage` em conversa 1:1) — comportamento documentado, não bug.
 
+### Comandos físicos (npc.*) — ADR 0002
+
+Pré: mock rodando, 1 jogador em jogo (2 para os casos de posse/testemunha), `set lw_debug 1`.
+**Não** ligue `sv_protectServerEntities` (quebra qbx_busjob/qbx_police/qbx_garbagejob). Convars físicos
+opcionais: veja `docs/CONTRACT.md` §2 "Regras físicas" (v0.2).
+
+O atalho `tools/lw-mock-engine/npc.mjs` enfileira os comandos no mock (mesmo `LW_BRIDGE_TOKEN`) e lista os
+`npc.entity.state` recebidos. O NPC de teste usa `citizen_id` fixo (`LW_NPC_CID`, padrão
+`c0ffee00-0000-4000-8000-000000000001`). Pegue suas coordenadas com `/coords` (ox_lib/txAdmin) ou no
+`player.position` do log do mock; `CID` é o `citizenid` do seu personagem.
+
+```bash
+export LW_BRIDGE_TOKEN="o-mesmo-token"     # PowerShell: $env:LW_BRIDGE_TOKEN="..."
+N="node tools/lw-mock-engine/npc.mjs"
+$N materialize --player CID --at X,Y,Z    # âncora: um ponto ~250 m de você, numa rua
+$N state                                  # eventos npc.entity.state + resultados
+$N drive --follow CID                     # vir até o jogador
+$N drive --to X,Y,Z --style careful       # dirigir até um ponto
+$N dematerialize                          # when_hidden (padrão)  |  --now  |  --timeout 30
+$N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-8000-000000000001","task_id":"t","ped_model":"u_m_y_zombie_01","relevant_citizenid":"CID","coords":{"x":0,"y":0,"z":0},"heading":0}}'
+```
+
+| # | Caso | Como | Esperado |
+|---|---|---|---|
+| F1 | Materializar oculto | parado olhando a rua; âncora ~250 m **atrás** de você | `ok {ped_net_id, vehicle_net_id, coords, heading, snapped_m}` + evento `materialized`; carro aparece fora da tela (girar a câmera durante o spawn não mostra "pop"); a 120–350 m de você |
+| F2 | Sem ponto escondido | âncora a 2 km, ou em área aberta toda à sua frente | `failed no_hidden_spawn` e nada criado (a ponte não relaxa a regra) |
+| F3 | Placa de jogador | `--plate` igual à placa de um carro seu (`player_vehicles`) | `rejected plate_conflict` |
+| F4 | Modelo proibido / fora do mapa | comando `raw` acima (zumbi) ou `coords` 99999 | `rejected` "ped_model não permitido" / "coords fora do mapa" |
+| F5 | Já materializado | `materialize` de novo | `rejected invalid_state` (o primeiro continua) |
+| F6 | Supersede | `drive --to ...` e, antes de chegar, outro `drive --to ...` | 1º `failed superseded`, 2º segue; um comando ativo por NPC |
+| F7 | Dirigir até o jogador | `drive --follow CID`; ande 50 m | `en_route` a cada 5 s com `distance_remaining_m`; destino acompanha; `arrived` + `ok {parked:false}`; pisca-alerta |
+| F8 | Migração de posse | 2º jogador perto da rota, 1º se afasta | carro continua dirigindo (o novo dono reaplica `lw:drive` pela `rev`) |
+| F9 | Stuck | bloqueie a rua com 2 carros | após ~20 s parado: `stuck` + `failed stuck`; depois só `dematerialize` é aceito (`drive` → `rejected invalid_state`). Mande `dematerialize --timeout 10` e entre no carro: o `failed passenger_aboard` (ou o prazo) não "revive" — `drive` continua `rejected invalid_state` até um dematerialize que apague + novo `materialize` |
+| F9b | Queda no spawn | mande `materialize` e desconecte antes do `ok` | `failed player_unreachable`; repita 11 vezes com `lw_npc_max_physical 10`: nenhum `rejected capacity` (sem entrada zumbi) |
+| F10 | Destruído / morto | exploda o carro / mate o motorista | `vehicle_destroyed` / `ped_dead` + `failed` do comando ativo; `drive` → `rejected invalid_state`; `dematerialize` apaga direto |
+| F11 | Desmaterializar escondido | `dematerialize` com você olhando o carro | NPC sai vagando; some só fora da sua visão e a ≥ 120 m: `dematerialized` + `ok {hidden:true, vehicle_condition}` |
+| F12 | Desmaterializar forçado | `dematerialize --timeout 10` e siga o carro de longe (> 120 m), olhando | após 10 s: `ok` com `detail:"forced"`, `hidden:false` |
+| F13 | `now` | `dematerialize --now` | apaga na hora (`detail:"now"`) |
+| F14 | Passageiro a bordo | entre no carro do NPC (está destrancado) e mande `dematerialize` | `rejected passenger_aboard`; eventos `player_entered_vehicle`/`player_left_vehicle`; ao sair, o carro tranca |
+| F15 | Jogador cai | `drive --follow CID` e desconecte | `player_unreachable {detail:"dropped"}` + `failed player_dropped`; o carro para |
+| F16 | Fora do escopo | `/tp` para 2 km | após 10 s: `left_relevance`; `dematerialize` apaga direto (órfão) |
+| F17 | Reinício da ponte | com o NPC no mundo: `restart lw_bridge` | nenhuma entidade sobra; `dematerialized {detail:"bridge_restart"}` com `task_id`/`command_id` do registro do servidor (KVP); comando que estava em execução, se reentregue, recebe `failed bridge_restart` (nunca reexecuta). Uma entidade sua marcada à mão com `lw:citizen_id` (via script de cliente) é apagada **sem** evento |
+| F18 | Reinício do servidor | idem, reiniciando o FXServer | mesmo `bridge_restart` (lido do KVP `lw:phys_entities`) |
+| F19 | TTL | `set lw_npc_idle_ttl_s 30`, materialize e espere 30 s sem comandos | `dematerialized {detail:"safety_ttl"}` (quando escondido) |
+| F20 | Combustível | `Entity(veh).state.fuel` = 60 (o `fuel_pct` do comando); viagem longa | anotar se o carro fica sem combustível nativo (o dono aplica `SetVehicleFuelLevel` a cada `rev`) |
+| F21 | Carjack/chaves | mire arma no motorista; tente puxá-lo | registrar comportamento (o ped não pode ser arrancado; se sair do banco > 10 s: `ped_dead {detail:"ped_left_vehicle"}`) |
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do
@@ -171,3 +218,8 @@ Registros `done` mais antigos que `lw_money_kvp_ttl_days` (padrão 30) são apag
 Os registros de dedupe do celular (`phone:send:<id do comando>`) são apagados pela própria ponte
 depois de `lw_phone_dedupe_ttl_days` (padrão 7 dias): limpeza 1 min após o start e depois a cada 6 h.
 Registros malformados não são apagados (só logados), para nunca reabrir um reenvio.
+
+
+O orquestrador físico usa as chaves `lw:phys_journal` (ids de comandos npc.* e resultados, últimos 500) e
+`lw:phys_entities` (entidades no mundo, para o `bridge_restart`). Podem ficar; apagar `lw:phys_journal` faz a
+ponte esquecer comandos já executados (um reenvio do motor seria reexecutado).

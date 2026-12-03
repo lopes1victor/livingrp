@@ -1,0 +1,246 @@
+-- Criação e remoção das entidades físicas no SERVIDOR (ADR 0002 §3.1, com as correções da revisão):
+--  * veículo com CreateVehicleServerSetter (existe no servidor mesmo sem cliente);
+--  * ped com CreatePed e SetPedIntoVehicle: são RPC natives (rpc_spec_natives.lua) e só rodam
+--    quando há cliente com a entidade no escopo -> confirmamos com timeout e, se não confirmar,
+--    apagamos o que foi criado e devolvemos 'spawn_error';
+--  * NÃO usa qbx.spawnVehicle (o handler de initVehicle do qbx_core apaga o ped motorista);
+--  * routing bucket do jogador relevante, SetEntityOrphanMode(2) (a limpeza é nossa),
+--    state bags lw:citizen_id / lw:task_id / lw:command_id (usados no bridge_restart);
+--  * combustível pelo state bag 'fuel' (interface do ox_fuel), sessionId do qbx_core e
+--    tranca explícita pelo qbx_vehiclekeys (evita o sorteio de tranca do cliente).
+-- NÃO ligar sv_protectServerEntities: quebra recursos instalados que apagam veículos no cliente.
+local M = {}
+
+local PED_TYPE_CIVMALE = 4
+
+local function wait_until(pred, timeout_ms, alive)
+    local t0 = GetGameTimer()
+    while GetGameTimer() - t0 < timeout_ms do
+        if alive and not alive() then return false end
+        if pred() then return true end
+        Wait(50)
+    end
+    return pred()
+end
+
+local function exists(e)
+    return e and e ~= 0 and DoesEntityExist(e)
+end
+M.exists = exists
+
+local function tag(ent, o)
+    local st = Entity(ent).state
+    st:set('lw:citizen_id', o.citizen_id, true)
+    st:set('lw:task_id', o.task_id, false)
+    st:set('lw:command_id', o.command_id, false)
+end
+
+---Atualiza task_id/command_id gravados na entidade (para o evento de bridge_restart).
+function M.retag(ent, task_id, command_id)
+    if not exists(ent) then return end
+    Entity(ent).state:set('lw:task_id', task_id, false)
+    Entity(ent).state:set('lw:command_id', command_id, false)
+end
+
+---Apaga ped e veículo (o que existir).
+function M.delete(ped, veh)
+    if exists(ped) then DeleteEntity(ped) end
+    if exists(veh) then DeleteEntity(veh) end
+end
+
+---Placa já pertence a um veículo de jogador (qbx_vehicles / player_vehicles)?
+---@return boolean? exists nil = não foi possível checar
+function M.plate_taken(plate)
+    if GetResourceState('qbx_vehicles') ~= 'started' then return nil end
+    local ok, taken = pcall(function() return exports.qbx_vehicles:DoesPlayerVehiclePlateExist(plate) end)
+    if not ok then return nil end
+    return taken == true
+end
+
+---Tipo do veículo para CreateVehicleServerSetter, derivado do modelo como o qbx_core faz
+---(exports.qbx_core:GetVehiclesByHash(joaat(model)).type). Sem tipo conhecido -> nil (a ponte recusa).
+---@param model string
+---@return string?
+function M.vehicle_type(model)
+    local ok, info = pcall(function() return exports.qbx_core:GetVehiclesByHash(joaat(model)) end)
+    if ok and type(info) == 'table' and type(info.type) == 'string' and info.type ~= '' then
+        return info.type
+    end
+    return nil
+end
+
+---Cria veículo (+ ped no banco do motorista) em etapas confirmadas (ADR 0002 §3.1).
+---Precisa rodar numa thread. Em qualquer falha apaga o que já criou.
+---@param o { citizen_id: string, task_id: string, command_id: string, ped_model: string, vehicle?: table, vehicle_type?: string, coords: table, heading: number, bucket: integer, alive: fun(): boolean }
+---@return table? ents { ped, veh? }, string? err 'spawn_error:<vehicle|ped|seat>' | 'cancelled'
+function M.create(o)
+    local ped, veh = 0, 0
+    local function fail(detail)
+        M.delete(ped, veh)
+        return nil, detail
+    end
+    local x, y, z, h = o.coords.x, o.coords.y, o.coords.z, o.heading
+
+    if o.vehicle then
+        -- 1. veículo: bucket do jogador ANTES de esperar o dono (senão a posse/RPC cairia em clientes
+        --    do bucket 0, onde a revalidação de "ninguém perto" não olhou); depois existe + dono (5 s).
+        veh = CreateVehicleServerSetter(joaat(o.vehicle.model), o.vehicle_type or 'automobile', x, y, z + 0.5, h)
+        if exists(veh) then
+            SetEntityRoutingBucket(veh, o.bucket)
+            SetEntityOrphanMode(veh, 2)
+        end
+        local ok = wait_until(function()
+            return exists(veh) and NetworkGetEntityOwner(veh) ~= -1
+        end, 5000, o.alive)
+        if not o.alive() then return fail('cancelled') end
+        if not ok then return fail('spawn_error:vehicle') end
+        SetEntityRoutingBucket(veh, o.bucket)
+        SetEntityOrphanMode(veh, 2)
+        -- placa e cor são RPC: confirmar (a placa é identidade e base do plate_conflict)
+        local plate_ok = false
+        for _ = 1, 6 do
+            SetVehicleNumberPlateText(veh, o.vehicle.plate)
+            if wait_until(function() return M.plate_matches(GetVehicleNumberPlateText(veh), o.vehicle.plate) end, 500, o.alive) then
+                plate_ok = true
+                break
+            end
+        end
+        if not o.alive() then return fail('cancelled') end
+        if not plate_ok then return fail('spawn_error:plate') end
+        if o.vehicle.color then
+            local c = o.vehicle.color
+            for _ = 1, 4 do -- cor é cosmética: tenta confirmar, mas não derruba o spawn
+                SetVehicleColours(veh, c.primary, c.secondary)
+                if wait_until(function()
+                    local p1, p2 = GetVehicleColours(veh)
+                    return p1 == c.primary and p2 == c.secondary
+                end, 500, o.alive) then break end
+            end
+        end
+        tag(veh, o)
+        local fuel = M.clamp_fuel(o.vehicle.condition and o.vehicle.condition.fuel_pct) or 60.0
+        Entity(veh).state:set('fuel', fuel, true)
+        pcall(function() exports.qbx_core:CreateSessionId(veh) end)
+        -- tranca explícita: evita o sorteio do qbx_vehiclekeys no cliente; destranca para a viagem
+        M.set_locked(veh, false)
+    end
+
+    -- 2. ped (RPC: só roda com cliente com o ponto no escopo) — 3 s
+    ped = CreatePed(PED_TYPE_CIVMALE, joaat(o.ped_model), x, y, z + 1.0, h, true, true)
+    if exists(ped) then SetEntityRoutingBucket(ped, o.bucket) end -- bucket antes de esperar
+    local ok = wait_until(function() return exists(ped) end, 3000, o.alive)
+    if not o.alive() then return fail('cancelled') end
+    if not ok then return fail('spawn_error:ped') end
+    SetEntityRoutingBucket(ped, o.bucket)
+    SetEntityOrphanMode(ped, 2)
+    tag(ped, o)
+
+    if exists(veh) then
+        -- 3. banco do motorista: RPC com 1 nova tentativa; depois alternativa via state bag
+        --    aplicada pelo cliente dono do ped (client/physical/main.lua, 'lw:seat').
+        local seated = function() return GetPedInVehicleSeat(veh, -1) == ped end
+        local done = false
+        for _ = 1, 2 do
+            SetPedIntoVehicle(ped, veh, -1)
+            if wait_until(seated, 3000, o.alive) then done = true break end
+            if not o.alive() then return fail('cancelled') end
+        end
+        if not done then
+            Entity(ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(veh), seat = -1 }, true)
+            done = wait_until(seated, 3000, o.alive)
+            if not o.alive() then return fail('cancelled') end
+        end
+        if not done then return fail('spawn_error:seat') end
+        Entity(ped).state:set('lw:seat', nil, true)
+    end
+    return { ped = ped, veh = exists(veh) and veh or nil }
+end
+
+---Tranca/destranca pelo qbx_vehiclekeys (não vale para modelos noLock/shared da config dele).
+function M.set_locked(veh, locked)
+    if not exists(veh) or GetResourceState('qbx_vehiclekeys') ~= 'started' then return end
+    pcall(function() exports.qbx_vehiclekeys:SetLockState(veh, locked and 'lock' or 'unlock') end)
+end
+
+---Jogadores dentro do veículo: { [src] = seat }.
+---@param veh integer
+---@param player_peds table<integer, integer> ped -> src
+function M.occupants(veh, player_peds)
+    local out = {}
+    if not exists(veh) then return out end
+    for seat = -1, 6 do
+        local p = GetPedInVehicleSeat(veh, seat)
+        if p and p ~= 0 and player_peds[p] then out[player_peds[p]] = seat end
+    end
+    return out
+end
+---Placa do GTA (o jogo completa com espaços até 8) bate com a pedida?
+function M.plate_matches(actual, wanted)
+    if type(actual) ~= 'string' then return false end
+    return actual:upper():gsub('^%s+', ''):gsub('%s+$', '') == wanted:upper():gsub('^%s+', ''):gsub('%s+$', '')
+end
+
+---Combustível em % finito entre 0 e 100 (o state bag 'fuel' pode ser escrito por cliente).
+---@return number?
+function M.clamp_fuel(v)
+    v = tonumber(v)
+    if not v or v ~= v or v == math.huge or v == -math.huge then return nil end
+    if v < 0 then return 0.0 end
+    if v > 100 then return 100.0 end
+    return v + 0.0
+end
+
+---Estado físico atual (getters de servidor funcionam com qualquer dono).
+function M.snapshot(ped, veh)
+    local main = exists(veh) and veh or (exists(ped) and ped or nil)
+    if not main then return nil end
+    local c = GetEntityCoords(main)
+    local s = {
+        coords = { x = c.x, y = c.y, z = c.z },
+        heading = GetEntityHeading(main),
+        speed = GetEntitySpeed(main),
+    }
+    if exists(veh) then
+        s.vehicle_condition = {
+            fuel_pct = M.clamp_fuel(Entity(veh).state.fuel),
+            engine_health = GetVehicleEngineHealth(veh),
+            body_health = GetVehicleBodyHealth(veh),
+        }
+    end
+    return s
+end
+
+
+---Publica a intenção de direção no state bag do ped (aplicada pelo cliente dono).
+---@param ped integer
+---@param veh integer?
+---@param intent table { op, x?, y?, z?, speed?, flags?, stop_range?, ability?, aggressiveness? }
+---@param rev integer
+function M.set_drive(ped, veh, intent, rev)
+    if not exists(ped) then return end
+    intent.rev = rev
+    intent.veh = exists(veh) and NetworkGetNetworkIdFromEntity(veh) or nil
+    Entity(ped).state:set('lw:drive', intent, true)
+end
+
+---Entidades marcadas com lw:citizen_id (para APAGAR no start). A marca pode ter sido escrita por
+---um cliente: o chamador só usa a lista para limpeza, nunca como fonte de ids ou posição.
+---@return table<string, { ents: integer[] }>
+function M.scan_tagged()
+    local out = {}
+    local function visit(list)
+        for _, e in ipairs(list) do
+            local cid = Entity(e).state['lw:citizen_id']
+            if type(cid) == 'string' then
+                local it = out[cid] or { ents = {} }
+                it.ents[#it.ents + 1] = e
+                out[cid] = it
+            end
+        end
+    end
+    visit(GetAllVehicles())
+    visit(GetAllPeds())
+    return out
+end
+
+return M

@@ -258,8 +258,13 @@ end)
 -- Telefonia (npwd): phone.send_message, phone.suggest_contact, onMessage/onCall dos números de NPC.
 require('server.phone').start({ http = http, emit = emit, dispatcher = dispatcher, store = kvp_store, log = log,
     get_source = active_source })
--- Demais tipos do contrato (npc.*) respondem 'rejected' / 'não implementado'
--- até as tarefas B4/C6.
+-- Orquestrador físico (npc.materialize / npc.drive_to / npc.dematerialize; ADR 0002):
+-- comandos assíncronos, dedupe persistido em KVP, limpeza de órfãos no start.
+require('server.physical.main').start({
+    dispatcher = dispatcher, emit = emit, log = log, store = kvp_store,
+    get_source = Qbox.get_source, position_interval_ms = cfg.position_interval_ms,
+})
+-- npc.wait_for_player responde 'rejected' / 'não implementado' até a F2-09.
 
 -- Long-poll de comandos.
 CreateThread(function()

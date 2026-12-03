@@ -15,7 +15,7 @@ function Ledger.new(opts)
         max_backoff_ms = opts.max_backoff_ms or 30000,
         rand = opts.rand,
         max_seq = 0,
-        records = {}, -- id -> { result, reported, failures, next_at }
+        records = {}, -- id -> { result, reported, failures, next_at, pending? }
         order = {},   -- ids por ordem de inserção (para despejo)
     }, Ledger)
 end
@@ -44,6 +44,30 @@ function Ledger:put(id, result)
     self:_evict()
 end
 
+---Registra um comando aceito cujo resultado ainda não existe (handler assíncrono).
+---Conta para o dedupe, mas só entra na caixa de saída depois de `resolve`.
+---@param id string
+function Ledger:put_pending(id)
+    if self.records[id] then return end
+    self.records[id] = { result = nil, pending = true, reported = false, failures = 0, next_at = 0 }
+    self.order[#self.order + 1] = id
+    self:_evict()
+end
+
+---Grava o resultado final de um comando pendente. Só a primeira chamada vale.
+---@param id string
+---@param result table { status, detail?, data? }
+---@return boolean resolved
+function Ledger:resolve(id, result)
+    local rec = self.records[id]
+    if not rec or not rec.pending then return false end
+    rec.pending = nil
+    rec.result = result
+    rec.reported = false
+    rec.next_at = 0
+    return true
+end
+
 ---Despeja os registros mais antigos JÁ reportados quando passa do limite.
 ---Resultados ainda não entregues nunca são despejados.
 function Ledger:_evict()
@@ -66,7 +90,7 @@ end
 ---@param id string
 function Ledger:requeue(id)
     local rec = self.records[id]
-    if rec then
+    if rec and not rec.pending then
         rec.reported = false
         rec.next_at = 0
     end
@@ -79,7 +103,7 @@ function Ledger:due(now_ms)
     local out = {}
     for _, id in ipairs(self.order) do
         local rec = self.records[id]
-        if rec and not rec.reported and now_ms >= rec.next_at then
+        if rec and not rec.pending and not rec.reported and now_ms >= rec.next_at then
             out[#out + 1] = id
         end
     end
