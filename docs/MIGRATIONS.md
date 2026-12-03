@@ -30,8 +30,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0025 | Worker de turno do agente: `agent_decisions.decision`/`reply_target`/`replied_at`, índices da fila de `phone.message.inbound` e dos marcadores `agent.*` (ADR 0004 §4.1/§4.5, PER-04) | feat/C3-turn-worker | 0002, 0010 | em revisão |
 | 0026 | Polícia, mandado e custódia (ADR 0009): `incidents`, `perceptions`, `legal_cases`, `case_evidence`, `warrants`, `flagrante_records`, `police_operations` (+ membros, avistamentos), `capture_attempts`, `custody_slots`, `custody`, `prison_visits`, `justice_rules`; `police_station` e `prison` em `places.kind` (CHECK com a lista inteira, igual na 0023); `custody_arrests` (desfecho único); tipos de tarefa policiais em `tasks_movement_types` | ADR 0009 | 0003, 0010, 0017, 0022, 0023 | reservada |
 | 0027 | Índices parciais da densidade física (F3-08): `tasks_physical_open_idx`, `tasks_physical_recent_idx` (contagem de ocupantes) e `tasks_materialize_deferred_idx` (fila dos adiados) | #55 | 0010 | em revisão |
+| 0028 | Temperamento, relações e carma (ADR 0010): `relationship_entries` e `karma_entries` (só acréscimo), `relationship_state` (cache reconstruível), `social_acts`, `commitments`/`commitment_events`, `memories.moral_weight`, `rel_rules_versions`, `relationship.reveal` em `admin_actions` | F4-05/F4-06 (ADR no PR deste documento) | 0001, 0003, 0010, 0011, 0015, 0017, 0025 | reservada |
 
-Próximo livre: 0028.
+Próximo livre: 0029.
 
 ## Regras
 
