@@ -85,7 +85,7 @@ describe('money.charge_player', function()
         store.set('money:task-1:charge', { state = 'applying', fp = 'charge|ABC12345|bank|2500' })
         local status, detail, data = svc(store, players):execute('charge', cmd())
         assert.are.equal('failed', status)
-        assert.truthy(detail:find('incerto'))
+        assert.are.equal('unknown_after_restart', detail)
         assert.is_true(data.uncertain)
         assert.are.equal(0, players.calls.remove)
         -- e continua estável nas próximas tentativas
@@ -100,7 +100,7 @@ describe('money.charge_player', function()
         s:execute('charge', cmd())
         local status, detail = s:execute('charge', cmd({ amount_cents = 5000 }))
         assert.are.equal('rejected', status)
-        assert.truthy(detail:find('idempotency_key'))
+        assert.are.equal('idempotency_key_conflict', detail)
         local status2 = s:execute('pay', cmd())
         assert.are.equal('rejected', status2) -- mesma chave usada para cobrar não serve para pagar
         assert.are.equal(75, players.balances.ABC12345)
@@ -111,7 +111,7 @@ describe('money.charge_player', function()
         local s = svc(store, players)
         local status, detail, data = s:execute('charge', cmd())
         assert.are.equal('failed', status)
-        assert.are.equal('saldo insuficiente', detail)
+        assert.are.equal('insufficient_funds', detail)
         assert.are.same({ charged = false }, data)
         assert.are.equal(10, players.balances.ABC12345)
         assert.is_nil(store.data['money:task-1:charge'])
@@ -123,7 +123,7 @@ describe('money.charge_player', function()
         local store, players = new_store(), new_players({})
         local status, detail = svc(store, players):execute('charge', cmd())
         assert.are.equal('rejected', status)
-        assert.are.equal('jogador offline', detail)
+        assert.are.equal('player_offline', detail)
     end)
 
     it('qbx_core recusa (hook) -> failed e libera a chave', function()
@@ -168,33 +168,33 @@ end)
 
 describe('validação do payload de dinheiro', function()
     local cases = {
-        { { amount_cents = 1550 }, 'múltiplo de 100' },
-        { { amount_cents = 0 }, 'positivo' },
-        { { amount_cents = -100 }, 'positivo' },
-        { { amount_cents = 25.5 }, 'inteiro' },
-        { { amount_cents = '2500' }, 'inteiro' },
-        { { amount_cents = 100000000100 }, 'limite' },
-        { { account = 'cash' }, 'account' },
-        { { citizenid = 'ABC; DROP TABLE' }, 'citizenid' },
-        { { citizenid = 7 }, 'citizenid' },
-        { { reason = '' }, 'reason' },
-        { { reason = string.rep('x', 201) }, 'reason' },
-        { { idempotency_key = 'chave com espaço' }, 'idempotency_key' },
-        { { idempotency_key = string.rep('k', 129) }, 'idempotency_key' },
+        { { amount_cents = 1550 }, 'amount_not_multiple_of_100' },
+        { { amount_cents = 0 }, 'invalid_amount' },
+        { { amount_cents = -100 }, 'invalid_amount' },
+        { { amount_cents = 25.5 }, 'invalid_amount' },
+        { { amount_cents = '2500' }, 'invalid_amount' },
+        { { amount_cents = 100000000100 }, 'amount_over_limit' },
+        { { account = 'cash' }, 'invalid_account' },
+        { { citizenid = 'ABC; DROP TABLE' }, 'invalid_citizenid' },
+        { { citizenid = 7 }, 'invalid_citizenid' },
+        { { reason = '' }, 'invalid_reason' },
+        { { reason = string.rep('x', 201) }, 'invalid_reason' },
+        { { idempotency_key = 'chave com espaço' }, 'invalid_idempotency_key' },
+        { { idempotency_key = string.rep('k', 129) }, 'invalid_idempotency_key' },
     }
     for _, c in ipairs(cases) do
         it('recusa ' .. c[2] .. ' (' .. tostring(next(c[1])) .. ')', function()
             local store, players = new_store(), new_players({ ABC12345 = 1e9 })
             local status, detail = svc(store, players):execute('charge', cmd(c[1]))
             assert.are.equal('rejected', status)
-            assert.truthy(detail:find(c[2], 1, true), detail)
+            assert.are.equal(c[2], detail) -- código exato (CONTRACT §2)
             assert.are.equal(0, players.calls.remove)
         end)
     end
 
     it('payload ausente', function()
         local _, err = validate.money_payload(nil, 100)
-        assert.are.equal('payload ausente', err)
+        assert.are.equal('invalid_payload', err)
     end)
 end)
 

@@ -22,10 +22,10 @@ end
 ---@return integer? units, string? err
 function M.cents_to_units(cents)
     local c = M.to_integer(cents)
-    if c == nil then return nil, 'amount_cents deve ser inteiro' end
-    if c <= 0 then return nil, 'amount_cents deve ser positivo' end
+    if c == nil then return nil, 'invalid_amount' end
+    if c <= 0 then return nil, 'invalid_amount' end
     if c % M.CENTS_PER_UNIT ~= 0 then
-        return nil, 'amount_cents deve ser múltiplo de 100 (Qbox usa unidades inteiras)'
+        return nil, 'amount_not_multiple_of_100' -- Qbox usa unidades inteiras
     end
     return c // M.CENTS_PER_UNIT
 end

@@ -25,16 +25,16 @@ end
 ---@param cmd any
 ---@return boolean ok, string? err
 function M.command(cmd)
-    if type(cmd) ~= 'table' then return false, 'comando não é objeto' end
-    if not uuid.is_valid(cmd.id) then return false, 'id inválido' end
+    if type(cmd) ~= 'table' then return false, 'invalid_command' end
+    if not uuid.is_valid(cmd.id) then return false, 'invalid_command_id' end
     local seq = money.to_integer(cmd.seq)
-    if seq == nil or seq < 0 then return false, 'seq inválido' end
+    if seq == nil or seq < 0 then return false, 'invalid_seq' end
     if not is_short_string(cmd.type, 64) or not cmd.type:match('^[%w_]+%.[%w_%.]+$') then
-        return false, 'type inválido'
+        return false, 'invalid_type'
     end
-    if cmd.payload ~= nil and type(cmd.payload) ~= 'table' then return false, 'payload não é objeto' end
+    if cmd.payload ~= nil and type(cmd.payload) ~= 'table' then return false, 'invalid_payload' end
     if cmd.deadline ~= nil and time.parse_iso8601(cmd.deadline) == nil then
-        return false, 'deadline inválido'
+        return false, 'invalid_deadline'
     end
     return true
 end
@@ -53,15 +53,15 @@ end
 ---@param max_cents integer limite de segurança por operação
 ---@return table? normalized { citizenid, account, amount_cents, units, reason, idempotency_key }, string? err
 function M.money_payload(p, max_cents)
-    if type(p) ~= 'table' then return nil, 'payload ausente' end
-    if not M.citizenid(p.citizenid) then return nil, 'citizenid inválido' end
-    if p.account ~= 'bank' then return nil, 'account não suportada (apenas "bank")' end
+    if type(p) ~= 'table' then return nil, 'invalid_payload' end
+    if not M.citizenid(p.citizenid) then return nil, 'invalid_citizenid' end
+    if p.account ~= 'bank' then return nil, 'invalid_account' end -- só "bank"
     local units, err = money.cents_to_units(p.amount_cents)
     if not units then return nil, err end
     local cents = money.to_integer(p.amount_cents)
-    if max_cents and cents > max_cents then return nil, 'amount_cents acima do limite de segurança' end
-    if not is_short_string(p.reason, 200) then return nil, 'reason inválido (1..200 caracteres)' end
-    if not M.idempotency_key(p.idempotency_key) then return nil, 'idempotency_key inválida' end
+    if max_cents and cents > max_cents then return nil, 'amount_over_limit' end
+    if not is_short_string(p.reason, 200) then return nil, 'invalid_reason' end -- 1..200 caracteres
+    if not M.idempotency_key(p.idempotency_key) then return nil, 'invalid_idempotency_key' end
     return {
         citizenid = p.citizenid,
         account = p.account,

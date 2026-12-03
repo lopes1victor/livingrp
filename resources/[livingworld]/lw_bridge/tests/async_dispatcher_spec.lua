@@ -62,7 +62,7 @@ describe('dispatcher assíncrono', function()
 
     it('resultado síncrono (ex.: rejected por payload) é reportado na hora', function()
         local d, ledger, hooks = new(mem_store())
-        d:register_async('npc.materialize', function() return 'rejected', 'ped_model não permitido' end, hooks)
+        d:register_async('npc.materialize', function() return 'rejected', 'model_not_allowed' end, hooks)
         local action, r = d:process(cmd())
         assert.are.equal('report', action)
         assert.are.equal('rejected', r.status)

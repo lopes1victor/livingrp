@@ -75,7 +75,7 @@ function MoneyService:replay(kind, cmd)
         return rec.status, rec.detail, rec.data
     end
     -- 'applying': a ponte caiu entre gravar a intenção e confirmar. Não arrisca cobrar 2x.
-    local detail = 'estado incerto após reinício; conciliar manualmente'
+    local detail = 'unknown_after_restart' -- estado incerto: conciliar manualmente
     local data = { [flag_of(kind)] = false, uncertain = true }
     self.store.set(key, { state = 'done', fp = fp, command_id = cmd.id, status = 'failed',
         detail = detail, data = data, at = self.now_iso() })
@@ -97,16 +97,16 @@ function MoneyService:execute(kind, cmd)
     local key = store_key(p.idempotency_key)
     local fp = fingerprint(kind, p)
     if self.store.get(key) then
-        return 'rejected', 'idempotency_key já usada com outro payload'
+        return 'rejected', 'idempotency_key_conflict'
     end
 
     local src = self.players.get_source(p.citizenid)
-    if not src then return 'rejected', 'jogador offline' end
+    if not src then return 'rejected', 'player_offline' end
 
     if kind == 'charge' then
         local balance = self.players.get_balance(src, p.account)
-        if type(balance) ~= 'number' then return 'failed', 'saldo indisponível', { [flag] = false } end
-        if balance < p.units then return 'failed', 'saldo insuficiente', { [flag] = false } end
+        if type(balance) ~= 'number' then return 'failed', 'balance_unavailable', { [flag] = false } end
+        if balance < p.units then return 'failed', 'insufficient_funds', { [flag] = false } end
     end
 
     self.store.set(key, { state = 'applying', fp = fp, command_id = cmd.id, at = self.now_iso() })
@@ -118,14 +118,14 @@ function MoneyService:execute(kind, cmd)
         -- consumida como incerta para nunca repetir.
         local data = { [flag] = false, uncertain = true }
         self.store.set(key, { state = 'done', fp = fp, command_id = cmd.id, status = 'failed',
-            detail = 'erro no adaptador; estado incerto', data = data, at = self.now_iso() })
+            detail = 'adapter_error', data = data, at = self.now_iso() })
         self.log('error', ('erro ao movimentar dinheiro (%s): %s'):format(p.idempotency_key, tostring(moved)))
-        return 'failed', 'erro no adaptador; estado incerto', data
+        return 'failed', 'adapter_error', data
     end
     if not moved then
         -- qbx_core recusou (hook, tipo de conta): nada mudou, a chave fica livre.
         self.store.delete(key)
-        return 'failed', 'operação recusada pelo qbx_core', { [flag] = false }
+        return 'failed', 'qbx_refused', { [flag] = false }
     end
 
     -- AddMoney/RemoveMoney só mudam PlayerData em memória; o qbx_core grava no banco a cada
