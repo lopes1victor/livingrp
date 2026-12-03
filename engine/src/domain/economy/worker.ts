@@ -10,10 +10,11 @@ import { nextWeek, weekByPeriod, weekOf } from './weeks.js';
  * semanas devidas EM ORDEM, uma transação por semana, até `maxWeeksPerRun` por passada; depois
  * as coortes por região; e por fim as conferências E1–E5 das semanas que todo mundo já fechou.
  *
- * Até o #46 (camadas, `activity_jobs`) entrar no main, a passada roda num worker próprio (todas
- * as instâncias; a ordem é garantida no banco por economy_household_weeks e pelas travas de
- * linha). Com o #46, o tick lento passa a enfileirar um job `economy:<domicílio>` que chama
- * a mesma função por unidade.
+ * A passada roda num worker próprio (todas as instâncias; a ordem é garantida no banco por
+ * economy_household_weeks e pelas travas de linha), ligado só com LW_ECON_ENABLED. Levar para
+ * `activity_jobs` (#46) é um follow-up: aquela fila é por cidadão, com lista fechada de tipos no
+ * CHECK, e só existe com LW_ACTIVITY_ENABLED; a economia precisa de um job por domicílio, o que
+ * pede mudar o esquema da 0022 e o despacho do worker de camadas.
  */
 export interface EconomyPassReport {
   closed: number;
