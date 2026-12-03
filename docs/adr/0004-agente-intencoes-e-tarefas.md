@@ -300,7 +300,7 @@ Regras do resolver (todas determinísticas):
 ### 4.1 Entrada
 
 1. `POST /v1/bridge/events` grava `phone.message.inbound` em `world_events` (idempotente por `id`, item B1).
-2. Um worker (fila Redis, reconstruível a partir de `world_events` não processados) chama `AgentService.handleInbound(eventId)`.
+2. Um worker (fila reconstruível a partir de `world_events` não processados) chama `AgentService.processInbound(eventId)`. *Implementação (feat/C3-turn-worker, migração 0025):* a fila é lida direto do Postgres (mensagem sem `agent_decisions` nem marcador `agent.inbound_ignored`/`agent.turn_failed`, dentro de `LW_AGENT_INBOUND_MAX_AGE_S`); a ingestão só acorda o worker depois do COMMIT, e uma varredura periódica cobre reinícios e outras instâncias. O Redis não entra no caminho do turno.
 3. O `InboundRouter` mapeia `to_number` para `citizen_id` do NPC. Se o número não pertence a NPC contratável, o evento é descartado com `world_events` `agent.inbound_ignored`.
 4. Para deduplicar, `agent_decisions.inbound_event_id UNIQUE`. Se já existe decisão para o evento, nada é refeito (reentrega após reinício não duplica tarefa nem resposta).
 5. Ordenação por NPC: um lock consultivo `pg_advisory_xact_lock(hashtext(citizen_id))` serializa os turnos do mesmo NPC. Duas mensagens simultâneas não criam duas tarefas.

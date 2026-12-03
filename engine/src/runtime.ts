@@ -23,6 +23,9 @@ import { registerReplayableHandlers } from './events/replay-check.js';
 import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
+import { AgentTurnWorker } from './agent/TurnWorker.js';
+// Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
+import { createIntentParser, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
@@ -44,6 +47,8 @@ export interface Engine {
   metrics: EngineMetrics;
   /** Camadas de atividade A/B/C (ADR 0007); null com LW_ACTIVITY_ENABLED=false. */
   activity: ActivityService | null;
+  /** Worker de turno do agente (fila reconstruível de world_events). */
+  agentWorker: AgentTurnWorker;
   /** Para tudo na ordem certa (checkpoint final do relógio incluso). */
   stop(): Promise<void>;
 }
@@ -164,14 +169,38 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
-  // Até existir o worker de turno (docs/BACKLOG.md), o turno roda na transação do evento e só
-  // com o parser por regras: um LLM ali seguraria a ponte e o pool de conexões.
-  if (/^(1|true|yes|on)$/i.test(process.env.LW_LLM_ENABLED ?? '')) {
-    logger.warn('LW_LLM_ENABLED ignorado: o turno do agente usa só regras até existir o worker de turno');
-  }
   // Camadas ANTES do agente: na transação do evento, a ordem de travas é camada → cidadão.
   activity?.register(tickRegistry, eventRegistry);
-  new AgentService({ clock, engine: taskEngine, logger }).register(eventRegistry);
+  // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
+  // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que
+  // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
+  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger });
+  const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' } });
+  // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
+  // do SDK seria sempre cortada pelo prazo.
+  const turnTimeout = parser.name === 'llm' ? effectiveTurnTimeoutMs(config.LW_AGENT_TURN_TIMEOUT_MS, process.env) : { ms: config.LW_AGENT_TURN_TIMEOUT_MS };
+  if (turnTimeout.raisedFrom !== undefined) {
+    logger.warn(
+      { configured_ms: turnTimeout.raisedFrom, llm_worst_case_ms: turnTimeout.llmWorstCaseMs, turn_timeout_ms: turnTimeout.ms },
+      'agente: LW_AGENT_TURN_TIMEOUT_MS abaixo do pior caso do LLM; prazo do turno elevado',
+    );
+  }
+  const agent = new AgentService({
+    pool,
+    clock,
+    engine: taskEngine,
+    logger,
+    parser,
+    rulesParser,
+    config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
+  });
+  logger.info({ parser: agent.parserName }, 'agente: parser do turno');
+  const agentWorker = new AgentTurnWorker(
+    { pool, agent, logger },
+    { pollMs: config.LW_AGENT_WORKER_POLL_MS, concurrency: config.LW_AGENT_WORKER_CONCURRENCY },
+  );
+  agentWorker.register(eventRegistry);
+  await agentWorker.start();
 
   const scheduler = new TickScheduler({
     pool,
@@ -215,9 +244,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     aiBudget,
     metrics,
     activity,
+    agentWorker,
     stop: async () => {
       if (stopped) return;
       stopped = true;
+      await agentWorker.stop(); // turnos em andamento terminam antes de o pool fechar
       await activity?.stop();
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();

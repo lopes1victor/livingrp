@@ -24,7 +24,9 @@ Variáveis (validadas por zod em `src/config.ts`): `LW_DATABASE_URL`, `LW_REDIS_
 diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 `LW_TIME_SCALE` (1), `LW_TICK_FAST_S`/`LW_TICK_MEDIUM_S`/`LW_TICK_SLOW_S`/`LW_TICK_DEMOGRAPHIC_S`
 (60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
-`LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_AI_STALE_RESERVATION_S` (900), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
+`LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_AI_STALE_RESERVATION_S` (900),
+`LW_AGENT_WORKER_POLL_MS` (1000), `LW_AGENT_WORKER_CONCURRENCY` (4), `LW_AGENT_INBOUND_MAX_AGE_S`
+(3600), `LW_AGENT_TURN_TIMEOUT_MS` (20000), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
 precedência sobre o `.env`.
 
 ## Rodar
@@ -319,9 +321,48 @@ binário vem do pacote opcional da plataforma e o script não é necessário.
 - `budget/` — interface `AiBudget` e `InMemoryAiBudget` (a versão persistente vem com as tarefas).
 
 O LLM fica desligado por padrão (`LW_LLM_ENABLED=false`). Para ligar, defina `LW_LLM_MODEL`
-(sem padrão no código) e `ANTHROPIC_API_KEY` no ambiente. Os testes do agente não usam rede
-nem chave: o cliente é falso e o teste `test/arch/no-llm-side-effects.test.ts` (ARC-01) garante
-que nenhum módulo que importa o SDK alcança `pg`, banco, ledger, ponte ou HTTP.
+(sem padrão no código), um teto global efetivo (preços > 0 com `LW_AI_MONTHLY_BUDGET_USD` > 0, ou
+`LW_AI_MONTHLY_TOKENS` > 0) e `ANTHROPIC_API_KEY` no ambiente; sem isso o motor loga e usa só
+regras. Os testes do agente não usam rede nem chave: o cliente é falso e o teste
+`test/arch/no-llm-side-effects.test.ts` (ARC-01) garante que nenhum módulo que importa o SDK
+alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes de composição
+(`runtime.ts`, `main.ts`), que alcançam o SDK só pela `parser/factory.ts` para injetar o parser.
+
+### Worker de turno (ADR 0004 §4.1/§4.5, PER-04)
+
+- A ingestão só grava o `phone.message.inbound` e, depois do COMMIT (`ctx.afterCommit`), acorda o
+  `AgentTurnWorker` (`src/agent/TurnWorker.ts`). O turno roda fora da transação do evento.
+- Fila reconstruível: mensagem sem `agent_decisions` e sem marcador (`agent.inbound_ignored`,
+  `agent.turn_failed`), recebida há menos de `LW_AGENT_INBOUND_MAX_AGE_S`. Nada fica só em
+  memória; a varredura periódica (`LW_AGENT_WORKER_POLL_MS`) cobre reinícios e outras instâncias.
+  Mais velha que a janela: marcador `inbound_stale`, sem resposta.
+- `AgentService.processInbound`: preparo (transação curta, contexto só do NPC) → parse fora de
+  transação (LLM sob o orçamento; falhou, recai nas regras com `fallback_reason` `timeout`,
+  `schema_invalid` ou `api_error`; com o LLM ligado o prazo é elevado acima de
+  `LW_LLM_TIMEOUT_MS × (1 + LW_LLM_MAX_RETRIES)`) →
+  decisão numa transação (lock do evento → lock do NPC → relógio → seq) → resposta numa 2ª
+  transação, `phone.send_message` com chave `decision:<id>:reply` e `agent_decisions.replied_at`.
+- Reinício entre a decisão e a resposta: o worker recompõe a resposta da decisão gravada
+  (`agent_decisions.decision`, `reply_target`), sem reparsear.
+- Ordem por cidadão: grupos por número do NPC em série, na ordem de `ingest_seq`; dentro do lock
+  do NPC, mensagem anterior ainda pendente adia a posterior (`deferred`). NPCs diferentes rodam
+  em paralelo até `LW_AGENT_WORKER_CONCURRENCY`. Erro transitório deixa o evento na fila (backoff).
+- Erro não transitório em qualquer fase do turno (contexto, parse, decisão) vira
+  `agent.turn_failed` com resposta neutra: a fila do NPC nunca trava.
+- Destinatário validado e normalizado contra o contrato de `phone.send_message` (número só com
+  dígitos, citizenid alfanumérico) antes de criar tarefa; inválido ⇒ `agent.inbound_ignored`
+  (`reply_target_invalid`), sem tarefa nem comando. Erro permanente ao enfileirar a resposta
+  (`InvalidCommandError`/`ZodError`) ⇒ `agent.reply_failed` + `replied_at` preenchido (desfecho
+  final). Erro de rede ou de conexão (SQLSTATE transitório ou sem SQLSTATE, como "Connection
+  terminated", `ECONNRESET`) é transitório: a resposta fica pendente e o worker repete.
+- Mensagens velhas demais são marcadas na partida e a cada 60 s, com `pg_try_advisory_xact_lock`
+  no lock do evento (4101): evento com turno numa transação, ou em andamento nesta instância, fica
+  para a próxima varredura.
+- Limitações conhecidas entre instâncias: (1) duas instâncias podem chamar o LLM para o mesmo
+  evento (o lock do evento só vale dentro de cada transação; só uma decisão é gravada, a outra é
+  descartada como `duplicate`, mas o custo da chamada fica); (2) a ordem das RESPOSTAS de duas
+  mensagens seguidas do mesmo NPC pode inverter entre instâncias (as decisões saem na ordem, a 2ª
+  transação de cada uma corre em paralelo).
 
 ## Memória e contexto do agente (ADR 0004 §4.2 e §9, F2-03)
 
