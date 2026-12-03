@@ -61,6 +61,14 @@ async function mvpDb(name: string, seed = 's1'): Promise<TestDatabase> {
   return db;
 }
 
+/**
+ * Tira a trava slice_protagonist do seed (#44) para testar o caminho comum de Carlos, Marta e
+ * Lucas; a proteção em si tem teste próprio.
+ */
+async function unlockSlice(pool: Pool): Promise<void> {
+  await pool.query(`UPDATE citizens SET demotion_locked_reason = NULL WHERE demotion_locked_reason = 'slice_protagonist'`);
+}
+
 /** Roda os fluxos de um tick N numa transação própria (como o agendador faria). */
 async function flowsAt(pool: Pool, tickNo: bigint, opts: FlowOptions): Promise<FlowReport> {
   return withTransaction(pool, (client) =>
@@ -268,6 +276,7 @@ describe('fluxos por coorte', () => {
 describe('individualizados', () => {
   it('óbito de individualizado pelo tick usa markCitizenDead: evento death por episódio, causa do tick', async () => {
     const db = await mvpDb('flw_ind_death');
+    await unlockSlice(db.pool);
     const alive = (await db.pool.query(`SELECT count(*)::int AS n FROM citizens WHERE kind = 'npc' AND population_tier = 'individual' AND status = 'alive'`)).rows[0].n;
     const rates = resolvePopulationRates({
       mortality: { '0_4': 50, '5_14': 50, '15_24': 50, '25_34': 50, '35_44': 50, '45_54': 50, '55_64': 50, '65_plus': 50 },
@@ -288,6 +297,7 @@ describe('individualizados', () => {
 
   it('quem está em deslocamento, com tarefa não terminal ou materializado não morre pelo fluxo', async () => {
     const db = await mvpDb('flw_ind_protect');
+    await unlockSlice(db.pool);
     const { carlos, marta, lucas } = SEED_IDS.citizens;
     const others = (
       await db.pool.query<{ id: string }>(
@@ -380,7 +390,8 @@ describe('individualizados', () => {
     expect(await babiesIn(SEED_IDS.household)).toBe(0);
     expect(await babiesIn(locked.household_id)).toBe(0);
     const allMort = Object.fromEntries(['0_4', '5_14', '15_24', '25_34', '35_44', '45_54', '55_64', '65_plus'].map((b) => [b, 50]));
-    const deaths = await flowsAt(db.pool, TICK0 + 1n, { seed: 's', rates: resolvePopulationRates({ mortality: allMort }), dtYears: 1 });
+    // Sem a flag: só a trava slice_protagonist (do seed, #44) protege a família do Carlos.
+    const deaths = await flowsAt(db.pool, TICK0 + 1n, { seed: 's', rates: resolvePopulationRates({ mortality: allMort }), dtYears: 1, protectSlice: false });
     expect(deaths.individualDeaths).toBeGreaterThan(0);
     const st = await db.pool.query(`SELECT id, status FROM citizens WHERE id = ANY($1::uuid[])`, [[carlos, marta, lucas, locked.id]]);
     expect(st.rows.every((r) => r.status === 'alive')).toBe(true);
@@ -390,6 +401,7 @@ describe('individualizados', () => {
 
   it('nascimento em família individualizada: cidadão novo no domicílio, evento birth; um por domicílio e sem repetir', async () => {
     const db = await mvpDb('flw_fam_birth');
+    await unlockSlice(db.pool);
     const rates = resolvePopulationRates({ fertility: { '15_24': 50, '25_34': 50, '35_44': 50, '45_54': 50 }, mortality: { '0_4': 0 } });
     const totalBefore = await stateTotal(db.pool);
     const r1 = await flowsAt(db.pool, TICK0, { seed: 'b', rates, dtYears: 1, protectSlice: false });
@@ -503,7 +515,7 @@ describe('morte e emprego', () => {
 });
 
 describe('um ano virtual acelerado', () => {
-  it('365 ticks demographic com as taxas padrão: a conta fecha (§6.4) e R1–R3 ok em todos os ticks', async () => {
+  it('um ano em 52 ticks demographic semanais com as taxas padrão: a conta fecha (§6.4) e R1–R3 ok em todos os ticks', async () => {
     const db = await mvpDb('flw_year');
     let t = 0;
     const clock = await VirtualClock.resume(db.pool, { scale: DAY_S, realNow: () => t });
@@ -514,13 +526,14 @@ describe('um ano virtual acelerado', () => {
       clock,
       registry,
       logger,
-      intervals: { fast: 3650 * DAY_S, medium: 3650 * DAY_S, slow: 3650 * DAY_S, demographic: DAY_S },
+      // Tick semanal (Δt = 7 dias): o mesmo ano com 1/7 das transações (a suíte roda em paralelo).
+      intervals: { fast: 3650 * DAY_S, medium: 3650 * DAY_S, slow: 3650 * DAY_S, demographic: 7 * DAY_S },
       maxCatchUp: 400,
     });
     expect((await scheduler.runDue()).filter((r) => r.kind === 'demographic')).toHaveLength(1);
-    t += 365 * 1000; // 365 dias virtuais
+    t += 364 * 1000; // 364 dias virtuais = 52 semanas
     const ran = (await scheduler.runDue()).filter((r) => r.kind === 'demographic');
-    expect(ran).toHaveLength(365);
+    expect(ran).toHaveLength(52);
 
     const sums = await sumByType(db.pool);
     const births = sums.birth ?? 0;
@@ -541,7 +554,7 @@ describe('um ano virtual acelerado', () => {
     const rec = await db.pool.query<{ n: number; ok: number }>(
       `SELECT count(*)::int AS n, count(*) FILTER (WHERE ok)::int AS ok FROM population_reconciliations`,
     );
-    expect(rec.rows[0]).toEqual({ n: 366, ok: 366 });
+    expect(rec.rows[0]).toEqual({ n: 53, ok: 53 });
     // Retomar depois (reinício): nenhum tick a mais, nenhum evento duplicado.
     const events = (await db.pool.query('SELECT count(*)::int AS n FROM demographic_events')).rows[0].n;
     expect((await scheduler.runDue()).filter((r) => r.kind === 'demographic')).toHaveLength(0);
