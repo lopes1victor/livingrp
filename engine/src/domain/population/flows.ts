@@ -247,13 +247,13 @@ async function individualDeaths(ctx: FlowCtx, opts: FlowOptions, dt: number, rep
     `SELECT c.id, extract(year FROM age($1::timestamptz, c.birth_date::timestamptz))::int AS age
        FROM citizens c
       WHERE ${DEATH_ELIGIBLE}
-        -- Só quem já era contado ANTES deste tick: um recém-nascido (ou promovido) deste tick não
-        -- sorteia óbito nele. Sem isso, reexecutar o mesmo tick (retry/recuperação) sorteava óbito
-        -- para quem nasceu na primeira execução, e o retry deixava de ser neutro.
+        -- Quem entrou por este mesmo tick (recém-nascido dele) não sorteia óbito nele. Sem isso,
+        -- reexecutar o tick (retry/recuperação) sorteava óbito para quem nasceu na primeira
+        -- execução, e o retry deixava de ser neutro.
         AND NOT EXISTS (SELECT 1 FROM demographic_moves dm JOIN demographic_events de ON de.id = dm.event_id
-                         WHERE dm.citizen_id = c.id AND dm.delta = 1 AND de.virtual_time >= $1::timestamptz)
+                         WHERE dm.citizen_id = c.id AND dm.delta = 1 AND de.caused_by = $4)
       ORDER BY c.id`,
-    [ctx.virtualTime, slice.citizens, slice.households],
+    [ctx.virtualTime, slice.citizens, slice.households, ctx.causedBy],
   );
   await opts.hooks?.afterDeathCandidates?.(rows.map((r) => r.id));
   for (const r of rows) {
