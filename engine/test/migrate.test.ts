@@ -208,10 +208,8 @@ describe('runner de migrações', () => {
   });
 
   it('0035 (AGR-02) em qualquer ordem relativa à 0033 e à 0034 (regra 3): o mesmo esquema', async () => {
-    // A 0033 (governo, #80) e a 0034 (justiça, etapa 2) não existem neste main: estas duas são
-    // substitutas que mexem em objetos alheios à 0035, nas posições em que elas chegarão.
-    const standIn33 = `CREATE TABLE standin_0033 (id uuid PRIMARY KEY DEFAULT gen_random_uuid());
-`;
+    // A 0033 (governo, #80) é a real; a 0034 (justiça, etapa 2) ainda não existe: uma substituta que
+    // mexe em objetos alheios à 0035, na posição em que ela chegará.
     const standIn34 = `CREATE TABLE standin_0034 (id uuid PRIMARY KEY DEFAULT gen_random_uuid());
 ALTER TABLE tasks ADD COLUMN standin_0034 text;
 `;
@@ -242,24 +240,25 @@ ALTER TABLE tasks ADD COLUMN standin_0034 text;
         for (const [name, sql] of Object.entries(files)) await writeFile(join(dir, name), sql);
         return dir;
       };
-      const standIns = { '0033_standin.sql': standIn33, '0034_standin.sql': standIn34 };
+      const standIns = { '0034_standin.sql': standIn34 };
+      const no35 = '0035_agressao_regras_briga.sql';
+      const no33 = '0033_governo_nucleo.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
       await runMigrations(normal.pool, { dir: await mk(standIns, []) });
-      // A 0035 primeiro; 0033 e 0034 chegam depois (banco existente recebe pendentes fora de ordem).
+      const full = await mk(standIns, []);
+      // A 0035 antes da 0033 e da 0034: as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      const earlyDir = await mk({}, ['0035_agressao_regras_briga.sql']);
-      await runMigrations(early.pool, { dir: earlyDir });
-      const full = await mk(standIns, []);
+      await runMigrations(early.pool, { dir: await mk({}, [no35, no33]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual(['0033_standin.sql', '0034_standin.sql', '0035_agressao_regras_briga.sql']);
+      expect(second.applied).toEqual([no33, '0034_standin.sql', no35]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
       dbs.push(mid);
-      await runMigrations(mid.pool, { dir: await mk({ '0033_standin.sql': standIn33 }, []) });
+      await runMigrations(mid.pool, { dir: await mk({}, []) });
       const last = await runMigrations(mid.pool, { dir: full });
       expect(last.applied).toEqual(['0034_standin.sql']);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
