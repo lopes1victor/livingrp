@@ -47,8 +47,8 @@ import { requireAdminToken, type AdminRateLimitOptions } from '../plugins/admin-
  *                                                (desde o #16 a causa admin: sozinha não autoriza salto)
  * As duas são idempotentes: repetir a mesma ação devolve changed=false e não muda o domínio.
  * Toda ação (inclusive a repetição) grava uma linha em admin_actions com operador, causa e nota.
- * Freio por IP (429): limite de requisições para todos; bloqueio por tokens errados só para quem
- * erra (o token certo é conferido antes). Ver requireAdminToken.
+ * Freio por IP (429), token conferido primeiro: falhas bloqueiam só quem erra; o limite geral
+ * conta só requisições com o token válido. Ver requireAdminToken.
  *
  * Ganchos de extensão: passe `extensions` com plugins de rota extra; eles herdam o token e o
  * tratamento de erro deste escopo. O app registra `worldListings` (world_events, tasks,

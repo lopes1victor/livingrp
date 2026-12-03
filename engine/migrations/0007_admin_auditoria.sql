@@ -4,16 +4,18 @@
 -- causa ('admin:<operador>', a mesma gravada no domínio), o alvo, a nota obrigatória e o
 -- resultado. Assim o MOTIVO de uma correção fica no banco, não só no log do processo.
 -- Repetições idempotentes também são gravadas (changed = false): mostram que alguém tentou.
+-- 'world.reveal' registra uma consulta com ?reveal=1 (texto e telefone sem máscara) às
+-- listagens de eventos/comandos; não tem alvo único (target_id nulo) e changed = false.
 --
 -- Só inserção: UPDATE, DELETE e TRUNCATE são recusados (por trigger: só vale para quem não é
 -- dono da tabela; em produção o motor roda com um papel sem ownership, ver engine/README.md).
 
 CREATE TABLE admin_actions (
   id         bigserial PRIMARY KEY,
-  action     text NOT NULL CHECK (action IN ('citizen.position', 'money_request.resolve')),
+  action     text NOT NULL CHECK (action IN ('citizen.position', 'money_request.resolve', 'world.reveal')),
   operator   text NOT NULL CHECK (operator ~ '^[a-z0-9][a-z0-9_.-]{0,39}$'),
   caused_by  text NOT NULL,
-  target_id  uuid NOT NULL,
+  target_id  uuid CHECK (target_id IS NOT NULL OR action = 'world.reveal'),
   note       text NOT NULL CHECK (length(btrim(note)) BETWEEN 1 AND 500),
   changed    boolean NOT NULL,
   -- Contexto da ação (ex.: posição antes/depois; resolução e transação do ledger).

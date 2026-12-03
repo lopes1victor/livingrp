@@ -144,7 +144,7 @@ describe('autenticação do painel', () => {
     ).rejects.toThrow(/diferente de LW_BRIDGE_TOKEN/);
   });
 
-  it('freio por IP: tokens errados demais bloqueiam só quem erra; excesso de requisições dá 429', async () => {
+  it('freio por IP: tokens errados demais bloqueiam só quem erra; excesso de requisições válidas dá 429', async () => {
     let now = 1_000_000;
     const limited = await buildApp({
       config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
@@ -162,17 +162,31 @@ describe('autenticação do painel', () => {
       expect(blocked.json()).toEqual({ error: 'rate_limited' });
       expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
       expect((await get()).statusCode).toBe(429);
-      // ...mas o token certo ainda dá 200 (só o limite de requisições vale para ele).
-      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
-      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
-      // 15 requisições na janela (10 + 2 + 2 + 1 abaixo): a 16ª passa do limite, mesmo com o token certo.
-      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
+      // ...mas o token certo ainda dá 200; só as requisições válidas contam para o limite geral.
+      for (let i = 0; i < 15; i++) expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
       expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(429);
 
       now += 60_001; // nova janela: falhas e requisições zeradas
       expect((await get('Bearer errado')).statusCode).toBe(401);
-      for (let i = 0; i < 14; i++) expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
-      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(429);
+      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
+    } finally {
+      await limited.close();
+    }
+  });
+
+  it('freio por IP com os limites padrão: 312 tentativas erradas não trancam o token certo', async () => {
+    const limited = await buildApp({
+      config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
+      pool: db.pool,
+      logger: pino({ level: 'silent' }),
+    });
+    try {
+      const get = (authorization: string) =>
+        limited.inject({ method: 'GET', url: '/v1/admin/places', headers: { authorization } });
+      const codes = new Set<number>();
+      for (let i = 0; i < 312; i++) codes.add((await get('Bearer errado')).statusCode);
+      expect(codes).toEqual(new Set([401, 429]));
+      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
     } finally {
       await limited.close();
     }
@@ -512,5 +526,56 @@ describe('eventos, tarefas e comandos (só leitura, via extensions)', () => {
       expect(Array.isArray(ok.json().items)).toBe(true);
       expect((await app.inject({ method: 'GET', url: path })).statusCode).toBe(401);
     }
+  });
+});
+
+describe('privacidade e paginação das listagens', () => {
+  const secret = 'Me encontra na praça, meu número novo é 5551234567';
+
+  it('mascara texto e telefone por padrão; reveal=1 mostra tudo e registra a consulta', async () => {
+    const cmd = await enqueueCommand(db.pool, {
+      type: 'phone.send_message',
+      payload: { from_number: '5550100001', to_citizenid: 'ABC123', to_number: '5551234567', text: secret },
+      causedBy: 'teste:privacidade',
+    });
+    const find = (body: { items: { id: string; payload: Record<string, unknown> }[] }) => body.items.find((c) => c.id === cmd.id)!;
+
+    const masked = await app.inject({ method: 'GET', url: '/v1/admin/commands?type=phone.send_message', headers: asAdmin });
+    expect(masked.statusCode).toBe(200);
+    expect(masked.json().revealed).toBe(false);
+    expect(masked.body).not.toContain('5551234567');
+    expect(masked.body).not.toContain('praça');
+    expect(find(masked.json()).payload).toMatchObject({ text: expect.stringMatching(/^\[oculto/), to_number: '•••67', from_number: '•••01' });
+
+    // Sem operador/nota não revela.
+    expect((await app.inject({ method: 'GET', url: '/v1/admin/commands?reveal=1', headers: asAdmin })).statusCode).toBe(400);
+
+    const before = await db.pool.query(`SELECT count(*)::int AS n FROM admin_actions WHERE action = 'world.reveal'`);
+    const shown = await app.inject({
+      method: 'GET',
+      url: `/v1/admin/commands?type=phone.send_message&reveal=1&operator=ana&note=${encodeURIComponent('denúncia de assédio')}`,
+      headers: asAdmin,
+    });
+    expect(shown.statusCode).toBe(200);
+    expect(shown.json().revealed).toBe(true);
+    expect(find(shown.json()).payload).toMatchObject({ text: secret, to_number: '5551234567' });
+    const { rows } = await db.pool.query(
+      `SELECT operator, caused_by, target_id, note, detail FROM admin_actions WHERE action = 'world.reveal' ORDER BY id`,
+    );
+    expect(rows.length).toBe(before.rows[0].n + 1);
+    expect(rows.at(-1)).toMatchObject({
+      operator: 'ana',
+      caused_by: 'admin:ana',
+      target_id: null,
+      note: 'denúncia de assédio',
+      detail: { what: 'commands', filters: { type: 'phone.send_message', limit: 50 } },
+    });
+  });
+
+  it('parâmetro desconhecido (offset) e limit acima de 200 dão 400', async () => {
+    for (const path of ['/v1/admin/events?offset=50', '/v1/admin/commands?offset=1', '/v1/admin/tasks?page=2', '/v1/admin/events?limit=201']) {
+      expect((await app.inject({ method: 'GET', url: path, headers: asAdmin })).statusCode).toBe(400);
+    }
+    expect((await app.inject({ method: 'GET', url: '/v1/admin/events?limit=200', headers: asAdmin })).statusCode).toBe(200);
   });
 });

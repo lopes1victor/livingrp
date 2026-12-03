@@ -49,15 +49,19 @@ npm run build && npm start
   operador, e toda leitura e ação vai à API com `Authorization: Bearer $LW_ADMIN_TOKEN`.
   Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos, `money_requests`
   (os `uncertain` primeiro) e, pelo gancho `extensions` (`src/http/admin/world-listings.ts`),
-  eventos do mundo, tarefas e comandos da ponte (`GET /v1/admin/events|tasks|commands`). Ações, sempre com nota e causa `admin:<operador>`:
+  eventos do mundo, tarefas e comandos da ponte (`GET /v1/admin/events|tasks|commands`; só `limit`,
+  1..200, dos mais recentes; parâmetro desconhecido como `offset` dá 400). Nelas o texto das
+  mensagens e os telefones vêm mascarados; `?reveal=1&operator=&note=` mostra tudo e grava a
+  consulta em `admin_actions` (`world.reveal`). Ações, sempre com nota e causa `admin:<operador>`:
   conciliar um pedido `uncertain` (`POST /v1/admin/money-requests/:id/resolve`) e corrigir a
   posição de um NPC (`POST /v1/admin/citizens/:id/position`, salto direto com `directJump`
   autorizado pelo operador). As duas são idempotentes e gravam operador, causa e nota em
   `admin_actions` (só inserção), inclusive as repetições; a correção de posição grava a linha
   na mesma transação da mudança.
-  Freio por IP: 300 requisições por minuto para todos e, depois de 10 tokens errados, 429 com
-  `retry-after` até o fim do minuto para quem manda token errado ou nenhum. O token é conferido
-  antes desse bloqueio: quem tem o token certo continua entrando (só o limite de requisições vale).
+  Freio por IP, com o token conferido primeiro: token errado ou ausente conta só como falha e,
+  depois de 10, recebe 429 com `retry-after` até o fim do minuto; o limite de 300 requisições
+  por minuto vale só para requisições com o token certo. Tentativas erradas, quantas forem, não
+  trancam o operador.
   **Papel do banco em produção:** o "só inserção" de `admin_actions` (e das outras tabelas
   append-only) é feito por trigger, e o dono da tabela pode desligar trigger ou forjar linhas.
   Rode o motor com um papel que **não** seja dono das tabelas (nem superusuário), com só

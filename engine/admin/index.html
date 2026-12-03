@@ -75,9 +75,11 @@
         <select name="what"><option value="events">eventos</option><option value="tasks">tarefas</option><option value="commands">comandos da ponte</option></select>
         <input name="status" placeholder="status (tarefas/comandos)">
         <input name="type" placeholder="tipo (eventos/comandos)">
+        <label><input type="checkbox" name="reveal" value="1"> revelar texto e telefone</label>
         <button type="submit">Listar</button>
       </form>
-      <p class="muted">Só leitura: os 100 mais recentes.</p>
+      <p class="muted">Só leitura: os 100 mais recentes (máximo da API: 200). Texto de mensagem e telefone
+        vêm mascarados; revelar pede um motivo e fica registrado em admin_actions.</p>
       <table>
         <thead id="world-head"></thead>
         <tbody id="world-body"></tbody>

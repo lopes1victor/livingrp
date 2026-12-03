@@ -5,12 +5,12 @@ import { extractBearer, tokenMatches } from './bridge-auth.js';
 export interface AdminRateLimitOptions {
   /** Janela fixa, em ms. */
   windowMs: number;
-  /** Requisições por IP por janela (qualquer resultado). */
+  /** Requisições COM O TOKEN VÁLIDO por IP por janela. Token errado não conta aqui. */
   maxRequests: number;
   /**
-   * Tokens errados por IP por janela; ao chegar nele, o IP fica bloqueado até a janela acabar
-   * para tokens errados ou ausentes. Quem manda o token certo nunca é trancado por isso: só
-   * conta para maxRequests.
+   * Tokens errados (ou ausentes) por IP por janela; passado o limite, o IP recebe 429 até a
+   * janela acabar, mas só para tokens errados ou ausentes. Quem manda o token certo nunca é
+   * trancado por isso (nem por quantas tentativas erradas houver).
    */
   maxAuthFailures: number;
   /** Relógio injetável (testes). */
@@ -52,7 +52,7 @@ class IpWindows {
     return Math.max(1, Math.ceil((w.resetAt - now) / 1000));
   }
 
-  /** Conta a requisição; devolve os segundos de espera se o IP passou do limite de requisições. */
+  /** Conta uma requisição com token válido; devolve a espera se o IP passou do limite. */
   hit(ip: string): number | null {
     const w = this.get(ip);
     w.requests += 1;
@@ -68,9 +68,9 @@ class IpWindows {
 }
 
 /**
- * Registra hooks onRequest que (1) freiam por IP e (2) exigem o token do painel admin
+ * Registra hooks onRequest que (1) exigem o token do painel admin
  * (LW_ADMIN_TOKEN) em "Authorization: Bearer <token>", comparado em tempo constante
- * (mesma função da ponte). Deve ser chamado dentro do escopo encapsulado das rotas /v1/admin/*.
+ * (mesma função da ponte), e (2) freiam por IP (falhas para quem erra, requisições para quem acerta). Deve ser chamado dentro do escopo encapsulado das rotas /v1/admin/*.
  *
  * O token da ponte NÃO serve aqui (config e buildApp recusam os dois iguais), e o token
  * admin não serve nas rotas da ponte: são escopos e segredos separados.
@@ -92,10 +92,9 @@ export function requireAdminToken(
         .header('cache-control', 'no-store')
         .send({ error: 'rate_limited' });
     };
-    const wait = windows.hit(request.ip);
-    if (wait !== null) return limited(wait, 'admin: limite de requisições por IP');
-    // O token é conferido ANTES do bloqueio por falhas: quem tem o token certo não fica
-    // trancado porque outro processo no mesmo IP errou (só vale o limite de requisições).
+    // O token é conferido PRIMEIRO. Sem token válido a requisição conta só como falha (e é
+    // bloqueada depois de maxAuthFailures); o limite geral vale só para quem tem o token. Assim
+    // nenhuma quantidade de tentativas erradas no mesmo IP tranca o operador.
     const received = extractBearer(request.headers.authorization);
     if (received === undefined || !tokenMatches(received, expected)) {
       const blocked = windows.fail(request.ip);
@@ -107,5 +106,7 @@ export function requireAdminToken(
         .header('cache-control', 'no-store')
         .send({ error: 'unauthorized' });
     }
+    const wait = windows.hit(request.ip);
+    if (wait !== null) return limited(wait, 'admin: limite de requisições por IP');
   });
 }

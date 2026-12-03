@@ -442,6 +442,13 @@ async function loadWorld() {
   const view = WORLD_VIEWS[fields.what] || WORLD_VIEWS.events;
   const params = new URLSearchParams({ limit: '100' });
   for (const [key, value] of Object.entries(view.query(fields))) if (value) params.set(key, String(value).trim());
+  if (fields.reveal === '1') {
+    const note = (window.prompt('Motivo para revelar texto e telefone (vai para admin_actions):') || '').trim();
+    if (!note) return setStatus('Sem motivo, a listagem não é revelada.', true);
+    params.set('reveal', '1');
+    params.set('operator', state.operator);
+    params.set('note', note);
+  }
   try {
     const data = await api(`/${fields.what}?${params}`);
     $('#world-head').replaceChildren(el('tr', {}, ...view.head.map((h) => el('th', {}, h))));
