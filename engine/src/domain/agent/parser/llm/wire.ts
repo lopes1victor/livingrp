@@ -153,7 +153,8 @@ function toIntent(w: WireIntent, i: number): unknown {
   };
   switch (w.kind) {
     case 'PICKUP_PLAYER': {
-      const pickup = place(w.place, i) ?? fail(i, 'PICKUP_PLAYER sem lugar de embarque');
+      // Sem lugar dito ("vem me buscar"): onde o contato está, como nas regras.
+      const pickup = place(w.place, i) ?? { kind: 'requester_position' as const };
       const thenTo = place(w.then_place, i);
       return { kind: w.kind, pickup, ...(thenTo ? { then_to: thenTo } : {}), ...common };
     }

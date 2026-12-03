@@ -38,7 +38,9 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0032 | Hora virtual da entrada no domicílio: `household_members.joined_virtual_at` (gerador, nascimento e seed; backfill pelo evento do livro demográfico com movimento +1 do cidadão gravado até a entrada) | feat/F4-01-entrada-virtual | 0001, 0017, 0030 | main |
 | 0033 | Governo jogável, parte 1 (ADR 0011): `jurisdictions`, `parties` e `offices` (listas fechadas), `party_affiliations`, `party_lists`, `council_seats`, `mandates` (+ `mandate_events`, só acréscimo), `elections`/`election_results`, `gov_rules_versions`, `fiscal_params`, `gov_treasury_weeks`, `gov_cohort_tax_bases`, `gov_treasury_checks` (E6), `opinion_snapshots`; `gov:cohort_tax:` em `lw_world_tick_issue_key_allowed` e na mensagem de `lw_ledger_check_restricted` (mesmo corpo da 0023). Não insere NPC nem região (Paleto Bay e os eleitos vêm do seed) | feat/F5-01-governo-p1 | 0001, 0004, 0017, 0023 | em revisão |
 
-Próximo livre: 0036 (0034 reservada para a etapa 2 da justiça, ADR 0009; 0035 reservada para a AGR-02).
+| 0037 | Ofertas pendentes do agente (ADR 0004 §4.6): `agent_offers` (overtime_fee, delay, raise, pickup_place; PendingOffer inteira com o `replay`, uma pendente por par NPC ↔ jogador) e índices da oferta mais recente do par em `agent_offers` e `job_offers`. job_wage continua em `job_offers` (0008). Só objetos novos (IF NOT EXISTS) | fix/contratar-pelo-celular | 0001, 0008 | em revisão |
+
+Próximo livre: 0038 (0034 reservada para a etapa 2 da justiça, ADR 0009; 0035 reservada para a AGR-02; 0036 reservada por outra frente).
 
 ## Regras
 
