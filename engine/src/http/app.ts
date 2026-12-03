@@ -6,6 +6,7 @@ import { CommandOutbox } from '../commands/outbox.js';
 import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
 import { EventHandlerRegistry } from '../events/registry.js';
+import { worldListings } from './admin/world-listings.js';
 import type { AdminRateLimitOptions } from './plugins/admin-auth.js';
 import { adminRoutes } from './routes/admin.js';
 import { bridgeCommandsRoutes } from './routes/bridge-commands.js';
@@ -90,6 +91,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     await app.register(adminRoutes, {
       token: deps.config.LW_ADMIN_TOKEN,
       pool: deps.pool,
+      // Leitura de eventos, tarefas e comandos (#10, #26) pelo gancho de extensões.
+      extensions: [worldListings],
       ...(deps.adminRateLimit ? { rateLimit: deps.adminRateLimit } : {}),
     });
   }

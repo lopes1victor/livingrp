@@ -47,10 +47,12 @@ import { requireAdminToken, type AdminRateLimitOptions } from '../plugins/admin-
  *                                                (desde o #16 a causa admin: sozinha não autoriza salto)
  * As duas são idempotentes: repetir a mesma ação devolve changed=false e não muda o domínio.
  * Toda ação (inclusive a repetição) grava uma linha em admin_actions com operador, causa e nota.
- * Freio por IP (429) antes do token: ver requireAdminToken.
+ * Freio por IP (429): limite de requisições para todos; bloqueio por tokens errados só para quem
+ * erra (o token certo é conferido antes). Ver requireAdminToken.
  *
- * Ganchos para o PR #10 (world_events, tasks, bridge_commands): passe `extensions`
- * com plugins de rota extra; eles herdam o token e o tratamento de erro deste escopo.
+ * Ganchos de extensão: passe `extensions` com plugins de rota extra; eles herdam o token e o
+ * tratamento de erro deste escopo. O app registra `worldListings` (world_events, tasks,
+ * bridge_commands; só leitura, em ../admin/world-listings.ts).
  */
 
 export type AdminExtension = (scope: FastifyInstance, ctx: { pool: Pool }) => Promise<void>;
@@ -250,24 +252,22 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
       throw new CitizenInvariantError('invalid_input', 'só a posição de NPC é corrigida pelo painel');
     }
 
-    // moveCitizen abre a própria transação (recebe Pool), então a linha de auditoria é gravada
-    // logo depois. Se essa gravação falhar, a resposta é 500 e repetir a ação é seguro: a
-    // posição já está certa (changed=false) e a auditoria é gravada nessa repetição.
-    const done = async (changed: boolean, citizen: typeof before, vehicleMoved: string | null) => {
-      const entry = {
-        action: 'citizen.position' as const,
-        operator: body.operator,
-        targetId: id,
-        note: body.note,
-        changed,
-        detail: { from: before.logical_position, to: body.to, vehicle_moved: vehicleMoved },
-      };
-      await recordAction(pool, entry);
-      audit(request, { ...entry, caused_by: causedBy });
+    const entryFor = (changed: boolean, vehicleMoved: string | null) => ({
+      action: 'citizen.position' as const,
+      operator: body.operator,
+      targetId: id,
+      note: body.note,
+      changed,
+      detail: { from: before.logical_position, to: body.to, vehicle_moved: vehicleMoved },
+    });
+    const respond = (changed: boolean, citizen: typeof before, vehicleMoved: string | null) => {
+      audit(request, { ...entryFor(changed, vehicleMoved), caused_by: causedBy });
       return { changed, citizen, vehicle_moved: vehicleMoved, caused_by: causedBy };
     };
 
     try {
+      // A linha de auditoria entra na MESMA transação da mudança de posição (inTransaction):
+      // não existe posição corrigida sem registro, nem registro de correção que não aconteceu.
       const result = await moveCitizen(pool, {
         citizenId: id,
         to: body.to,
@@ -276,13 +276,18 @@ export async function adminApiRoutes(app: FastifyInstance, opts: AdminRoutesOpti
         // explicitamente, e o domínio registra o salto em log (authorized_by).
         directJump: { authorizedBy: body.operator, logger: request.log },
         ...(body.expected_from !== undefined ? { expectedFrom: body.expected_from } : {}),
+      }, {
+        inTransaction: (client, r) => recordAction(client, entryFor(r.changed, r.vehicleMoved)),
       });
-      return await done(result.changed, result.citizen, result.vehicleMoved);
+      return respond(result.changed, result.citizen, result.vehicleMoved);
     } catch (error) {
       // Repetição da mesma correção: a posição já é a pedida, então nada a fazer (idempotente).
       if (error instanceof CitizenInvariantError && error.code === 'position_conflict') {
         const now = await getCitizen(pool, id);
-        if (now && samePosition(now.logical_position, body.to)) return await done(false, now, null);
+        if (now && samePosition(now.logical_position, body.to)) {
+          await recordAction(pool, entryFor(false, null));
+          return respond(false, now, null);
+        }
       }
       throw error;
     }

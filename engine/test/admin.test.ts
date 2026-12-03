@@ -8,6 +8,7 @@ import {
   issueFromWorld,
   requestChargePlayer,
 } from '../src/domain/ledger/index.js';
+import { enqueueCommand } from '../src/commands/outbox.js';
 import { buildApp } from '../src/http/app.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
@@ -143,25 +144,34 @@ describe('autenticação do painel', () => {
     ).rejects.toThrow(/diferente de LW_BRIDGE_TOKEN/);
   });
 
-  it('freio por IP: tokens errados demais bloqueiam até a janela acabar; excesso de requisições dá 429', async () => {
+  it('freio por IP: tokens errados demais bloqueiam só quem erra; excesso de requisições dá 429', async () => {
     let now = 1_000_000;
     const limited = await buildApp({
       config: { LW_BRIDGE_TOKEN: BRIDGE_TOKEN, LW_ADMIN_TOKEN: ADMIN_TOKEN },
       pool: db.pool,
       logger: pino({ level: 'silent' }),
-      adminRateLimit: { windowMs: 60_000, maxRequests: 6, maxAuthFailures: 3, now: () => now },
+      adminRateLimit: { windowMs: 60_000, maxRequests: 15, maxAuthFailures: 10, now: () => now },
     });
     try {
-      const get = (authorization: string) =>
-        limited.inject({ method: 'GET', url: '/v1/admin/places', headers: { authorization } });
-      for (let i = 0; i < 3; i++) expect((await get('Bearer errado')).statusCode).toBe(401);
-      const blocked = await get(`Bearer ${ADMIN_TOKEN}`);
+      const get = (authorization?: string) =>
+        limited.inject({ method: 'GET', url: '/v1/admin/places', headers: authorization ? { authorization } : {} });
+      for (let i = 0; i < 10; i++) expect((await get('Bearer errado')).statusCode).toBe(401);
+      // Depois de 10 falhas o IP está bloqueado para token errado ou ausente...
+      const blocked = await get('Bearer errado');
       expect(blocked.statusCode).toBe(429);
       expect(blocked.json()).toEqual({ error: 'rate_limited' });
       expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+      expect((await get()).statusCode).toBe(429);
+      // ...mas o token certo ainda dá 200 (só o limite de requisições vale para ele).
+      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
+      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
+      // 15 requisições na janela (10 + 2 + 2 + 1 abaixo): a 16ª passa do limite, mesmo com o token certo.
+      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
+      expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(429);
 
-      now += 60_001; // nova janela
-      for (let i = 0; i < 6; i++) expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
+      now += 60_001; // nova janela: falhas e requisições zeradas
+      expect((await get('Bearer errado')).statusCode).toBe(401);
+      for (let i = 0; i < 14; i++) expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(200);
       expect((await get(`Bearer ${ADMIN_TOKEN}`)).statusCode).toBe(429);
     } finally {
       await limited.close();
@@ -382,6 +392,42 @@ describe('corrigir posição de cidadão', () => {
     ]);
   });
 
+  it('auditoria na mesma transação: se a linha de admin_actions falha, a posição não muda', async () => {
+    const before = (await app.inject({ method: 'GET', url: `/v1/admin/citizens/${CARLOS}`, headers: asAdmin })).json();
+    const logCount = async () =>
+      Number(
+        (await db.pool.query<{ n: string }>('SELECT count(*) AS n FROM citizen_position_log WHERE citizen_id = $1', [CARLOS]))
+          .rows[0]!.n,
+      );
+    const logBefore = await logCount();
+    await db.pool.query(`
+      CREATE FUNCTION test_fail_admin_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'auditoria indisponível (teste)'; END $$;
+      CREATE TRIGGER test_fail_admin_audit BEFORE INSERT ON admin_actions
+        FOR EACH ROW WHEN (NEW.note = 'falha-auditoria') EXECUTE FUNCTION test_fail_admin_audit();
+    `);
+    try {
+      const res = await app.inject({
+        method: 'POST',
+        url: `/v1/admin/citizens/${CARLOS}/position`,
+        headers: asAdmin,
+        payload: {
+          operator: 'ana',
+          to: { kind: 'at_place', place_id: SEED_IDS.places.taxiStand },
+          expected_from: before.citizen.logical_position,
+          note: 'falha-auditoria',
+        },
+      });
+      expect(res.statusCode).toBe(500);
+    } finally {
+      await db.pool.query('DROP TRIGGER test_fail_admin_audit ON admin_actions; DROP FUNCTION test_fail_admin_audit()');
+    }
+    const after = (await app.inject({ method: 'GET', url: `/v1/admin/citizens/${CARLOS}`, headers: asAdmin })).json();
+    expect(after.citizen.logical_position).toEqual(before.citizen.logical_position);
+    expect(await logCount()).toBe(logBefore);
+    expect((await adminActions(CARLOS)).some((a) => a.note === 'falha-auditoria')).toBe(false);
+  });
+
   it('posição mudou desde que o operador olhou: 409', async () => {
     const res = await app.inject({
       method: 'POST',
@@ -431,5 +477,40 @@ describe('corrigir posição de cidadão', () => {
       payload: { operator: 'ana', to: { kind: 'at_place', place_id: SEED_IDS.places.cityHall }, note: 'x' },
     });
     expect(missing.statusCode).toBe(404);
+  });
+});
+
+describe('eventos, tarefas e comandos (só leitura, via extensions)', () => {
+  it('lista comandos da ponte, filtra e valida a query', async () => {
+    for (let i = 0; i < 2; i++) {
+      await enqueueCommand(db.pool, {
+        type: 'npc.dematerialize',
+        payload: { citizen_id: CARLOS, task_id: randomUUID() },
+        causedBy: 'teste:admin',
+      });
+    }
+    const all = await app.inject({ method: 'GET', url: '/v1/admin/commands?limit=200', headers: asAdmin });
+    expect(all.statusCode).toBe(200);
+    const items = all.json().items as { seq: string; type: string; status: string }[];
+    expect(items.filter((c) => c.type === 'npc.dematerialize').length).toBeGreaterThanOrEqual(2);
+    const seqs = items.map((c) => Number(c.seq));
+    expect(seqs).toEqual([...seqs].sort((a, b) => b - a));
+
+    const pending = await app.inject({ method: 'GET', url: '/v1/admin/commands?status=pending', headers: asAdmin });
+    expect(pending.statusCode).toBe(200);
+    expect((pending.json().items as { status: string }[]).every((c) => c.status === 'pending')).toBe(true);
+
+    expect((await app.inject({ method: 'GET', url: '/v1/admin/commands?status=xyz', headers: asAdmin })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/v1/admin/tasks?citizen_id=abc', headers: asAdmin })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'GET', url: '/v1/admin/events?limit=0', headers: asAdmin })).statusCode).toBe(400);
+  });
+
+  it('eventos e tarefas respondem lista; tudo exige o token admin', async () => {
+    for (const path of ['/v1/admin/events', `/v1/admin/tasks?citizen_id=${CARLOS}`, '/v1/admin/commands']) {
+      const ok = await app.inject({ method: 'GET', url: path, headers: asAdmin });
+      expect(ok.statusCode).toBe(200);
+      expect(Array.isArray(ok.json().items)).toBe(true);
+      expect((await app.inject({ method: 'GET', url: path })).statusCode).toBe(401);
+    }
   });
 });

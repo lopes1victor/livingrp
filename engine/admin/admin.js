@@ -112,6 +112,7 @@ for (const button of document.querySelectorAll('#tabs button')) {
     for (const section of document.querySelectorAll('main > section')) section.hidden = section.id !== `tab-${button.dataset.tab}`;
     if (button.dataset.tab === 'accounts') loadAccounts();
     if (button.dataset.tab === 'money') loadMoney();
+    if (button.dataset.tab === 'world') loadWorld();
   });
 }
 
@@ -393,6 +394,67 @@ async function resolveMoney(row, resolution) {
     },
   );
 }
+
+// ---------------------------------------------------------------------------
+// Eventos, tarefas e comandos (só leitura)
+// ---------------------------------------------------------------------------
+
+const json = (value) => (value === null || value === undefined ? '' : JSON.stringify(value));
+
+const WORLD_VIEWS = {
+  events: {
+    head: ['#', 'Tipo', 'Ocorreu', 'Hora virtual', 'Causa', 'Payload'],
+    query: (f) => ({ type: f.type }),
+    row: (e) => [e.ingest_seq, e.type, when(e.occurred_at), when(e.virtual_time), e.caused_by || '', el('code', {}, json(e.payload))],
+  },
+  tasks: {
+    head: ['Criada', 'Tipo', 'Status', 'Cidadão', 'Cadeia', 'Causa', 'Parâmetros'],
+    query: (f) => ({ status: f.status }),
+    row: (t) => [
+      when(t.created_at),
+      t.type,
+      el('span', {}, t.status, el('div', { class: 'muted' }, t.failure_reason || '')),
+      t.assignee_name,
+      t.chain_id ? `${short(t.chain_id)}#${t.chain_seq ?? ''}` : '',
+      t.caused_by,
+      el('code', {}, json(t.params)),
+    ],
+  },
+  commands: {
+    head: ['#', 'Tipo', 'Status', 'Entregas', 'Emitido', 'Concluído', 'Causa', 'Payload / resultado'],
+    query: (f) => ({ status: f.status, type: f.type }),
+    row: (c) => [
+      c.seq,
+      c.type,
+      c.status,
+      c.delivery_count,
+      when(c.issued_at),
+      when(c.completed_at),
+      c.caused_by,
+      el('div', {}, el('code', {}, json(c.payload)), el('div', { class: 'muted' }, json(c.result)), c.reconciliation ? el('div', { class: 'uncertain' }, json(c.reconciliation)) : ''),
+    ],
+  },
+};
+
+async function loadWorld() {
+  const form = $('#world-filter');
+  const fields = Object.fromEntries(new FormData(form));
+  const view = WORLD_VIEWS[fields.what] || WORLD_VIEWS.events;
+  const params = new URLSearchParams({ limit: '100' });
+  for (const [key, value] of Object.entries(view.query(fields))) if (value) params.set(key, String(value).trim());
+  try {
+    const data = await api(`/${fields.what}?${params}`);
+    $('#world-head').replaceChildren(el('tr', {}, ...view.head.map((h) => el('th', {}, h))));
+    $('#world-body').replaceChildren(...data.items.map((item) => el('tr', {}, ...view.row(item).map((cell) => el('td', {}, cell)))));
+  } catch (error) {
+    setStatus(error.message, true);
+  }
+}
+
+$('#world-filter').addEventListener('submit', (event) => {
+  event.preventDefault();
+  loadWorld();
+});
 
 // ---------------------------------------------------------------------------
 // Início

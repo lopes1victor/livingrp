@@ -48,13 +48,20 @@ npm run build && npm start
   A página em `/admin` (arquivos em `engine/admin/`) não traz dado nenhum: pede o token e o
   operador, e toda leitura e ação vai à API com `Authorization: Bearer $LW_ADMIN_TOKEN`.
   Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos, `money_requests`
-  (os `uncertain` primeiro). Ações, sempre com nota e causa `admin:<operador>`:
+  (os `uncertain` primeiro) e, pelo gancho `extensions` (`src/http/admin/world-listings.ts`),
+  eventos do mundo, tarefas e comandos da ponte (`GET /v1/admin/events|tasks|commands`). Ações, sempre com nota e causa `admin:<operador>`:
   conciliar um pedido `uncertain` (`POST /v1/admin/money-requests/:id/resolve`) e corrigir a
   posição de um NPC (`POST /v1/admin/citizens/:id/position`, salto direto com `directJump`
   autorizado pelo operador). As duas são idempotentes e gravam operador, causa e nota em
-  `admin_actions` (só inserção), inclusive as repetições.
-  Freio por IP: 300 requisições por minuto e, depois de 10 tokens errados, bloqueio até o fim
-  do minuto (429 com `retry-after`).
+  `admin_actions` (só inserção), inclusive as repetições; a correção de posição grava a linha
+  na mesma transação da mudança.
+  Freio por IP: 300 requisições por minuto para todos e, depois de 10 tokens errados, 429 com
+  `retry-after` até o fim do minuto para quem manda token errado ou nenhum. O token é conferido
+  antes desse bloqueio: quem tem o token certo continua entrando (só o limite de requisições vale).
+  **Papel do banco em produção:** o "só inserção" de `admin_actions` (e das outras tabelas
+  append-only) é feito por trigger, e o dono da tabela pode desligar trigger ou forjar linhas.
+  Rode o motor com um papel que **não** seja dono das tabelas (nem superusuário), com só
+  `INSERT`/`SELECT` em `admin_actions`; as migrações rodam com o papel dono, à parte.
   **Não publique `/admin` nem `/v1/admin/*` na internet.** O motor escuta em `127.0.0.1`; para
   usar de outra máquina, prefira um túnel SSH. Se precisar mesmo expor, só atrás de um proxy
   reverso com TLS e limite por cliente no próprio proxy (atrás dele todos chegam ao motor com o

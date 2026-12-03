@@ -7,7 +7,11 @@ export interface AdminRateLimitOptions {
   windowMs: number;
   /** Requisições por IP por janela (qualquer resultado). */
   maxRequests: number;
-  /** Tokens errados por IP por janela; ao passar, o IP fica bloqueado até a janela acabar (mesmo com o token certo). */
+  /**
+   * Tokens errados por IP por janela; ao chegar nele, o IP fica bloqueado até a janela acabar
+   * para tokens errados ou ausentes. Quem manda o token certo nunca é trancado por isso: só
+   * conta para maxRequests.
+   */
   maxAuthFailures: number;
   /** Relógio injetável (testes). */
   now?: () => number;
@@ -43,19 +47,23 @@ class IpWindows {
     return w;
   }
 
-  /** Conta a requisição; devolve os segundos de espera se o IP passou de algum limite. */
+  private wait(w: Window): number {
+    const now = (this.opts.now ?? Date.now)();
+    return Math.max(1, Math.ceil((w.resetAt - now) / 1000));
+  }
+
+  /** Conta a requisição; devolve os segundos de espera se o IP passou do limite de requisições. */
   hit(ip: string): number | null {
     const w = this.get(ip);
     w.requests += 1;
-    if (w.requests > this.opts.maxRequests || w.failures >= this.opts.maxAuthFailures) {
-      const now = (this.opts.now ?? Date.now)();
-      return Math.max(1, Math.ceil((w.resetAt - now) / 1000));
-    }
-    return null;
+    return w.requests > this.opts.maxRequests ? this.wait(w) : null;
   }
 
-  fail(ip: string): void {
-    this.get(ip).failures += 1;
+  /** Conta um token errado; devolve os segundos de espera se o IP já chegou ao limite de falhas. */
+  fail(ip: string): number | null {
+    const w = this.get(ip);
+    w.failures += 1;
+    return w.failures > this.opts.maxAuthFailures ? this.wait(w) : null;
   }
 }
 
@@ -76,18 +84,22 @@ export function requireAdminToken(
   const windows = new IpWindows(rateLimit);
 
   scope.addHook('onRequest', async (request: FastifyRequest, reply: FastifyReply) => {
-    const wait = windows.hit(request.ip);
-    if (wait !== null) {
-      request.log.warn({ url: request.url, ip: request.ip }, 'admin: limite de requisições por IP');
+    const limited = (wait: number, why: string) => {
+      request.log.warn({ url: request.url, ip: request.ip }, why);
       return reply
         .code(429)
         .header('retry-after', String(wait))
         .header('cache-control', 'no-store')
         .send({ error: 'rate_limited' });
-    }
+    };
+    const wait = windows.hit(request.ip);
+    if (wait !== null) return limited(wait, 'admin: limite de requisições por IP');
+    // O token é conferido ANTES do bloqueio por falhas: quem tem o token certo não fica
+    // trancado porque outro processo no mesmo IP errou (só vale o limite de requisições).
     const received = extractBearer(request.headers.authorization);
     if (received === undefined || !tokenMatches(received, expected)) {
-      windows.fail(request.ip);
+      const blocked = windows.fail(request.ip);
+      if (blocked !== null) return limited(blocked, 'admin: IP bloqueado por tokens errados');
       request.log.warn({ url: request.url, ip: request.ip }, 'requisição admin sem token válido');
       return reply
         .code(401)

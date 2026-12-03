@@ -5,8 +5,8 @@
 -- resultado. Assim o MOTIVO de uma correção fica no banco, não só no log do processo.
 -- Repetições idempotentes também são gravadas (changed = false): mostram que alguém tentou.
 --
--- Só inserção: UPDATE, DELETE e TRUNCATE são recusados.
--- (0002 e 0006 estão com o PR #10; este número fica depois deles.)
+-- Só inserção: UPDATE, DELETE e TRUNCATE são recusados (por trigger: só vale para quem não é
+-- dono da tabela; em produção o motor roda com um papel sem ownership, ver engine/README.md).
 
 CREATE TABLE admin_actions (
   id         bigserial PRIMARY KEY,

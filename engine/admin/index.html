@@ -23,7 +23,7 @@
     <button data-tab="citizens" class="active">Cidadãos</button>
     <button data-tab="accounts">Contas</button>
     <button data-tab="money">Pedidos de dinheiro <span id="uncertain-badge" class="badge" hidden></span></button>
-    <button data-tab="later" title="Entram com o PR #10">Eventos · Tarefas · Comandos</button>
+    <button data-tab="world">Eventos · Tarefas · Comandos</button>
   </nav>
 
   <main id="app" hidden>
@@ -70,8 +70,18 @@
       </table>
     </section>
 
-    <section id="tab-later" hidden>
-      <p>Eventos do mundo, tarefas e comandos da ponte entram quando o PR #10 (F1-07) estiver no main.</p>
+    <section id="tab-world" hidden>
+      <form id="world-filter" class="filters">
+        <select name="what"><option value="events">eventos</option><option value="tasks">tarefas</option><option value="commands">comandos da ponte</option></select>
+        <input name="status" placeholder="status (tarefas/comandos)">
+        <input name="type" placeholder="tipo (eventos/comandos)">
+        <button type="submit">Listar</button>
+      </form>
+      <p class="muted">Só leitura: os 100 mais recentes.</p>
+      <table>
+        <thead id="world-head"></thead>
+        <tbody id="world-body"></tbody>
+      </table>
     </section>
   </main>
 
