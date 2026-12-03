@@ -6,6 +6,7 @@ import { DEFAULT_MIGRATIONS_DIR, loadMigrations, runMigrations } from '../src/mi
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 const EXPECTED_TABLES = [
+  'abstract_wage_arrears',
   'accounts',
   'activity_jobs',
   'admin_actions',
@@ -19,9 +20,15 @@ const EXPECTED_TABLES = [
   'citizen_position_log',
   'citizen_status_log',
   'citizens',
+  'cohort_consumption',
   'contract_pay_periods',
   'demographic_events',
   'demographic_moves',
+  'economy_checks',
+  'economy_endowments',
+  'economy_household_weeks',
+  'household_debt_payments',
+  'household_debts',
   'household_members',
   'households',
   'job_offers',

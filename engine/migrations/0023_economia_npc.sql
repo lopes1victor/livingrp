@@ -273,6 +273,14 @@ ALTER TABLE places DROP CONSTRAINT IF EXISTS places_kind_check;
 ALTER TABLE places ADD CONSTRAINT places_kind_check
   CHECK (kind IN ('residence', 'government', 'workplace', 'parking', 'commercial', 'landmark', 'other', 'shelter'));
 
-ALTER TABLE memories DROP CONSTRAINT IF EXISTS memories_source_vocab;
-ALTER TABLE memories ADD CONSTRAINT memories_source_vocab
-  CHECK (source ~ '^(conversation|witnessed|told_by|rumor|public|economy)(:\S.*)?$' OR source = 'self_summary') NOT VALID;
+-- Só troca o vocabulário onde a 0011 já criou a restrição (um banco antigo que aplique a 0011
+-- depois desta, como no teste de migração da memória, fica com a lista da 0011).
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'memories_source_vocab' AND conrelid = 'memories'::regclass) THEN
+    ALTER TABLE memories DROP CONSTRAINT memories_source_vocab;
+    ALTER TABLE memories ADD CONSTRAINT memories_source_vocab
+      CHECK (source ~ '^(conversation|witnessed|told_by|rumor|public|economy)(:\S.*)?$' OR source = 'self_summary') NOT VALID;
+  END IF;
+END
+$$;
