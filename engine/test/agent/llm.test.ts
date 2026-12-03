@@ -8,10 +8,11 @@ import { createIntentParser } from '../../src/domain/agent/parser/factory.js';
 import { CircuitBreaker } from '../../src/domain/agent/parser/llm/CircuitBreaker.js';
 import { loadLlmEnv } from '../../src/domain/agent/parser/llm/config.js';
 import { LlmIntentParser, type LlmConfig, type LlmMessagesClient } from '../../src/domain/agent/parser/llm/LlmIntentParser.js';
-import { renderIntentPrompt } from '../../src/domain/agent/parser/llm/prompt.js';
+import { INTENT_SYSTEM_PROMPT, renderIntentPrompt } from '../../src/domain/agent/parser/llm/prompt.js';
 import { wireToParsedTurn, type LlmTurnWire, type WireIntent } from '../../src/domain/agent/parser/llm/wire.js';
 import { RuleBasedIntentParser } from '../../src/domain/agent/parser/rules/RuleBasedIntentParser.js';
 import { validate } from '../../src/domain/agent/validate/Validator.js';
+import type { PendingOffer } from '../../src/domain/agent/validate/types.js';
 import { CARLOS, CFG, CITY_HALL, makeContext, makeReq, makeSnap, NOW } from './fixtures.js';
 
 // Identificador fictício: nenhum modelo real aparece em código, testes ou docs.
@@ -380,6 +381,21 @@ describe('wire → Intent (ida e volta por kind)', () => {
     expect(turn.confidence).toBe(1);
   });
 
+  it('"fechado, vem me buscar": CONFIRM_OFFER + PICKUP_PLAYER sem lugar vira requester_position (como as regras)', () => {
+    const turn = wireToParsedTurn({
+      intents: [blankWire({ kind: 'CONFIRM_OFFER', confirm_answer: 'yes' }), blankWire({ kind: 'PICKUP_PLAYER' })],
+      confidence: 0.9,
+    });
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER', 'PICKUP_PLAYER']);
+    expect(turn.intents[0]).toMatchObject({ answer: 'yes' });
+    expect(turn.intents[1]).toMatchObject({ pickup: { kind: 'requester_position' } });
+  });
+
+  it('o prompt orienta a anotar confirmação + pedido na mesma mensagem', () => {
+    expect(INTENT_SYSTEM_PROMPT).toMatch(/fechado, vem me buscar/);
+    expect(INTENT_SYSTEM_PROMPT).toMatch(/requester_position/);
+  });
+
   it.each([
     ['sem intenções', { intents: [], confidence: 1 }],
     ['gatilho _prev na primeira', { intents: [blankWire({ trigger: 'on_prev_completed' })], confidence: 1 }],
@@ -468,5 +484,84 @@ describe('prompt e configuração', () => {
   it('o turno do fallback continua um ParsedTurn válido', async () => {
     const { parser } = setup(async () => fakeResponse({ stop_reason: 'refusal', parsed_output: null }));
     expect(ParsedTurn.safeParse(await parser.parse(input())).success).toBe(true);
+  });
+});
+
+describe('contexto da conversa: proposta viva e trocas recentes vão para o parser (a decisão é das regras)', () => {
+  const OFFER: PendingOffer = {
+    id: '00000000-0000-4000-8000-0000000000f1',
+    kind: 'job_wage',
+    npc_citizen_id: CARLOS,
+    requester_citizen_id: '00000000-0000-4000-8000-00000000a001',
+    amount_cents: 15_000,
+    unit: 'day',
+    created_at: NOW,
+    expires_at: '2026-12-03T14:30:00.000Z',
+  };
+  const ctx = (text: string) =>
+    makeContext(text, {
+      pending_offer: { kind: 'job_wage', amount_cents: 15_000, unit: 'day', expires_at: OFFER.expires_at },
+      recent_dialogue: [
+        { from: 'contact', text: 'quer ser meu motorista', at: NOW },
+        { from: 'npc', text: 'Topo, mas por R$ 150,00 por dia. Fechado?', at: NOW },
+      ],
+    });
+  const decideWith = async (text: string, w: LlmTurnWire) => {
+    const { parser, parse } = setup(async () => fakeResponse({ parsed_output: { ok: true, value: w } }));
+    const turn = await parser.parse({ context: ctx(text), inbound_event_id: 'evt-ctx' });
+    expect(turn.parser).toBe('llm');
+    expect(turn.fallback_reason).toBeUndefined();
+    const [params] = parse.mock.calls[0] as unknown as [{ messages: Array<{ content: string }> }];
+    const d = validate(
+      turn.intents.map((intent) => (intent.kind === 'PICKUP_PLAYER' ? { intent, location: CITY_HALL } : { intent })),
+      makeSnap({ employer_citizen_id: null, reservation_wage_cents_per_day: 15_000, pending_offers: [OFFER] }),
+      makeReq({ has_active_contract: false }),
+      { now: NOW },
+      CFG,
+      { message_text: text, inbound_event_id: 'evt-ctx' },
+    );
+    return { turn, d, user: params.messages[0]!.content };
+  };
+
+  it('o prompt leva a proposta pendente (tipo, valor, validade) e o histórico curto', async () => {
+    const { user } = await decideWith('bora', { intents: [blankWire({ kind: 'CONFIRM_OFFER', confirm_answer: 'yes' })], confidence: 0.9 });
+    expect(user).toContain('"proposta_pendente"');
+    expect(user).toContain('"tipo": "job_wage"');
+    expect(user).toContain('"valor_centavos": 15000');
+    expect(user).toContain(`"vence_em": "${OFFER.expires_at}"`);
+    expect(user).toContain('quer ser meu motorista');
+    expect(user).toContain('Topo, mas por R$ 150,00 por dia. Fechado?');
+    expect(INTENT_SYSTEM_PROMPT).toMatch(/proposta_pendente/);
+  });
+
+  it('sem proposta viva, o prompt não traz proposta_pendente', () => {
+    expect(renderIntentPrompt(makeContext('bora')).user).not.toContain('proposta_pendente');
+  });
+
+  it.each(['bora', 'tá bom', 'pode ser então', 'beleza, combinado'])('"%s" classificado como CONFIRM_OFFER yes → contrato pela oferta gravada', async (text) => {
+    const { turn, d } = await decideWith(text, { intents: [blankWire({ kind: 'CONFIRM_OFFER', confirm_answer: 'yes' })], confidence: 0.9 });
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER']);
+    expect(d.job_action).toEqual({ kind: 'accept_job', wage_cents_per_day: 15_000, offer_id: OFFER.id });
+  });
+
+  it('"fechou, passa aqui" → CONFIRM_OFFER + PICKUP: contrata e aceita a busca', async () => {
+    const { d } = await decideWith('fechou, passa aqui', {
+      intents: [blankWire({ kind: 'CONFIRM_OFFER', confirm_answer: 'yes' }), blankWire({ kind: 'PICKUP_PLAYER' })],
+      confidence: 0.9,
+    });
+    expect(d).toMatchObject({ outcome: 'accept', job_action: { kind: 'accept_job' } });
+    expect(d.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
+  });
+
+  it('"não, tá caro" → CONFIRM_OFFER no: encerra a oferta sem contrato', async () => {
+    const { d } = await decideWith('não, tá caro', { intents: [blankWire({ kind: 'CONFIRM_OFFER', confirm_answer: 'no' })], confidence: 0.9 });
+    expect(d).toMatchObject({ outcome: 'reply_only', offer_resolution: { offer_id: OFFER.id, answer: 'no' } });
+    expect(d.job_action).toBeUndefined();
+  });
+
+  it('"faz 180" → ACCEPT_JOB: nova oferta de R$ 180 por dia, com o valor lido do texto pela regra', async () => {
+    const { d } = await decideWith('faz 180', { intents: [blankWire({ kind: 'ACCEPT_JOB', amount_cents: 99_900 })], confidence: 0.9 });
+    expect(d).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'salary_confirm', amount_cents: 18_000 } });
+    expect(d.pending_offer).toMatchObject({ kind: 'job_wage', amount_cents: 18_000 });
   });
 });
