@@ -20,7 +20,8 @@ npm ci
 ```
 
 Variáveis (validadas por zod em `src/config.ts`): `LW_DATABASE_URL`, `LW_REDIS_URL`,
-`LW_BRIDGE_TOKEN` (≥ 32 caracteres), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
+`LW_BRIDGE_TOKEN` (≥ 32 caracteres), `LW_ADMIN_TOKEN` (opcional; liga o painel; ≥ 32 caracteres e
+diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 `LW_TIME_SCALE` (1), `LW_TICK_FAST_S`/`LW_TICK_MEDIUM_S`/`LW_TICK_SLOW_S`/`LW_TICK_DEMOGRAPHIC_S`
 (60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
 `LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
@@ -43,6 +44,33 @@ npm run build && npm start
   - `GET /v1/bridge/commands?after=&wait=` — long-poll (contrato §2).
   - `POST /v1/bridge/commands/{id}/result` — resultado idempotente (200 / 409; resultado tardio
     sobre final incerto → 200 `reconciled`).
+- `/admin` e `/v1/admin/*` — painel admin (F1-15), só com `LW_ADMIN_TOKEN` definido (senão 404).
+  A página em `/admin` (arquivos em `engine/admin/`) não traz dado nenhum: pede o token e o
+  operador, e toda leitura e ação vai à API com `Authorization: Bearer $LW_ADMIN_TOKEN`.
+  Leitura: cidadãos (posição, status, emprego, veículo), contas e extratos, `money_requests`
+  (os `uncertain` primeiro) e, pelo gancho `extensions` (`src/http/admin/world-listings.ts`),
+  eventos do mundo, tarefas e comandos da ponte (`GET /v1/admin/events|tasks|commands`; só `limit`,
+  1..200, dos mais recentes; parâmetro desconhecido como `offset` dá 400). Nelas o texto das
+  mensagens e os telefones vêm mascarados; `?reveal=1&operator=&note=` mostra tudo e grava a
+  consulta em `admin_actions` (`world.reveal`). Ações, sempre com nota e causa `admin:<operador>`:
+  conciliar um pedido `uncertain` (`POST /v1/admin/money-requests/:id/resolve`) e corrigir a
+  posição de um NPC (`POST /v1/admin/citizens/:id/position`, salto direto com `directJump`
+  autorizado pelo operador). As duas são idempotentes e gravam operador, causa e nota em
+  `admin_actions` (só inserção), inclusive as repetições; a correção de posição grava a linha
+  na mesma transação da mudança.
+  Freio por IP, com o token conferido primeiro: token errado ou ausente conta só como falha e,
+  depois de 10, recebe 429 com `retry-after` até o fim do minuto; o limite de 300 requisições
+  por minuto vale só para requisições com o token certo. Tentativas erradas, quantas forem, não
+  trancam o operador.
+  **Papel do banco em produção:** o "só inserção" de `admin_actions` (e das outras tabelas
+  append-only) é feito por trigger, e o dono da tabela pode desligar trigger ou forjar linhas.
+  Rode o motor com um papel que **não** seja dono das tabelas (nem superusuário), com só
+  `INSERT`/`SELECT` em `admin_actions`; as migrações rodam com o papel dono, à parte.
+  **Não publique `/admin` nem `/v1/admin/*` na internet.** O motor escuta em `127.0.0.1`; para
+  usar de outra máquina, prefira um túnel SSH. Se precisar mesmo expor, só atrás de um proxy
+  reverso com TLS e limite por cliente no próprio proxy (atrás dele todos chegam ao motor com o
+  IP do proxy, e o freio por IP deixa de separar clientes). Gere `LW_ADMIN_TOKEN` aleatório e
+  troque-o se vazar.
 
 ## Eventos, comandos e relógio (B1)
 

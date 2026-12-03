@@ -459,8 +459,16 @@ async function checkDepartureVehicle(
  * - toda mudança grava caused_by (trigger exige a causa da própria mudança) e histórico.
  * Mover para a posição atual não tem efeito (changed = false) e não gera histórico.
  * Ordem de travas: cidadão → veículo (evita deadlock entre chamadas concorrentes).
+ *
+ * `opts.inTransaction` roda na MESMA transação, depois da mudança (inclusive quando nada muda),
+ * para quem precisa gravar junto algo que não pode existir sem ela (ex.: auditoria do painel
+ * admin). Se lançar, nada é gravado.
  */
-export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<MoveCitizenResult> {
+export async function moveCitizen(
+  pool: Pool,
+  input: MoveCitizenInput,
+  opts: { inTransaction?: (client: PoolClient, result: MoveCitizenResult) => Promise<void> } = {},
+): Promise<MoveCitizenResult> {
   const to = logicalPositionSchema.safeParse(input.to);
   if (!to.success) throw new CitizenInvariantError('invalid_input', `posição inválida: ${to.error.message}`);
   const causedBy = causedBySchema.safeParse(input.causedBy);
@@ -478,9 +486,13 @@ export async function moveCitizen(pool: Pool, input: MoveCitizenInput): Promise<
     if (jump.authorizedBy.trim() === '') throw new CitizenInvariantError('invalid_input', 'directJump.authorizedBy vazio');
   }
 
-  const result = await withTransaction(pool, (client) =>
-    moveCitizenCore(client, input, target, cause, jump !== undefined),
-  );
+  const result = await withTransaction(pool, async (client) => {
+    const r = await moveCitizenCore(client, input, target, cause, jump !== undefined);
+    if (opts.inTransaction) {
+      await opts.inTransaction(client, { changed: r.changed, citizen: r.citizen, vehicleMoved: r.vehicleMoved });
+    }
+    return r;
+  });
 
   // Só depois de gravado (COMMIT): o log não registra salto que não aconteceu.
   if (jump !== undefined && result.changed) {

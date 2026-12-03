@@ -8,6 +8,7 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const logger = createLogger(config.LW_LOG_LEVEL);
   const engine = await startEngine(config, logger);
+  if (!config.LW_ADMIN_TOKEN) logger.info('painel admin desligado (defina LW_ADMIN_TOKEN para ligar /admin)');
 
   let closing = false;
   const shutdown = async (signal: string) => {
