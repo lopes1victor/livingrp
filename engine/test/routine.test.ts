@@ -4,7 +4,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry, TickScheduler, type TickContext, type TickIntervals } from '../src/clock/scheduler.js';
 import { withTransaction } from '../src/db.js';
-import { getCitizen, getPositionHistory, getVehiclesOf, type LogicalPosition } from '../src/domain/citizens/index.js';
+import {
+  getCitizen,
+  getPositionHistory,
+  getVehiclesOf,
+  moveCitizenTx,
+  type LogicalPosition,
+} from '../src/domain/citizens/index.js';
 import { registerRoutine, routineTargetAt, runRoutineTick, travelSeconds } from '../src/domain/routine/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { CARLOS_SCHEDULE, SEED_IDS, SEED_PLACES, seedCarlos } from '../src/seed/carlos.js';
@@ -253,5 +259,22 @@ describe('idempotência e isolamento de erro', () => {
     expect(error).toHaveBeenCalledTimes(1);
     expect(error.mock.calls[0]![0]).toMatchObject({ alert: 'routine_citizen_failed', citizen_id: '00000000-0000-4000-8000-000000000001' });
     expect((await carlosPos(db))?.kind).toBe('in_transit');
+  });
+});
+
+describe('moveCitizenTx', () => {
+  it('não aceita salto direto (a auditoria depois do COMMIT só existe em moveCitizen)', async () => {
+    const db = await world(day('06:45'));
+    await expect(
+      withTransaction(db.pool, (client) =>
+        moveCitizenTx(client, {
+          citizenId: CARLOS,
+          to: AT_STAND,
+          causedBy: 'admin:x',
+          directJump: { authorizedBy: 'teste', logger },
+        }),
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(await carlosPos(db)).toEqual(AT_HOME);
   });
 });
