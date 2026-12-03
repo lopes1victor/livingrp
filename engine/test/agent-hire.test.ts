@@ -5,6 +5,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { BasicContextAssembler } from '../src/agent/ContextAssembler.js';
 import { AgentService } from '../src/agent/DecisionCommitter.js';
 import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { VirtualClock } from '../src/clock/clock.js';
@@ -232,6 +233,63 @@ describe('contratar pelo celular (conversa real do teste em jogo)', () => {
     const t3 = await say(npc, p, 'fechado');
     expect(t3.reply).toMatch(/Não tenho proposta pendente/);
     expect(await contracts(npc, p.id)).toEqual([]);
+  });
+
+  it('"sim, vem me buscar" com o contrato recusado na transação (NPC deixou de aceitar) → R14, nenhuma tarefa', async () => {
+    const npc = await hireableNpc();
+    const p = await newPlayer();
+    await say(npc, p, 'quer ser meu motorista');
+    await db.pool.query(`UPDATE occupations SET available_for_hire = false WHERE citizen_id = $1 AND employment_type = 'self_employed'`, [npc.id]);
+    const t2 = await say(npc, p, 'sim, vem me buscar na prefeitura');
+    expect(t2.decision).toMatchObject({ outcome: 'decline', reasons: ['R14_JOB_RULES'] });
+    expect(await contracts(npc, p.id)).toEqual([]);
+    expect(await tasksOf(npc)).toEqual([]);
+    const cmds = await db.pool.query(`SELECT 1 FROM bridge_commands WHERE payload->>'citizen_id' = $1`, [npc.id]);
+    expect(cmds.rowCount).toBe(0);
+  });
+
+  it('"sim, vem me buscar" com a oferta vencida pelo tick na transação → "já expirou", nenhuma tarefa', async () => {
+    const npc = await hireableNpc();
+    const p = await newPlayer();
+    await say(npc, p, 'quer ser meu motorista');
+    // O tick lento marcou a oferta como vencida (o Validator ainda a via viva pelo horário).
+    await db.pool.query(
+      `UPDATE job_offers SET status = 'expired', resolved_virtual = created_virtual, resolved_caused_by = 'tick:teste' WHERE npc_citizen_id = $1`,
+      [npc.id],
+    );
+    const t2 = await say(npc, p, 'sim, vem me buscar na prefeitura');
+    expect(t2.decision.outcome).toBe('reply_only');
+    expect(t2.reply).toMatch(/Essa proposta já expirou/);
+    expect(await contracts(npc, p.id)).toEqual([]);
+    expect(await tasksOf(npc)).toEqual([]);
+  });
+
+  it('histórico do contexto: só as trocas do próprio jogador com o NPC (dois jogadores, mesmo NPC)', async () => {
+    const npc = await hireableNpc();
+    const a = await newPlayer();
+    const b = await newPlayer();
+    await say(npc, a, 'quer ser meu motorista');
+    await say(npc, b, 'oi, tudo bem?');
+    const now = (await clock.peek(db.pool)).toISOString();
+    const client = await db.pool.connect();
+    try {
+      const ctxB = await new BasicContextAssembler().assemble(client, {
+        npc_citizen_id: npc.id,
+        requester_citizen_id: b.id,
+        requester_label: 'amigo',
+        message_text: 'e aí?',
+        received_at: now,
+        now_virtual: now,
+        self_state: { activity: 'work', logical_place_label: '', on_shift: true, vehicle_ok: true },
+      });
+      const texts = ctxB.recent_dialogue.map((t) => t.text).join(' | ');
+      expect(texts).toContain('oi, tudo bem?');
+      expect(texts).not.toContain('motorista');
+      expect(texts).not.toMatch(/R$/);
+      expect(ctxB.pending_offer).toBeUndefined();
+    } finally {
+      client.release();
+    }
   });
 
   it('hora extra/atraso (outros tipos) ficam em agent_offers e só a mais recente vale', async () => {

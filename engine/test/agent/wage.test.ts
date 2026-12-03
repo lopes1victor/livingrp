@@ -71,7 +71,10 @@ const FREE = { employer_citizen_id: null };
 
 async function decide(parser: IntentParser, text: string, opts: { now?: string; offers?: PendingOffer[]; employer?: string | null; requester?: string } = {}): Promise<{ d: Decision; turn: ParsedTurn }> {
   const now = opts.now ?? NOW;
-  const turn = await parser.parse({ context: makeContext(text, { now_virtual: now }), inbound_event_id: `evt-${text.length}` });
+  // Como o motor: a proposta viva entra no contexto do parser (só ela torna "te pago 200" contraproposta).
+  const live = (opts.offers ?? []).find((o) => Date.parse(o.expires_at) > Date.parse(now));
+  const pending = live ? { pending_offer: { kind: live.kind, expires_at: live.expires_at, ...(live.amount_cents !== undefined ? { amount_cents: live.amount_cents } : {}) } } : {};
+  const turn = await parser.parse({ context: makeContext(text, { now_virtual: now, ...pending }), inbound_event_id: `evt-${text.length}` });
   const d = validate(
     turn.intents.map((intent) => ({ intent })),
     makeSnap({ employer_citizen_id: opts.employer === undefined ? null : opts.employer, pending_offers: opts.offers ?? [] }),
@@ -388,6 +391,34 @@ describe('OFR-05: confirmação junto com outro pedido no mesmo turno', () => {
     expect(d.pending_offer).toBeUndefined();
     expect(reply(d)).toMatch(/uma coisa de cada vez/i);
     expect(checkReply(reply(d), d)).toEqual([]);
+  });
+
+  it('"quer ser meu motorista? faz 3 meses que procuro" não lê R$ 3: contrapropõe pela reserva', async () => {
+    const { d } = await decide(rules, 'quer ser meu motorista? faz 3 meses que procuro');
+    expect(d.counter_offer).toEqual({ topic: 'salary', amount_cents: 20_000, unit: 'day' });
+    expect(extractWageOffer('faz 3 meses que procuro')).toEqual({ status: 'none' });
+    expect(extractWageOffer('faz 1 favor pra mim')).toEqual({ status: 'none' });
+  });
+
+  it('sem oferta de emprego viva, "te pago 200" não é proposta de emprego', async () => {
+    const { turn } = await decide(rules, 'te pago 200');
+    expect(turn.intents.map((i) => i.kind)).toEqual(['ASK_CLARIFICATION']);
+  });
+
+  it('hora extra viva + "ok, me busca" → CONFIRM + PICKUP → uma coisa de cada vez', async () => {
+    const over = validate(
+      [{ intent: { kind: 'NEGOTIATE', topic: 'overtime_fee', urgency: 'normal', when: { type: 'now' } } }],
+      makeSnap(),
+      makeReq(),
+      { now: NOW },
+      CFG,
+      { inbound_event_id: 'evt-over-ok' },
+    ).pending_offer!;
+    const { d, turn } = await decide(rules, 'ok, me busca', { offers: [over], employer: PLAYER });
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER', 'PICKUP_PLAYER']);
+    expect(d).toMatchObject({ outcome: 'reply_only', plan: [] });
+    expect(d.offer_resolution).toBeUndefined();
+    expect(reply(d)).toMatch(/uma coisa de cada vez/i);
   });
 
   it('contraproposta "te pago 200" durante a negociação vira oferta nova de R$ 200 por dia', async () => {

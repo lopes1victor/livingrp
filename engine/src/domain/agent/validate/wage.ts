@@ -45,7 +45,7 @@ const OTHER_PERIOD_RE =
  * 180", "que tal 180": número sem moeda logo depois do verbo.
  */
 const BARE_PAY_RE =
-  /\b(?:pago|pagar|pagaria|pagamos|pagarei|pagaremos|pagando|ofereco|oferecer|ofereceria|faz|faco|fecha(?: em| por)?|fechamos(?: em| por)?|que tal)(?: (?:a |para )?voce)? (\d[\d.,]*\d|\d)(?!\s?(?:%|km\b|min\b|minutos?\b|h\b|horas?\b|x\b|vezes\b|dias?\b|semanas?\b|anos?\b))/g;
+  /\b(?:pago|pagar|pagaria|pagamos|pagarei|pagaremos|pagando|ofereco|oferecer|ofereceria|faz|faco|fecha(?: em| por)?|fechamos(?: em| por)?|que tal)(?: (?:a |para )?voce)? (\d[\d.,]*\d|\d)(?![\d.,]*\s?(?:%|km\b|min\b|minutos?\b|h\b|horas?\b|x\b|vezes\b|dias?\b|semanas?\b|mes(?:es)?\b|anos?\b|favor(?:es)?\b|que\b|da (?:noite|manha|tarde|madrugada)\b|e meia\b|corridas?\b|viagens?\b))/g;
 const PAY_BEFORE_RE = /\b(?:faz|faco|fecha|fechamos|tal|por|contrato|pago|pagar|pagaria|pagamos|pagando|salario|ganha|ganhar|ganharia|oferec\w*|diaria|recebe|receber)\b/;
 
 function toCents(numeral: string): number | undefined {

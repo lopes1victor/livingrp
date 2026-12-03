@@ -67,7 +67,7 @@ const ACCEPT_JOB_RE =
  * valor do texto cru pela regra (extractWageOffer), como em qualquer proposta de emprego.
  */
 const PAY_OFFER_RE =
-  /\b(?:(?:te|lhe) )?(?:pago|pagar|pagaria|pagamos|pagarei|ofereco|ofereceria|faz|faco|fecha(?: em| por)?|que tal)(?: (?:a |para )?voce)? (?:(?:r|us)?\$ ?)?\d+(?![\d.,]*\s?(?:%|km\b|min\b|minutos?\b|h\b|horas?\b|x\b|vezes\b|dias?\b|semanas?\b|anos?\b))/;
+  /\b(?:(?:te|lhe) )?(?:pago|pagar|pagaria|pagamos|pagarei|ofereco|ofereceria|faz|faco|fecha(?: em| por)?|que tal)(?: (?:a |para )?voce)? (?:(?:r|us)?\$ ?)?\d+(?![\d.,]*\s?(?:%|km\b|min\b|minutos?\b|h\b|horas?\b|x\b|vezes\b|dias?\b|semanas?\b|mes(?:es)?\b|anos?\b|favor(?:es)?\b|que\b|da (?:noite|manha|tarde|madrugada)\b|e meia\b|corridas?\b|viagens?\b))/;
 /** Confirmação curta no começo da frase seguida de outro pedido: "sim, vem me buscar". */
 const CONFIRM_LEAD_RE =
   /^(sim|fechado|esta fechado|combinado|pode ser|aceito|topo|negocio fechado|ok|okay|feito|claro|pode fechar|fechou)(?: (?:chefe|carlos|entao))*,? (.+)$/;
@@ -119,11 +119,12 @@ export class RuleBasedIntentParser implements IntentParser {
     return this.parseText(input.context.message.text, {
       now: input.context.now_virtual,
       npcName: input.context.npc.display_name,
+      jobOfferLive: input.context.pending_offer?.kind === 'job_wage',
     });
   }
 
   /** Versão síncrona, usada também pelo fallback e pelos testes de corpus. */
-  parseText(text: string, opts: { now: string; npcName?: string }): ParsedTurn {
+  parseText(text: string, opts: { now: string; npcName?: string; jobOfferLive?: boolean }): ParsedTurn {
     const original = text.slice(0, 500);
     const normalized = normalizeText(original);
     const names = capitalizedWords(original);
@@ -133,14 +134,14 @@ export class RuleBasedIntentParser implements IntentParser {
     const built: Built[] = [];
     for (const clause of splitClauses(normalized)) {
       if (built.length >= 3) break;
-      const b = this.parseClause(clause, { built, names, now: opts.now, urgency, full: normalized });
+      const b = this.parseClause(clause, { built, names, now: opts.now, urgency, full: normalized, jobOfferLive: opts.jobOfferLive === true });
       if (!b) continue;
       // "sim, vem me buscar": confirmação curta + outro pedido na mesma frase. Viram duas
       // intenções (CONFIRM_OFFER e o pedido), e o Validator decide o que vale com a oferta viva.
       const lead = CONFIRM_LEAD_RE.exec(clause.text);
       if (lead?.[2] && b.intent.kind !== 'CONFIRM_OFFER' && b.intent.kind !== 'SMALL_TALK') {
         const restText = lead[2].replace(/^[,\s]+/, '').trim();
-        const rest = this.parseClause({ ...clause, text: restText }, { built, names, now: opts.now, urgency, full: normalized });
+        const rest = this.parseClause({ ...clause, text: restText }, { built, names, now: opts.now, urgency, full: normalized, jobOfferLive: opts.jobOfferLive === true });
         if (rest && rest.intent.kind !== 'CONFIRM_OFFER' && rest.intent.kind !== 'SMALL_TALK') {
           built.push({
             intent: { kind: 'CONFIRM_OFFER', answer: 'yes', when: { type: 'now' }, urgency, evidence: clip(lead[1]!) },
@@ -179,7 +180,7 @@ export class RuleBasedIntentParser implements IntentParser {
 
   private parseClause(
     clause: Clause,
-    ctx: { built: Built[]; names: Set<string>; now: string; urgency: Urgency; full: string },
+    ctx: { built: Built[]; names: Set<string>; now: string; urgency: Urgency; full: string; jobOfferLive: boolean },
   ): Built | null {
     const c = clause.text;
     const evidence = clip(c);
@@ -192,23 +193,7 @@ export class RuleBasedIntentParser implements IntentParser {
     if (QUIT_EMPLOYER_RE.test(c)) {
       return { intent: { kind: 'QUIT_JOB', initiated_by: 'employer', when: { type: 'now' }, ...common }, defaulted: false };
     }
-    const payOffer = PAY_OFFER_RE.test(c) && !NEGOTIATE_RE.test(c) && !ctx.built.some((b) => b.intent.kind === 'ACCEPT_JOB');
-    if (ACCEPT_JOB_RE.test(c) || payOffer) {
-      // Salário por regra (unidade convertida para dia; ambíguo = sem valor). Mesmo assim é só
-      // proposta: o Validator sempre devolve para confirmação do jogador.
-      const offer = extractWageOffer(ctx.full);
-      const wage = offer.status === 'ok' && offer.cents_per_day <= 10_000_000 ? offer.cents_per_day : undefined;
-      return {
-        intent: {
-          kind: 'ACCEPT_JOB',
-          role: 'driver',
-          when: { type: 'now' },
-          ...(wage !== undefined ? { offered_wage_cents_per_day: wage } : {}),
-          ...common,
-        },
-        defaulted: false,
-      };
-    }
+    if (ACCEPT_JOB_RE.test(c)) return acceptJob(ctx.full, common);
 
     const notify = this.matchNotify(c, ctx.names);
     if (notify) {
@@ -271,6 +256,18 @@ export class RuleBasedIntentParser implements IntentParser {
       };
     }
 
+    // Contraproposta de salário ("te pago 200", "faz 180"): SÓ com oferta de emprego viva, e só
+    // quando a oração não é outro pedido (busca, aviso, deslocamento… já saíram acima) e traz um
+    // salário que a regra reconhece (contagens, horários e "por corrida" não contam).
+    if (
+      ctx.jobOfferLive &&
+      PAY_OFFER_RE.test(c) &&
+      !ctx.built.some((b) => b.intent.kind === 'ACCEPT_JOB') &&
+      extractWageOffer(c).status === 'ok'
+    ) {
+      return acceptJob(c, common);
+    }
+
     // Resposta curta a uma oferta pendente ("fechado", "não"). Só a cláusula inteira conta.
     const bare = c.replace(/[,]/g, ' ').replace(/\s+/g, ' ').trim();
     const yes = CONFIRM_YES_RE.test(bare) || CONFIRM_YES_THANKS_RE.test(bare);
@@ -320,6 +317,23 @@ export class RuleBasedIntentParser implements IntentParser {
     if (/\bchegando\b/.test(c)) return { type: 'eta_below', ref, minutes: this.notifyEtaMinutes };
     return null;
   }
+}
+
+/** ACCEPT_JOB com o salário por regra (unidade convertida para dia; ambíguo = sem valor). */
+function acceptJob(text: string, common: { urgency: Urgency; evidence: string }): Built {
+  // Mesmo com valor é só proposta: o Validator sempre devolve para confirmação do jogador.
+  const offer = extractWageOffer(text);
+  const wage = offer.status === 'ok' && offer.cents_per_day <= 10_000_000 ? offer.cents_per_day : undefined;
+  return {
+    intent: {
+      kind: 'ACCEPT_JOB',
+      role: 'driver',
+      when: { type: 'now' },
+      ...(wage !== undefined ? { offered_wage_cents_per_day: wage } : {}),
+      ...common,
+    },
+    defaulted: false,
+  };
 }
 
 function clip(text: string): string {
