@@ -50,7 +50,7 @@ local function set_link(up, why)
 end
 
 local function describe_status(status, err)
-    if status == 0 then return 'sem resposta: ' .. tostring(err or 'erro de rede') end
+    if status == 0 then return 'sem resposta: ' .. tostring(err or 'network_error') end
     if status == 401 then return 'HTTP 401: token recusado, confira lw_engine_token' end
     return 'HTTP ' .. tostring(status)
 end
@@ -280,7 +280,7 @@ CreateThread(function()
                 local action, result = dispatcher:process(cmd)
                 if action ~= 'skip' then
                     log('debug', ('comando %s %s -> %s (%s)'):format(tostring(cmd.type), tostring(cmd.id),
-                        tostring(result.status), tostring(result.detail or '')))
+                        tostring(result.status), tostring(result.detail or 'none'))) -- só log
                 end
             end
             Wait(50)
