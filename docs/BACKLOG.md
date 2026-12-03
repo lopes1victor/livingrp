@@ -66,10 +66,11 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
   - O seed grava `demotion_locked_reason = office:<mandate_id>` em todo NPC com mandato (vice, prefeitos, vereadores, deputados) já na criação. Candidatos NPC em campanha não ficam travados.
   - Critério de aceite do F5-01: os votos da eleição fictícia do seed cabem no eleitorado das células de cada região.
   - Os titulares de cargo ficam protegidos contra rebaixamento (ver a pendência do PR #44 abaixo).
-- **Fase 4, temperamento, relações e carma (decisão do usuário, 03/12/2026):** requisito do F4-05 (relações) e do F4-06 (reputação), e entra no ADR da Fase 4 que tratar deles.
+- **Fase 4, temperamento, relações e carma (decisão do usuário, 03/12/2026):** requisito do F4-05 (relações) e do F4-06 (reputação), e entra no ADR da Fase 4 que tratar deles.
   - **Temperamento:** cada NPC individualizado tem traços estáveis (por exemplo calmo, explosivo, rancoroso, leal, generoso), determinísticos a partir do seed e da promoção. Eles mudam a intensidade com que a raiva e o afeto sobem e a velocidade com que esfriam.
   - **Temperatura de relacionamento:** cada par de pessoas (NPC↔NPC e NPC↔jogador) tem um estado emocional com eixos como afeto/amor, amizade/confiança, raiva e ódio/rancor. Ele sobe ou desce com eventos com fonte (ajuda, favor, traição, dívida paga ou calote, agressão, promessa cumprida ou quebrada) e **esfria com o tempo virtual**, mais devagar em quem é rancoroso.
   - **Carma:** o acúmulo moral das ações de cada jogador e de cada NPC. Afeta como estranhos tratam a pessoa, preços e favores, votos (Fase 5) e o tratamento pela justiça.
+  - **Fala do jogador mexe no relacionamento:** quando o jogador xinga, elogia, ameaça, pede desculpa ou agradece a um NPC na conversa, a IA (ou o parser por regras, quando a IA está desligada) só **classifica** a mensagem num ato social tipado com intensidade (`insult`, `praise`, `threat`, `apology`, `thanks`...). Esse ato vira um evento com fonte (`caused_by` = a mensagem). O motor de regras aplica a variação na temperatura conforme o temperamento do NPC e o histórico do par. A IA nunca escreve o valor.
   - **Regras:** tudo é calculado por regras determinísticas a partir de eventos com fonte, com `caused_by`, idempotência e livro só de acréscimo, e é reconstruível por replay. A IA **só lê** esses valores para dar o tom da conversa e **nunca** os define. O NPC só usa o que ele sabe (privacidade do ADR 0004).
 
 ## Pendências registradas
