@@ -5,6 +5,7 @@ import type { VirtualClock } from '../../clock/clock.js';
 import type { Pool } from '../../db.js';
 import { ingestEvents } from '../../events/ingest.js';
 import type { EventHandlerRegistry } from '../../events/registry.js';
+import type { EngineMetrics } from '../../observability/metrics.js';
 import { requireBridgeToken } from '../plugins/bridge-auth.js';
 
 export interface BridgeEventsOptions {
@@ -12,6 +13,7 @@ export interface BridgeEventsOptions {
   pool: Pool;
   registry: EventHandlerRegistry;
   clock?: Pick<VirtualClock, 'peek' | 'stamp'>;
+  metrics?: Pick<EngineMetrics, 'recordIngest'>;
 }
 
 /** POST /v1/bridge/events — contrato §1. Registrar com prefix '/v1/bridge'. */
@@ -30,6 +32,7 @@ export async function bridgeEventsRoutes(app: FastifyInstance, opts: BridgeEvent
           registry: opts.registry,
           logger: request.log as Logger,
           ...(opts.clock ? { clock: opts.clock } : {}),
+          ...(opts.metrics ? { metrics: opts.metrics } : {}),
         },
         body.data.events,
       );

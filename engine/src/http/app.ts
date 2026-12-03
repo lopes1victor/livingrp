@@ -6,6 +6,8 @@ import { CommandOutbox } from '../commands/outbox.js';
 import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
 import { EventHandlerRegistry } from '../events/registry.js';
+import type { EngineMetrics } from '../observability/metrics.js';
+import { adminMetrics } from './admin/metrics.js';
 import { worldListings } from './admin/world-listings.js';
 import type { AdminRateLimitOptions } from './plugins/admin-auth.js';
 import { adminRoutes } from './routes/admin.js';
@@ -32,6 +34,8 @@ export interface AppDeps {
   closeGraceMs?: number;
   /** Freio por IP do painel admin (padrão em DEFAULT_ADMIN_RATE_LIMIT); testes ajustam. */
   adminRateLimit?: AdminRateLimitOptions;
+  /** Métricas em memória (ticks, ingestão) para GET /v1/admin/metrics. */
+  metrics?: EngineMetrics;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
@@ -85,6 +89,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     pool: deps.pool,
     registry: deps.eventRegistry ?? new EventHandlerRegistry(),
     ...(clock ? { clock } : {}),
+    ...(deps.metrics ? { metrics: deps.metrics } : {}),
   });
   await app.register(bridgeCommandsRoutes, { prefix: '/v1/bridge', token, outbox });
   if (deps.config.LW_ADMIN_TOKEN) {
@@ -92,7 +97,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       token: deps.config.LW_ADMIN_TOKEN,
       pool: deps.pool,
       // Leitura de eventos, tarefas e comandos (#10, #26) pelo gancho de extensões.
-      extensions: [worldListings],
+      extensions: [worldListings, adminMetrics(deps.metrics)],
       ...(deps.adminRateLimit ? { rateLimit: deps.adminRateLimit } : {}),
     });
   }
