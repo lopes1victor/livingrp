@@ -239,7 +239,7 @@ export class AgentService {
     }, vt);
 
     // 2) Memórias do próprio NPC (mensagem lida e decisão), idempotentes por caused_by.
-    await this.memories(client, npcId, eventId, decisionId, msg.text, decision, req.label, vt);
+    await this.memories(client, npcId, requesterId, eventId, decisionId, msg.text, decision, req.label, vt);
 
     // 3) Tarefas (só aceite) e cancelamentos validados. Comandos físicos saem do TaskEngine.
     let taskIds: string[] = [];
@@ -304,6 +304,7 @@ export class AgentService {
   private async memories(
     client: PoolClient,
     npcId: string,
+    requesterId: string,
     eventId: string,
     decisionId: string,
     text: string,
@@ -324,11 +325,12 @@ export class AgentService {
       [decided, `decision:${decisionId}`, d.outcome === 'accept' ? 4 : 5, `conversation:${eventId}`],
     ];
     for (const [content, causedBy, importance, source] of rows) {
+      // Formato da 0011; idempotência pelo índice memories_idem (caused_by distinto por linha).
       await client.query(
-        `INSERT INTO memories (citizen_id, content, source, importance, caused_by, virtual_time)
-         SELECT $1, $2, $3, $4, $5, $6
-          WHERE NOT EXISTS (SELECT 1 FROM memories WHERE citizen_id = $1 AND caused_by = $5)`,
-        [npcId, content, source, importance, causedBy, vt],
+        `INSERT INTO memories (citizen_id, content, source, importance, caused_by, virtual_time, kind, subject_ref)
+         VALUES ($1, $2, $3, $4, $5, $6, 'episodic', $7)
+         ON CONFLICT DO NOTHING`,
+        [npcId, content, source, importance, causedBy, vt, `citizen:${requesterId}`],
       );
     }
   }

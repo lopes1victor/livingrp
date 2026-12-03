@@ -740,31 +740,20 @@ export class TaskEngine {
     };
   }
 
-  private memoryColumns: Promise<Set<string>> | undefined;
-
   /**
-   * Memória com as colunas da 0001 e, se a migração de memórias do C1 (0011) já existir,
-   * também kind/subject_ref (o índice memories_idem dela garante a idempotência; sem ela,
-   * a checagem por (citizen_id, caused_by) cobre).
+   * Memória no formato da 0011 (kind/subject_ref). Idempotência = o índice memories_idem
+   * (citizen_id, caused_by, kind, predicate, subject_ref): a mesma chave não duplica; uma
+   * segunda memória do mesmo efeito precisa de caused_by, kind ou sujeito distintos.
    */
   private async insertMemory(
     client: PoolClient,
     m: { citizen_id: string; content: string; source: string; importance: number; caused_by: string; virtual_time: Date; subject_ref: string },
   ): Promise<void> {
-    this.memoryColumns ??= client
-      .query<{ column_name: string }>(
-        `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'memories'`,
-      )
-      .then((r) => new Set(r.rows.map((x) => x.column_name)));
-    const cols = await this.memoryColumns;
-    const extra = cols.has('kind') && cols.has('subject_ref');
     await client.query(
-      `INSERT INTO memories (citizen_id, content, source, importance, caused_by, virtual_time${extra ? ', kind, subject_ref' : ''})
-       SELECT $1, $2, $3, $4, $5, $6${extra ? ", 'episodic', $7" : ''}
-        WHERE NOT EXISTS (SELECT 1 FROM memories WHERE citizen_id = $1 AND caused_by = $5)`,
-      extra
-        ? [m.citizen_id, m.content, m.source, m.importance, m.caused_by, m.virtual_time, m.subject_ref]
-        : [m.citizen_id, m.content, m.source, m.importance, m.caused_by, m.virtual_time],
+      `INSERT INTO memories (citizen_id, content, source, importance, caused_by, virtual_time, kind, subject_ref)
+       VALUES ($1, $2, $3, $4, $5, $6, 'episodic', $7)
+       ON CONFLICT DO NOTHING`,
+      [m.citizen_id, m.content, m.source, m.importance, m.caused_by, m.virtual_time, m.subject_ref],
     );
   }
 
