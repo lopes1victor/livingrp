@@ -2,7 +2,8 @@ import { z } from 'zod';
 import { npcPhoneSchema } from '../domain/citizens/phone.js';
 
 /**
- * Esquemas zod do contrato motor ↔ ponte (docs/CONTRACT.md v0.2, §1 e §2).
+ * Esquemas zod do contrato motor ↔ ponte (docs/CONTRACT.md v0.5, §1 e §2; o painel do governo,
+ * `gov.action`/`gov.panel`, é da v0.5 e o motor só emite `gov.panel` para ponte ≥ 0.5).
  * Mudança aqui = mudança de contrato: altere o CONTRACT.md e a ponte no mesmo PR.
  *
  * Compatibilidade:
@@ -81,6 +82,14 @@ export const npcJumpSchema = z.object({
   distance_m: z.number().nonnegative().max(1000),
 });
 
+/** Ação do painel do governador (v0.5, ADR 0011 §5): `<grupo>.<verbo>`, ex.: `panel.view`, `budget.decree`. */
+export const GOV_ACTION_PATTERN = /^[a-z][a-z_]*[.][a-z][a-z_]*$/;
+/** Teto do JSON de `params` (evento e opções do painel): a ponte corta antes. */
+export const GOV_PARAMS_MAX_CHARS = 2000;
+const govParams = z
+  .record(z.string().regex(/^[a-z][a-z_]{0,31}$/, 'chave de params: [a-z_], até 32'), z.unknown())
+  .refine((p) => JSON.stringify(p).length <= GOV_PARAMS_MAX_CHARS, `params com mais de ${GOV_PARAMS_MAX_CHARS} caracteres em JSON`);
+
 /** Telefonema para número de NPC (CONTRACT §1; `voice_requested` vem do ADR 0005). */
 export const PHONE_CALL_OUTCOMES = ['auto_declined', 'voice_requested'] as const;
 
@@ -139,6 +148,13 @@ export const eventPayloadSchemas = {
     citizenid: citizenid.optional(),
     seat: seat.optional(),
     jump: npcJumpSchema.optional(),
+  }),
+  // v0.5 (ADR 0011 §5.1): clique no painel do governador. O citizenid é o que o SERVIDOR da ponte
+  // resolveu pelo source (nunca o do cliente); o id do evento é a chave de idempotência.
+  'gov.action': z.object({
+    citizenid,
+    action: z.string().max(64).regex(GOV_ACTION_PATTERN, 'action: <grupo>.<verbo> em [a-z_]'),
+    params: govParams.default({}),
   }),
 } as const;
 
@@ -209,6 +225,45 @@ const money = z.object({
 });
 
 export const MONEY_COMMAND_TYPES = ['money.charge_player', 'money.pay_player'] as const;
+
+// v0.5: árvore genérica de menu do painel do governador (ADR 0011 §5.1). A ponte só mostra e
+// repassa; nenhum texto por visão no Lua. Limites para caber num menu do ox_lib.
+const panelLine = (max: number) => bridgeText(max, { singleLine: true });
+export const govPanelInputSchema = z.object({
+  name: z.string().regex(/^[a-z][a-z_]{0,31}$/, 'name: [a-z_], até 32'),
+  label: panelLine(80),
+  type: z.enum(['number', 'text']),
+  min: z.number().int().optional(),
+  max: z.number().int().optional(),
+  default: z.union([z.number().int(), z.string().max(80)]).optional(),
+});
+export const govPanelSchema = z.object({
+  citizenid: cmdCitizenid,
+  /** Id do evento `gov.action` que pediu este painel. */
+  reply_to: z.uuid().optional(),
+  title: panelLine(80),
+  sections: z
+    .array(
+      z.object({
+        title: panelLine(80),
+        rows: z.array(z.object({ label: panelLine(80), value: panelLine(120) })).max(40),
+      }),
+    )
+    .max(8),
+  options: z
+    .array(
+      z.object({
+        label: panelLine(80),
+        action: z.string().max(64).regex(GOV_ACTION_PATTERN),
+        params: govParams.default({}),
+        inputs: z.array(govPanelInputSchema).max(8).optional(),
+      }),
+    )
+    .max(20),
+  /** Recusa ou aviso: código da lista fechada (§5.3) e o texto para o jogador. */
+  notice: z.object({ code: z.string().regex(/^[a-z][a-z_]{0,47}$/), text: bridgeText(200) }).optional(),
+});
+export type GovPanel = z.infer<typeof govPanelSchema>;
 
 // Limites de formato da ponte (resources/[livingworld]/lw_bridge/modules/physical/payload.lua).
 const npcModel = z.string().regex(/^[A-Za-z0-9_]{1,32}$/, 'modelo: 1-32 de [A-Za-z0-9_]');
@@ -287,6 +342,8 @@ export const commandPayloadSchemas = {
   }),
   'money.charge_player': money,
   'money.pay_player': money,
+  // v0.5: só para ponte com contrato ≥ 0.5 (LW_BRIDGE_CONTRACT_VERSION).
+  'gov.panel': govPanelSchema,
 } as const;
 
 export type CommandType = keyof typeof commandPayloadSchemas;
@@ -337,6 +394,7 @@ export const commandResultDataSchemas = {
   'phone.suggest_contact': z.looseObject({ shown: z.boolean() }),
   'money.charge_player': z.looseObject({ charged: z.boolean(), ...uncertainFlag }),
   'money.pay_player': z.looseObject({ paid: z.boolean(), ...uncertainFlag }),
+  'gov.panel': z.looseObject({ shown: z.boolean() }),
 } as const satisfies Record<CommandType, z.ZodType>;
 
 /** Confere o `data` de um resultado `ok` (só para log). Devolve a descrição do problema ou null. */

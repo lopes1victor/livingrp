@@ -235,6 +235,9 @@ export async function collectMetrics(
       `SELECT (SELECT max(id) FROM social_acts) AS acts, (SELECT max(seq) FROM relationship_entries) AS entries`,
     ),
   ]);
+  // Governo (ADR 0011 §9): só a contagem global das ações de mudança do painel por resultado, sem
+  // pessoa nem tipo de ação. gov_actions só cresce por clique do governador (tabela pequena).
+  const govActions = await q<{ result: string; n: string }>(`SELECT result, count(*) AS n FROM gov_actions GROUP BY 1 ORDER BY 1`);
 
   const rate = eventRates[0]!;
   const proc = opts.metrics?.snapshot();
@@ -336,6 +339,12 @@ export async function collectMetrics(
       // Aproximados (maior seq; a sequência pode ter buracos): para tendência, não para auditoria.
       social_acts_total_approx: num(totals[0]?.acts),
       relationship_entries_total_approx: num(totals[0]?.entries),
+    },
+    government: {
+      gov_actions_total: {
+        ok: num(govActions.find((r) => r.result === 'ok')?.n),
+        rejected: num(govActions.find((r) => r.result === 'rejected')?.n),
+      },
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {

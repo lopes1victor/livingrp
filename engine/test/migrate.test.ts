@@ -35,6 +35,7 @@ const EXPECTED_TABLES = [
   'elections',
   'fiscal_params',
   'flagrante_records',
+  'gov_actions',
   'gov_cohort_tax_bases',
   'gov_rules_versions',
   'gov_treasury_checks',

@@ -265,6 +265,13 @@ require('server.physical.main').start({
     get_source = Qbox.get_source, position_interval_ms = cfg.position_interval_ms,
 })
 -- npc.wait_for_player responde 'rejected' / 'não implementado' até a F2-09.
+-- Painel do governador (/governo; ADR 0011 §5, contrato v0.5), só com lw_gov_enabled. O citizenid
+-- de quem clica vem do mapa da própria ponte (source -> citizenid), nunca do cliente.
+require('server.gov').start({
+    emit = emit, dispatcher = dispatcher, log = log,
+    get_citizenid = function(src) return online[tonumber(src)] end,
+    get_source = active_source,
+})
 
 -- Long-poll de comandos.
 CreateThread(function()

@@ -249,6 +249,7 @@ export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
   'phone.suggest_contact': 30, // a ponte desiste do cliente em lw_phone_contact_timeout_ms (10 s)
   'money.charge_player': 300,
   'money.pay_player': 300,
+  'gov.panel': 30, // a ponte desiste do cliente em lw_gov_panel_timeout_ms (10 s)
 };
 
 export interface CommandOutboxDeps {
