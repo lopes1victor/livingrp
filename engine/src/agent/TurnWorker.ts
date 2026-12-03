@@ -17,7 +17,7 @@
 import type { Logger } from 'pino';
 import { withTransaction, type Pool } from '../db.js';
 import type { EventHandlerRegistry } from '../events/registry.js';
-import { PENDING_INBOUND_SQL, type AgentService } from './DecisionCommitter.js';
+import { INBOUND_LOCK_CLASS, PENDING_INBOUND_SQL, type AgentService } from './DecisionCommitter.js';
 
 /** Classe do advisory lock da varredura de mensagens velhas (uma instância por vez). */
 const STALE_SWEEP_LOCK_CLASS = 4102;
@@ -49,6 +49,8 @@ interface Backoff {
 
 export class AgentTurnWorker {
   private readonly lanes = new Map<string, Promise<void>>();
+  /** Eventos com turno em andamento nesta instância (a varredura de velhas não os marca). */
+  private readonly inFlight = new Set<string>();
   private readonly backoff = new Map<string, Backoff>();
   private pumping: Promise<void> | null = null;
   private again = false;
@@ -172,6 +174,7 @@ export class AgentTurnWorker {
         await this.deps.agent.deliverReply(r.id);
       } catch (err) {
         this.deps.logger.warn({ err, decision_id: r.id, caused_by: `decision:${r.id}` }, 'agente: resposta pendente falhou; tentando depois');
+        setTimeout(() => this.kick(), this.backoffMs).unref();
       }
     }
 
@@ -211,7 +214,8 @@ export class AgentTurnWorker {
     for (const id of ids) {
       if (this.stopped) return;
       try {
-        const r = await this.deps.agent.processInbound(id);
+        this.inFlight.add(id);
+        const r = await this.deps.agent.processInbound(id).finally(() => this.inFlight.delete(id));
         if (r.status === 'deferred') {
           this.delay(lane);
           return;
@@ -241,13 +245,31 @@ export class AgentTurnWorker {
   async sweepStale(): Promise<number> {
     return withTransaction(this.deps.pool, async (client) => {
       await client.query('SELECT pg_advisory_xact_lock($1, 0)', [STALE_SWEEP_LOCK_CLASS]);
+      // 1) Candidatos, menos os com turno em andamento nesta instância.
+      const cand = await client.query<{ id: string }>(
+        `SELECT e.id FROM world_events e
+          WHERE e.type = 'phone.message.inbound' AND e.received_at < now() - make_interval(secs => $1)
+            AND NOT (e.id = ANY($2::uuid[]))
+            AND ${PENDING_INBOUND_SQL}
+          LIMIT $3`,
+        [this.deps.agent.inboundMaxAgeS, [...this.inFlight], this.batch],
+      );
+      if (cand.rows.length === 0) return 0;
+      // 2) Lock do evento (o mesmo do turno), sem esperar: evento cujo turno está numa transação
+      //    (roteamento, decisão ou falha) fica para a próxima varredura.
+      const locked = await client.query<{ id: string }>(
+        `SELECT id FROM unnest($2::uuid[]) AS id WHERE pg_try_advisory_xact_lock($1, hashtext(id::text))`,
+        [INBOUND_LOCK_CLASS, cand.rows.map((r) => r.id)],
+      );
+      if (locked.rows.length === 0) return 0;
+      // 3) Já com os locks, outro comando (snapshot novo) confere de novo se segue pendente.
       const { rowCount } = await client.query(
         `INSERT INTO world_events (id, type, payload, occurred_at, caused_by)
          SELECT gen_random_uuid(), 'agent.inbound_ignored', jsonb_build_object('reason', 'inbound_stale'), now(), 'event:' || e.id::text
            FROM world_events e
-          WHERE e.type = 'phone.message.inbound' AND e.received_at < now() - make_interval(secs => $1)
+          WHERE e.id = ANY($1::uuid[]) AND e.type = 'phone.message.inbound'
             AND ${PENDING_INBOUND_SQL}`,
-        [this.deps.agent.inboundMaxAgeS],
+        [locked.rows.map((r) => r.id)],
       );
       if (rowCount) this.deps.logger.warn({ count: rowCount }, 'agente: mensagens velhas demais marcadas sem resposta');
       return rowCount ?? 0;

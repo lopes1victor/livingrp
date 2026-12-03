@@ -351,9 +351,13 @@ alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes 
   `agent.turn_failed` com resposta neutra: a fila do NPC nunca trava.
 - Destinatário validado e normalizado contra o contrato de `phone.send_message` (número só com
   dígitos, citizenid alfanumérico) antes de criar tarefa; inválido ⇒ `agent.inbound_ignored`
-  (`reply_target_invalid`), sem tarefa nem comando. Erro permanente ao enfileirar a resposta ⇒
-  `agent.reply_failed` + `replied_at` preenchido (desfecho final, sem repetir para sempre).
-- Mensagens velhas demais são marcadas na partida e a cada 60 s.
+  (`reply_target_invalid`), sem tarefa nem comando. Erro permanente ao enfileirar a resposta
+  (`InvalidCommandError`/`ZodError`) ⇒ `agent.reply_failed` + `replied_at` preenchido (desfecho
+  final). Erro de rede ou de conexão (SQLSTATE transitório ou sem SQLSTATE, como "Connection
+  terminated", `ECONNRESET`) é transitório: a resposta fica pendente e o worker repete.
+- Mensagens velhas demais são marcadas na partida e a cada 60 s, com `pg_try_advisory_xact_lock`
+  no lock do evento (4101): evento com turno numa transação, ou em andamento nesta instância, fica
+  para a próxima varredura.
 - Limitações conhecidas entre instâncias: (1) duas instâncias podem chamar o LLM para o mesmo
   evento (o lock do evento só vale dentro de cada transação; só uma decisão é gravada, a outra é
   descartada como `duplicate`, mas o custo da chamada fica); (2) a ordem das RESPOSTAS de duas

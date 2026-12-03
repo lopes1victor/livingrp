@@ -5,7 +5,16 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BasicContextAssembler, type ContextAssembler } from '../src/agent/ContextAssembler.js';
-import { AgentService, AGGREGATED_REPLY, errorFingerprint, TURN_FAILED_REPLY, TurnDeadlineError } from '../src/agent/DecisionCommitter.js';
+import {
+  AgentService,
+  AGGREGATED_REPLY,
+  errorFingerprint,
+  INBOUND_LOCK_CLASS,
+  isPermanentReplyError,
+  isTransientError,
+  TURN_FAILED_REPLY,
+  TurnDeadlineError,
+} from '../src/agent/DecisionCommitter.js';
 import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
 import { ensureCell, moveCell, moveCitizen, openEvent } from '../src/domain/population/index.js';
@@ -16,7 +25,7 @@ import type { LlmTurnWire, WireIntent } from '../src/domain/agent/parser/llm/wir
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
-import { CommandOutbox } from '../src/commands/outbox.js';
+import { CommandOutbox, InvalidCommandError } from '../src/commands/outbox.js';
 import { createPool, withTransaction, type Pool } from '../src/db.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
@@ -682,6 +691,82 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     expect(rf.rows).toHaveLength(1);
     expect(rf.rows[0].payload).toMatchObject({ decision_id: decided.decision_id, citizen_id: npc.id, error_code: expect.any(String) });
     expect(await agent.deliverReply(decided.decision_id!)).toBe(false); // idempotente
+  });
+
+  it('falha de rede/conexão (sem SQLSTATE) ao enfileirar a resposta é transitória: sem reply_failed; o worker repete e a resposta sai', async () => {
+    expect(isTransientError(new Error('Connection terminated unexpectedly'))).toBe(true);
+    expect(isTransientError(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }))).toBe(true);
+    expect(isPermanentReplyError(new Error('Connection terminated unexpectedly'))).toBe(false);
+    expect(isPermanentReplyError(new InvalidCommandError('payload inválido'))).toBe(true);
+    expect(isPermanentReplyError(Object.assign(new Error('x'), { name: 'ZodError' }))).toBe(true);
+
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    await record([ev]);
+    const decided = await agent.decide(ev.id);
+    // Conexão cai no meio da 2ª transação (as duas primeiras tentativas).
+    const errors = [new Error('Connection terminated unexpectedly'), Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })];
+    const flakyClock: Pick<VirtualClock, 'peek' | 'stamp'> = {
+      peek: (c) => clock.peek(c),
+      stamp: async (c) => {
+        const e = errors.shift();
+        if (e) throw e;
+        return clock.stamp(c);
+      },
+    };
+    const svc = new AgentService({ pool: db.pool, clock: flakyClock, engine: new TaskEngine({ clock, logger }), logger });
+    await expect(svc.deliverReply(decided.decision_id!)).rejects.toThrow(/Connection terminated/);
+    expect(await decisionOf(ev.id)).toMatchObject([{ replied_at: null }]);
+    const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4, backoffMs: 20 });
+    await w.drain();
+    expect(errors).toEqual([]); // as duas falhas aconteceram
+    const sent = await replies(npc);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.idempotency_key).toBe(`decision:${decided.decision_id}:reply`);
+    expect(await decisionOf(ev.id)).toMatchObject([{ replied_at: expect.any(Date) }]);
+    const rf = await db.pool.query(`SELECT 1 FROM world_events WHERE type = 'agent.reply_failed' AND caused_by = $1`, [`decision:${decided.decision_id}`]);
+    expect(rf.rowCount).toBe(0);
+  });
+
+  it('corrida da varredura de velhas com o turno: evento com o lock do turno não é marcado inbound_stale; o turno que grava ganha', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const busy = inbound(npc, boss, 'vem me buscar na prefeitura');
+    const idle = inbound(npc, boss, 'me pega no hospital');
+    await record([busy, idle]);
+    await db.pool.query(`UPDATE world_events SET received_at = now() - interval '2 hours' WHERE id = ANY($1::uuid[])`, [[busy.id, idle.id]]);
+    const markers = async (id: string) =>
+      (
+        await db.pool.query<{ type: string; reason: string | null }>(
+          `SELECT type, payload->>'reason' AS reason FROM world_events
+            WHERE type IN ('agent.inbound_ignored', 'agent.turn_failed') AND caused_by = $1 ORDER BY ingest_seq`,
+          [`event:${id}`],
+        )
+      ).rows;
+    const { worker: w } = serviceWith(countingRules());
+
+    // Um "turno" segura o lock do evento numa transação (como a decisão em andamento).
+    const turn = await db.pool.connect();
+    try {
+      await turn.query('BEGIN');
+      await turn.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [INBOUND_LOCK_CLASS, busy.id]);
+      await w.sweepStale(); // não espera o lock: pula o evento ocupado e marca o outro
+      expect(await markers(busy.id)).toEqual([]);
+      expect(await markers(idle.id)).toEqual([{ type: 'agent.inbound_ignored', reason: 'inbound_stale' }]);
+      // O turno grava o seu desfecho e confirma.
+      await turn.query(
+        `INSERT INTO world_events (id, type, payload, occurred_at, caused_by)
+         VALUES (gen_random_uuid(), 'agent.turn_failed', jsonb_build_object('citizen_id', $1::text), now(), $2)`,
+        [npc.id, `event:${busy.id}`],
+      );
+      await turn.query('COMMIT');
+    } finally {
+      turn.release();
+    }
+    await w.sweepStale();
+    // Só o desfecho do turno: a varredura não marcou o evento por cima.
+    expect(await markers(busy.id)).toEqual([{ type: 'agent.turn_failed', reason: null }]);
   });
 
   it('mensagem velha demais na fila não é respondida: start() a marca agent.inbound_ignored (inbound_stale)', async () => {

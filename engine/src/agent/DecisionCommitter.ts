@@ -20,7 +20,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import { commandPayloadSchemas, type EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
-import { enqueueCommand, logEnqueued, type EnqueueInput } from '../commands/outbox.js';
+import { enqueueCommand, InvalidCommandError, logEnqueued, type EnqueueInput } from '../commands/outbox.js';
 import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from '../db.js';
 import {
   DEFAULT_VALIDATOR_CONFIG,
@@ -42,7 +42,7 @@ import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
 /** Classe da chave do advisory lock por NPC (forma de 2 chaves: não colide com as de 1 chave). */
 const NPC_LOCK_CLASS = 4100;
 /** Classe do advisory lock por evento de entrada: um turno por evento, em qualquer instância. */
-const INBOUND_LOCK_CLASS = 4101;
+export const INBOUND_LOCK_CLASS = 4101;
 
 /**
  * Condição SQL "este phone.message.inbound (alias e) ainda não foi processado": sem decisão e
@@ -91,11 +91,49 @@ export function errorFingerprint(err: unknown): { error_code: string; error_hash
   return { error_code: code.slice(0, 64), error_hash: createHash('sha256').update(message).digest('hex').slice(0, 16) };
 }
 
-/** Erros transitórios de infraestrutura: o evento fica pendente e o worker tenta de novo. */
-export function isTransientError(err: unknown): boolean {
+/** SQLSTATE transitório (serialização, deadlock, conexão, desligamento, falta de conexões). */
+export function isTransientSqlState(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
   if (typeof code !== 'string') return false;
   return isRetryableTxError(err) || code.startsWith('08') || ['57P01', '57P02', '57P03', '53300'].includes(code);
+}
+
+const NETWORK_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENETDOWN',
+]);
+const NETWORK_ERROR_RE =
+  /connection terminated|connection (?:timeout|refused|reset)|timeout exceeded when trying to connect|client has encountered a connection error|terminating connection|socket hang up|client was closed|cannot use a pool after calling end/i;
+
+/** Erro de rede ou de conexão com o banco sem SQLSTATE (ex.: "Connection terminated", ECONNRESET). */
+export function isNetworkError(err: unknown): boolean {
+  const e = err as { code?: unknown; message?: unknown } | null;
+  if (typeof e?.code === 'string' && NETWORK_ERROR_CODES.has(e.code)) return true;
+  return typeof e?.message === 'string' && NETWORK_ERROR_RE.test(e.message);
+}
+
+/** Erros transitórios de infraestrutura: o evento fica pendente e o worker tenta de novo. */
+export function isTransientError(err: unknown): boolean {
+  return isTransientSqlState(err) || isNetworkError(err);
+}
+
+/**
+ * Erro permanente ao enfileirar a resposta: o outbox recusou o comando (InvalidCommandError) ou o
+ * payload não passa no contrato (ZodError). Só esses encerram a resposta com agent.reply_failed;
+ * qualquer outro (rede, conexão, banco) fica pendente e o worker tenta de novo.
+ */
+export function isPermanentReplyError(err: unknown): boolean {
+  if (err instanceof InvalidCommandError) return true;
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === 'InvalidCommandError' || name === 'ZodError';
 }
 
 /**
@@ -264,13 +302,13 @@ export class AgentService {
     try {
       return await this.enqueueReply(decisionId);
     } catch (err) {
-      if (isTransientError(err)) throw err;
+      if (!isPermanentReplyError(err)) throw err;
       return this.replyFailed(decisionId, err);
     }
   }
 
   /**
-   * Erro permanente na resposta (ex.: payload que o contrato recusa): desfecho final, sem
+   * Erro permanente na resposta (InvalidCommandError/ZodError: payload que o contrato recusa): desfecho final, sem
    * repetir para sempre. Marcador agent.reply_failed (sem texto, só a impressão do erro),
    * replied_at preenchido e alerta no log.
    */
@@ -628,7 +666,9 @@ export class AgentService {
     try {
       return await this.raceDeadline(this.parser, context, eventId);
     } catch (err) {
-      if (this.parser.name !== 'llm' || isTransientError(err)) throw err;
+      // Só SQLSTATE transitório (ex.: orçamento no banco) repete o turno; erro de rede do SDK do
+      // LLM recai nas regras (api_error) em vez de repetir a chamada paga.
+      if (this.parser.name !== 'llm' || isTransientSqlState(err)) throw err;
       this.deps.logger.warn({ err, event_id: eventId }, 'agente: parse LLM falhou ou estourou o teto do turno; usando regras');
       const reason = err instanceof TurnDeadlineError ? 'timeout' : (err as { name?: unknown } | null)?.name === 'ZodError' ? 'schema_invalid' : 'api_error';
       const t = await this.raceDeadline(this.rules, context, eventId);
