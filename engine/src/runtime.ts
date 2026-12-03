@@ -9,6 +9,7 @@ import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
+import { resolveMigrationRates } from './domain/population/migration-rates.js';
 import { resolvePopulationRates } from './domain/population/rates.js';
 import { registerPopulation, ReconciliationWorker } from './domain/population/reconcile.js';
 import { registerRoutine } from './domain/routine/handler.js';
@@ -113,6 +114,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     flows: {
       seed: config.LW_POP_SEED,
       rates: resolvePopulationRates(config.LW_POP_RATES),
+      protectSlice: config.LW_POP_PROTECT_SLICE,
+    },
+    // Migração (F3-04): emigração, imigração e migração interna, depois dos fluxos do F3-03.
+    migration: {
+      seed: config.LW_POP_SEED,
+      rates: resolveMigrationRates(config.LW_POP_MIGRATION_RATES),
       protectSlice: config.LW_POP_PROTECT_SLICE,
     },
   });

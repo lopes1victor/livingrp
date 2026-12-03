@@ -757,8 +757,9 @@ describe('revisão do #44', () => {
       configurePopulation(POPULATION_ADR_DEFAULTS);
     }
     const popKeys = Object.fromEntries(Object.keys(configFields.shape).filter((k) => k.startsWith('LW_POP_')).map((k) => [k, true as const]));
-    // 8 do F3-06 + 3 dos fluxos do F3-03 (LW_POP_SEED, LW_POP_RATES, LW_POP_PROTECT_SLICE).
-    expect(Object.keys(popKeys)).toHaveLength(11);
+    // 8 do F3-06 + 3 dos fluxos do F3-03 (LW_POP_SEED, LW_POP_RATES, LW_POP_PROTECT_SLICE)
+    // + 1 da migração do F3-04 (LW_POP_MIGRATION_RATES).
+    expect(Object.keys(popKeys)).toHaveLength(12);
     expect(configFields.pick(popKeys as never).parse({})).toEqual({
       LW_POP_INDIVIDUAL_RATIO: 0.1,
       LW_POP_RATIO_MARGIN: 0.2,
@@ -770,6 +771,7 @@ describe('revisão do #44', () => {
       LW_POP_DEMOTION_RECENT_DAYS: 30,
       LW_POP_SEED: 'mvp',
       LW_POP_RATES: {},
+      LW_POP_MIGRATION_RATES: {},
       LW_POP_PROTECT_SLICE: true,
     });
   });

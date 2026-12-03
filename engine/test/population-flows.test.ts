@@ -234,6 +234,26 @@ describe('fluxos por coorte', () => {
     expect((await db.pool.query(`SELECT ok FROM population_reconciliations ORDER BY id`)).rows).toEqual([{ ok: true }, { ok: true }]);
   });
 
+  it('regressão (F3-04): os fluxos mesclam o carry; as chaves da migração (emigration, to:<r>, mtick) ficam', async () => {
+    const db = await freshDb('flw_carry_merge');
+    const cellId = await withTransaction(db.pool, async (c) => {
+      const id = await ensureCell(c, { region_code: 'los_santos', age_band: '45_54', sex: 'm', income_band: 'mid', work_status: 'employed' });
+      const ev = await openEvent(c, { idempotency_key: 'seed:merge', type: 'seed', caused_by: 'seed:merge', virtual_time: VT });
+      await moveCell(c, ev!, id, 50);
+      await c.query(
+        `UPDATE population_cohorts SET carry = '{"emigration": 0.4, "to:sandy_shores": 0.7, "immigration": 0.2, "mtick": "5", "death": 0.1}'::jsonb WHERE id = $1`,
+        [id],
+      );
+      return id;
+    });
+    const r = await flowsAt(db.pool, TICK0, { seed: 'm', rates: resolvePopulationRates(), dtYears: 0.25 });
+    expect(r.failures).toBe(0);
+    const { carry } = (await db.pool.query(`SELECT carry FROM population_cohorts WHERE id = $1`, [cellId])).rows[0];
+    expect(carry).toMatchObject({ emigration: 0.4, 'to:sandy_shores': 0.7, immigration: 0.2, mtick: '5', tick: TICK0.toString() });
+    expect(Object.keys(carry).sort()).toEqual(['aging', 'birth', 'death', 'emigration', 'immigration', 'mtick', 'tick', 'to:sandy_shores']);
+    expect(carry.death).not.toBe(0.1); // a chave do F3-03 foi atualizada pelo tick
+  });
+
   it('erro numa célula vira alerta e não derruba o tick; as demais células seguem', async () => {
     const db = await mvpDb('flw_err');
     // Divergência injetada (superusuário): qualquer movimento nessa célula cai no R2.
