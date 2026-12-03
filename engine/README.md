@@ -29,6 +29,14 @@ diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 (3600), `LW_AGENT_TURN_TIMEOUT_MS` (20000), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
 precedência sobre o `.env`.
 
+Relações, atos sociais e carma (ADR 0010; validadas em `src/domain/relations/config.ts`):
+`LW_REL_ENABLED` (true), `LW_REL_TEMPERAMENT_VERSION` (1), meias-vidas `LW_REL_ANGER_HALFLIFE_H` (12),
+`LW_REL_GRUDGE_HALFLIFE_D` (30), `LW_REL_AFFECTION_HALFLIFE_D` (60), `LW_REL_TRUST_HALFLIFE_D` (90),
+`LW_REL_ACT_WINDOW_H` (24), `LW_REL_REPEAT_FACTOR_POS`/`_NEG` (0,5/0,7), `LW_REL_POSITIVE_CAP` (10),
+`LW_REL_MAX_PAIRS_PER_SUBJECT` (200), `LW_REL_PRUNE_AFTER_D` (180), `LW_REL_PRUNE_EPSILON` (2),
+`LW_REL_CONFIRM_WINDOW_MSGS` (1), `LW_REL_UPSET_DECLINE` (true), `LW_PRESSURE_ARREST_MAX_PER_DAY` (3),
+`LW_KARMA_HALFLIFE_D` (365), `LW_REL_WORKER_POLL_MS` (5000).
+
 ## Rodar
 
 ```bash

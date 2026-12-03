@@ -22,6 +22,8 @@ export const memoryInputSchema = z
     predicate: z.string().regex(/^[a-z][a-z0-9_]*$/).optional(),
     caused_by: causedBySchema,
     virtual_time: z.iso.datetime({ offset: true }),
+    /** Peso moral na unidade do carma (ADR 0010 §7.2); só template do motor preenche. */
+    moral_weight: z.number().int().min(-100).max(100).default(0),
   })
   .strict()
   .refine((m) => m.kind !== 'fact' || (m.subject_ref !== undefined && m.predicate !== undefined), {
@@ -86,8 +88,8 @@ async function writeFact(client: Db, m: Parsed): Promise<WriteResult> {
 async function insertOne(db: Db, m: Parsed, id: string, supersededBy: string | null): Promise<WriteResult> {
   const { rows } = await db.query<{ id: string }>(
     `INSERT INTO memories (id, citizen_id, kind, content, summary, source, importance, confidence,
-                           subject_ref, predicate, caused_by, virtual_time, superseded_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                           subject_ref, predicate, caused_by, virtual_time, superseded_by, moral_weight)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
      ON CONFLICT (citizen_id, caused_by, kind, (coalesce(predicate, '')), (coalesce(subject_ref, '')))
        WHERE caused_by IS NOT NULL DO NOTHING
      RETURNING id`,
@@ -105,6 +107,7 @@ async function insertOne(db: Db, m: Parsed, id: string, supersededBy: string | n
       m.caused_by,
       m.virtual_time,
       supersededBy,
+      m.moral_weight,
     ],
   );
   if (rows[0]) return { id: rows[0].id, created: true };

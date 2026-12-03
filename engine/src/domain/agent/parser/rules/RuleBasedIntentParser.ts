@@ -4,6 +4,17 @@ import { ParsedTurn, type ContactMention, type Intent, type PlaceMention, type T
 import { extractWageOffer } from '../../validate/wage.js';
 import type { IntentParser, ParseInput } from '../IntentParser.js';
 import { capitalizedWords, normalizeText, splitClauses, stripAccents, type Clause } from './normalize.js';
+import { normalizeActs, type SocialAct } from '../../social/acts.js';
+import { classifySocial } from '../../social/lexicon.js';
+
+/**
+ * Atos sociais pelo léxico e pelos padrões fixos (ADR 0010 §5.2), com a IA desligada. Só entra
+ * no ParsedTurn quando há algum (a forma do turno sem atos não muda).
+ */
+function socialActs(text: string): { social_acts?: SocialAct[] } {
+  const acts = normalizeActs(classifySocial(text)).map(({ act, intensity, object }) => ({ act, intensity, ...(object ? { object } : {}) }));
+  return acts.length > 0 ? { social_acts: acts } : {};
+}
 
 export interface RuleParserOptions {
   /** LW_NOTIFY_ETA_MIN: minutos de ETA para "avisa que estou chegando". Padrão 5. */
@@ -129,10 +140,11 @@ export class RuleBasedIntentParser implements IntentParser {
         intents: [{ kind: 'ASK_CLARIFICATION', missing: ['intent'], urgency, when: { type: 'now' }, evidence: clip(normalized) }],
         parser: 'rules',
         confidence: 0.3,
+        ...socialActs(original),
       });
     }
     const confidence = built.some((b) => b.defaulted) ? 0.6 : 0.9;
-    return ParsedTurn.parse({ intents: built.map((b) => b.intent), parser: 'rules', confidence });
+    return ParsedTurn.parse({ intents: built.map((b) => b.intent), parser: 'rules', confidence, ...socialActs(original) });
   }
 
   private parseClause(

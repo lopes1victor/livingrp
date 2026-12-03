@@ -4,6 +4,8 @@
 // lança, e o LlmIntentParser recai nas regras com fallback_reason = "schema_invalid".
 import { z } from 'zod';
 import { ParsedTurn, type Intent, type PlaceMention, type Trigger } from '../../intent.js';
+import { normalizeText } from '../rules/normalize.js';
+import { DeadlineCode, normalizeActs, QuidCode, SOCIAL_ACT_KINDS, SocialAct } from '../../social/acts.js';
 
 const WirePlace = z.object({
   kind: z.enum([
@@ -63,9 +65,30 @@ const WireIntent = z.object({
 });
 export type WireIntent = z.infer<typeof WireIntent>;
 
+/**
+ * Ato social proposto (ADR 0010 §5.2), achatado. Só classificação: tipo, intensidade 1–3 e o
+ * rascunho do objeto. A regra confirma (léxico, padrão fixo ou pergunta) e decide o efeito.
+ */
+const WireSocialAct = z.object({
+  act: z.enum(SOCIAL_ACT_KINDS),
+  intensity: z.number().int(),
+  object_kind: z.enum(['none', 'vote', 'appoint', 'amend', 'pay', 'meet', 'bribe', 'arrest']),
+  amount_cents: z.number().int().nullable(),
+  bill_ref: z.string().nullable(),
+  vote_position: z.enum(['yes', 'no', 'abstain', 'none']),
+  office: z.string().nullable(),
+  place: z.string().nullable(),
+  person: z.string().nullable(),
+  quid: z.enum([...QuidCode.options, 'none']),
+  deadline: z.enum([...DeadlineCode.options, 'none']),
+});
+export type WireSocialAct = z.infer<typeof WireSocialAct>;
+
 export const LlmTurnWire = z.object({
   intents: z.array(WireIntent), // o SDK não envia maxItems; truncamos em 3 no mapeamento
   confidence: z.number(),
+  /** Atos sociais da mensagem (ADR 0010). Ausente = nenhum. */
+  social_acts: z.array(WireSocialAct).optional(),
 });
 export type LlmTurnWire = z.infer<typeof LlmTurnWire>;
 
@@ -183,11 +206,53 @@ function toIntent(w: WireIntent, i: number): unknown {
   }
 }
 
+const short = (s: string | null) => {
+  const t = normalizeText(s ?? '').replace(/[^a-z0-9 ]/g, '').trim().slice(0, 40);
+  return t.length > 0 ? t : undefined;
+};
+
+/**
+ * Ato do wire → SocialAct. Proposta inválida é descartada (não derruba o turno): o ato é só uma
+ * proposta e sem ela nada acontece.
+ */
+function toSocialAct(w: WireSocialAct): SocialAct | undefined {
+  const deadline = w.deadline === 'none' ? undefined : w.deadline;
+  let object: unknown;
+  switch (w.object_kind) {
+    case 'none':
+      break;
+    case 'vote':
+      object = { kind: 'vote', bill_ref: w.bill_ref?.replace(/\D/g, ''), position: w.vote_position === 'none' ? undefined : w.vote_position };
+      break;
+    case 'appoint':
+      object = { kind: 'appoint', office: short(w.office) };
+      break;
+    case 'amend':
+      object = { kind: 'amend', bill_ref: w.bill_ref?.replace(/\D/g, '') };
+      break;
+    case 'pay':
+      object = { kind: 'pay', amount_cents: w.amount_cents ?? undefined, to_ref: 'npc', ...(deadline ? { deadline } : {}) };
+      break;
+    case 'meet':
+      object = { kind: 'meet', place: short(w.place), ...(deadline ? { deadline } : {}) };
+      break;
+    case 'bribe':
+      object = { kind: 'bribe', ...(w.amount_cents !== null ? { amount_cents: w.amount_cents } : {}), ...(w.quid !== 'none' ? { quid: w.quid } : {}) };
+      break;
+    case 'arrest':
+      object = { kind: 'arrest', person: short(w.person) };
+      break;
+  }
+  const r = SocialAct.safeParse({ act: w.act, intensity: Math.min(3, Math.max(1, w.intensity)), ...(object ? { object } : {}) });
+  return r.success ? r.data : undefined;
+}
+
 /** Mapeamento determinístico wire → ParsedTurn interno; qualquer inconsistência lança. */
 export function wireToParsedTurn(w: LlmTurnWire): ParsedTurn {
   const intents = w.intents.slice(0, 3);
   if (intents.length === 0) throw new WireMappingError('nenhuma intenção');
   const confidence = Number.isFinite(w.confidence) ? Math.min(1, Math.max(0, w.confidence)) : 0;
   // ParsedTurn.parse valida limites (tamanhos, faixas numéricas, refs) que o wire não carrega.
-  return ParsedTurn.parse({ intents: intents.map(toIntent) as Intent[], parser: 'llm', confidence });
+  const acts = normalizeActs((w.social_acts ?? []).map(toSocialAct).filter((a): a is SocialAct => a !== undefined));
+  return ParsedTurn.parse({ intents: intents.map(toIntent) as Intent[], parser: 'llm', confidence, ...(acts.length > 0 ? { social_acts: acts } : {}) });
 }

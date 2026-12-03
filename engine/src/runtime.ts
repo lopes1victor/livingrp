@@ -24,6 +24,9 @@ import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
 import { AgentTurnWorker } from './agent/TurnWorker.js';
+import { loadRelConfig } from './domain/relations/config.js';
+import { RelationshipEventConsumer } from './domain/relations/consumer.js';
+import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
 import { createIntentParser, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
@@ -190,6 +193,10 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       'agente: LW_AGENT_TURN_TIMEOUT_MS abaixo do pior caso do LLM; prazo do turno elevado',
     );
   }
+  // Relações, atos sociais e carma (ADR 0010): configuração LW_REL_* e consumidor pós-COMMIT.
+  const relations = loadRelConfig(process.env);
+  // A versão das regras do replay nasce no boot, numa transação própria (nenhum turno a cria).
+  await warmRulesVersion(pool, relations.rules);
   const agent = new AgentService({
     pool,
     clock,
@@ -197,6 +204,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     logger,
     parser,
     rulesParser,
+    relations,
     config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });
   logger.info({ parser: agent.parserName }, 'agente: parser do turno');
@@ -229,6 +237,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   reconciliations.start();
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
+  const relationsConsumer = new RelationshipEventConsumer({ pool, cfg: relations, now: (c) => clock.peek(c), logger });
+  relationsConsumer.start();
 
   const app = await buildApp({
     config,
@@ -267,6 +277,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
       await promotions.stop();
+      await relationsConsumer.stop();
       outbox.stopExpiry();
       await app.close();
       redis.disconnect();

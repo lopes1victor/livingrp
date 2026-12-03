@@ -213,6 +213,18 @@ export async function collectMetrics(
   ]);
   const watch = opts.physical?.watch?.snapshot();
 
+  // Relações (ADR 0010 §9): contadores globais, SEM rótulo de pessoa nem de tipo de ato (com um
+  // único jogador, "offer_bribe = 1" já diria o que ele fez). Nenhum valor de eixo, carma ou par.
+  const [socialActs, relEntries, commitmentsByStatus, prunes, drift] = await Promise.all([
+    q<{ parser: string; confirmed: boolean; n: string }>(`SELECT parser, confirmed, count(*) AS n FROM social_acts GROUP BY 1, 2 ORDER BY 1, 2`),
+    q<{ source: string; n: string }>(`SELECT source, count(*) AS n FROM relationship_entries GROUP BY 1 ORDER BY 1`),
+    q<{ status: string; n: string }>(`SELECT status, count(*) AS n FROM commitments GROUP BY 1 ORDER BY 1`),
+    q<{ forced: string; n: string }>(
+      `SELECT coalesce(params->>'forced', 'false') AS forced, count(*) AS n FROM relationship_entries WHERE kind = 'prune' GROUP BY 1 ORDER BY 1`,
+    ),
+    q<{ n: string | null }>(`SELECT sum((payload->>'drift')::int) AS n FROM world_events WHERE type = 'relationship.drift'`),
+  ]);
+
   const rate = eventRates[0]!;
   const proc = opts.metrics?.snapshot();
   const stuck = stuckRate[0]!;
@@ -301,6 +313,13 @@ export async function collectMetrics(
       })),
       open_reservations: num(aiOpen[0]?.n),
       oldest_open_reservation_s: aiOpen[0]?.oldest_s === null || aiOpen[0]?.oldest_s === undefined ? null : num(aiOpen[0].oldest_s),
+    },
+    relationships: {
+      social_acts_total: socialActs.map((r) => ({ parser: r.parser, confirmed: r.confirmed, count: num(r.n) })),
+      relationship_entries_total: Object.fromEntries(relEntries.map((r) => [r.source, num(r.n)])),
+      commitments_total: Object.fromEntries(commitmentsByStatus.map((r) => [r.status, num(r.n)])),
+      relationship_prunes_total: Object.fromEntries(prunes.map((r) => [r.forced === 'true' ? 'forced' : 'normal', num(r.n)])),
+      relationship_drift_total: num(drift[0]?.n),
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {
