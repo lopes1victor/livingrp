@@ -209,6 +209,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     logger,
     parser,
     rulesParser,
+    metrics,
     relations,
     config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });

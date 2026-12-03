@@ -78,8 +78,8 @@ const SMALL_TALK:ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_
   [/\b(?:valeu|obrigad[oa]|agradeco)\b/, 'thanks'],
   [/\b(?:parabens|mandou bem|otimo trabalho)\b/, 'compliment'],
   [/\b(?:que demora|demorou demais|pessimo)\b/, 'complaint'],
-  [/\b(?:oi|ola|opa|bom dia|boa tarde|boa noite|e ai)\b|^fala\b/, 'greeting'],
-  [/\b(?:tudo bem|beleza|como vai)\b/, 'smalltalk'],
+  [/\b(?:oi|ola|opa|bom dia|boa tarde|boa noite|e ai)\b|^fala\b|^ai(?:,|$| tudo| beleza)/, 'greeting'],
+  [/\b(?:tudo bem|tudo certo|beleza|como vai)\b/, 'smalltalk'],
 ];
 
 /** Palavras que encerram um texto de lugar ("na prefeitura agora", "no bar as 22h"). */

@@ -2,6 +2,7 @@
 // A resposta DESCREVE a Decision já tomada; nunca promete o que o Validator não aceitou.
 import type { IntentKind } from '../intent.js';
 import type { Decision, NotifyTopic, ReasonCode, SocialAnswer } from '../validate/types.js';
+import { safeLabel, type ImmersionMetricsSink } from './ImmersionGuard.js';
 import { checkReply, formatBrl, type ReplyViolation } from './ReplyGuard.js';
 
 export interface ReplyContext {
@@ -77,6 +78,29 @@ const REPLY_ONLY: Partial<Record<IntentKind, Template[]>> = {
   CONFIRM_OFFER: ['{status}'],
 };
 
+/** Pergunta meta do jogador (ADR 0013 §3.2): a pessoa não entende e segue a conversa. */
+const DEFLECT: Template[] = ['Hã? Não entendi, {req}.', 'Como assim, {req}? Não entendi essa.', 'Eita, {req}, do que você tá falando?'];
+
+/** Frases fixas usadas em mais de um ponto (e varridas pelo IMM-01). */
+const MISC = {
+  drive_chained: 'Combinado, {req}. Assim que você entrar no carro a gente segue pra {place}.',
+  pickup_chained: 'Combinado, {req}. No horário eu passo pra te pegar em {place}.',
+  confirm_plain: 'Fechado, {req}. Combinado.',
+  accept_default: 'Beleza, {req}.',
+  notify_timed: ' E aviso {contact} na hora certa.',
+  notify_now: ' E já aviso {contact}.',
+  notify_refused: ' Esse recado pra outra pessoa eu prefiro não mandar.',
+  decline_default: 'Agora não vai dar, {req}.',
+  clarify_default: 'Não entendi, {req}.',
+  negotiate_ask: 'Dá pra conversar, {req}. Quanto você pensou?',
+  negotiate_default: 'Dá pra conversar, {req}.',
+  rate_limited: 'Calma, {req}, uma coisa de cada vez.',
+  reply_default: 'Pode falar, {req}.',
+  tone_furious: 'Fala logo o que você quer, {req}.',
+  tone_irritated: 'Hum. Fala, {req}.',
+  tone_warm: 'Opa, {req}! Bom falar com você. Precisa de alguma coisa?',
+} as const;
+
 const NOTIFY: Record<NotifyTopic, { withEta?: string; plain: string }> = {
   arriving_home: {
     withEta: 'Oi, {contact}. Aqui é o {npc}, motorista do {req}. Ele chega em casa em uns {eta} minutos.',
@@ -122,11 +146,12 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
   const seed = seedOf(ctx.decision_id);
   const f = d.reply_facts;
   const v: Vars = {
-    req: ctx.requester_label,
-    npc: ctx.npc_name,
+    // Rótulos que vieram do jogador passam pelo guard de imersão (ADR 0013 §3.3).
+    req: safeLabel(ctx.requester_label, 'chefe'),
+    npc: safeLabel(ctx.npc_name, 'o motorista'),
     eta: f.eta_minutes,
-    place: f.place_label ?? 'aí',
-    contact: f.contact_label ?? 'a pessoa',
+    place: safeLabel(f.place_label, 'aí'),
+    contact: safeLabel(f.contact_label, 'a pessoa'),
     status: f.status_text,
     shift: hhmm(f.shift_ends_at),
     amount: d.counter_offer?.amount_cents !== undefined ? formatBrl(d.counter_offer.amount_cents) : undefined,
@@ -134,6 +159,8 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
     wage: d.job_action?.kind === 'accept_job' ? formatBrl(d.job_action.wage_cents_per_day) : undefined,
   };
   const reason = d.reasons.find((r) => r !== 'R15_NOTIFY_CONTENT') ?? d.reasons[0];
+  // ADR 0013 §3.2: pergunta meta do jogador, sem ato social: a pessoa não entende.
+  if (f.deflect) return fill(pick(DEFLECT, seed)!, v);
   // ADR 0010 §5.3: pergunta de confirmação de um ato e resposta a ato confirmado.
   const social = f.social;
   if (social?.question && (d.outcome === 'clarify' || d.outcome === 'reply_only')) return social.question;
@@ -155,9 +182,9 @@ const SOCIAL_ANSWER: Record<SocialAnswer, string> = {
 function toneSmallTalk(d: Decision): Template | undefined {
   const tone = d.reply_facts.tone;
   if (!tone) return undefined;
-  if (tone.anger === 'furious') return 'Fala logo o que você quer, {req}.';
-  if (tone.anger === 'irritated' || tone.affection === 'hostile') return 'Hum. Fala, {req}.';
-  if (tone.affection === 'close' || tone.affection === 'warm') return 'Opa, {req}! Bom falar com você. Precisa de alguma coisa?';
+  if (tone.anger === 'furious') return MISC.tone_furious;
+  if (tone.anger === 'irritated' || tone.affection === 'hostile') return MISC.tone_irritated;
+  if (tone.affection === 'close' || tone.affection === 'warm') return MISC.tone_warm;
   return undefined;
 }
 
@@ -167,40 +194,40 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
     case 'accept': {
       const isChained = d.plan.length > 0 && d.plan.every((p) => !p.is_movement || p.initial_status === 'pending');
       if (d.primary_intent === 'DRIVE_TO' && isChained) {
-        t = 'Combinado, {req}. Assim que você entrar no carro a gente segue pra {place}.';
+        t = MISC.drive_chained;
       } else if (d.primary_intent === 'PICKUP_PLAYER' && isChained) {
-        t = 'Combinado, {req}. No horário eu passo pra te pegar em {place}.';
+        t = MISC.pickup_chained;
       } else if (d.primary_intent === 'CONFIRM_OFFER' && d.job_action?.kind !== 'accept_job') {
-        t = 'Fechado, {req}. Combinado.';
+        t = MISC.confirm_plain;
       } else {
-        t = pick(ACCEPT[d.primary_intent], seed) ?? 'Beleza, {req}.';
+        t = pick(ACCEPT[d.primary_intent], seed) ?? MISC.accept_default;
       }
       let text = fill(t, v);
       const notify = d.plan.find((p) => p.type === 'NOTIFY_CONTACT');
       if (notify && d.primary_intent !== 'NOTIFY_CONTACT') {
-        text += notify.start_condition ? ' E aviso {contact} na hora certa.' : ' E já aviso {contact}.';
+        text += notify.start_condition ? MISC.notify_timed : MISC.notify_now;
         text = fill(text, v);
       }
-      if (d.notify_refused) text += ' Esse recado pra outra pessoa eu prefiro não mandar.';
+      if (d.notify_refused) text += MISC.notify_refused;
       return text;
     }
     case 'decline':
-      t = (reason && pick(DECLINE[reason], seed)) || 'Agora não vai dar, {req}.';
+      t = (reason && pick(DECLINE[reason], seed)) || MISC.decline_default;
       return fill(t, v);
     case 'clarify':
-      t = pick(CLARIFY[d.clarify?.[0] ?? 'intent'], seed) ?? 'Não entendi, {req}.';
+      t = pick(CLARIFY[d.clarify?.[0] ?? 'intent'], seed) ?? MISC.clarify_default;
       return fill(t, v);
     case 'negotiate': {
       const topic = d.counter_offer?.topic ?? 'overtime_fee';
       const needsAmount = topic === 'overtime_fee' || topic === 'salary' || topic === 'salary_confirm';
-      if (needsAmount && v.amount === undefined) return fill('Dá pra conversar, {req}. Quanto você pensou?', v);
-      t = pick(NEGOTIATE[topic], seed) ?? 'Dá pra conversar, {req}.';
+      if (needsAmount && v.amount === undefined) return fill(MISC.negotiate_ask, v);
+      t = pick(NEGOTIATE[topic], seed) ?? MISC.negotiate_default;
       return fill(t, v);
     }
     case 'reply_only':
-      if (d.reasons.includes('R11_RATE_LIMITED')) return fill('Calma, {req}, uma coisa de cada vez.', v);
+      if (d.reasons.includes('R11_RATE_LIMITED')) return fill(MISC.rate_limited, v);
       if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER')) return String(v.status);
-      t = (d.primary_intent === 'SMALL_TALK' ? toneSmallTalk(d) : undefined) ?? pick(REPLY_ONLY[d.primary_intent], seed) ?? 'Pode falar, {req}.';
+      t = (d.primary_intent === 'SMALL_TALK' ? toneSmallTalk(d) : undefined) ?? pick(REPLY_ONLY[d.primary_intent], seed) ?? MISC.reply_default;
       return fill(t, v);
   }
 }
@@ -216,10 +243,11 @@ export interface ComposedReply {
  * Escolhe o texto final: o candidato (ex.: do LlmReplyComposer) só passa se o ReplyGuard
  * aprovar; senão, template. Nunca faz nova chamada ao LLM.
  */
-export function selectReply(d: Decision, ctx: ReplyContext, candidate?: string): ComposedReply {
+export function selectReply(d: Decision, ctx: ReplyContext, candidate?: string, metrics?: ImmersionMetricsSink): ComposedReply {
   if (candidate !== undefined) {
     const violations = checkReply(candidate, d);
     if (violations.length === 0) return { text: candidate.trim(), source: 'candidate', violations };
+    if (violations.includes('immersion')) metrics?.recordImmersionRejection('reply');
     return { text: templateReply(d, ctx), source: 'template', violations };
   }
   return { text: templateReply(d, ctx), source: 'template', violations: [] };
@@ -241,6 +269,34 @@ export interface NotifyVars {
 /** Texto do aviso a terceiro: SEMPRE template por NotifyTopic + fatos do motor (nunca o gist). */
 export function notifyText(topic: NotifyTopic, v: NotifyVars): string {
   const t = NOTIFY[topic];
-  const vars: Vars = { contact: v.contact_label, npc: v.npc_name, req: v.requester_label, eta: v.eta_minutes };
+  const vars: Vars = {
+    contact: safeLabel(v.contact_label, 'a pessoa'),
+    npc: safeLabel(v.npc_name, 'o motorista'),
+    req: safeLabel(v.requester_label, 'chefe'),
+    eta: v.eta_minutes,
+  };
   return fill(v.eta_minutes !== undefined && t.withEta ? t.withEta : t.plain, vars);
+}
+
+/**
+ * Todo texto fixo de resposta, aviso e falha, já preenchido com valores neutros. O IMM-01 varre
+ * esta lista: um template novo entra aqui sem outro cadastro.
+ */
+export function allTemplateTexts(): string[] {
+  const vars: Vars = { req: 'chefe', npc: 'Carlos', eta: 10, place: 'a prefeitura', contact: 'a Marta', status: 'Tô a caminho.', shift: '18:00', amount: 'R$ 100,00', delay: 10, wage: 'R$ 300,00' };
+  const out: string[] = [];
+  const addList = (l: Template[] | undefined) => {
+    for (const t of l ?? []) out.push(fill(t, vars));
+  };
+  for (const tables of [ACCEPT, DECLINE, REPLY_ONLY]) for (const l of Object.values(tables)) addList(l);
+  for (const tables of [CLARIFY, NEGOTIATE]) for (const l of Object.values(tables)) addList(l);
+  addList(DEFLECT);
+  for (const t of Object.values(MISC)) out.push(fill(t, vars));
+  for (const t of Object.values(SOCIAL_ANSWER)) out.push(fill(t, vars));
+  for (const n of Object.values(NOTIFY)) {
+    out.push(fill(n.plain, vars));
+    if (n.withEta) out.push(fill(n.withEta, vars));
+  }
+  out.push(fill('{place}', { place: 'aí' }));
+  return out;
 }

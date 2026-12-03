@@ -27,6 +27,9 @@ import {
   DEFAULT_VALIDATOR_CONFIG,
   RuleBasedIntentParser,
   selectReply,
+  isImmersionOk,
+  isMetaQuestion,
+  type ImmersionMetricsSink,
   validate,
   type AgentContext,
   type Decision,
@@ -166,6 +169,8 @@ export interface AgentDeps {
   config?: Partial<AgentConfig>;
   /** Relações, atos sociais e carma (ADR 0010). Padrão: DEFAULT_REL_CONFIG (LW_REL_*). */
   relations?: RelConfig;
+  /** Contador de rejeições do ImmersionGuard (immersion_guard_rejections_total). */
+  metrics?: ImmersionMetricsSink;
 }
 
 /** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
@@ -191,6 +196,13 @@ type Routed =
   | { kind: 'turn'; msg: InboundMsg; npcId: string; ingestSeq: string; receivedAt: Date };
 
 type Prepared = Extract<Routed, { kind: 'turn' }> & { context: AgentContext };
+
+/** Turno fixo da pergunta meta (ADR 0013 §3.2): SMALL_TALK, nenhum ato social. */
+const META_TURN: ParsedTurn = {
+  intents: [{ kind: 'SMALL_TALK', topic: 'meta', urgency: 'normal', when: { type: 'now' } }],
+  parser: 'rules',
+  confidence: 1,
+};
 
 /** O prazo do turno estourou (motivo de fallback 'timeout'). */
 export class TurnDeadlineError extends Error {
@@ -513,7 +525,8 @@ export class AgentService {
       npcId,
       speakerId: requesterId,
       speakerLabel: req.label,
-      text: msg.text,
+      // Pergunta meta (ADR 0013 §3.2): nenhum ato social, nem pela detecção por léxico do texto.
+      text: turn.intents[0]?.kind === 'SMALL_TALK' && turn.intents[0].topic === 'meta' ? '' : msg.text,
       turn,
       decision: validated,
       at: vt,
@@ -530,7 +543,7 @@ export class AgentService {
     // O id da decisão nasce aqui porque é a semente da variante do template (a mesma que a 2ª
     // transação vai recompor).
     const decisionId = randomUUID();
-    const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name });
+    const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name }, undefined, this.deps.metrics);
     assertSendable({ ...addr, text: reply.text });
 
     // 1) Decisão (com o que a resposta vai descrever) + evento de domínio.
@@ -686,6 +699,9 @@ export class AgentService {
    * falha é bug e vira turno falho.
    */
   private async parseWithDeadline(context: AgentContext, eventId: string): Promise<ParsedTurn> {
+    // ADR 0013 §3.2: pergunta meta ('você é um NPC?') vira conversa fiada com deflect, sem ato
+    // social e sem chamar o parser (nem o LLM).
+    if (isMetaQuestion(context.message.text)) return META_TURN;
     try {
       return await this.raceDeadline(this.parser, context, eventId);
     } catch (err) {
@@ -739,7 +755,10 @@ export class AgentService {
     vt: Date,
   ): Promise<void> {
     const smallTalk = d.primary_intent === 'SMALL_TALK';
-    const quoted = text.length > 160 ? `${text.slice(0, 157)}...` : text;
+    // ADR 0013 §3.2: o texto do contato com trecho meta vira 'falou umas coisas sem sentido'
+    // antes de virar memória (só nível 1 e autorreferência; o nível 2 não roda na entrada).
+    const clipped = text.length > 160 ? `${text.slice(0, 157)}...` : text;
+    const meta = !isImmersionOk(text, 'input');
     const decided =
       d.outcome === 'accept'
         ? `Aceitei o pedido de ${label}${d.reply_facts.place_label ? ` (${d.reply_facts.place_label})` : ''}.`
@@ -747,7 +766,7 @@ export class AgentService {
           ? `Recusei o pedido de ${label} (${d.reasons[0] ?? 'sem motivo'}).`
           : `Respondi a ${label} (${d.outcome}).`;
     const rows: [string, string, number, string][] = [
-      [`${label} pediu: «${quoted}»`, `event:${eventId}`, smallTalk ? 2 : 3, `conversation:${eventId}`],
+      [meta ? `${label} falou umas coisas sem sentido.` : `${label} pediu: «${clipped}»`, `event:${eventId}`, smallTalk ? 2 : 3, `conversation:${eventId}`],
       [decided, `decision:${decisionId}`, d.outcome === 'accept' ? 4 : 5, `conversation:${eventId}`],
     ];
     for (const [content, causedBy, importance, source] of rows) {
