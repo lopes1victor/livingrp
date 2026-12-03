@@ -1,0 +1,554 @@
+# ADR 0009 — Polícia, mandado e custódia: a prisão cumprida no mundo
+
+- Status: **proposto** (spike da Fase 5). Só o ADR; a implementação vem em PRs separados (§13).
+- Data: 2026-12-03
+- Migração da implementação: **0026** (reservada em `docs/MIGRATIONS.md`; depende de 0003, 0010, 0017, 0022 e 0023).
+- Contexto no plano:
+  - documento §7.5 (o NPC só sabe o que plausivelmente sabe), §10.1 (Judiciário, Ministério Público, polícia e imprensa são instituições separadas), §10.3 (investigação não é automática), §10.4 (impeachment e cassação), §11 (motor de justiça: ocorrência → testemunhas → evidências → registro → investigação → acusação → defesa → decisão), §16 (10–20 NPCs físicos por região);
+  - BACKLOG, "Decisões de produto registradas": um único jogador; governador eleito; ordem de prisão executada no mundo; corrupção e investigação;
+  - revisão do #54 (pontos de contrato, teto, busca por conhecimento, captura abstrata, privacidade, ato político e governador como alvo);
+  - PLAN.md §3 e §5.
+- Encaixa em:
+  - ADR 0002 (orquestrador físico: spawn fora da visão, escada de stuck, `left_relevance`);
+  - ADR 0004 (Validator puro com `ReasonCode`, tarefas e encadeamento por resultado, materialização §7, privacidade do que o NPC sabe);
+  - F3-08 / #55 (`PhysicalDensity`: teto por região, prioridade, trava sem espera, `PhysicalAmbient`);
+  - ADR 0006 (população: travas de rebaixamento `demotion_locked_reason`, livro demográfico);
+  - ADR 0007 / #46 (camadas A/B/C, `activity_jobs`, ticks que só enfileiram);
+  - ADR 0008 (ledger: propina é transferência; marca ilícita em evento interno);
+  - privacidade do painel (#38: lista de campos e revelação registrada em `admin_actions`; #40: `/metrics` só com códigos da lista fechada);
+  - contrato v0.2 (`docs/CONTRACT.md`), que ganha os comandos policiais na v0.3.
+
+## 1. Contexto
+
+### 1.1 O que já existe
+
+| Já existe | Onde | Uso aqui |
+|---|---|---|
+| Materialização por proximidade do jogador, `PhysicalState` da tarefa, um comando físico ativo por `citizen_id`, cada comando com exatamente um resultado, encadeamento por resultado | ADR 0004 §7, `TaskEngine`, contrato v0.2 | Cada policial e o alvo são cidadãos com tarefa própria. A operação coordena as tarefas no motor (§4). |
+| Spawn fora da visão, escada de stuck, `left_relevance`, `dematerialize when_hidden` | ADR 0002, ponte | As viaturas usam a mesma base do Carlos (`npc.materialize`, `npc.drive_to`). |
+| Teto físico por região com prioridade, adiamento `region_density_cap`, trava `pg_try_advisory_xact_lock` | F3-08 (#55), `density.ts` | A operação física pede todas as vagas de uma vez ou fica abstrata (§4.4). |
+| Validator puro, `R04_NPC_UNAVAILABLE` já cita "preso" | ADR 0004 §5 | Ganha `R16_NO_LEGAL_BASIS` (código externo `no_legal_basis`), e o R04 passa a ler a custódia (§3.6). |
+| Memórias com fonte e privacidade do que o NPC sabe | ADR 0004 §7.5 | A percepção de um crime vira memória com fonte. A busca e o mandado só usam o que alguém sabe (§3.2, §4.5). |
+| Camadas A/B/C; ticks só enfileiram jobs; worker um job por transação | ADR 0007, `activity_jobs` | Resolução da captura abstrata, rotina do preso, soltura e fuga são jobs (§5.3, §6). |
+| `demotion_locked_reason` (`slice_protagonist`, `office:<mandate_id>`) | ADR 0006, #44 | O preso ganha `custody:<custody_id>` e não é rebaixado (§6.2). |
+| PRNG com carry e semente determinística | F3-03 | Sorteios de captura, fuga e reação do alvo (§5.1). |
+| Lista de campos do painel, `KNOWN_DETAIL_CODES`, revelação em `admin_actions`, `/metrics` com lista fechada | #38, #40, `privacy.ts` | Mandado e custódia ficam mascarados (§8). |
+| `places.kind` com CHECK fechado (a 0023 acrescenta `shelter`) | 0003, 0023 | A 0026 acrescenta `police_station` e `prison` (§10). |
+
+### 1.2 O que falta
+
+Não existe crime, testemunha, evidência, caso, mandado, polícia, prisão nem cárcere. O governador (o único jogador) não tem como pedir uma prisão, e nada impede que um pedido sem base vire prisão. Um NPC "preso" não tem lugar, rotina, pena nem saída.
+
+## 2. Decisões em uma frase cada
+
+1. **Ninguém é preso sem base legal registrada:** mandado judicial concedido e vigente, flagrante percebido dentro da janela, ou ordem de custódia em vigor (recaptura de fugitivo). Sem uma delas, o Validator recusa com `no_legal_basis`.
+2. **O mandado é decidido por um juiz NPC, por regra:** a pontuação das evidências do caso, contra um limiar pela gravidade do crime. A decisão grava as entradas e a versão da regra. A IA não decide nem redige a decisão.
+3. **Evidência é percepção com fonte:** alguém viu, ouviu, filmou ou foi informado, e isso chegou a uma instituição. Um crime que ninguém percebeu não gera caso.
+4. **O governador não manda prender.** A ordem dele passa pelo Validator como qualquer outra. Insistir sem base vira o ato político `pressure_arrest`: fica registrado e pesa no carma, mas nunca abre operação. O escândalo só existe se alguém fica sabendo pelo caminho normal do conhecimento.
+5. **A polícia age por tarefas no motor; a ponte só executa e relata.** Os comandos novos da v0.3 (buscar, abordar, perseguir, algemar, conduzir, e do lado do alvo fugir ou se render) devolvem o desfecho físico. Quem decide "preso", "fugiu" ou "perdido" é o motor.
+6. **Vários policiais, uma regra de sempre:** cada policial é um cidadão com o próprio comando ativo. A coordenação mora na operação (`police_operations`), nunca na ponte.
+7. **Teto da região, tudo ou nada:** a operação física precisa de vaga para o alvo e pelo menos um policial de uma vez. Sem isso ela segue abstrata, e a cena nunca fica pela metade.
+8. **A polícia procura pelo que sabe:** testemunhas, informantes, câmeras, endereço e trabalho conhecidos e o último avistamento. O plano de busca nunca lê a posição real do alvo. O desfecho usa a verdade do mundo, como a física usa.
+9. **Captura abstrata determinística:** cada tentativa tem semente própria e um instante virtual de resolução fixado na criação. As entradas ficam congeladas, e o resultado é gravado uma vez só.
+10. **Passagem para o físico sem duplicar:** o jogador entra em cena antes do instante, e a tentativa abstrata é cancelada com evento e trocada pela física. Se entrar depois, ele vê o resultado gravado.
+11. **A custódia é estado persistente do cidadão, num lugar real:** delegacia na triagem, depois a penitenciária, numa cela ou no pátio, com rotina da camada A. O preso materializa quando o jogador chega, e o jogador pode visitá-lo e conversar com ele.
+12. **A captura abstrata também termina com o preso alocado fisicamente,** numa vaga de cela da penitenciária, igual à captura física.
+13. **Pena, soltura e fuga são regras com semente,** em tempo virtual e com `caused_by`. A fuga só é resolvida sem o jogador por perto.
+14. **Governador como alvo: questão aberta** para o usuário decidir (§7). Até a decisão, o jogador nunca é alvo de operação física.
+15. **Privacidade:** nome, `citizenid`, coordenadas, crime e evidência de mandados e custódias ficam mascarados no painel. Ficam fora de `/metrics` e dos logs, que só levam ids e códigos.
+
+## 3. Fluxo legal
+
+### 3.1 Instituições
+
+Todas as pessoas das instituições são NPCs individualizados com ocupação (F3-02) e, quando for cargo, mandato com trava `office:` (Fase 5). O jogador é o governador e não tem papel processual.
+
+| Instituição | Quem | Papel aqui |
+|---|---|---|
+| Polícia | delegado (por delegacia), policiais | recebe a notícia do crime, abre caso, pede mandado, cumpre mandado e flagrante |
+| Ministério Público | promotor | também pode pedir mandado; acusa (denúncia) no processo |
+| Judiciário | juiz (por comarca = município) | decide mandado, custódia provisória, sentença e soltura |
+| Imprensa | jornalistas | só fica sabendo pelo caminho do conhecimento (§3.7); publica, e aí o público sabe |
+
+As delegacias e a penitenciária são `places` (`police_station`, `prison`). As vagas da penitenciária ficam em `custody_slots` (§6.1).
+
+### 3.2 Ocorrência, percepção e evidência
+
+- **Ocorrência (`incidents`):** um fato que a simulação registrou, vindo de uma ação física válida relatada pela ponte (documento §11: "crimes devem ocorrer por ações físicas válidas") ou de uma regra da camada A/B. A linha guarda a verdade: quem fez, onde e quando. Ela é **privada do motor**, e nenhuma lógica policial lê a autoria dali.
+- **Percepção (`perceptions`):** alguém percebeu a ocorrência. Grava o observador (NPC ou o jogador), o canal (`witnessed`, `camera`, `informant`, `told`), se identificou o autor e com que confiança (0–100), o instante e a memória com fonte criada no observador (ADR 0004).
+  - O jogador também percebe: se ele presenciar e denunciar, a denúncia dele é uma percepção como a de qualquer testemunha.
+  - Percepção nasce por regra, nunca por IA. Na cena física, vem de evento da ponte (testemunha com linha de visão, §4.2). Na abstrata, vem de sorteio com semente pelas testemunhas plausíveis do lugar e da hora.
+- **Notícia do crime:** a percepção só vira evidência quando **chega a uma instituição**: a testemunha denuncia (regra por temperamento, medo e relação com o autor), a câmera é consultada, o informante conta. Sem isso não há caso (§10.3: investigação não é automática).
+- **Evidência (`case_evidence`):** liga a percepção ao caso, com o peso calculado na entrada (canal × confiança × identificação) e a versão da regra.
+
+### 3.3 Caso
+
+`legal_cases` é aberto pela polícia ou pelo MP quando uma notícia do crime chega. O estado vai de `open` para `charged` (denúncia), `tried` (sentença) e `closed`, ou então `archived` por falta de prova. O caso guarda a gravidade do crime, que é um código da lista fechada (`theft`, `robbery`, `assault`, `kidnapping`, `attempted_homicide`, `homicide`, `corruption`, `abuse_of_power`, `escape`) e define o limiar do mandado e a faixa de pena.
+
+### 3.4 Mandado judicial
+
+1. O delegado ou o promotor pede o mandado de prisão (`warrants`, `status = 'requested'`). O pedido é uma regra da camada A da instituição: com evidência acima do limiar mínimo, ele pede. A camada B do delegado pode propor o pedido mais cedo, e o pedido proposto passa pelo Validator.
+2. O juiz da comarca decide por regra, num job (§5.3):
+   - pontuação = Σ peso das evidências do caso (só as que identificam o alvo), mais antecedentes registrados;
+   - concede se a pontuação ≥ limiar(gravidade); nega caso contrário;
+   - a decisão grava `decision_inputs` (ids e pesos das evidências, limiar, versão da regra) e `rules_version`. O replay refaz a mesma decisão.
+3. Concedido, o mandado vale até `expires_at_virtual` (padrão 30 dias virtuais) ou até ser cumprido ou revogado.
+4. Corrupção: propina a juiz ou delegado é uma transferência no ledger (ADR 0008) com a marca ilícita num evento interno. A regra do juiz pode ter um termo de corruptibilidade, mas ele entra nas entradas gravadas da decisão, e a propina deixa rastro que pode ser descoberto (documento §10).
+
+### 3.5 Flagrante
+
+- O flagrante (`flagrante_records`) nasce de uma percepção que **identificou o autor** durante a ocorrência ou logo depois, com observador vivo.
+  - Se o observador for policial, a base vale direto.
+  - Se for outra testemunha (inclusive o jogador), vale quando ela aciona a polícia dentro da janela.
+- A janela é `LW_JUSTICE_FLAGRANTE_WINDOW_MIN` minutos virtuais (padrão 60) a partir da percepção. A operação precisa ser **aberta** dentro dela. A perseguição que já começou continua depois que a janela fecha.
+- Sem percepção não há flagrante. "O governador viu" só vale se o jogador realmente estava lá, conferido pela posição dele e pela ocorrência.
+
+### 3.6 Validator: `no_legal_basis`
+
+- Intenção nova `ARREST_ORDER {target_citizen_id, basis_ref?}`. Ela chega pelo app de governo, pelo telefone com o delegado (o parser classifica) ou por regra interna da polícia.
+- `ReasonCode` novo `R16_NO_LEGAL_BASIS`, com o código externo `no_legal_basis` (entra em `KNOWN_DETAIL_CODES`).
+- Regra (função pura sobre um snapshot): aceita se existir **uma** das bases para o alvo:
+  - mandado `granted`, não vencido, com `target_citizen_id` igual;
+  - flagrante `open` dentro da janela;
+  - custódia ativa com `status = 'escaped'` (ordem de recaptura, base `custody_order`).
+- Sem base: `decline/R16_NO_LEGAL_BASIS`. Nenhuma tarefa ou operação é criada, e o pedido fica no `agent_decisions` como qualquer recusa.
+- Com base: abre `police_operations` (§4.1) na mesma transação do commit. Como no ADR 0004, nenhum comando físico sai no commit.
+- O R04 passa a considerar a custódia ativa (`booking`, `remand`, `serving`): o NPC preso recusa deslocamentos. Isso já estava previsto no texto do R04.
+
+### 3.7 `pressure_arrest` e escândalo
+
+- `pressure_arrest` é um ato político tipado da mesma taxonomia da Fase 5 (`ask_support`, `offer_appointment`, `threat`...). A IA só classifica a fala; as regras avaliam.
+  - Teto por ator e por dia (`LW_PRESSURE_ARREST_MAX_PER_DAY`, padrão 3) e chave idempotente pela mensagem de origem.
+  - Onde fica gravado é a tabela de atos políticos da Fase 5. A 0026 não cria essa tabela. Se este ADR for implementado antes, o ato vai para os eventos internos com o mesmo formato e migra depois.
+- **Quando vira ato:** o governador pede a prisão sem base e insiste depois da recusa, ou pede direto "prende sem mandado mesmo".
+- **O que ele causa:**
+  - **Nunca abre operação.** O Validator continua recusando sem base.
+  - **Carma imediato** do governador. O carma é o registro moral e não depende de alguém saber.
+  - **Memória com fonte** em quem recebeu a pressão (o delegado) e em quem estava presente ou ouviu a ligação.
+  - **Reação do delegado por regra** (temperamento, relação com o governador, integridade): recusa e guarda para si; recusa e conta para alguém (o promotor, um jornalista, um colega), com sorteio com semente; ou "procura base", ou seja, prioriza a investigação do alvo. Procurar base só produz mandado se as evidências existirem (§3.4).
+- **Escândalo:** só existe quando a informação chega à imprensa ou ao MP por esse caminho. Daí vêm o custo de aprovação e, se o MP abrir caso de `abuse_of_power`, o processo político (§7). Ninguém sabe, nada acontece além do carma.
+
+### 3.8 Depois da prisão
+
+Preso → **triagem** na delegacia (`booking`, até `LW_CUSTODY_BOOKING_HOURS` horas virtuais, padrão 24). O juiz decide por regra a custódia provisória:
+
+- `remand`: vai para a penitenciária aguardando o julgamento;
+- soltura com condições: fica livre e o caso segue.
+
+O julgamento é um job com prazo virtual depois da denúncia. A sentença sai por regra (gravidade, pontuação das evidências, antecedentes, carma do réu), dentro da faixa da gravidade. Na condenação, a custódia passa para `serving` e ganha `sentence_end_virtual`, descontado o tempo já preso. Na absolvição, há soltura (§6.5).
+
+## 4. Operação policial física
+
+### 4.1 Operação e tarefas
+
+- `police_operations`: uma por base legal em cumprimento. Guarda o alvo, a base (`warrant`, `flagrante`, `custody_order`), o delegado responsável, o estado (`planning`, `searching`, `engaging`, `transporting`, `closed`), o modo atual (`abstract` ou `physical`), a região e o desfecho (`arrested`, `escaped`, `target_dead`, `aborted`).
+- `police_operation_members`: os policiais designados, com papel (`lead`, `unit`) e a tarefa atual de cada um.
+- Cada policial tem **a própria tarefa** no `TaskEngine`. Os tipos novos encadeiam por resultado, como PICKUP → DRIVE_TO:
+  - `POLICE_SEARCH`: patrulhar uma área conhecida;
+  - `POLICE_APPROACH`: chegar ao alvo avistado e dar voz de prisão;
+  - `POLICE_PURSUE`: perseguir de carro ou a pé;
+  - `POLICE_RESTRAIN`: algemar;
+  - `POLICE_TRANSPORT`: conduzir o preso à delegacia.
+- O alvo também ganha tarefa quando materializado:
+  - `TARGET_EVADE`: o motor decidiu que ele foge;
+  - `TARGET_SUBMIT`: o motor decidiu que ele se rende.
+  - A decisão é por regra com semente: gravidade, temperamento (explosivo foge mais), arma, rota de fuga e se está sozinho.
+- A operação muda de estado pelos resultados das tarefas, num handler do motor. A ponte não sabe que existe operação; ela vê comandos soltos por cidadão.
+
+### 4.2 Contrato v0.3 (proposta; entra em `docs/CONTRACT.md` no PR da ponte)
+
+Os comandos são de longa duração e seguem todas as regras da v0.2: um ativo por `citizen_id` (o novo encerra o anterior com `superseded`), exatamente um resultado, `deadline` para começar, `timeout_s` como teto de execução, `detail` como código estável e dedupe em KVP.
+
+O alvo aparece no payload só por `target_citizen_id`. A ponte só o encontra se ele estiver materializado; sem a entidade, a recusa é `target_not_materialized`.
+
+| type | payload | `data` no resultado `ok` | falhas (`failed`) / recusas (`rejected`) |
+|---|---|---|---|
+| `npc.search_area` | `{ citizen_id, task_id, area:{center:{x,y,z}, radius_m}, waypoints?:[{x,y,z}], look_for_citizen_id?, timeout_s }` | `{ sighted: bool, sighted_at?:{x,y,z} }` (`sighted:false` no fim do tempo é `ok`) | `stuck`, `route_blocked`, `ped_dead`, `vehicle_destroyed`, `deadline`, `superseded` / `not_materialized`, `invalid_state`, `no_vehicle` |
+| `npc.approach` | `{ citizen_id, task_id, target_citizen_id, stop_distance_m, on_foot: bool, timeout_s }` | `{ reached: true, distance_m }` | `target_fled`, `target_lost`, `ped_dead`, `deadline`, `superseded` / `target_not_materialized`, `not_materialized` |
+| `npc.pursue` | `{ citizen_id, task_id, target_citizen_id, mode:"vehicle"\|"foot", lose_after_s, max_distance_m, timeout_s }` | `{ caught: true, coords }` | `target_lost` (sem linha de visão por `lose_after_s` ou além de `max_distance_m`), `stuck`, `vehicle_destroyed`, `ped_dead`, `deadline`, `superseded` / `target_not_materialized` |
+| `npc.restrain` | `{ citizen_id, task_id, target_citizen_id, timeout_s }` | `{ restrained: true }` | `target_resisted`, `target_fled`, `ped_dead`, `superseded` / `target_not_materialized`, `too_far` |
+| `npc.transport_prisoner` | `{ citizen_id, task_id, prisoner_citizen_id, destination:{x,y,z}, timeout_s }` | `{ delivered: true, coords }` | `prisoner_lost`, `stuck`, `route_blocked`, `vehicle_destroyed`, `ped_dead` / `no_vehicle`, `prisoner_not_restrained` |
+| `npc.flee` (alvo) | `{ citizen_id, task_id, away_from:{x,y,z}, mode:"vehicle"\|"foot", timeout_s }` | `{ coords, out_of_sight: bool }` | `caught`, `ped_dead`, `stuck`, `superseded` |
+| `npc.surrender` (alvo) | `{ citizen_id, task_id, toward_citizen_id }` | `{ surrendered: true }` | `ped_dead`, `superseded` |
+| `npc.idle_at` (preso, visita) | `{ citizen_id, task_id, coords, heading, scenario?: código da lista fechada, timeout_s? }` | `{ coords }` (fim do `timeout_s` é `ok`) | `ped_dead`, `superseded` / `not_materialized` |
+
+**Materialização a pé num ponto exato.** O `npc.materialize` ganha, na v0.3, `placement: "road_hidden" | "exact_hidden"` (padrão `road_hidden`, o comportamento da v0.2) e `vehicle` passa a ser opcional de fato. `exact_hidden` cria o ped no ponto pedido (cela, pátio, sala de visita) **só se** nenhum jogador do bucket o vê. Se alguém vê, espera até `max_wait_s` e depois falha com `no_hidden_spawn`. A regra de invisibilidade nunca é relaxada.
+
+**Eventos novos (ponte → motor):**
+
+- `npc.perceived {observer_citizen_id, subject_citizen_id, kind:"target_sighted"|"witnessed_act", coords, at}`: a ponte relata uma linha de visão real entre duas entidades materializadas. Só vale entre entidades que ela mesma criou ou o jogador. O motor transforma o evento em percepção (§3.2) ou em avistamento da operação (§4.5).
+- `npc.entity.state` ganha os estados `pursuing`, `fleeing`, `restrained` e `surrendered`, só para progresso. A decisão continua vindo dos resultados.
+
+**Quem decide o quê:**
+
+- A ponte relata o fato físico: alcançou, perdeu de vista, algemou, o alvo resistiu, morreu.
+- O motor decide o desfecho da operação, por exemplo:
+  - `restrain ok` → `arrested`, abre a custódia (§6.3) e cria `POLICE_TRANSPORT`;
+  - `pursue target_lost` → a operação volta a `searching` com o último avistamento;
+  - esgotado o orçamento de busca da tentativa → `escaped` da tentativa.
+- `npc.flee` e `npc.surrender` saem do motor. A ponte nunca escolhe se o alvo foge.
+- Animações (mãos para o alto, algemas) usam nativos e `ox_lib` no recurso da ponte. Nenhum recurso de terceiros é editado (`qbx_police` fica como está).
+
+### 4.3 Vários policiais e um comando por cidadão
+
+- A regra "um comando físico ativo por `citizen_id`" continua valendo como está. Cada policial é um `citizen_id` diferente, então cada um tem o seu comando. O alvo tem o dele.
+- Nenhum comando tem dois atores. Os outros cidadãos aparecem só como referência (`target_citizen_id`, `prisoner_citizen_id`).
+- A coordenação é do motor: o handler da operação, ao receber `ok {sighted:true}` de um policial, gera `POLICE_APPROACH` para ele e `POLICE_SEARCH` focado (área menor no avistamento) para os outros. Tudo isso acontece numa transação que trava a operação e depois os cidadãos, em ordem de id.
+- **Ordem de travas:** operação → cidadãos (por id) → região (sem espera, F3-08). O tick que percorre operações segue a mesma ordem.
+- **MVP: um policial por viatura** (`LW_POLICE_OFFICERS_PER_CAR = 1`). Dupla na mesma viatura exige passageiro NPC com comandos próprios (`npc.dismount`), o que fica para a v0.4 (§12).
+- **Máximo físico por operação:** `LW_POLICE_MAX_PHYSICAL_OFFICERS` (padrão 3, aceita 1–6). Reforço acima disso segue abstrato, com ETA, e entra se uma vaga abrir.
+
+### 4.4 Teto por região (F3-08)
+
+- Policiais, alvo e preso em transporte ocupam vaga como qualquer NPC físico, contados pela situação física da tarefa (`OCCUPYING_PHYSICAL`).
+- **Classe de prioridade:** a operação só fica física porque o jogador está perto ou acompanha, então as tarefas dela entram como "tarefa com jogador", a classe mais alta do `comparePriority`. Elas nunca saem pelo teto, como as outras tarefas.
+- **Tudo ou nada na entrada:**
+  - a operação passa de abstrata para física só se a região tem vaga livre para **o alvo e pelo menos `LW_POLICE_MIN_PHYSICAL_OFFICERS` policiais (padrão 1)**;
+  - a admissão reserva todas as vagas de uma vez, na mesma transação, com a mesma trava sem espera da região;
+  - faltando vaga, nada materializa: a tentativa continua abstrata, a operação grava o marcador `materialize_deferred` com `region_density_cap` uma vez, e o tick `tasks:density_retry` reavalia.
+  - Assim nunca existe alvo físico sem polícia, nem polícia física sem alvo.
+- **Extensão de ambientação:** para abrir vaga, a operação pode pedir a saída de NPCs da `PhysicalAmbient` (pedestres de ambientação), sempre fora da visão, como no F3-08.
+- **Teto da ponte:** o `lw_npc_max_physical` global continua valendo. Se a ponte recusar com `capacity`, a operação volta para abstrata com o mesmo marcador.
+- **Alvo já materializado** (o jogador está com ele): o alvo já ocupa vaga, e a admissão pede só as dos policiais.
+
+### 4.5 Busca pelo que a polícia sabe
+
+- `target_sightings` é o conhecimento da operação. Cada linha tem fonte (percepção de testemunha, informante, câmera, endereço ou trabalho conhecido no cadastro, avistamento da ponte), ponto conhecido, instante e confiança.
+- **Plano de busca** (`PoliceKnowledge.plan`, função pura): áreas candidatas a partir dos avistamentos, com peso que decai com o tempo virtual desde o avistamento e cresce com a confiança. A área tem raio maior quando a informação é velha. A casa e o trabalho entram com peso baixo.
+- **O plano nunca lê a posição real do alvo.** O módulo recebe só `target_sightings`, `perceptions` e o cadastro público. Não recebe `citizen_positions`, `citizen_position_log` nem tarefas do alvo. Um teste confere que mover o alvo sem nenhuma percepção não muda o plano (§11).
+- **Desfecho usa a verdade do mundo:**
+  - na física, a ponte só avista o alvo se ele estiver mesmo ali (linha de visão real);
+  - na abstrata, a chance de achar depende de a área do plano cobrir onde o alvo está de fato.
+  - Isso é a simulação fazendo o papel da física, não a polícia "sabendo". A posição real entra só no cálculo do desfecho e fica gravada no resultado da tentativa, para o replay.
+- **O que vai para a ponte:** só a área de busca e os waypoints, que são o ponto conhecido. A posição real do alvo nunca é enviada; a ponte vê a entidade dele só quando ela existe no mundo.
+- **Conhecimento novo durante a operação:**
+  - testemunhas do bairro avisam por regra (memória da testemunha → percepção `told`);
+  - a ponte relata `target_sighted`;
+  - informantes, via relação com o policial (F4-05).
+- **Orçamento de busca:** cada tentativa tem um prazo virtual. Esgotado sem avistamento, o desfecho dela é `target_lost`. A operação abre a próxima tentativa com o conhecimento atualizado, até `LW_CAPTURE_MAX_ATTEMPTS` (padrão 5). Depois disso a operação fica `paused`, o mandado segue vigente e o alvo vira foragido até surgir conhecimento novo.
+
+## 5. Captura abstrata
+
+### 5.1 Tentativa (`capture_attempts`)
+
+| Coluna | O que é |
+|---|---|
+| `operation_id`, `attempt_no` | única por operação e número |
+| `mode` | `abstract` ou `physical` |
+| `seed` | `hash(world_seed, operation_id, attempt_no)`, fixada na criação |
+| `created_at_virtual` | instante de criação |
+| `resolve_at_virtual` | **fixado na criação**: criação + duração por regra (distância da delegacia à área do plano, número de policiais, qualidade do conhecimento) |
+| `inputs` | entradas congeladas: ids dos avistamentos usados, áreas do plano, policiais, fatores do alvo (esconderijo, ajuda de terceiros, temperamento), versão da regra |
+| `status` | `pending`, `resolved`, `superseded` (trocada pela física), `cancelled` (base caiu: mandado revogado, alvo morto por outra causa) |
+| `outcome` | só com `resolved`: `arrested`, `escaped`, `target_lost`, `target_dead` |
+| `truth` | o que o mundo devolveu no instante de resolução (posição lógica e estado do alvo), gravado para o replay |
+| `caused_by`, `resolved_by` | evento de origem; evento de resolução ou de troca |
+
+### 5.2 Resolução
+
+- O sorteio usa o PRNG com carry do F3-03, iniciado pela `seed`, sempre na mesma ordem: achou? → reagiu (rende ou foge)? → fuga deu certo? As chances vêm das `inputs` congeladas, mais a verdade do mundo **no instante `resolve_at_virtual`**: a área cobre a posição lógica do alvo nesse instante? Ele está vivo e livre?
+- A mesma tentativa resolvida duas vezes, ou num replay, dá o mesmo resultado, porque a semente, as entradas e o instante são os mesmos. A verdade lida fica em `truth`.
+- O resultado é gravado uma vez: `UPDATE ... SET status = 'resolved' WHERE id = $1 AND status = 'pending'`. Zero linhas significa que alguém já resolveu ou trocou a tentativa, e o job termina sem efeito.
+
+### 5.3 Onde roda
+
+- O tick médio enfileira `activity_jobs` com `dedupe_key = 'capture_resolve:<attempt_id>'` para tentativas `pending` com `resolve_at_virtual ≤ agora`. Como no ADR 0007, o tick só enfileira.
+- O worker resolve numa transação: trava a tentativa e a operação, depois o alvo. Se `arrested`, abre a custódia (§6.3) na mesma transação.
+- A decisão de mandado, a custódia provisória, a sentença, a soltura e a fuga seguem o mesmo molde, cada uma com `dedupe_key` própria (`warrant_decide:<id>`, `custody_review:<id>`, `custody_release:<id>`, `custody_escape:<custody_id>:<dia>`).
+
+### 5.4 Passagem para o físico (handoff)
+
+O gatilho é o jogador entrar no raio de relevância do alvo ou da área da operação, ou pedir para acompanhar a operação (app de governo). A decisão compara o tempo virtual atual com `resolve_at_virtual`:
+
+1. **Antes do instante** (`agora < resolve_at_virtual`): numa transação que trava a tentativa com `FOR UPDATE`, ela passa para `superseded`, sem desfecho, e grava o evento `police.capture_attempt_superseded` (`caused_by` = o evento de relevância). Na mesma transação nasce a tentativa `attempt_no + 1` com `mode = 'physical'`, e a admissão física roda (§4.4). Se não houver vaga, a física não nasce: a abstrata segue `pending`, sem troca, e a passagem é tentada de novo no próximo tick.
+2. **No instante ou depois** (`agora ≥ resolve_at_virtual`): a abstrata é resolvida **primeiro**, com o instante dela, mesmo que o job ainda não tenha rodado. O jogador encontra o mundo como o resultado gravou:
+   - `arrested`: o alvo está na delegacia ou na cela;
+   - `escaped` ou `target_lost`: o alvo está onde a fuga o deixou, e a próxima tentativa já pode começar física.
+3. **Corrida entre o job e a passagem:** os dois travam a mesma linha. A regra de quem vence é o instante, não a ordem de chegada. Antes do instante, a passagem vence, e o job encontra `superseded` e sai. No instante ou depois, a resolução vence. Um só resultado por tentativa.
+4. **Volta da física para a abstrata:** o jogador sai do escopo com a física em curso.
+   - Desfecho físico já relatado (algemado, morto) é final.
+   - Sem desfecho, a física fica `superseded`, os policiais e o alvo saem `when_hidden`, e nasce uma abstrata com `resolve_at_virtual` = agora + o orçamento restante. As entradas incluem o último avistamento físico.
+
+## 6. Custódia persistente
+
+### 6.1 Lugares e vagas
+
+- `places` ganha `police_station` e `prison`. O seed cria as delegacias por município e a penitenciária do mapa, com coordenadas configuráveis.
+- `custody_slots`: os pontos dentro do lugar, com `kind` (`cell`, `yard`, `canteen`, `workshop`, `visit_room`, `booking_desk`), coordenadas, direção, capacidade e `label` curto.
+  - A cela é vaga fixa do preso: um `cell_slot_id` por custódia, com capacidade de 1 a 2.
+  - Pátio, refeitório, oficina e sala de visita são pontos de atividade compartilhados.
+
+### 6.2 O estado `custody`
+
+| Coluna | O que é |
+|---|---|
+| `citizen_id`, `legal_case_id`, `basis_kind`/`basis_id` | quem, por qual caso e por qual base |
+| `status` | `booking` (delegacia), `remand` (provisória, na penitenciária), `serving` (cumprindo pena), `released`, `escaped`, `died` |
+| `facility_place_id`, `cell_slot_id` | onde está; a cela é única entre as custódias ativas (índice parcial) |
+| `since_virtual`, `sentence_days`, `sentence_end_virtual` | tempo e pena |
+| `decision_inputs`, `rules_version` | entradas da custódia provisória e da sentença |
+| `released_at_virtual`, `release_reason` | `sentence_served`, `acquitted`, `released_pending_trial`, `recaptured` (fecha a fuga) |
+| `caused_by` | evento de origem |
+
+- **Uma custódia ativa por cidadão:** índice único parcial em `citizen_id` onde `status IN ('booking','remand','serving','escaped')`. O status `escaped` conta como ativo, porque a custódia continua devida.
+- **O status contado do cidadão não muda:** `citizens.status` continua `alive`. A região de residência também não muda, só a posição lógica. Por isso não há evento demográfico, e a regra 7 da `MIGRATIONS.md` não se aplica.
+- **Trava de rebaixamento:** ao entrar em custódia, `demotion_locked_reason = 'custody:<custody_id>'`. Ela é limpa na soltura, a menos que outra trava (`office:`, `slice_protagonist`) já esteja lá; a trava mais antiga fica. Sem isso, o preso viraria candidato a voltar para a coorte e desapareceria da cela.
+- **Emprego:** a ausência conta como falta pelas regras do C5. O efeito no contrato (suspensão ou demissão) fica para o ADR do F4 que tratar de vínculo. Este ADR só registra a ausência.
+
+### 6.3 Toda captura termina numa vaga
+
+A captura física e a abstrata terminam do mesmo jeito: `arrested` abre a custódia `booking` na delegacia da comarca, com um ponto `booking_desk`.
+
+- **Física:** o `POLICE_TRANSPORT` leva o preso até a delegacia. Ao chegar, ele passa para a tarefa de presença (abaixo) no ponto de triagem.
+- **Abstrata:** a posição lógica do preso vai direto para o ponto de triagem no instante da resolução.
+
+A decisão de custódia provisória (`custody_review`) leva o preso para `remand` e aloca uma **cela livre** da penitenciária: a de menor `label` entre as livres, determinística. A posição lógica passa a ser a do ponto da atividade corrente da rotina. Sem cela livre, ele fica em `booking` e o sistema grava o alerta `custody.no_cell_available` (código da lista fechada).
+
+### 6.4 Rotina do preso e materialização
+
+- **Rotina na camada A (ADR 0007):** um modelo fixo de rotina prisional substitui a agenda normal enquanto a custódia estiver ativa (`citizen_activity.source = 'custody'`). Os blocos são cela (noite), refeitório, pátio, oficina, cela. A posição lógica é a do ponto do bloco corrente, gravada em `citizen_position_log` como qualquer rotina. Camada B e C funcionam normalmente: o preso pensa, lembra e conversa com quem ele vê.
+- **Presença física:** a penitenciária e as delegacias são zonas de relevância. Quando o jogador entra no raio do lugar, o motor cria a tarefa `CUSTODY_PRESENCE` para os presos cujo ponto está perto do jogador:
+  - `npc.materialize` com `placement:"exact_hidden"` e sem veículo, no ponto da atividade;
+  - depois `npc.idle_at` com o cenário da atividade;
+  - na troca de bloco, `npc.idle_at` no ponto novo (ou dematerializa `when_hidden` e materializa no outro ponto, se o caminho não for andável);
+  - quando o jogador sai, `npc.dematerialize when_hidden`.
+- **Teto por região:** os presos contam na região do lugar. A prioridade é a do F3-08 (distância ao jogador), e o preso com visita marcada vai na frente. O excedente fica abstrato. O pátio cheio mostra no máximo o que o teto deixa, completado pela ambientação.
+
+### 6.5 Visita
+
+- `prison_visits`: visitante (o jogador, por `citizenid`), preso, horário pedido (virtual), estado (`requested`, `approved`, `denied`, `done`, `cancelled`, `no_show`) e motivo da recusa (código).
+- **Pedido:** no balcão da penitenciária (opção `ox_target` na ponte, comando `custody.request_visit`) ou por telefone para a penitenciária.
+- **Regras de aprovação** (função pura): dentro do horário de visita (`LW_PRISON_VISIT_HOURS`, padrão 09–17 virtual), preso em `remand` ou `serving`, preso aceita, limite de uma visita por dia por preso.
+  - O preso aceita pela regra da relação com o visitante (F4-05). Enquanto o F4-05 não existe, aceita sempre, menos com raiva registrada.
+  - O governador visitar é permitido. A visita fica num evento interno e entra no conhecimento normal: o guarda viu, então pode virar notícia.
+- **Na visita:** o preso materializa no ponto `visit_room` (`CUSTODY_PRESENCE` com prioridade de visita) e conversa com o jogador pelo mesmo caminho de conversa presencial dos outros NPCs, com a privacidade do ADR 0004: ele fala só do que sabe.
+  - O fim da visita é por tempo virtual (`LW_PRISON_VISIT_MIN`, padrão 30) ou pela saída do jogador.
+  - A visita gera memória com fonte nos dois lados.
+- **Telefone do preso:** o preso não usa telefone (`phone.send_message` com remetente em custódia é recusado pela regra do motor, antes da ponte). Recado só pela visita.
+
+### 6.6 Pena, soltura, fuga e morte
+
+- **Pena:** `sentence_days` sai da sentença (§3.8). O tick lento enfileira `custody_release:<id>` quando `sentence_end_virtual ≤ agora`.
+- **Soltura** (`released`), por pena cumprida, absolvição ou soltura até o julgamento:
+  - a rotina prisional sai, a trava `custody:` sai e a posição lógica vai para o portão;
+  - se o jogador estiver perto, uma tarefa de saída materializa o preso no portão e ele vai embora; sem o jogador, ele vai abstrato para casa;
+  - o preso ganha memória com fonte e a mudança na relação com quem o prendeu.
+- **Fuga:**
+  - sorteio diário com semente (`custody_escape:<custody_id>:<dia>`);
+  - a chance base (`LW_PRISON_ESCAPE_BASE_PER_DAY`, padrão 0,0005) é ajustada pelo temperamento, pela ajuda de fora (relações e propina registrada) e pela segurança do lugar;
+  - **só é resolvida se nenhum jogador estiver no raio da penitenciária**; com o jogador presente, o sorteio do dia é adiado para o dia seguinte. Isso evita sumir alguém na frente do jogador. A cena física de fuga fica fora do MVP;
+  - se der fuga, a custódia vira `escaped` e os guardas percebem (percepção `witnessed` da ocorrência `escape`). Abre-se uma operação de recaptura com base `custody_order`, sem precisar de mandado novo. O fugitivo vai para um esconderijo por regra (casa de parente, lugar conhecido), e isso é verdade do mundo, não conhecimento da polícia.
+- **Recaptura:** é igual à captura. O desfecho `arrested` reabre o mesmo registro: a custódia volta para `remand` ou `serving`, com `release_reason = 'recaptured'` no evento. O registro continua o mesmo e não nasce uma custódia nova. A pena por fuga é acrescida por regra.
+- **Morte em custódia:** o fluxo de morte do F3-03, com custódia `died`, sem soltura.
+
+## 7. Governador investigado (questão aberta, para o usuário decidir)
+
+O MP pode abrir caso contra o governador (`abuse_of_power`, `corruption`) pelo mesmo fluxo de evidência do §3. A dúvida é o que acontece se o alvo é o único jogador.
+
+| Opção | Como funciona | A favor | Contra |
+|---|---|---|---|
+| **A. Só impeachment ou cassação** | o caso alimenta o processo político da Fase 5 (assembleia vota impeachment; Justiça Eleitoral cassa), com perda do cargo, inelegibilidade e escândalo; nunca há mandado de prisão contra o jogador | cabe no documento §10.4; não trava o jogo do único jogador; reaproveita a tramitação na assembleia | um crime comum grave do governador fica sem consequência penal |
+| **B. Consequência abstrata** | a condenação existe no motor (`custody` com o jogador como titular), mas o tempo de pena é cumprido "fora de cena": o jogo salta para a soltura, com perda do cargo, ficha e efeitos na rede de relações | consequência penal real sem cena de cárcere jogável; uma regra só, a mesma de NPC | o salto de tempo mexe com o mundo inteiro, ou o jogador fica parado enquanto o mundo anda; precisa de UX de "pena cumprida" |
+| **C. Prisão física do jogador** | operação policial contra o jogador e cela real no Qbox, com tempo comprimido | o mais imersivo | exige um recurso próprio de cárcere de jogador (não podemos editar `qbx_police`), compressão de tempo só para ele e risco de prender o único jogador num estado chato; o NPC policial confrontar o jogador fisicamente pede regras de força contra jogador |
+
+**Recomendação:** A no MVP da Fase 5, porque o processo político já está no plano e não trava o jogo. B pode entrar depois como agravante para crime comum grave. C só se o usuário quiser a experiência de cárcere jogável.
+
+**Até a decisão:** `ARREST_ORDER` e operações com `target_citizen_id` de jogador são recusadas com `target_is_player`, um código da lista fechada.
+
+## 8. Privacidade
+
+- **Painel admin (#38):**
+  - os tipos novos de evento e comando entram na lista de campos com `show` só para ids (uuid), estados e códigos (`status`, `outcome`, `basis_kind`, gravidade como código, `attempt_no`, `mode`);
+  - ficam em `hide`: nome, `citizenid`, coordenadas (`coords`, `area`, `waypoints`, `sighted_at`, `destination`), texto ou motivo, evidências e `decision_inputs`, `truth`, a cela, o visitante;
+  - a revelação usa o fluxo que já existe, com linha em `admin_actions`.
+- **`/metrics` (#40):** só contagens globais por código da lista fechada.
+  - Os contadores são operações por estado, tentativas por desfecho e modo, custódias ativas por status, visitas por estado e mandados por estado.
+  - Ficam de fora nome, `citizenid`, coordenadas, crime por pessoa e contagem por região. Com um só jogador e uma penitenciária, uma contagem por região pode identificar alguém.
+  - Os códigos novos (`no_legal_basis`, `target_is_player`, `target_not_materialized`, `target_fled`, `target_lost`, `target_resisted`, `too_far`, `prisoner_lost`, `prisoner_not_restrained`, `caught`, `custody.no_cell_available` e os da tabela do §4.2) entram em `KNOWN_DETAIL_CODES`.
+- **Logs:** só ids e códigos. Nenhum nome, `citizenid`, coordenada, crime ou texto de evidência no `logger` do motor nem nos logs da ponte. O teste da ponte que varre `detail` (`detail_codes_spec.lua`) cobre os comandos novos, e um teste do motor confere que os logs da operação não contêm os valores do caso.
+- **Ponte:** recebe só a área conhecida e o `target_citizen_id`. Ela vê a entidade do alvo só quando ela existe no mundo, como já vê qualquer NPC materializado.
+- **O que o NPC sabe:** a existência do mandado é conhecida pelo juiz, pelo delegado, pelo promotor e pelos policiais da operação. A custódia é conhecida por quem viu a prisão ou soube dela.
+  - O prompt de um NPC só inclui o mandado ou a prisão de alguém se ele sabe (ADR 0004 §7.5).
+  - O público, inclusive o jogador, sabe pela imprensa, por testemunho ou por estar na cena. O app de governo não mostra mandados de ninguém: o governador não tem acesso a isso por cargo.
+
+## 9. Configuração
+
+| Variável | Padrão | Faixa | Uso |
+|---|---|---|---|
+| `LW_JUSTICE_FLAGRANTE_WINDOW_MIN` | 60 | 5–240 | janela virtual do flagrante (§3.5) |
+| `LW_WARRANT_TTL_DAYS` | 30 | 1–365 | validade virtual do mandado |
+| `LW_PRESSURE_ARREST_MAX_PER_DAY` | 3 | 1–20 | teto do ato `pressure_arrest` por ator |
+| `LW_POLICE_MIN_PHYSICAL_OFFICERS` | 1 | 1–3 | mínimo para a operação ficar física (§4.4) |
+| `LW_POLICE_MAX_PHYSICAL_OFFICERS` | 3 | 1–6 | máximo físico por operação |
+| `LW_POLICE_OFFICERS_PER_CAR` | 1 | 1 (MVP) | dupla por viatura fica para a v0.4 |
+| `LW_CAPTURE_MAX_ATTEMPTS` | 5 | 1–20 | tentativas antes de pausar a operação |
+| `LW_CAPTURE_ATTEMPT_MIN_MIN` / `_MAX_MIN` | 20 / 240 | — | faixa da duração virtual de uma tentativa |
+| `LW_CUSTODY_BOOKING_HOURS` | 24 | 1–72 | triagem na delegacia |
+| `LW_PRISON_VISIT_HOURS` | `09-17` | — | horário virtual de visita |
+| `LW_PRISON_VISIT_MIN` | 30 | 10–120 | duração virtual da visita |
+| `LW_PRISON_ESCAPE_BASE_PER_DAY` | 0.0005 | 0–0.01 | chance base diária de fuga |
+
+As faixas de pena por gravidade, os pesos de evidência, os limiares do juiz e os fatores de fuga ficam numa tabela de regras versionada (`justice_rules`, com `rules_version`), como os preços do ADR 0008. A IA não altera nada disso.
+
+## 10. Migração 0026 (resumo)
+
+Depende de 0003 (`places`, `citizens`), 0010 (`tasks_movement_types`), 0017 (travas de população), 0022 (`citizen_activity`, `activity_jobs`) e 0023, que reescreve o CHECK de `places.kind` com `shelter`. A 0026 reescreve o CHECK de novo, com `shelter`, `police_station` e `prison`.
+
+- `places.kind` += `police_station`, `prison`.
+- `incidents`, `perceptions`, `legal_cases`, `case_evidence`.
+- `warrants`: `requested`/`granted`/`denied`/`served`/`expired`/`revoked`; um mandado de prisão `granted` vigente por alvo e caso, garantido por índice parcial.
+- `flagrante_records`.
+- `police_operations`, `police_operation_members`, `target_sightings`.
+- `capture_attempts`: única por (`operation_id`, `attempt_no`); no máximo uma `pending` por operação, garantido por índice parcial.
+- `custody_slots`, `custody` (índice único parcial por cidadão ativo; cela única entre ativas), `prison_visits`.
+- `justice_rules` (versões das regras).
+- Tipos novos de tarefa: `POLICE_SEARCH`, `POLICE_APPROACH`, `POLICE_PURSUE`, `POLICE_RESTRAIN`, `POLICE_TRANSPORT`, `TARGET_EVADE`, `TARGET_SUBMIT`, `CUSTODY_PRESENCE`.
+  - `tasks.type` não tem CHECK de lista hoje.
+  - As tarefas de deslocamento (todas menos `POLICE_RESTRAIN`, `TARGET_SUBMIT` e `CUSTODY_PRESENCE`) gravam `is_movement = true`. O índice `tasks_one_active_movement_per_citizen` da 0010 continua garantindo um deslocamento ativo por cidadão, e a 0026 estende o CHECK `tasks_movement_types` para os tipos novos.
+- `demotion_locked_reason` é texto livre desde a 0017, então `custody:<id>` não pede mudança de esquema.
+
+Todas as tabelas de fato (`incidents`, `perceptions`, `case_evidence`, `target_sightings`) são só de acréscimo. As de estado (`warrants`, `police_operations`, `capture_attempts`, `custody`, `prison_visits`) mudam só por função de serviço, com evento de `caused_by` na mesma transação.
+
+## 11. Casos de teste (Given / When / Then)
+
+### Base legal
+
+1. **Sem base:**
+   - Given: um alvo sem mandado, flagrante ou custódia.
+   - When: chega `ARREST_ORDER` (app de governo ou telefone).
+   - Then: `decline/R16_NO_LEGAL_BASIS`, nenhuma operação ou tarefa, e `no_legal_basis` no resultado.
+2. **Mandado vencido ou de outro alvo:**
+   - Given: um mandado `granted` com `expires_at_virtual` no passado, ou de outro `target_citizen_id`.
+   - Then: `no_legal_basis`.
+3. **Mandado concedido por regra:**
+   - Given: um caso com evidências de peso acima do limiar da gravidade.
+   - When: roda o job `warrant_decide`.
+   - Then: `granted`, com `decision_inputs` e `rules_version`. O replay da decisão dá o mesmo resultado. Com uma evidência a menos (abaixo do limiar), `denied`.
+4. **Crime sem percepção:**
+   - Given: uma ocorrência sem nenhuma percepção.
+   - Then: nenhum caso, nenhum mandado, nenhum flagrante.
+5. **Flagrante:**
+   - Given: um policial que percebeu e identificou o autor.
+   - When: abre a operação dentro da janela.
+   - Then: aceita. Na janela + 1 min, a abertura dá `no_legal_basis`. Uma perseguição aberta dentro da janela continua depois dela.
+6. **Flagrante pelo jogador:**
+   - Given: o jogador estava no lugar da ocorrência e denuncia dentro da janela.
+   - Then: o flagrante vale.
+   - Given: o jogador denuncia sem ter estado lá.
+   - Then: a denúncia vira percepção `told` com confiança baixa, e não flagrante.
+7. **`pressure_arrest`:**
+   - Given: uma ordem recusada e o governador insiste.
+   - Then: um ato `pressure_arrest` com chave idempotente (reentrega não duplica), carma aplicado, memória com fonte no delegado e nenhuma operação.
+   - O 4º ato no mesmo dia é recusado pelo teto.
+   - Sem vazamento sorteado, não há escândalo nem custo de aprovação. Com vazamento para a imprensa, há escândalo e custo de aprovação.
+8. **Jogador como alvo:**
+   - Then: `target_is_player` até a decisão do §7.
+
+### Operação física, teto e busca
+
+9. **Tudo ou nada:**
+   - Given: uma região com teto 15, 14 ocupados e uma operação que precisa do alvo e de 1 policial.
+   - Then: nada materializa, a tentativa segue abstrata e o marcador `region_density_cap` é gravado uma vez.
+   - When: abrem 2 vagas.
+   - Then: os dois materializam no mesmo tick, e nunca um sem o outro.
+10. **Um comando por cidadão com 3 policiais:**
+    - Then: cada policial tem um comando ativo. O avistamento por um gera `npc.approach` para ele e `npc.search_area` focado para os outros. Nenhum comando tem dois atores.
+    - Reentregar o resultado `ok {sighted:true}` não gera comandos duplicados.
+11. **Desfecho decidido pelo motor:**
+    - Then: `restrain ok` dá `arrested`, custódia `booking` e `POLICE_TRANSPORT`. `pursue failed target_lost` volta a operação para `searching` com o último avistamento.
+    - A ponte nunca recebe "preso" nem "fugiu" como comando.
+12. **Busca pelo que sabe:**
+    - Given: avistamento só na casa do alvo.
+    - When: o alvo é movido para outro bairro sem nenhuma percepção.
+    - Then: o plano de busca é idêntico. A tentativa abstrata, com a área sem cobrir a posição real, termina em `target_lost` (semente fixa).
+    - Com uma percepção nova no bairro certo, o plano muda.
+13. **O que a ponte recebe:**
+    - Then: nenhum payload de comando da operação contém a posição real do alvo enquanto ele não está materializado. Conferido varrendo os comandos gerados no teste 12.
+
+### Captura abstrata e passagem
+
+14. **Determinismo:**
+    - Then: a mesma tentativa resolvida duas vezes (job reentregue) e num replay dá o mesmo `outcome` e o mesmo `truth`. Só um evento de resolução.
+15. **Instante fixo:**
+    - Then: `resolve_at_virtual` não muda depois da criação, mesmo com avistamentos novos, que entram na próxima tentativa.
+16. **Passagem antes do instante:**
+    - Given: o jogador entra no raio em `resolve_at − 1 min`.
+    - Then: a abstrata fica `superseded` sem desfecho, com o evento `police.capture_attempt_superseded`, e nasce a física `attempt_no + 1`.
+    - O job da abstrata que rodar depois não grava nada.
+17. **Passagem depois do instante:**
+    - Given: o jogador entra no raio em `resolve_at + 1 min`, com o job ainda não rodado.
+    - Then: a abstrata é resolvida com o instante dela antes da cena. Se `arrested`, o alvo aparece na delegacia ou na cela, e não na rua.
+18. **Corrida:**
+    - Then: o job e a passagem concorrentes na mesma tentativa produzem exatamente um resultado, decidido pelo instante.
+19. **Volta para a abstrata:**
+    - Given: o jogador sai do escopo no meio da perseguição.
+    - Then: a física fica `superseded`, as entidades saem `when_hidden` e nasce uma abstrata com o orçamento restante.
+    - Uma algema já relatada antes da saída é final.
+
+### Custódia
+
+20. **Captura abstrata termina na cela:**
+    - Then: `arrested` abstrato dá a custódia `booking` na delegacia. Depois do `custody_review`, vai para `remand` com uma cela livre determinística, posição lógica no ponto da rotina e trava `custody:<id>`.
+    - Sem cela livre: fica em `booking` com o alerta `custody.no_cell_available`.
+21. **Uma custódia ativa:**
+    - Then: uma segunda custódia ativa para o mesmo cidadão falha no índice. Duas custódias ativas na mesma cela também falham.
+22. **Rotina e presença:**
+    - Given: o jogador entra no raio da penitenciária às 14h virtuais.
+    - Then: os presos do pátio perto dele materializam com `placement:"exact_hidden"` e `npc.idle_at`, dentro do teto da região, e saem `when_hidden` quando ele vai embora.
+    - O preso com visita marcada tem prioridade.
+23. **Visita:**
+    - Given: um pedido dentro do horário.
+    - Then: `approved`, o preso no `visit_room` e uma conversa com a privacidade do ADR 0004. Fora do horário: `denied` com código.
+    - Then: a visita gera memória com fonte nos dois lados.
+24. **Preso não telefona:**
+    - Then: `phone.send_message` de remetente em custódia é recusado no motor, e nada sai para a ponte.
+25. **Soltura:**
+    - Given: `sentence_end_virtual` chega.
+    - Then: um `custody_release` (dedupe), status `released`, trava `custody:` removida e outra trava preservada, posição no portão e depois em casa. O job reentregue não solta duas vezes.
+26. **Fuga:**
+    - Given: o sorteio do dia dá fuga com o jogador no raio.
+    - Then: adiado para o dia seguinte. Sem o jogador: `escaped`, percepção dos guardas e operação com base `custody_order` (sem mandado novo).
+    - Recaptura reabre a mesma custódia, sem criar outra.
+27. **Rebaixamento:**
+    - Then: um preso sem memória recente nunca entra na lista de rebaixamento enquanto a custódia está ativa.
+28. **Sem evento demográfico:**
+    - Then: entrar e sair da custódia não muda `citizens.status` nem a região de residência, e as guardas da 0017 passam.
+
+### Privacidade
+
+29. **Painel:**
+    - Then: eventos de mandado, operação, tentativa e custódia aparecem com nome, `citizenid`, coordenadas, crime e evidência mascarados. A revelação cria uma linha em `admin_actions`.
+30. **`/metrics`:**
+    - Then: só contagens globais por código conhecido, sem região, nome nem `citizenid`. Um `detail` fora da lista aparece mascarado.
+31. **Logs:**
+    - Then: rodando os testes 9–20 com o logger capturado, nenhuma linha contém o nome, o `citizenid`, as coordenadas ou o código do crime dos casos.
+
+## 12. Riscos
+
+| Risco | Prob. | Mitigação |
+|---|---|---|
+| IA de perseguição e abordagem dos nativos fraca ou travada | alta | escada de stuck do ADR 0002; `target_lost` e `stuck` levam a nova tentativa, não a erro; perfil conservador; teste manual em servidor de dev |
+| Spawn exato no pátio visível ao jogador | média | `exact_hidden` só cria sem linha de visão e espera até `max_wait_s`; senão `no_hidden_spawn` e o preso fica abstrato |
+| Teto da região cheio impede a cena que o jogador quer ver | média | tudo ou nada evita cena pela metade; a extensão de ambientação abre vaga; a métrica `physical` do F3-08 mostra a fila; o jogador vê o desfecho gravado de qualquer jeito |
+| Dupla de policiais por viatura (realismo) | — | MVP com um por viatura; v0.4 com passageiro NPC e `npc.dismount` |
+| Polícia "onisciente" por vazamento de código | média | módulo do plano sem acesso às tabelas de posição; teste 12 e teste 13 |
+| Corrida entre resolução abstrata e passagem | média | trava da tentativa e regra pelo instante (§5.4); teste 18 |
+| Escândalo que nunca acontece (vazamento raro demais) ou sempre (comum demais) | média | taxas versionadas em `justice_rules`; calibrar por observação, sem IA |
+| Prender o único jogador trava o jogo | — | jogador nunca é alvo até a decisão do §7 (`target_is_player`) |
+| Penitenciária lotada | baixa | alerta `custody.no_cell_available`; o preso fica na delegacia |
+| Tabela de atos políticos da Fase 5 ainda não existe | média | `pressure_arrest` vai para os eventos internos com o mesmo formato e migra quando o F5 criar a tabela |
+| Conflito com recursos de terceiros (`qbx_police`, algemas do jogador) | média | a ponte usa nativos e `ox_lib` em recurso próprio, e os peds policiais são do LivingWorld; nada de editar `qbx_police` |
+
+## 13. Consequências
+
+- **Ordem de implementação sugerida:**
+  1. Migração 0026 + base legal: `incidents`, `perceptions`, casos, mandado, flagrante, `R16`, `pressure_arrest` em evento interno, com os testes 1–8.
+  2. Captura abstrata e custódia, sem físico: tentativas, `custody`, vagas, rotina, soltura, fuga, com os testes 14–15, 20–21 e 24–28.
+  3. Contrato v0.3 na ponte (`npc.search_area` … `npc.idle_at`, `exact_hidden`, `npc.perceived`) e operação física com o teto, com os testes 9–13 e 16–19.
+  4. Presença na penitenciária e visita, com os testes 22–23.
+  5. Privacidade do painel, `/metrics` e logs, com os testes 29–31. Cada etapa já entra com a parte dela da lista de campos.
+- **Contrato:** sobe para a v0.3. A ponte que não conhece um comando responde `rejected unknown_command_type`, como hoje. O motor só emite comandos v0.3 com `LW_BRIDGE_CONTRACT_VERSION` ≥ 0.3 configurado. Com a ponte antiga, a operação fica só abstrata e a custódia não materializa.
+- **ADR 0004:** ganha `R16_NO_LEGAL_BASIS`, a intenção `ARREST_ORDER` e a leitura de custódia no R04. A tabela de precedência põe o R16 logo depois do R12.
+- **ADR 0007:** ganha a fonte `custody` em `citizen_activity` e os jobs `capture_resolve`, `warrant_decide`, `custody_review`, `custody_release` e `custody_escape`.
+- **F3-08:** ganha a admissão em grupo, que reserva N vagas de uma vez com a mesma trava da região.
+- **Fase 5:** o processo político (impeachment, cassação) consome os casos de `abuse_of_power` e `corruption`. A tabela de atos políticos recebe o `pressure_arrest`. O §7 espera a decisão do usuário.
