@@ -102,9 +102,22 @@ export function validate(
   if (req.turns_last_minute > cfg.maxTurnsPerMinute) {
     return { outcome: 'reply_only', reasons: ['R11_RATE_LIMITED'], plan: [], reply_facts: {}, primary_intent: first };
   }
+  const confirm = intents.find((r) => r.intent.kind === 'CONFIRM_OFFER');
+  // ADR §4.6, regra 5: confirmação junto com outro pedido (fora conversa fiada) não resolve a
+  // oferta nem executa o pedido: pede uma coisa de cada vez. A oferta continua pendente.
+  if (confirm && intents.some((r) => r.intent.kind !== 'CONFIRM_OFFER' && r.intent.kind !== 'SMALL_TALK')) {
+    return {
+      outcome: 'reply_only',
+      reasons: [],
+      plan: [],
+      reply_facts: {
+        status_text: 'Uma coisa de cada vez: primeiro me responde a proposta (sim ou não), depois a gente vê o resto.',
+      },
+      primary_intent: 'CONFIRM_OFFER',
+    };
+  }
   // "Sim" à oferta mais recente de hora extra/atraso que guardou um pedido: o pedido GRAVADO é
   // revalidado agora (estado atual do NPC), com só aquela condição aprovada.
-  const confirm = intents.find((r) => r.intent.kind === 'CONFIRM_OFFER');
   if (confirm?.intent.kind === 'CONFIRM_OFFER' && confirm.intent.answer === 'yes') {
     const latest = latestOffer(snap, req);
     if (

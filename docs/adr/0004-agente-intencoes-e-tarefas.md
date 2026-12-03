@@ -407,6 +407,21 @@ A origem é a **posição lógica** atual do NPC (C4). Para `PICKUP_PLAYER` com 
 
 Combinação de várias intenções no mesmo turno: a decisão é **tudo ou nada para a cadeia física**. Se o `DRIVE_TO` falha, o `NOTIFY_CONTACT` que depende dele também cai. Intenções sem efeito (`SMALL_TALK`, `STATUS_QUERY`) sempre passam. `outcome` final = o mais restritivo, na ordem `decline > clarify > negotiate > accept > reply_only`.
 
+### 4.5 Commit (uma transação)
+
+Com `outcome = accept`, o `DecisionCommitter` faz, numa única transação:
+
+1. `INSERT agent_decisions (id, inbound_event_id UNIQUE, citizen_id, parser, intents jsonb, outcome, reasons, created_at)` (tabela nova, §7.1).
+2. Um `INSERT tasks` por `PlannedTask` (`status` inicial `accepted`, ou `pending` se houver `start_condition`), com os nomes da 0001 (`type`, `is_movement`, `assignee_citizen_id`, `requester_citizen_id`, `params`) e as colunas do delta (`chain_id`, `chain_seq`, `decision_id`). `caused_by = 'event:<inbound_event_id>'`, no formato `'<tipo>:<id>'` da 0001.
+3. `INSERT task_transitions` (`null → accepted|pending`, `step = 1`, `caused_by = 'decision:<decision_id>'`).
+4. `world_events` `agent.decision_made` (com `caused_by = 'event:<inbound_event_id>'`).
+5. Memórias da interação (§9).
+6. **Nenhum comando físico é emitido aqui.** O primeiro passo físico sai do `TaskEngine` ao processar `task.accepted`, o que mantém um único lugar de emissão.
+
+Com `outcome ≠ accept`, a transação grava só `agent_decisions`, `world_events` e memórias. Uma constraint de teste confirma isso: zero linhas em `tasks` e zero em `bridge_commands` físicos.
+
+A resposta (`phone.send_message`) é enfileirada em `bridge_commands` **depois** do commit, numa segunda transação idempotente: `INSERT … (idempotency_key = 'decision:<decision_id>:reply') ON CONFLICT DO NOTHING`. A coluna `idempotency_key` e o índice único parcial entram no delta (§7.1). Todo comando emitido pelo motor usa uma chave determinística (`'task:<task_id>:<status>:<step>:<tipo>'` para os do TaskEngine), de modo que reprocessar não duplica comando. Se o motor cair entre as duas, o worker de reprocessamento vê a decisão sem resposta e a compõe de novo, a partir da decisão gravada, sem reparsear.
+
 ### 4.6 Ofertas pendentes e confirmação (emenda 1)
 
 Nenhum valor proposto vira efeito no mesmo turno. **Toda** decisão `negotiate` (emprego, hora extra, atraso, aumento, ponto de embarque) grava uma oferta pendente em `Decision.pending_offer`:
@@ -428,21 +443,7 @@ Regras:
 2. **`CONFIRM_OFFER(yes)` resolve exatamente essa oferta, pelo tipo dela.** O valor vem da oferta gravada, nunca da mensagem de confirmação. `job_wage` gera `job_action.accept_job` (se o NPC continua livre e o valor está entre a reserva e o teto). `overtime_fee`/`delay` revalidam o `replay` gravado com só aquela condição aprovada (o estado atual do NPC vale: carro destruído ⇒ `decline`). `raise`/`pickup_place` geram `offer_acceptance` para C3/C5 aplicarem. `CONFIRM_OFFER(no)` encerra a oferta (`offer_resolution`).
 3. **Salário por regra, por dia (`salary_confirm`).** O valor de `ACCEPT_JOB` vindo do parser (regras ou LLM) é ignorado. A regra extrai do texto cru do jogador: só conta dinheiro com `R$`/"reais", só o valor de salário (unidade depois dele ou verbo de pagamento antes), exatamente um. Hora, semana e mês (singular, plural e adjetivos: "mensal", "por mês", "ao mês", "diária"…) viram diária por regra fixa (hora × 8, semana ÷ 5, mês ÷ 22). Qualquer outro período ("quinzena", "anual", "a cada N dias", "por corrida") ou mais de um valor é **ambíguo** ⇒ contraproposta pela reserva. Contagens ("250 corridas") nunca viram dinheiro. A resposta mostra a unidade: "Fechado em R$ X por dia?".
 4. **Persistência (C3/C5).** `PendingOfferStore` (interface; versão em memória nos testes). Na implementação persistente: lock por NPC (§4.1), `resolve` na mesma transação do commit da decisão e `UNIQUE(offer_id)` no contrato, para dois "sim" seguidos não aceitarem duas vezes.
-
-### 4.5 Commit (uma transação)
-
-Com `outcome = accept`, o `DecisionCommitter` faz, numa única transação:
-
-1. `INSERT agent_decisions (id, inbound_event_id UNIQUE, citizen_id, parser, intents jsonb, outcome, reasons, created_at)` (tabela nova, §7.1).
-2. Um `INSERT tasks` por `PlannedTask` (`status` inicial `accepted`, ou `pending` se houver `start_condition`), com os nomes da 0001 (`type`, `is_movement`, `assignee_citizen_id`, `requester_citizen_id`, `params`) e as colunas do delta (`chain_id`, `chain_seq`, `decision_id`). `caused_by = 'event:<inbound_event_id>'`, no formato `'<tipo>:<id>'` da 0001.
-3. `INSERT task_transitions` (`null → accepted|pending`, `step = 1`, `caused_by = 'decision:<decision_id>'`).
-4. `world_events` `agent.decision_made` (com `caused_by = 'event:<inbound_event_id>'`).
-5. Memórias da interação (§9).
-6. **Nenhum comando físico é emitido aqui.** O primeiro passo físico sai do `TaskEngine` ao processar `task.accepted`, o que mantém um único lugar de emissão.
-
-Com `outcome ≠ accept`, a transação grava só `agent_decisions`, `world_events` e memórias. Uma constraint de teste confirma isso: zero linhas em `tasks` e zero em `bridge_commands` físicos.
-
-A resposta (`phone.send_message`) é enfileirada em `bridge_commands` **depois** do commit, numa segunda transação idempotente: `INSERT … (idempotency_key = 'decision:<decision_id>:reply') ON CONFLICT DO NOTHING`. A coluna `idempotency_key` e o índice único parcial entram no delta (§7.1). Todo comando emitido pelo motor usa uma chave determinística (`'task:<task_id>:<status>:<step>:<tipo>'` para os do TaskEngine), de modo que reprocessar não duplica comando. Se o motor cair entre as duas, o worker de reprocessamento vê a decisão sem resposta e a compõe de novo, a partir da decisão gravada, sem reparsear.
+5. **Confirmação junto com outro pedido.** Um turno com `CONFIRM_OFFER` e qualquer outra intenção com efeito (tudo menos `SMALL_TALK`), como "fechado, e me busca na prefeitura", não resolve a oferta nem executa o outro pedido: vira `reply_only` pedindo uma coisa de cada vez. A oferta continua pendente; plano, `job_action`, `offer_resolution` e oferta nova ficam vazios.
 
 ## 5. Implementações de `IntentParser`
 
@@ -982,7 +983,7 @@ O custo é estimado com preços **por env** (`LW_LLM_PRICE_IN_PER_MTOK_USD`, `LW
 
 ## 11. Casos de teste obrigatórios (Given / When / Then)
 
-São 41 casos: CAU 9, CON 7, PER 4, PCP 5, FIS 7, CHN 2, BUD 4, mais RUL-01, ARC-01 e SHD-01. Todos rodam com `RuleBasedIntentParser`, `TemplateReplyComposer`, Postgres real do docker-compose e um simulador de ponte em TS (D1). Os casos do LLM usam um `Anthropic` falso injetado (sem rede). Os IDs viram nomes de teste.
+São 46 casos: CAU 9, CON 7, PER 4, PCP 5, FIS 7, CHN 2, BUD 4, OFR 5 (emenda 1), mais RUL-01, ARC-01 e SHD-01. Todos rodam com `RuleBasedIntentParser`, `TemplateReplyComposer`, Postgres real do docker-compose e um simulador de ponte em TS (D1). Os casos do LLM usam um `Anthropic` falso injetado (sem rede). Os IDs viram nomes de teste.
 
 ### Causalidade
 
@@ -1039,12 +1040,13 @@ São 41 casos: CAU 9, CON 7, PER 4, PCP 5, FIS 7, CHN 2, BUD 4, mais RUL-01, ARC
 - **BUD-02** Given o LLM falso devolve `usage` 600/80. When commit. Then `ai_usage` registra os valores reais e o contador passa de reservado para real.
 - **BUD-03** Given o teto mensal global atingido por outro NPC. When qualquer NPC fala. Then regras (escopo global respeitado).
 - **RUL-01** Tabela de ≥ 40 frases pt-BR → `ParsedTurn` esperado (inclui "vem me buscar na prefeitura", "me pega aqui", "bora pra casa", "avisa minha mulher q to chegando", "cancela", "vc ta onde?", "tá demitido").
-- **ARC-01** Nenhum arquivo que alcança `@anthropic-ai/sdk` no grafo de imports (parser LLM, `LlmReplyComposer`, `Summarizer` e qualquer outro futuro) alcança `pg`, `db/`, `ledger/` ou o cliente de comandos.
+- **ARC-01** (lista de permitidos; `engine/test/arch/no-llm-side-effects.test.ts`) Todo arquivo em `src/domain/agent/**` e todo arquivo que alcança `@anthropic-ai/sdk` no grafo de imports (parser LLM, `LlmReplyComposer`, `Summarizer` e qualquer outro futuro) só importa `zod`, `node:crypto`/`node:path`/`node:url`, arquivos do próprio `domain/agent` e, apenas nos arquivos do LLM (`parser/llm/`, `parser/factory.ts`), o SDK. O teste também reprova `import()` não literal, `createRequire`, `require(`, `eval`/`Function`, rede direta (`fetch`, `XMLHttpRequest`, `WebSocket`), qualquer referência a `globalThis`, `process` e `Reflect`, e arquivos `.js`/`.cjs`/`.mjs` em `domain/agent`. Assim, `pg`, o banco, o ledger, a ponte/outbox e o HTTP ficam fora de alcance. Pendência: trocar as regex pelo scanner do TypeScript (`ts.preProcessFile`).
 - **BUD-04** (primeiro uso do período) Given nenhuma linha em `ai_budget_counters` para o dia e o mês. When a primeira chamada reserva. Then as linhas dos dois escopos são criadas com `cap_*` do env e a reserva passa (não é lida como "esgotado").
 - **OFR-01** (emenda 1) Given um jogador livre de contrato. When "quer trabalhar comigo? pago R$ 300 por dia" (regras ou LLM com qualquer valor). Then `negotiate(salary_confirm, 30000, day)`, oferta pendente gravada, **nenhum** `job_action`. When depois "fechado". Then `accept_job` com o valor **da oferta**; um segundo "fechado" não faz nada.
 - **OFR-02** (emenda 1) Given a sequência emprego → pedido urgente fora do expediente (`negotiate(overtime_fee)`) → "fechado". Then a oferta de emprego fica `superseded`, a hora extra é aplicada (pedido revalidado, tarefa criada) e **nenhum** contrato nasce.
 - **OFR-03** (emenda 1) Unidades: "R$ 6.600 mensal" ⇒ R$ 300/dia para confirmar; "R$ 300 por quinzena", "R$ 36.000 anual", "por corrida", dois valores ou valor por extenso ⇒ contraproposta pela reserva; "o carro custou R$ 900 … te pago 300 por dia" não toma o 900 como salário.
 - **OFR-04** (emenda 1) Oferta expirada, de outro jogador ou de outro NPC ⇒ `reply_only`, sem efeito. NPC contratado por outro entre a oferta e o "sim" ⇒ `decline(R14)`.
+- **OFR-05** (emenda 1) Given uma oferta pendente. When "fechado, e me busca na prefeitura" (confirmação + outro pedido no mesmo turno). Then `reply_only` pedindo uma coisa de cada vez; a oferta continua pendente (sem `offer_resolution`), sem `job_action`, sem plano e sem oferta nova.
 - **SHD-01** (opcional, manual ou CI com chave) Modo sombra: o mesmo corpus de RUL-01 passa pelo `LlmIntentParser` real; reporta concordância com as regras, custo, latência e taxa de `stop_reason=max_tokens` (meta < 2%, §5.2). Não bloqueia merge. Serve para a guardiã decidir modelo e `effort`.
 
 ## 12. Consequências

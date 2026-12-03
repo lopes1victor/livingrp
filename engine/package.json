@@ -33,5 +33,8 @@
   },
   "allowScripts": {
     "esbuild": false
+  },
+  "overrides": {
+    "standardwebhooks": "1.3.0"
   }
 }

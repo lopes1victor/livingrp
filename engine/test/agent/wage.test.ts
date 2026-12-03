@@ -316,3 +316,32 @@ describe('oferta pendente: o aceite só vem na confirmação, com o valor gravad
     void FREE;
   });
 });
+
+describe('OFR-05: confirmação junto com outro pedido no mesmo turno', () => {
+  it('"fechado, e me busca na prefeitura" pede uma coisa de cada vez e não resolve nada', async () => {
+    const store = new InMemoryPendingOfferStore();
+    const first = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia');
+    await store.save(first.d.pending_offer!);
+    const text = 'fechado. e me busca na prefeitura';
+    const { d, turn } = await decide(rules, text, { offers: await store.open(CARLOS, PLAYER) });
+    expect(turn.intents.map((i) => i.kind)).toEqual(['CONFIRM_OFFER', 'PICKUP_PLAYER']);
+    expect(d).toMatchObject({ outcome: 'reply_only', plan: [] });
+    expect(d.job_action).toBeUndefined();
+    expect(d.offer_resolution).toBeUndefined();
+    expect(d.pending_offer).toBeUndefined();
+    expect(reply(d)).toMatch(/uma coisa de cada vez/i);
+    expect(checkReply(reply(d), d)).toEqual([]);
+    // a oferta continua pendente e um "fechado" sozinho depois resolve
+    const later = await decide(rules, 'fechado', { offers: await store.open(CARLOS, PLAYER) });
+    expect(later.d.job_action).toMatchObject({ kind: 'accept_job', wage_cents_per_day: 30_000 });
+  });
+
+  it('conversa fiada junto não atrapalha a confirmação', async () => {
+    const store = new InMemoryPendingOfferStore();
+    const first = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia');
+    await store.save(first.d.pending_offer!);
+    const { d, turn } = await decide(rules, 'bom dia. fechado', { offers: await store.open(CARLOS, PLAYER) });
+    expect(turn.intents.map((i) => i.kind)).toEqual(['SMALL_TALK', 'CONFIRM_OFFER']);
+    expect(d.job_action).toMatchObject({ kind: 'accept_job', wage_cents_per_day: 30_000 });
+  });
+});
