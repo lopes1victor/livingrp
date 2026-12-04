@@ -21,6 +21,8 @@ import {
   ESCORT_ALIVE,
   ESCORT_CAPABILITY,
   DENSITY_RELEASED,
+  ESCORT_DEMATERIALIZE_TIMEOUT_S,
+  ESCORT_PASSENGER_RETRIES,
   EscortOccupants,
   escortOccupantPriority,
   escortRequestPriority,
@@ -536,6 +538,74 @@ describe('correções da revisão do #90', () => {
     expect((await motorcade(r.id)).state).toBe('dissolved');
     // o segurança está livre: nenhum membro ativo dele
     expect(Number((await pool.query(`SELECT count(*) AS n FROM motorcade_members WHERE citizen_id = $1 AND status NOT IN ('gone', 'skipped', 'lost')`, [STAFF_IDS.guard2])).rows[0].n)).toBe(0);
+  });
+
+  /** Alertas gov.escort_lost desta comitiva. */
+  async function lostAlerts(id: string): Promise<number> {
+    return Number((await pool.query(`SELECT count(*) AS n FROM system_alerts WHERE kind = 'gov.escort_lost' AND detail->>'motorcade_id' = $1`, [id])).rows[0].n);
+  }
+
+  it('O1: o dematerialize da escolta vai com prazo de 300 s (a ponte só apaga à vista aos 600 s)', async () => {
+    expect(ESCORT_DEMATERIALIZE_TIMEOUT_S).toBe(300);
+    const r = await request();
+    await toFollowing(r.id, r.chain);
+    await cancelCarlos();
+    await tick();
+    const cmds = await currentCommands(r.id);
+    expect(cmds.map((c) => c.payload)).toEqual([
+      expect.objectContaining({ citizen_id: STAFF_IDS.guard1, mode: 'when_hidden', timeout_s: 300 }),
+      expect.objectContaining({ citizen_id: STAFF_IDS.guard2, mode: 'when_hidden', timeout_s: 300 }),
+    ]);
+    await finish(r.id);
+  });
+
+  it('O2: failed passenger_aboard volta a follow_ended e o tick reenvia o dematerialize; passado o limite, lost com alerta', async () => {
+    const r = await request();
+    await toFollowing(r.id, r.chain);
+    await cancelCarlos();
+    await tick();
+    let [d1, d2] = await currentCommands(r.id);
+    await outbox.report(d2!.id, { status: 'ok', data: { hidden: true } });
+    for (let i = 0; i < ESCORT_PASSENGER_RETRIES; i++) {
+      await outbox.report(d1!.id, { status: 'failed', detail: 'passenger_aboard' });
+      const [m1] = await members(r.id);
+      expect(m1!.status).toBe('follow_ended');
+      expect(await lostAlerts(r.id)).toBe(0);
+      await tick();
+      const next = (await currentCommands(r.id))[0]!;
+      expect(next.id).not.toBe(d1!.id);
+      expect(next).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard1, mode: 'when_hidden', timeout_s: 300 } });
+      expect((await motorcade(r.id)).state).toBe('dissolving'); // o segurança segue ocupado
+      d1 = next;
+    }
+    const tr = (await pool.query(`SELECT count(*)::int AS n FROM motorcade_transitions WHERE member_id = $1 AND detail = 'passenger_aboard'`, [(await members(r.id))[0]!.id])).rows[0].n;
+    expect(tr).toBe(ESCORT_PASSENGER_RETRIES);
+    await outbox.report(d1!.id, { status: 'failed', detail: 'passenger_aboard' });
+    expect((await members(r.id)).map((x) => x.status)).toEqual(['lost', 'gone']);
+    expect(await lostAlerts(r.id)).toBe(1);
+    await tick();
+    expect((await motorcade(r.id)).state).toBe('dissolved');
+  });
+
+  it('O2: o reenvio também vale com a comitiva ainda seguindo (carro liberado ou que perdeu o líder); outra falha continua lost', async () => {
+    const r = await request();
+    await toFollowing(r.id, r.chain);
+    const [f1, f2] = await currentCommands(r.id);
+    await outbox.report(f1!.id, { status: 'ok', detail: 'leader_gone' });
+    await outbox.report(f2!.id, { status: 'failed', detail: 'escort_lost' });
+    await tick();
+    const [d1, d2] = await currentCommands(r.id);
+    expect([d1!.type, d2!.type]).toEqual(['npc.dematerialize', 'npc.dematerialize']);
+    await outbox.report(d1!.id, { status: 'failed', detail: 'passenger_aboard' });
+    await outbox.report(d2!.id, { status: 'failed', detail: 'deadline' });
+    expect((await members(r.id)).map((x) => x.status)).toEqual(['follow_ended', 'lost']);
+    expect(await lostAlerts(r.id)).toBe(1);
+    await tick();
+    expect((await motorcade(r.id)).state).toBe('following');
+    const [again] = await currentCommands(r.id);
+    expect(again).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard1 } });
+    expect(again!.id).not.toBe(d1!.id);
+    await finish(r.id);
   });
 
   it('M5: teto físico do motor adia o carro (sem sumir da comitiva); rejected capacity espera e tenta de novo; o teto conta a escolta', async () => {

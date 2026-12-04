@@ -70,7 +70,19 @@ export const DENSITY_RELEASED = 'density_released';
 export const ESCORT_FOLLOW_TIMEOUT_S = 3600;
 /** Renovações do escort_follow por carro (12 h de comboio no total). */
 export const ESCORT_FOLLOW_MAX_RENEWALS = 11;
-export const ESCORT_DEMATERIALIZE_TIMEOUT_S = 120;
+/**
+ * Prazo (s) de cada npc.dematerialize da escolta. A ponte só apaga à vista depois de 2x este prazo
+ * (último recurso do #91); a SUV nasce colada no governador e pode ficar presa no desembarque, então
+ * o prazo é maior que o do motorista: 300 s dão 10 min para ela sair da vista antes disso.
+ */
+export const ESCORT_DEMATERIALIZE_TIMEOUT_S = 300;
+/**
+ * `failed passenger_aboard` (jogador dentro do carro no prazo; a ponte parou e não apagou): o membro
+ * volta a follow_ended e o tick reenvia o dematerialize, até isto de vezes: com o envio original, são
+ * 7 envios de 300 s, cerca de 35 min com alguém a bordo. Depois disso, lost com alerta (o TTL de
+ * segurança da ponte recolhe).
+ */
+export const ESCORT_PASSENGER_RETRIES = 6;
 /** `rejected capacity` da ponte: espera isto (s reais) antes de pedir de novo. */
 export const ESCORT_CAPACITY_RETRY_S = 30;
 const CITIZENID_RE = /^[A-Za-z0-9]{1,32}$/;
@@ -408,7 +420,7 @@ export class GovEscort implements TurnDelegation {
         return;
       case 'npc.escort_follow':
         if (mem.status !== 'follow_sent' || detail === 'superseded') return;
-        if (detail === 'deadline' && (m.state === 'forming' || m.state === 'following') && (await this.renewals(ctx.client, mem.id)) < ESCORT_FOLLOW_MAX_RENEWALS) {
+        if (detail === 'deadline' && (m.state === 'forming' || m.state === 'following') && (await this.countDetail(ctx.client, mem.id, 'follow_renewed')) < ESCORT_FOLLOW_MAX_RENEWALS) {
           // Prazo do comando com a cadeia viva (corrida longa): o carro segue no mundo; o tick renova.
           await this.setMember(ctx.client, m.id, mem, 'materialized', null, 'follow_renewed', cause, vt);
           return;
@@ -419,8 +431,12 @@ export class GovEscort implements TurnDelegation {
         if (mem.status !== 'dematerialize_sent') return;
         if (status === 'ok') {
           await this.setMember(ctx.client, m.id, mem, 'gone', null, detail, cause, vt);
+        } else if (detail === 'passenger_aboard' && (await this.countDetail(ctx.client, mem.id, 'passenger_aboard')) < ESCORT_PASSENGER_RETRIES) {
+          // Jogador a bordo no prazo: o carro segue no mundo, parado. Como um fim de comboio, o membro
+          // volta a follow_ended e o tick manda outro dematerialize (o segurança continua ocupado).
+          await this.setMember(ctx.client, m.id, mem, 'follow_ended', null, 'passenger_aboard', cause, vt);
         } else {
-          // A ponte não apagou (prazo, jogador a bordo): o TTL de segurança dela limpa depois.
+          // A ponte não apagou (prazo, ou jogador a bordo além dos reenvios): o TTL de segurança dela limpa depois.
           await this.setMember(ctx.client, m.id, mem, 'lost', null, detail ?? status, cause, vt);
           await this.alert(ctx.client, 'gov.escort_lost', cause, { motorcade_id: m.id, member_id: mem.id, detail: detail ?? status });
         }
@@ -454,10 +470,11 @@ export class GovEscort implements TurnDelegation {
     if (m.state === 'dissolved' || m.state === 'cancelled') await this.setState(client, m.id, m.state, 'dissolving', 'reconciled', cause, vt);
   }
 
-  private async renewals(client: PoolClient, memberId: string): Promise<number> {
+  /** Quantas transições do membro tiveram este detalhe (renovações do comboio, reenvios do dematerialize). */
+  private async countDetail(client: PoolClient, memberId: string, detail: string): Promise<number> {
     const r = await client.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM motorcade_transitions WHERE member_id = $1 AND detail = 'follow_renewed'`,
-      [memberId],
+      `SELECT count(*)::int AS n FROM motorcade_transitions WHERE member_id = $1 AND detail = $2`,
+      [memberId, detail],
     );
     return r.rows[0]?.n ?? 0;
   }
