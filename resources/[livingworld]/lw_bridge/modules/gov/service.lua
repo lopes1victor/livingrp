@@ -128,7 +128,44 @@ end
 
 local function line(v, max) return Text.check(v, max, { single_line = true }) ~= nil end
 
----Valida o payload do comando `gov.panel` (mesmos limites do contrato v0.5).
+-- Gabinete v2: `data` (opcional, v0.5) são os números da visão em forma estruturada. A ponte não
+-- interpreta: só confere que é uma árvore pequena de inteiros, booleanos e textos curtos de uma linha
+-- (o formato exato é o govPanelDataSchema do motor). Fora disso, o campo é descartado e o painel
+-- segue com as seções de texto.
+M.MAX_DATA_NODES = 4000
+M.MAX_DATA_DEPTH = 10
+M.DATA_KEY_PATTERN = '^[a-z][a-z0-9_]*$'
+
+local function data_ok(v, depth, budget)
+    local t = type(v)
+    if t == 'string' then return #v <= 480 and Text.check(v, 120, { single_line = true }) ~= nil end
+    if t == 'number' then return math.tointeger(v) ~= nil end
+    if t == 'boolean' then return true end
+    if t ~= 'table' or depth > M.MAX_DATA_DEPTH then return false end
+    for k, x in pairs(v) do
+        budget.n = budget.n + 1
+        if budget.n > M.MAX_DATA_NODES then return false end
+        if type(k) == 'string' then
+            if #k > 32 or not k:match(M.DATA_KEY_PATTERN) then return false end
+        elseif math.type(k) ~= 'integer' or k < 1 then
+            return false
+        end
+        if not data_ok(x, depth + 1, budget) then return false end
+    end
+    return true
+end
+
+---Confere o `data` opcional do `gov.panel` (forma, tamanho e tipos; não o significado).
+---@param d any
+---@return boolean
+function M.validate_data(d)
+    if type(d) ~= 'table' or type(d.view) ~= 'string' or #d.view > 32 or not d.view:match('^[a-z0-9_]+$') then return false end
+    if d.blocks ~= nil and type(d.blocks) ~= 'table' then return false end
+    return data_ok(d, 1, { n = 0 })
+end
+
+---Valida o payload do comando `gov.panel` (mesmos limites do contrato v0.5). Um `data` fora do
+---formato é descartado (o painel segue só com o texto), sem recusar o painel.
 ---@param p any
 ---@return boolean ok, string? err
 function M.validate_panel(p)
@@ -158,6 +195,10 @@ function M.validate_panel(p)
                 end
             end
         end
+    end
+    if p.data ~= nil and not M.validate_data(p.data) then
+        -- Opcional: sem ele a tela usa o texto. Não recusa o painel inteiro por causa do campo novo.
+        p.data = nil
     end
     if p.notice ~= nil then
         if type(p.notice) ~= 'table' or type(p.notice.code) ~= 'string' or not p.notice.code:match('^[a-z][a-z_]*$')
@@ -220,7 +261,9 @@ end
 ---@return string? status, string? detail
 function M:panel_command(cmd, complete)
     local p = cmd.payload
+    local had_data = type(p) == 'table' and p.data ~= nil
     local ok, err = M.validate_panel(p)
+    if ok and had_data and p.data == nil then self.log('warn', 'gov.panel: campo data fora do formato; painel segue só com o texto') end
     if not ok then
         -- O motor só conhece os códigos genéricos (privacy.ts KNOWN_DETAIL_CODES): o específico vai ao log.
         self.log('warn', ('gov.panel recusado: %s'):format(tostring(err)))

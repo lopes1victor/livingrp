@@ -256,6 +256,149 @@ export const govPanelInputSchema = z.object({
   max: z.number().int().optional(),
   default: z.union([z.number().int(), z.string().max(80)]).optional(),
 });
+// v0.5 (aditivo, opcional): `data`, os números do painel em forma estruturada (Gabinete v2), para a
+// NUI desenhar indicadores, gráficos e tabelas sem ler texto. As `sections` continuam obrigatórias e
+// completas (o menu do ox_lib e a ponte antiga só usam elas). Tudo inteiro (centavos, bps, pontos,
+// pessoas); campo ausente = sem dado no mundo (a NUI mostra "sem dado", nunca inventa). Arrays sem
+// null (a ponte em Lua não guarda buraco em array).
+const dKey = z.string().regex(/^[a-z0-9_]{1,32}$/);
+const dInt = z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER);
+const dPoint = z.object({ x: panelLine(16), v: dInt });
+const dTrend = z.array(dPoint).max(26);
+export const GOV_DATA_UNITS = ['cents', 'bps', 'points', 'people', 'count'] as const;
+const dUnit = z.enum(GOV_DATA_UNITS);
+const dKpi = z.object({
+  key: dKey,
+  label: panelLine(40),
+  unit: dUnit,
+  value: dInt.optional(),
+  prev: dInt.optional(),
+  trend: dTrend.optional(),
+  /** Direção boa (verde): 'up' ou 'down'. Sem campo, neutra. */
+  good: z.enum(['up', 'down']).optional(),
+  note: panelLine(80).optional(),
+});
+const dParty = { party: panelLine(40).optional(), party_key: dKey.optional() };
+const dTally = { yes: dInt, no: dInt, abstain: dInt };
+const dBill = z.object({
+  number: dInt,
+  title: panelLine(120),
+  status: z.enum(['voting', 'passed', 'rejected', 'enacted', 'vetoed']),
+  status_label: panelLine(40),
+  author: z.object({ name: panelLine(80), role: panelLine(60), ...dParty }),
+  effects: z.array(panelLine(120)).max(3),
+  proposed: panelLine(16).optional(),
+  vote_by: panelLine(16),
+  sanction_by: panelLine(16).optional(),
+  gov_position: z.number().int().min(-1).max(1).optional(),
+  forecast: z
+    .object({
+      basis: panelLine(120),
+      parties: z.array(z.object({ key: dKey, name: panelLine(40), seats: dInt, line: z.enum(['favor', 'contra', 'neutra']), ...dTally })).max(8),
+      ...dTally,
+    })
+    .optional(),
+  result: z.object({ ...dTally, parties: z.array(z.object({ key: dKey, name: panelLine(40), ...dTally })).max(8) }).optional(),
+  votes: z.array(z.object({ name: panelLine(80), ...dParty, vote: z.enum(['yes', 'no', 'abstain']) })).max(40).optional(),
+});
+const dSlice = z.object({ key: dKey, label: panelLine(40), v: dInt, trend: dTrend.optional() });
+export const govPanelBlockSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('kpis'), title: panelLine(80), items: z.array(dKpi).max(8) }),
+  z.object({
+    kind: z.literal('series'),
+    title: panelLine(80),
+    unit: dUnit,
+    style: z.enum(['line', 'bars']),
+    lines: z.array(z.object({ key: dKey, label: panelLine(40), points: dTrend })).max(4),
+    note: panelLine(120).optional(),
+  }),
+  z.object({
+    kind: z.literal('taxes'),
+    title: panelLine(80),
+    week: panelLine(16).optional(),
+    total_cents: dInt.optional(),
+    items: z
+      .array(
+        z.object({
+          key: dKey,
+          label: panelLine(40),
+          rate_bps: dInt,
+          next_rate_bps: dInt.optional(),
+          next_from: panelLine(16).optional(),
+          base_label: panelLine(40).optional(),
+          base_cents: dInt.optional(),
+          revenue_cents: dInt.optional(),
+          share_bps: dInt.optional(),
+          capped: z.boolean().optional(),
+          trend: dTrend.optional(),
+        }),
+      )
+      .max(8),
+    note: panelLine(120).optional(),
+  }),
+  z.object({
+    kind: z.literal('budget'),
+    title: panelLine(80),
+    cur_label: panelLine(40),
+    prev_label: panelLine(40).optional(),
+    total_cents: dInt,
+    prev_total_cents: dInt.optional(),
+    items: z
+      .array(z.object({ key: dKey, label: panelLine(40), share_bps: dInt, cents: dInt, prev_cents: dInt.optional(), holder: panelLine(80).optional() }))
+      .max(8),
+    note: panelLine(120).optional(),
+  }),
+  z.object({ kind: z.literal('bills'), title: panelLine(80), items: z.array(dBill).max(8) }),
+  z.object({
+    kind: z.literal('approval'),
+    title: panelLine(80),
+    week: panelLine(16).optional(),
+    overall: dInt.optional(),
+    trend: dTrend.optional(),
+    regions: z.array(dSlice).max(8),
+    groups: z.array(dSlice).max(8),
+    /** Região × faixa: `region`/`group` são as chaves de regions/groups. */
+    cells: z.array(z.object({ region: dKey, group: dKey, v: dInt })).max(40).optional(),
+    /** Termos da pesquisa (milésimos de ponto), pela regra do §7: por que a aprovação está assim. */
+    drivers: z.array(z.object({ key: dKey, label: panelLine(40), v: dInt })).max(12).optional(),
+    note: panelLine(120).optional(),
+  }),
+  z.object({
+    kind: z.literal('people'),
+    title: panelLine(80),
+    items: z
+      .array(
+        z.object({
+          role: panelLine(60),
+          name: panelLine(80),
+          ...dParty,
+          region: panelLine(40).optional(),
+          portfolio: dKey.optional(),
+          budget_cents: dInt.optional(),
+          phone: panelLine(32).optional(),
+          note: panelLine(80).optional(),
+        }),
+      )
+      .max(40),
+  }),
+  z.object({
+    kind: z.literal('seats'),
+    title: panelLine(80),
+    total: dInt,
+    items: z.array(z.object({ key: dKey, name: panelLine(40), seats: dInt })).max(8),
+    president: panelLine(80).optional(),
+  }),
+  z.object({
+    kind: z.literal('feed'),
+    title: panelLine(80),
+    items: z.array(z.object({ date: panelLine(16), text: panelLine(120), tone: z.enum(['ok', 'bad', 'info']) })).max(12),
+  }),
+  z.object({ kind: z.literal('facts'), title: panelLine(80), items: z.array(z.object({ label: panelLine(40), value: panelLine(80) })).max(8) }),
+]);
+export type GovPanelBlock = z.infer<typeof govPanelBlockSchema>;
+export const govPanelDataSchema = z.object({ view: dKey, blocks: z.array(govPanelBlockSchema).max(12) });
+export type GovPanelData = z.infer<typeof govPanelDataSchema>;
+
 export const govPanelSchema = z.object({
   citizenid: cmdCitizenid,
   /** Id do evento `gov.action` que pediu este painel. */
@@ -281,8 +424,10 @@ export const govPanelSchema = z.object({
     .max(20),
   /** Recusa ou aviso: código da lista fechada (§5.3) e o texto para o jogador. */
   notice: z.object({ code: z.string().regex(/^[a-z][a-z_]{0,47}$/), text: bridgeText(200) }).optional(),
+  /** Gabinete v2 (opcional): os números da visão em forma estruturada; ver govPanelDataSchema. */
+  data: govPanelDataSchema.optional(),
 });
-export type GovPanel = z.infer<typeof govPanelSchema>;
+export type GovPanel =z.infer<typeof govPanelSchema>;
 
 // Limites de formato da ponte (resources/[livingworld]/lw_bridge/modules/physical/payload.lua).
 const npcModel = z.string().regex(/^[A-Za-z0-9_]{1,32}$/, 'modelo: 1-32 de [A-Za-z0-9_]');
