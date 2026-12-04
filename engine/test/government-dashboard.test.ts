@@ -282,9 +282,24 @@ describe('Gabinete v2: data estruturado por visão', () => {
       for (const e of b.expected ?? []) expect(e).not.toMatch(/Arrecadação estimada|Resultado de/);
       if (b.expected) expect(b.category).toBe('budget');
     }
-    // O governador vê a estimativa do mesmo projeto.
-    const gv = block(await view('bills'), 'bills').items.find((b) => b.title === 'Consumo menor')!;
+    // Previsão de voto é só do governador (ADR 0011 §5.2): na leitura, nenhuma contagem prevista nem
+    // voto previsto por deputado, no data e no texto; a orientação das bancadas continua pública.
+    for (const b of ro) expect(b.forecast).toBeUndefined();
+    const voting = ro.filter((b) => b.status === 'voting');
+    expect(voting.length).toBeGreaterThan(0);
+    for (const b of voting) {
+      expect(b.lines!.length).toBeGreaterThan(0);
+      for (const l of b.lines!) expect(Object.keys(l).sort()).toEqual(['key', 'line', 'name', 'seats']);
+    }
+    const text = p.sections.flatMap((s) => s.rows.map((r) => `${s.title} ${r.label} ${r.value}`));
+    expect(text.some((t) => /Previs/i.test(t))).toBe(false);
+    expect(text.some((t) => /Bancada .*\(\d+\)/.test(t))).toBe(true);
+    // O governador vê a estimativa e a previsão do mesmo projeto.
+    const gbills = block(await view('bills'), 'bills').items;
+    const gv = gbills.find((b) => b.title === 'Consumo menor')!;
     expect(gv.expected![0]).toContain('Arrecadação estimada:');
+    expect(gv.forecast!.deputies!.length).toBeGreaterThan(0);
+    expect(gv.lines!.map((l) => l.line)).toEqual(gv.forecast!.parties.map((x) => x.line));
   });
 
   it('Projetos: o data fica abaixo do limite de nós da ponte e respeita o teto de nomes', async () => {

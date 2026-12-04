@@ -397,6 +397,17 @@ export interface Forecast {
   abstain: number;
 }
 
+/**
+ * Orientação de cada bancada (sinal do termo de partido P): pública para todos (ADR 0011 §5.2), ao
+ * contrário da previsão de voto, que só vai ao governador.
+ */
+export function partyLinesOf(effects: readonly BillEffect[], parties: readonly PartyRow[], base: FiscalState): { key: string; name: string; seats: number; line: 'favor' | 'contra' | 'neutra' }[] {
+  return parties.map((p) => {
+    const P = partyTerm(effects, base, p);
+    return { key: p.code, name: p.name, seats: p.seats, line: P > 0 ? 'favor' : P < 0 ? 'contra' : 'neutra' };
+  });
+}
+
 export const FORECAST_BASIS = 'Só termos públicos: orientação do partido e efeito na base do deputado. Acordos e relação mudam votos.';
 
 /**

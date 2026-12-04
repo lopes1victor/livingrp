@@ -310,6 +310,9 @@ const dBill = z.object({
   /** Projeto do governador que está vendo o painel. */
   mine: z.boolean().optional(),
   events: z.array(z.object({ date: panelLine(16), text: panelLine(120), tone: z.enum(['ok', 'bad', 'info']) })).max(8).optional(),
+  /** Orientação de cada bancada (pública, projeto em votação). */
+  lines: z.array(z.object({ key: dKey, name: panelLine(40), seats: dInt, line: z.enum(['favor', 'contra', 'neutra']) })).max(8).optional(),
+  /** Previsão de voto: só para o governador em exercício. */
   forecast: z
     .object({
       basis: panelLine(120),

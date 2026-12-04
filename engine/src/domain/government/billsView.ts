@@ -1,15 +1,15 @@
 import type { GovPanelBlock } from '../../bridge/contract.js';
-import { AREA_LABEL, authorOf, BILL_EVENT_TEXT, clip, forecastOf, partiesWithSeats, TAX_LABEL, weekFacts, type Author, type TaxWeek } from './dashboard.js';
+import { AREA_LABEL, authorOf, BILL_EVENT_TEXT, clip, forecastOf, partiesWithSeats, partyLinesOf, TAX_LABEL, weekFacts, type Author, type TaxWeek } from './dashboard.js';
 import { AREAS, type Area, type GovOptions } from './options.js';
 import { fmtBps, fmtDate, fmtMoney, spendingBillOptions, taxBillOption, treasuryBalance, type GovView, type PanelOption, type PanelSection } from './panel.js';
 import { latestFiscal, type BillEffect, type FiscalState } from './vote.js';
 
 /**
  * Visão Projetos do painel (ADR 0011 §5.2): projetos em votação, com autor (nome, cargo e partido),
- * prazo, orientação das bancadas e a previsão de voto por partido e por deputado; depois da sessão,
- * placar e voto nominal. Só o que é público: a orientação é o sinal do termo de partido (a favor,
- * contra, neutra), a previsão usa só os termos públicos da função S (dashboard.ts, forecastOf) e o
- * voto nominal é o voto; nenhum termo da conta, carma ou reputação aparece. Só leitura (SELECT); as
+ * prazo e orientação das bancadas; depois da sessão, placar e voto nominal. Isso é o público. A
+ * previsão de voto (por partido e por deputado, só com os termos públicos da função S: dashboard.ts,
+ * forecastOf) vai SÓ ao governador em exercício; quem só lê recebe a orientação (`lines`) e nada de
+ * contagem prevista. Nenhum termo da conta, carma ou reputação aparece. Só leitura (SELECT); as
  * opções de ação só vão ao governador.
  *
  * Gabinete v2: cada projeto vem também com tema, resumo de uma linha, objetivo em texto simples,
@@ -208,7 +208,9 @@ export const billsView: GovView = {
         row[v.vote] += 1;
         byParty.set(k, row);
       }
-      const forecast = b.status === 'voting' && ref ? await forecastOf(client, b.effects, parties, law, ref) : null;
+      // Previsão de voto: só para o governador. A orientação das bancadas é pública e vai a todos.
+      const forecast = inOffice && b.status === 'voting' && ref ? await forecastOf(client, b.effects, parties, law, ref) : null;
+      const lines = b.status === 'voting' && ref ? partyLinesOf(b.effects, parties, ref) : null;
       const events = await eventsOf(b.number);
       const votedAt = events.find((e) => e.status === 'passed' || e.status === 'rejected')?.t;
 
@@ -222,7 +224,7 @@ export const billsView: GovView = {
         if (b.status === 'voting') {
           rows.push({ label: 'Votação até', value: fmtDate(new Date(b.voting_deadline_virtual)) });
           rows.push({ label: 'Posição do governo', value: POSITION_TEXT(b.governor_position) });
-          for (const p of forecast?.parties ?? []) {
+          for (const p of lines ?? []) {
             rows.push({ label: clip(`Bancada ${p.name} (${p.seats})`, 80), value: p.line === 'favor' ? 'a favor' : p.line });
           }
           if (forecast) rows.push({ label: 'Previsão (termos públicos)', value: `${forecast.yes} sim, ${forecast.no} não, ${forecast.abstain} abstenções` });
@@ -268,6 +270,7 @@ export const billsView: GovView = {
         ...(votedAt ? { voted: fmtDate(new Date(votedAt)) } : {}),
         ...(governorMandateId && b.author_ref === `mandate:${governorMandateId}` ? { mine: true } : {}),
         events: timeline,
+        ...(lines ? { lines: lines.slice(0, 8).map((p) => ({ ...p, name: clip(p.name, 40) })) } : {}),
         ...(forecast ? { forecast: { ...forecast, parties: forecast.parties.map((p) => ({ ...p, name: clip(p.name, 40) })), deputies: roll(forecast.deputies) } } : {}),
         ...(votes.length
           ? {
