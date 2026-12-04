@@ -261,6 +261,38 @@ describe('sobreaviso do patrão (bug 2)', () => {
   });
 });
 
+describe('reprocessamento dos custos do patrão', () => {
+  async function entries(npcId: string, kind: string) {
+    const r = await db.pool.query('SELECT count(*)::int AS n FROM relationship_entries WHERE subject_id = $1 AND kind = $2', [npcId, kind]);
+    return r.rows[0].n as number;
+  }
+
+  it('off_shift_call: o mesmo inbound reprocessado não grava de novo', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    await send(ev);
+    expect(await entries(npc.id, 'off_shift_call')).toBe(1);
+    expect((await send(ev)).duplicates).toEqual([ev.id]);
+    expect(await agent.processInbound(ev.id)).toMatchObject({ status: 'duplicate' });
+    expect(await entries(npc.id, 'off_shift_call')).toBe(1);
+    expect(await tasksOf(npc)).toHaveLength(1);
+  });
+
+  it('woken_up: o mesmo inbound reprocessado não grava de novo', async () => {
+    const sleepAllDay = { version: 1, entries: [{ days: ALL_DAYS, start: '00:00', end: '24:00', activity: 'sleep', place_id: SEED_IDS.places.ramosHome }] };
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: sleepAllDay });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    await send(ev);
+    expect(await entries(npc.id, 'woken_up')).toBe(1);
+    expect((await send(ev)).duplicates).toEqual([ev.id]);
+    expect(await agent.processInbound(ev.id)).toMatchObject({ status: 'duplicate' });
+    expect(await entries(npc.id, 'woken_up')).toBe(1);
+    expect(await entries(npc.id, 'off_shift_call')).toBe(0);
+  });
+});
+
 describe('turno do agente', () => {
   it('aceite: "vem me buscar na prefeitura" → decisão accept, PICKUP en_route, comandos físicos e resposta', async () => {
     const boss = await newPlayer();

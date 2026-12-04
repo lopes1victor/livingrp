@@ -573,8 +573,10 @@ class TurnValidator {
     // 'off_shift_call'; dormindo, abre com "tava dormindo", o ETA soma o tempo de acordar e vale o
     // 'woken_up'). A hora extra cobrada pelo ledger fica para depois (BACKLOG; emenda do ADR 0004).
     // Quem não é o patrão só negocia hora extra com urgência e a flag allowOvertimeNegotiation (default
-    // false, sem efeito no caminho do patrão); senão R03 recusa. Para o patrão a recusa abaixo é
-    // inalcançável (defensiva: o não patrão normalmente já parou no R02).
+    // false, sem efeito no caminho do patrão); senão R03 recusa. ATENÇÃO: os ramos de recusa e de hora
+    // extra para quem não é patrão são inalcançáveis, porque o R02 (sem contrato ativo) vem antes e
+    // recusa; ficam só como defesa. A pergunta direta NEGOTIATE overtime_fee (counterFor) é outro caminho,
+    // anterior à main, e segue como estava.
     let offShift = false;
     if (!snap.on_shift && !this.a.approved?.overtime) {
       if (req.has_active_contract) {
