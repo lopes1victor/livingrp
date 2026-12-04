@@ -293,6 +293,17 @@ No motor: o mesmo de 3.p, com `talk` em `LW_BRIDGE_CAPABILITIES` e a resposta po
 4. **Por SMS:** mande mensagem para um NPC que reconheceu cara a cara: pelo número, ele não sabe quem é.
 5. **Com mandato ou vínculo:** deputados, vice, secretários, família e funcionários falam como antes (cada um pelo próprio caminho).
 
+### 3.r Imprensa pede declaração (presença, item c)
+
+No motor: o mesmo de 3.p. No boot, o log avisa "repórter de política criada" na primeira vez. Para testar rápido, `LW_GOV_PRESS_INTERVAL_S=60`.
+
+1. **Diretório:** no npwd, o contato da Lívia Prado (5550100300) aparece.
+2. **Fato do governo:** sancione ou vete um projeto aprovado pelo painel, ou assine um decreto de verba. Em até um tick lento, chega um SMS da Lívia: `Governador, aqui é Lívia Prado, do Diário de San Andreas.` e a pergunta sobre o fato ("virou lei", "foi vetado", "assinou um decreto..."). Projeto aprovado pela Assembleia também gera pergunta ("vai sancionar ou vetar?").
+3. **Um por fato e por intervalo:** dois fatos seguidos geram dois pedidos, o mais antigo primeiro, com o intervalo entre eles; o mesmo fato nunca é perguntado de novo.
+4. **Responder:** responda o SMS: a conversa segue com a repórter, como com qualquer NPC.
+5. **Fora:** offline, sem celular, fato do seed ou com mais de 48 h virtuais: nada.
+6. **Banco:** `bridge_commands` com `idempotency_key` `gov:press:<id do governador>:bill:<projeto>:<status>` ou `...:decree:<evento>`.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

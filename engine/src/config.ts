@@ -284,13 +284,16 @@ export const configFields = z
     // Presença do governador: (a) o vice e os secretários mandam SMS ao governador (jogador em
     // exercício, online) com assunto real do estado, no máximo um a cada LW_GOV_BRIEFING_INTERVAL_S
     // segundos reais; (b) cara a cara, o cidadão comum reconhece o governador pela fama (regra do
-    // reconhecimento na rua) e responde com a opinião da coorte dele sobre o governo.
+    // reconhecimento na rua) e responde com a opinião da coorte dele sobre o governo; (c) uma repórter
+    // pede declaração por SMS depois de projeto aprovado, lei, veto ou decreto.
     // LIGADO por padrão; só vale com LW_GOV_ENABLED.
     LW_GOV_PRESENCE_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('true')
       .transform((v) => v === 'true' || v === '1'),
     LW_GOV_BRIEFING_INTERVAL_S: z.coerce.number().int().min(60).max(86_400).default(1200),
+    // (c) Imprensa: segundos reais mínimos entre dois pedidos de declaração da repórter ao governador.
+    LW_GOV_PRESS_INTERVAL_S: z.coerce.number().int().min(60).max(86_400).default(600),
     LW_GOV_ESCORT_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')
