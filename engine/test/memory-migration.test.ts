@@ -17,7 +17,7 @@ const MIGRATIONS = fileURLToPath(new URL('../migrations', import.meta.url));
 const CARLOS = SEED_IDS.citizens.carlos;
 const NOW = '2026-12-03T14:00:00.000Z';
 /** Migrações que usam colunas da 0011 (memories.subject_ref): aplicadas depois dela. */
-const DEPENDS_ON_0011 = ['0028_', '0031_']; // 0031 usa as tabelas da 0028
+const DEPENDS_ON_0011 = ['0028_', '0031_', '0036_']; // 0031 e 0036 usam as tabelas da 0028
 
 let db: TestDatabase;
 let pool: Pool;
@@ -57,7 +57,7 @@ afterAll(async () => {
 describe('0011 com memórias legadas ruins', () => {
   it('aplica sem erro, desfaz duplicatas por sufixo e não apaga nada', async () => {
     const res = await runMigrations(pool);
-    expect(res.applied).toEqual(['0011_memoria.sql', '0028_relacoes_carma.sql', '0031_relacoes_compromissos.sql']);
+    expect(res.applied).toEqual(['0011_memoria.sql', '0028_relacoes_carma.sql', '0031_relacoes_compromissos.sql', '0036_governo_leis.sql']);
     const { rows } = await pool.query<{ content: string; caused_by: string | null }>(
       `SELECT content, caused_by FROM memories WHERE citizen_id = $1 ORDER BY created_at`,
       [CARLOS],

@@ -1,7 +1,7 @@
 // AGR-01 (ADR 0013 §3): imersão. IMM-01..04, 06 e 08 são puros; IMM-05 e IMM-07 (banco) ficam em
 // immersion-turn.test.ts.
 import { describe, expect, it } from 'vitest';
-import { renderIntentPrompt, INTENT_SYSTEM_PROMPT } from '../src/domain/agent/parser/llm/prompt.js';
+import { renderIntentPrompt, INTENT_SYSTEM_PROMPT, INTENT_SYSTEM_PROMPT_GOV } from '../src/domain/agent/parser/llm/prompt.js';
 import { checkImmersion, guardedText, isMetaQuestion, safeLabel, splitMeta, type ImmersionSurface } from '../src/domain/agent/reply/ImmersionGuard.js';
 import { checkReply } from '../src/domain/agent/reply/ReplyGuard.js';
 import { REPLY_SYSTEM_PROMPT } from '../src/domain/agent/reply/llm/prompt.js';
@@ -46,6 +46,7 @@ describe('IMM-01: nenhum texto do mundo com termo barrado', () => {
 
   const surfaces: Record<string, string[]> = {
     'prompt do classificador': [stripCodes(INTENT_SYSTEM_PROMPT)],
+    'prompt do classificador (governo ligado)': [stripCodes(INTENT_SYSTEM_PROMPT_GOV)],
     'prompt da resposta': [stripCodes(REPLY_SYSTEM_PROMPT)],
     'templates de resposta, aviso e falha': allTemplateTexts(),
     'avisos de andamento': NOTICE_KINDS.flatMap((k) => [noticeText(k, { requester_label: 'chefe' }), noticeText(k, { requester_label: 'chefe', place_label: 'a prefeitura' })]),

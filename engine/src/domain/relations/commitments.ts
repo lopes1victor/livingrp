@@ -67,6 +67,10 @@ export interface CreateCommitmentInput {
   debtorLabel: string;
   /** Evento da conversa (fonte da memória). */
   eventId: string;
+  /** Prazo explícito (o lobby do ADR 0011: fim da votação, ou fechamento + prazo padrão). */
+  deadline?: Date;
+  /** Objeto gravado, quando a regra acrescenta campos verificáveis (cargo, nomeado, contrapartida). */
+  stored?: Record<string, unknown>;
 }
 
 /**
@@ -77,8 +81,9 @@ export async function createCommitment(client: PoolClient, cfg: RelConfig, input
   const o = input.object;
   if (!COMMITMENT_KINDS.has(o.kind)) return null;
   const deadline =
-    o.kind === 'pay' && o.deadline ? deadlineOf(o.deadline, input.at) : new Date(input.at.getTime() + cfg.commitmentDefaultDeadlineH * HOUR_MS);
-  const stored = o.kind === 'pay' ? { kind: 'pay', amount_cents: o.amount_cents, to_ref: `citizen:${input.creditor}` } : o;
+    input.deadline ??
+    (o.kind === 'pay' && o.deadline ? deadlineOf(o.deadline, input.at) : new Date(input.at.getTime() + cfg.commitmentDefaultDeadlineH * HOUR_MS));
+  const stored = input.stored ?? (o.kind === 'pay' ? { kind: 'pay', amount_cents: o.amount_cents, to_ref: `citizen:${input.creditor}` } : o);
   const { rows } = await client.query<{ id: string }>(
     `INSERT INTO commitments (idempotency_key, creditor_ref, debtor_ref, object, deadline_virtual, caused_by, created_virtual)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -279,7 +284,13 @@ export async function pendingTaskOutcomes(client: PoolClient, limit: number): Pr
 /** Compromissos vencidos (prazo ≤ agora), mais antigos primeiro. */
 export async function overdueCommitments(client: PoolClient, at: Date, limit: number): Promise<string[]> {
   const { rows } = await client.query<{ id: string }>(
-    `SELECT id FROM commitments WHERE status = 'open' AND deadline_virtual <= $1 ORDER BY deadline_virtual, id LIMIT $2`,
+    `SELECT c.id FROM commitments c
+      WHERE c.status = 'open' AND c.deadline_virtual <= $1
+        -- vote de projeto ainda em votação: quem resolve é o voto da sessão (ADR 0011 §4.3), não o prazo
+        AND NOT (c.object->>'kind' = 'vote' AND EXISTS (SELECT 1 FROM bills b WHERE b.number::text = c.object->>'bill_ref'
+                                                         AND (b.status = 'voting' OR EXISTS (SELECT 1 FROM bill_votes v
+                                                               WHERE v.bill_id = b.id AND c.debtor_ref = 'citizen:' || v.deputy_citizen_id))))
+      ORDER BY c.deadline_virtual, c.id LIMIT $2`,
     [at, limit],
   );
   return rows.map((r) => r.id);
@@ -313,4 +324,78 @@ export async function verifyVote(
     if (ok) n++;
   }
   return n;
+}
+
+export interface VoteOutcomeFact {
+  commitmentId: string;
+  outcome: 'kept' | 'broken' | 'cancelled';
+  verifiedBy: string;
+  at: Date;
+}
+
+/**
+ * `vote` (ADR 0010 §6.2 com o ADR 0011 §4.3, §4.4), depois do COMMIT da sessão:
+ *  - o devedor votou no projeto: `kept` se o voto é o prometido, `broken` se não (abster quando
+ *    prometeu yes também quebra); `cancelled` se a contrapartida do credor já não valia na sessão
+ *    (o acordo não contou: inputs.deals_void do voto) ou o acordo nem entrou na conta da sessão
+ *    (não está em inputs.deals_counted: gravado depois do fechamento), sem efeito para ninguém;
+ *  - o devedor deixou a cadeira (mandato de deputado em licença ou encerrado) sem votar: `cancelled`,
+ *    porque o devedor deixou a cadeira (posse adiada do §4.4).
+ */
+export async function pendingVoteOutcomes(client: PoolClient, limit: number): Promise<VoteOutcomeFact[]> {
+  const { rows } = await client.query<{ id: string; position: string; vote: string | null; void: boolean | null; bill_id: string; deputy: string; vt: Date | null; left_mandate: string | null; left_vt: Date | null }>(
+    `SELECT c.id, c.object->>'position' AS position, v.vote, ((v.inputs->'deals_void') ? c.id::text OR NOT ((v.inputs->'deals_counted') ? c.id::text)) AS void,
+            b.id AS bill_id, substr(c.debtor_ref, 9) AS deputy, v.virtual_time AS vt, l.id AS left_mandate, l.vt AS left_vt
+       FROM commitments c
+       JOIN bills b ON b.number::text = c.object->>'bill_ref'
+       LEFT JOIN bill_votes v ON v.bill_id = b.id AND c.debtor_ref = 'citizen:' || v.deputy_citizen_id
+       LEFT JOIN LATERAL (
+         SELECT m.id, (SELECT max(e.virtual_time) FROM mandate_events e WHERE e.mandate_id = m.id) AS vt
+           FROM mandates m
+          WHERE m.holder_citizen_id = substr(c.debtor_ref, 9)::uuid AND m.office_code LIKE 'state.deputy.%'
+            AND m.status IN ('on_leave', 'ended')
+            AND NOT EXISTS (SELECT 1 FROM mandates a WHERE a.holder_citizen_id = m.holder_citizen_id
+                             AND a.office_code LIKE 'state.deputy.%' AND a.status = 'active')
+          ORDER BY m.id LIMIT 1) l ON v.vote IS NULL
+      WHERE c.status = 'open' AND c.object->>'kind' = 'vote' AND (v.vote IS NOT NULL OR l.id IS NOT NULL)
+      ORDER BY c.created_virtual, c.id
+      LIMIT $1`,
+    [limit],
+  );
+  return rows.map((r) =>
+    r.vote !== null
+      ? {
+          commitmentId: r.id,
+          outcome: r.void ? 'cancelled' : r.vote === r.position ? 'kept' : 'broken',
+          verifiedBy: `vote:${r.bill_id}:${r.deputy}`,
+          at: r.vt!,
+        }
+      : { commitmentId: r.id, outcome: 'cancelled', verifiedBy: `mandate:${r.left_mandate}:left_seat`, at: r.left_vt! },
+  );
+}
+
+export interface AppointFact {
+  commitmentId: string;
+  mandateId: string;
+  at: Date;
+}
+
+/**
+ * `appoint` cumprido (ADR 0011 §4.4): a posse do nomeado no cargo prometido (mandato `active` com
+ * início entre a promessa e o prazo). Lido depois do COMMIT da posse; o prazo vencido sem posse
+ * fica para o job de prazo (`broken`).
+ */
+export async function pendingAppointments(client: PoolClient, limit: number): Promise<AppointFact[]> {
+  const { rows } = await client.query<{ id: string; mandate: string; vt: Date }>(
+    `SELECT c.id, m.id AS mandate, m.started_virtual AS vt
+       FROM commitments c
+       JOIN mandates m ON m.office_code = c.object->>'office_code' AND 'citizen:' || m.holder_citizen_id = c.object->>'appointee_ref'
+      WHERE c.status = 'open' AND c.object->>'kind' = 'appoint' AND c.object ? 'office_code'
+        AND m.status IN ('active', 'ended') AND m.started_virtual IS NOT NULL
+        AND m.started_virtual >= c.created_virtual AND m.started_virtual <= c.deadline_virtual
+      ORDER BY c.created_virtual, c.id
+      LIMIT $1`,
+    [limit],
+  );
+  return rows.map((r) => ({ commitmentId: r.id, mandateId: r.mandate, at: r.vt }));
 }

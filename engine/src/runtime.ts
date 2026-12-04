@@ -11,7 +11,7 @@ import { EconomyWorker } from './domain/economy/index.js';
 import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy/from-config.js';
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
-import { GovTreasuryWorker, ensureGovPanelSupport, registerGovPanel } from './domain/government/index.js';
+import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, ensureGovPanelSupport, govOptions, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -111,18 +111,6 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Inclui o governo (ADR 0011 §3.5): vínculo do jogador ao mandato reservado no primeiro
   // player.loaded, só com LW_GOV_ENABLED.
   registerReplayableHandlers(eventRegistry, { gov: { enabled: config.LW_GOV_ENABLED, playerCitizenId: config.LW_GOV_PLAYER_CITIZENID } });
-  // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
-  // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
-  if (config.LW_GOV_ENABLED) {
-    registerGovPanel(eventRegistry, {
-      decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
-      actionRate: config.LW_GOV_ACTION_RATE,
-      contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
-    });
-    if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
-      logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
-    }
-  }
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
   const activityCfg = loadActivityConfig(process.env);
@@ -228,11 +216,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
   // Um cliente do SDK para o parser e para a resposta (mesmo modelo e orçamento).
   const llmClient = createLlmClient(process.env);
-  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
+  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger, gov: config.LW_GOV_ENABLED, ...(llmClient ? { client: llmClient } : {}) });
   // Resposta em linguagem natural (ADR 0004 §6): com LW_LLM_REPLY_ENABLED=true e o LLM ligado, o
   // LlmReplyComposer, sempre sob o ReplyGuard e o ImmersionGuard; senão, só templates.
   const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
-  const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' } });
+  const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
   const turnTimeout = parser.name === 'llm' ? effectiveTurnTimeoutMs(config.LW_AGENT_TURN_TIMEOUT_MS, process.env) : { ms: config.LW_AGENT_TURN_TIMEOUT_MS };
@@ -246,6 +234,32 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const relations = loadRelConfig(process.env);
   // A versão das regras do replay nasce no boot, numa transação própria (nenhum turno a cria).
   await warmRulesVersion(pool, relations.rules);
+  // Governo (ADR 0011): opções únicas para o tesouro, o legislativo e o lobby por conversa.
+  const govOpts = govOptions({
+    ...govOptionsFromConfig(config),
+    votingDays: config.LW_GOV_VOTING_DAYS,
+    sanctionDays: config.LW_GOV_SANCTION_DAYS,
+    voteWeights: resolveVoteWeights(config.LW_GOV_VOTE_WEIGHTS),
+    offerAppoint: config.LW_GOV_OFFER_APPOINT,
+    taxMinBps: config.LW_GOV_TAX_MIN_BPS,
+    taxMaxBps: config.LW_GOV_TAX_MAX_BPS,
+    openBillsMax: config.LW_GOV_OPEN_BILLS_MAX,
+    worldSeed: config.LW_GOV_WORLD_SEED,
+    commitmentDeadlineH: relations.commitmentDefaultDeadlineH,
+  });
+  // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
+  // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
+  if (config.LW_GOV_ENABLED) {
+    registerGovPanel(eventRegistry, {
+      decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
+      actionRate: config.LW_GOV_ACTION_RATE,
+      contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
+      law: govOpts,
+    });
+    if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
+      logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
+    }
+  }
   // Provocação da agressão autônoma (insulto/ameaça confirmados): só com LW_AGR_ENABLED.
   const provocation = activityCfg.enabled ? provocationHook(activityCfg.agr, logger) : undefined;
   const agent = new AgentService({
@@ -259,6 +273,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     replyComposer,
     replyMetrics: metrics,
     relations,
+    ...(config.LW_GOV_ENABLED ? { politics: new GovernmentPolitics(relations, govOpts) } : {}),
     ...(provocation ? { provocation } : {}),
     config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });
@@ -316,9 +331,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   }
   const govTreasury =
     config.LW_GOV_ENABLED && config.LW_ECON_ENABLED
-      ? new GovTreasuryWorker(pool, govOptionsFromConfig(config), logger, config.LW_ECON_PASS_INTERVAL_MS)
+      ? new GovTreasuryWorker(pool, govOpts, logger, config.LW_ECON_PASS_INTERVAL_MS)
       : null;
   govTreasury?.start();
+  // Legislativo (sessões, sanções, posses): só com LW_GOV_ENABLED; não depende da economia.
+  const govLegislature = config.LW_GOV_ENABLED ? new GovLegislatureWorker(pool, relations, govOpts, logger) : null;
+  govLegislature?.start();
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
   const relationsConsumer = new RelationshipEventConsumer({ pool, cfg: relations, now: (c) => clock.peek(c), logger });
@@ -363,6 +381,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await economy?.stop();
       await justice?.stop();
       await govTreasury?.stop();
+      await govLegislature?.stop();
       await promotions.stop();
       await relationsConsumer.stop();
       outbox.stopExpiry();

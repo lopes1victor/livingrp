@@ -225,7 +225,7 @@ export interface CounterOffer {
 }
 
 /** Resposta a um ato social confirmado, por código (o texto sai do template). */
-export type SocialAnswer = 'bribe_refused' | 'pressure_refused' | 'noted' | 'noted_political' | 'ack';
+export type SocialAnswer = 'bribe_refused' | 'pressure_refused' | 'noted' | 'noted_political' | 'ack' | 'support_accepted' | 'support_refused';
 
 export interface ReplyFacts {
   /** Faixas do NPC sobre o falante, depois dos atos do turno (ADR 0010 §8). Nunca números. */

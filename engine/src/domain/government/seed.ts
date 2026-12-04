@@ -6,6 +6,7 @@ import { ensureOwnerAccount } from '../ledger/index.js';
 import { promoteInTx, requestPromotion, seedPopulationMvp, worldVirtualTime } from '../population/index.js';
 import { applyBps, baseApproval, dhondt, opinionFiscalMilli, plurality, splitVotes, approvalOf, type FiscalSnapshot } from './math.js';
 import { recomputeOfficeLock } from './officeLock.js';
+import { seedOppositionBills } from './bills.js';
 import {
   AREAS,
   MUNICIPALITIES,
@@ -63,7 +64,7 @@ export const LIST_SUBSTITUTES = 2;
 export const GOVERNOR_PARTY: PartyCode = 'renova';
 export const SEED_ELECTION_CODE = 'seed_election';
 
-/** Pesos do voto (§4.3), em milésimos: versionados aqui; usados pela parte 2. */
+/** Pesos padrão do voto (§4.3), em milésimos (a configuração vem de GovOptions.voteWeights). */
 export const VOTE_WEIGHTS = { party: 400, gov: 300, base: 300, deal: 250, theta: 100, epsilon: 20, offer_appoint: 250 } as const;
 
 /** Perfil de quem é promovido para um cargo: adulto de 35 a 64 anos, empregado, renda média ou alta. */
@@ -87,7 +88,8 @@ export interface GovSeedReport {
 /** Regras versionadas (pesos do voto, opinião, renda das coortes, tetos, comparecimento). */
 export function govRulesConfig(o: GovOptions): Record<string, unknown> {
   return {
-    vote_weights: VOTE_WEIGHTS,
+    vote_weights: { ...o.voteWeights, offer_appoint: o.offerAppoint },
+    world_seed: o.worldSeed,
     opinion: OPINION_RULES,
     cohort_wage: o.cohortWage,
     cap_wage_per_worker: o.capWagePerWorker,
@@ -201,10 +203,21 @@ async function openMandate(client: PoolClient, m: OpenMandate): Promise<string> 
   return id;
 }
 
-/** Promove um NPC da coorte da região, filia ao partido e dá a ocupação do cargo (salário 0). */
-async function electNpc(client: PoolClient, office: { code: string; title: string }, region: string, party: PartyCode, vt: Date): Promise<string> {
-  const causedBy = `seed:gov:${office.code}`;
-  const subject = `office:${office.code}`;
+/**
+ * Promove um NPC da coorte da região, filia ao partido e dá a ocupação do cargo (salário 0). O
+ * seed usa a causa seed:gov:<cargo>; o suplente promovido quando a lista acabou usa a causa do fato
+ * que abriu a vaga e um subject próprio (office_sub:<região>.<partido>.<posição>).
+ */
+export async function promoteOfficeHolder(
+  client: PoolClient,
+  office: { code: string; title: string },
+  region: string,
+  party: string,
+  vt: Date,
+  opts: { causedBy?: string; subject?: string } = {},
+): Promise<string> {
+  const causedBy = opts.causedBy ?? `seed:gov:${office.code}`;
+  const subject = opts.subject ?? `office:${office.code}`;
   await requestPromotion(client, {
     subject_key: subject,
     trigger_kind: 'office',
@@ -212,11 +225,11 @@ async function electNpc(client: PoolClient, office: { code: string; title: strin
     cell_filter: officeCellFilter(),
     caused_by: causedBy,
     virtual_time: vt,
-    idempotency_key: causedBy,
+    idempotency_key: opts.subject ? `${causedBy}:${subject}` : causedBy,
   });
   // O gatilho `office` vale 100 pontos (obrigatório, §7.1 do ADR 0006): sem meta nem cota.
   const out = await promoteInTx(client, subject, { threshold: 100, mandatoryPoints: 100 });
-  if (!('citizen_id' in out)) throw new Error(`seed do governo: ${office.code} sem eleito (${out.outcome})`);
+  if (!('citizen_id' in out)) throw new Error(`governo: ${office.code} sem promovido (${out.outcome})`);
   const citizen = out.citizen_id;
   await client.query(
     `INSERT INTO party_affiliations (citizen_id, party_code, valid_from, caused_by) VALUES ($1, $2, $3, $4)`,
@@ -240,6 +253,16 @@ export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeed
   await pool.query(`INSERT INTO regions (code, name) VALUES ('paleto_bay', 'Paleto Bay') ON CONFLICT (code) DO NOTHING`);
   await seedPopulationMvp(pool, { cells: { paleto_bay: PALETO_BAY_POPULATION }, residences: { paleto_bay: PALETO_BAY_RESIDENCES }, key: 'gov_paleto_bay' });
 
+  const report = await seedGovernmentCore(pool, o);
+  // Os 2 projetos da oposição (§5.1, parte 2): em votação desde o seed, idempotentes pela seed_key.
+  await withTransaction(pool, async (client) => {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:seed'))`);
+    await seedOppositionBills(client, o, await worldVirtualTime(client));
+  });
+  return report;
+}
+
+async function seedGovernmentCore(pool: Pool, o: GovOptions): Promise<GovSeedReport> {
   return withTransaction(pool, async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:seed'))`);
     const existing = await client.query<{ id: string; detail: { spending_seed_cents: number; rules_version: number } }>(
@@ -316,7 +339,7 @@ export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeed
     }
     let npcMandates = 0;
     const elect = async (code: string, region: string, party: PartyCode) => {
-      const holder = await electNpc(client, office(code), region, party, vt);
+      const holder = await promoteOfficeHolder(client, office(code), region, party, vt);
       const id = await openMandate(client, { office: code, party, holder, start: vt, end: code.startsWith('state.secretary.') ? null : termEnd, causedBy: `seed:gov:${code}` });
       npcMandates++;
       return { id, holder };

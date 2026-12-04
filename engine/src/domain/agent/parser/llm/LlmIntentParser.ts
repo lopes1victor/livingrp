@@ -62,11 +62,13 @@ export class LlmIntentParser implements IntentParser {
     private readonly budget: AiBudget,
     private readonly breaker: CircuitBreaker,
     private readonly log: AgentLogger = silentLogger,
+    /** Governo ligado: o prompt ensina o pedido de voto (ask_support com objeto vote). */
+    private readonly gov: boolean = false,
   ) {}
 
   async parse(input: ParseInput): Promise<ParsedTurn> {
     if (this.breaker.isOpen()) return this.degrade(input, 'circuit_open');
-    const prompt = renderIntentPrompt(input.context);
+    const prompt = renderIntentPrompt(input.context, { gov: this.gov });
 
     let reservation: AiReservation | null;
     try {

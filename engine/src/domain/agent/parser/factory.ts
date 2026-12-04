@@ -20,6 +20,8 @@ export interface CreateIntentParserOptions {
   budget?: AiBudget;
   /** Para testes: cliente falso. Sem ele, `new Anthropic()` lê ANTHROPIC_API_KEY do ambiente. */
   client?: LlmMessagesClient;
+  /** Governo ligado (LW_GOV_ENABLED): regras e prompt com o pedido de voto num projeto. */
+  gov?: boolean;
 }
 
 /**
@@ -46,7 +48,7 @@ export function effectiveTurnTimeoutMs(configuredMs: number, rawEnv: NodeJS.Proc
 export function createIntentParser(opts: CreateIntentParserOptions): IntentParser {
   const log = opts.log ?? silentLogger;
   const env = loadLlmEnv(opts.env);
-  const rules = new RuleBasedIntentParser({ notifyEtaMinutes: env.notifyEtaMinutes });
+  const rules = new RuleBasedIntentParser({ notifyEtaMinutes: env.notifyEtaMinutes, gov: opts.gov === true });
   if (!env.enabled) {
     if (env.error) log.error({}, env.error);
     return rules;
@@ -56,7 +58,7 @@ export function createIntentParser(opts: CreateIntentParserOptions): IntentParse
     return rules;
   }
   const { settings } = env;
-  return new LlmIntentParser(opts.client ?? new Anthropic(), settings.llm, rules, opts.budget, new CircuitBreaker(settings.breaker), log);
+  return new LlmIntentParser(opts.client ?? new Anthropic(), settings.llm, rules, opts.budget, new CircuitBreaker(settings.breaker), log, opts.gov === true);
 }
 
 /**

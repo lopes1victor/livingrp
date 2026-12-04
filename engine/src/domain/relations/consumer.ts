@@ -14,7 +14,7 @@
 import type { Logger } from 'pino';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { errorFingerprint } from '../../observability/error-fingerprint.js';
-import { overdueCommitments, pendingPayments, pendingTaskOutcomes, resolveCommitment } from './commitments.js';
+import { overdueCommitments, pendingAppointments, pendingPayments, pendingTaskOutcomes, pendingVoteOutcomes, resolveCommitment } from './commitments.js';
 import type { RelConfig } from './config.js';
 import { eventDelta, type Axes } from './math.js';
 import { checkDrift, lockCitizens, pruneSubject, writeEntry } from './repository.js';
@@ -189,6 +189,21 @@ export class RelationshipEventConsumer {
           verifiedBy: `task:${t.taskId}:${t.outcome === 'kept' ? 'completed' : 'failed'}`,
           at: t.at,
         }),
+      );
+      if (ok) n++;
+    }
+    // Votos da sessão e posses (ADR 0011 §4.3, §4.4), também antes do prazo.
+    const votes = await withTransaction(pool, (client) => pendingVoteOutcomes(client, batch));
+    for (const v of votes) {
+      const ok = await withTransaction(pool, (client) =>
+        resolveCommitment(client, cfg, { commitmentId: v.commitmentId, outcome: v.outcome, verifiedBy: v.verifiedBy, at: v.at }),
+      );
+      if (ok) n++;
+    }
+    const appointed = await withTransaction(pool, (client) => pendingAppointments(client, batch));
+    for (const a of appointed) {
+      const ok = await withTransaction(pool, (client) =>
+        resolveCommitment(client, cfg, { commitmentId: a.commitmentId, outcome: 'kept', verifiedBy: `mandate:${a.mandateId}:appointed`, at: a.at }),
       );
       if (ok) n++;
     }

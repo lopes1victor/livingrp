@@ -245,6 +245,15 @@ export async function collectMetrics(
     [w],
   );
 
+  // Governo (ADR 0011 §9): só contagens globais, sem id, nome, voto nominal nem valor. As tabelas
+  // são pequenas (projetos por semana, um voto por deputado e projeto). gov_actions_total{result}
+  // vem do painel (#86).
+  const [govBills, govVotes, govCap] = await Promise.all([
+    q<{ status: string; n: string }>(`SELECT status, count(*) AS n FROM bills GROUP BY 1 ORDER BY 1`),
+    q<{ vote: string; n: string }>(`SELECT vote, count(*) AS n FROM bill_votes GROUP BY 1 ORDER BY 1`),
+    q<{ n: string }>(`SELECT count(*) AS n FROM system_alerts WHERE kind = 'gov.cohort_tax_cap_exceeded'`),
+  ]);
+
   // Economia dos NPCs e tesouro (ADR 0008 §9, ADR 0011; F4-01): última semana fechada e conferências.
   const economy = await collectEconomyMetrics(pool);
   // Agressão (ADR 0013 §8): só contagens globais, sem pessoa, região nem degrau por pessoa. Com um
@@ -371,6 +380,9 @@ export async function collectMetrics(
         ok: num(govActions.find((r) => r.result === 'ok')?.n),
         rejected: num(govActions.find((r) => r.result === 'rejected')?.n),
       },
+      gov_bills_total: Object.fromEntries(govBills.map((r) => [r.status, num(r.n)])),
+      gov_votes_total: Object.fromEntries(govVotes.map((r) => [r.vote, num(r.n)])),
+      gov_cohort_tax_cap_exceeded_total: num(govCap[0]?.n),
     },
     aggression: {
       window_s: w,
