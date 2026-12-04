@@ -365,6 +365,9 @@ export const commandPayloadSchemas = {
     follow_citizen_id: z.uuid(),
     distance_m: z.number().min(5).max(40).optional(),
     timeout_s: z.number().int().min(30).max(7200).optional(),
+    // Capacidade `guards` (Task E): citizenid do Qbox do governador; com ele, o segurança desce do
+    // carro quando o governador anda a pé, segue ao lado dele e volta ao carro quando ele embarca.
+    protect_citizenid: cmdCitizenid.optional(),
   }),
   // extensão patrol (polícia física, Leva 1): viatura que patrulha uma rota em volta do jogador...
   'npc.patrol': z.object({

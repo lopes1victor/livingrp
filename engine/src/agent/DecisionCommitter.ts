@@ -45,6 +45,7 @@ import {
   type ReplyTextComposer,
 } from '../domain/agent/index.js';
 import type { NpcSnapshot } from '../domain/agent/validate/types.js';
+import type { ReplyVoice } from '../domain/agent/reply/voice.js';
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
 import type { PoliticsPort } from '../domain/relations/politics.js';
@@ -227,6 +228,11 @@ export function delegatedSnapshot(exec: NpcSnapshot, addressed: NpcSnapshot): Np
   };
 }
 
+/** Contexto do template a partir do que foi gravado com a decisão (mesmo texto na entrega). */
+function replyCtxOf(decisionId: string, t: Pick<ReplyTarget, 'requester_label' | 'npc_name' | 'voice'>) {
+  return { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name, ...(t.voice ? { voice: t.voice } : {}) };
+}
+
 /**
  * O principal (governador em exercício) tem vínculo com a equipe que o serve (R01/R02) e é chamado
  * pelo rótulo do cargo (ex.: 'governador'), não por 'chefe'.
@@ -246,6 +252,8 @@ interface ReplyTarget {
   channel?: ReplyChannel;
   /** Tom da resposta (regra determinística), usado só no canal presencial. */
   tone?: SpeechTone;
+  /** Task E: voz da equipe de segurança do governador (só com LW_GOV_GUARDS_ENABLED). */
+  voice?: ReplyVoice;
   /**
    * Texto já composto pelo LlmReplyComposer (ou o template, com o motivo do fallback), gravado
    * antes da 2ª transação: o reprocesso da resposta não chama o LLM de novo.
@@ -473,7 +481,7 @@ export class AgentService {
       if (!row || row.replied_at) return false;
       if (row.decision && row.reply_target) {
         const t = row.reply_target;
-        const ctx = { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name };
+        const ctx = replyCtxOf(decisionId, t);
         // Texto do LLM gravado: confere de novo (função pura, mesmo resultado); senão, template.
         const reply = selectReply(row.decision, ctx, t.composed?.source === 'llm' ? t.composed.text : undefined);
         await this.send(client, {
@@ -535,7 +543,7 @@ export class AgentService {
       );
       return again.rows[0]?.busy ? 'busy' : 'done';
     }
-    const ctx = { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name };
+    const ctx = replyCtxOf(decisionId, t);
 
     let composed: ComposedReplyRecord;
     try {
@@ -549,6 +557,7 @@ export class AgentService {
           virtualTime: row.virtual_time,
           label: t.requester_label,
           ...(d.reply_facts.tone ? { tone: d.reply_facts.tone } : {}),
+          ...(t.voice ? { voice: t.voice } : {}),
         });
         return { ...rc, message: msg.rows[0]?.text ?? '' };
       });
@@ -767,6 +776,7 @@ export class AgentService {
       const exec = await readNpcSnapshot(client, delegate.executorId, vt, { defaultReservationWageCents: this.cfg.defaultReservationWageCents });
       validationSnap = delegatedSnapshot(exec.snapshot, snapshot);
     }
+    if (delegate?.duty) validationSnap = { ...validationSnap, duty: delegate.duty };
     const executorId = delegate?.executorId ?? npcId;
     const resolved = await this.resolver.resolve(client, turn.intents, {
       npc_citizen_id: executorId,
@@ -785,7 +795,12 @@ export class AgentService {
       await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { citizen_id: npcId, reason: 'reply_target_invalid' }, null);
       return { status: 'ignored' };
     }
-    const replyTarget: ReplyTarget = { ...addr, requester_label: req.label, npc_name: snapshot.display_name };
+    const replyTarget: ReplyTarget = {
+      ...addr,
+      requester_label: req.label,
+      npc_name: snapshot.display_name,
+      ...(delegate?.voice ? { voice: delegate.voice } : {}),
+    };
     // ADR 0010 §8.1: atos sociais (social_acts → par → carma → memórias), faixas do tom em
     // decision.reply_facts.tone, R-REL-01 e a pergunta/resposta social. Antes de compor e
     // conferir a resposta: o texto conferido aqui é o mesmo que deliverReply recompõe.
@@ -824,7 +839,7 @@ export class AgentService {
     });
     // A resposta (template + ReplyGuard) já é composta e conferida contra o contrato aqui: um
     // payload que o outbox recusaria derruba o turno antes de criar tarefa (vira turno falho).
-    const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name }, undefined, this.deps.metrics);
+    const reply = selectReply(decision, replyCtxOf(decisionId, replyTarget), undefined, this.deps.metrics);
     assertSendable({ ...addr, text: reply.text });
     // Canal e tom da resposta (regra): gravados com a decisão, a recomposição não relê nada.
     if (this.channelOf(msg) === 'presencial') {

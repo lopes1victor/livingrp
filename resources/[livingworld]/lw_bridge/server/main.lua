@@ -268,6 +268,11 @@ local physical = require('server.physical.main')
 physical.start({
     dispatcher = dispatcher, emit = emit, log = log, store = kvp_store,
     get_source = Qbox.get_source, position_interval_ms = cfg.position_interval_ms,
+    -- legenda do segurança a pé (Task E): nome do diretório de números
+    name_of = function(cid)
+        local e = phone.directory:by_citizen(cid)
+        return e and e.display_name or nil
+    end,
 })
 -- npc.wait_for_player responde 'rejected' / 'não implementado' até a F2-09.
 -- Painel do governador (/governo; ADR 0011 §5, contrato v0.5), só com lw_gov_enabled. O citizenid

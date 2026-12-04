@@ -4,6 +4,7 @@ import type { IntentKind } from '../intent.js';
 import type { Decision, NotifyTopic, ReasonCode, SocialAnswer } from '../validate/types.js';
 import { safeLabel, type ImmersionMetricsSink } from './ImmersionGuard.js';
 import { checkReply, formatBrl, type ReplyViolation } from './ReplyGuard.js';
+import { allGuardTexts, GUARD_FIXED, GUARD_SMALL_TALK, principalRef, type ReplyVoice } from './voice.js';
 
 export interface ReplyContext {
   /** Semente das variantes: hash(decision_id) → resultado determinístico e reprodutível. */
@@ -11,6 +12,8 @@ export interface ReplyContext {
   /** Como o NPC chama o contato ("chefe", nome salvo). */
   requester_label: string;
   npc_name: string;
+  /** Equipe de segurança (Task E): banco de frases da função e do temperamento. */
+  voice?: ReplyVoice;
 }
 
 export interface ReplyComposer {
@@ -53,6 +56,7 @@ const DECLINE: Partial<Record<ReasonCode, Template[]>> = {
   R15_NOTIFY_CONTENT: ['Esse recado eu não posso passar, {req}.'],
   R16_UPSET: ['Depois do jeito que você me tratou? Agora não, {req}.'],
   R17_NO_LEGAL_BASIS: ['Sem mandado nem flagrante eu não posso prender ninguém, {req}.'],
+  R18_STAY_ON_POST: [GUARD_FIXED.stay_on_post],
 };
 
 const CLARIFY: Record<string, Template[]> = {
@@ -164,6 +168,8 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
     amount: d.counter_offer?.amount_cents !== undefined ? formatBrl(d.counter_offer.amount_cents) : undefined,
     delay: d.counter_offer?.delay_minutes,
     wage: d.job_action?.kind === 'accept_job' ? formatBrl(d.job_action.wage_cents_per_day) : undefined,
+    // Task E: quem a equipe de segurança protege, no gênero do principal (frase do R18).
+    principal_ref: ctx.voice ? principalRef(ctx.voice) : undefined,
   };
   const reason = d.reasons.find((r) => r !== 'R15_NOTIFY_CONTENT') ?? d.reasons[0];
   // ADR 0013 §3.2: pergunta meta do jogador, sem ato social: a pessoa não entende.
@@ -172,7 +178,7 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
   const social = f.social;
   if (social?.question && (d.outcome === 'clarify' || d.outcome === 'reply_only')) return social.question;
   if (social?.answer && d.outcome === 'reply_only' && !d.reasons.includes('R11_RATE_LIMITED')) return fill(SOCIAL_ANSWER[social.answer], v);
-  const text = baseReply(d, v, seed, reason);
+  const text = baseReply(d, v, seed, reason, ctx.voice);
   return social?.question ? `${text} ${social.question}` : text;
 }
 
@@ -188,6 +194,13 @@ const SOCIAL_ANSWER: Record<SocialAnswer, string> = {
   support_refused: 'Desse jeito eu não consigo, {req}.',
 };
 
+/** Conversa com a equipe de segurança (Task E): o principal ouve o temperamento; os outros, distância. */
+function guardSmallTalk(voice: ReplyVoice | undefined, seed: number): Template | undefined {
+  if (!voice) return undefined;
+  if (!voice.principal) return GUARD_FIXED.stranger;
+  return pick(GUARD_SMALL_TALK[voice.temperament ?? 'calmo'], seed);
+}
+
 /** Variante de conversa pelo tom (ADR 0010 §8.2): só faixas, nunca números. */
 function toneSmallTalk(d: Decision): Template | undefined {
   const tone = d.reply_facts.tone;
@@ -198,7 +211,7 @@ function toneSmallTalk(d: Decision): Template | undefined {
   return undefined;
 }
 
-function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | undefined): string {
+function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | undefined, voice?: ReplyVoice): string {
   let t: Template | undefined;
   switch (d.outcome) {
     case 'accept': {
@@ -257,7 +270,10 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
         // Pedido de nova corrida com uma em andamento: o status e a dica de como trocar (B10).
         return d.reasons.includes('R05_MOVEMENT_TASK_ACTIVE') ? `${String(v.status)}${MISC.r05_hint}` : String(v.status);
       }
-      t = (d.primary_intent === 'SMALL_TALK' ? toneSmallTalk(d) : undefined) ?? pick(REPLY_ONLY[d.primary_intent], seed) ?? MISC.reply_default;
+      t =
+        (d.primary_intent === 'SMALL_TALK' ? (toneSmallTalk(d) ?? guardSmallTalk(voice, seed)) : undefined) ??
+        pick(REPLY_ONLY[d.primary_intent], seed) ??
+        MISC.reply_default;
       return fill(t, v);
   }
 }
@@ -313,7 +329,7 @@ export function notifyText(topic: NotifyTopic, v: NotifyVars): string {
  * esta lista: um template novo entra aqui sem outro cadastro.
  */
 export function allTemplateTexts(): string[] {
-  const vars: Vars = { req: 'chefe', npc: 'Carlos', eta: 10, place: 'a prefeitura', contact: 'a Marta', status: 'Tô a caminho.', shift: '18:00', amount: 'R$ 100,00', delay: 10, wage: 'R$ 300,00' };
+  const vars: Vars = { req: 'chefe', npc: 'Carlos', eta: 10, place: 'a prefeitura', contact: 'a Marta', status: 'Tô a caminho.', shift: '18:00', amount: 'R$ 100,00', delay: 10, wage: 'R$ 300,00', principal_ref: 'o senhor' };
   const out: string[] = [];
   const addList = (l: Template[] | undefined) => {
     for (const t of l ?? []) out.push(fill(t, vars));
@@ -321,6 +337,9 @@ export function allTemplateTexts(): string[] {
   for (const tables of [ACCEPT, DECLINE, REPLY_ONLY]) for (const l of Object.values(tables)) addList(l);
   for (const tables of [CLARIFY, NEGOTIATE]) for (const l of Object.values(tables)) addList(l);
   addList(DEFLECT);
+  for (const t of allGuardTexts()) out.push(fill(t, vars));
+  // R18 nas outras concordâncias (principal mulher; quem fala não é o principal)
+  for (const ref of ['a senhora', 'o governador', 'a governadora']) out.push(fill(GUARD_FIXED.stay_on_post, { ...vars, principal_ref: ref }));
   for (const t of Object.values(MISC)) out.push(fill(t, vars));
   for (const t of Object.values(SOCIAL_ANSWER)) out.push(fill(t, vars));
   for (const n of Object.values(NOTIFY)) {

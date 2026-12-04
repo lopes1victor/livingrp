@@ -3,6 +3,7 @@ import { npcPhoneSchema } from '../citizens/phone.js';
 import { traitsSchema, weeklyScheduleSchema, type Traits, type WeeklySchedule } from '../citizens/schemas.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { SEED_IDS } from '../../seed/carlos.js';
+import type { GuardTemperament } from '../agent/reply/voice.js';
 
 /**
  * Equipe pessoal do governador (BACKLOG, Fase 5, Onda 1; F5-18 etapa 2): o chefe da segurança, que
@@ -36,6 +37,20 @@ export const CHIEF_PHONE = '5550100010';
  */
 export const GUARD_PED_MODEL = 's_m_m_highsec_01';
 export const GUARD_VEHICLE_MODEL = 'baller';
+
+/**
+ * Seguranças como personagens (Task E, LW_GOV_GUARDS_ENABLED): número na faixa dos NPCs (conversa por
+ * SMS e presencial), jeito e temperamento. Aplicado por cima do seed acima, só onde o mundo ainda
+ * está como o seed deixou: número nulo e livre, traits iguais aos do seed mínimo, temperamento nulo.
+ */
+export interface GuardPersona {
+  id: string;
+  phone_number: string | null;
+  /** traits do seed mínimo: só são trocados se a linha ainda estiver assim. */
+  minimal_traits: Traits | null;
+  traits: Traits | null;
+  temperament: GuardTemperament;
+}
 
 const REGION = 'los_santos';
 const CITY_HALL = SEED_IDS.places.cityHall;
@@ -124,6 +139,76 @@ export const STAFF_SEED: StaffSeed[] = [
   },
 ];
 
+const SEED_BY_ID = new Map(STAFF_SEED.map((s) => [s.id, s]));
+
+export const GUARD_PERSONAS: GuardPersona[] = [
+  // O chefe já nasce com número e jeito: só ganha o temperamento.
+  { id: STAFF_IDS.chief, phone_number: null, minimal_traits: null, traits: null, temperament: 'calmo' },
+  {
+    id: STAFF_IDS.guard1,
+    phone_number: '5550100011',
+    minimal_traits: SEED_BY_ID.get(STAFF_IDS.guard1)!.traits,
+    traits: {
+      personality: { openness: 40, conscientiousness: 80, extraversion: 35, agreeableness: 45, neuroticism: 70 },
+      tags: ['ex-militar', 'sempre atento', 'segurança do governador'],
+      values: ['lealdade', 'disciplina'],
+      dislikes: ['multidão', 'gente chegando perto do governador sem aviso'],
+      speech_style: 'frases curtas e diretas, chama o governador de "governador" e sempre aponta algum risco',
+    },
+    temperament: 'tenso',
+  },
+  {
+    id: STAFF_IDS.guard2,
+    phone_number: '5550100012',
+    minimal_traits: SEED_BY_ID.get(STAFF_IDS.guard2)!.traits,
+    traits: {
+      personality: { openness: 60, conscientiousness: 75, extraversion: 75, agreeableness: 70, neuroticism: 30 },
+      tags: ['ex-policial', 'bem-humorado', 'segurança do governador'],
+      values: ['disciplina', 'camaradagem'],
+      likes: ['futebol', 'churrasco com a equipe'],
+      dislikes: ['descuido'],
+      speech_style: 'descontraído e respeitoso, chama o governador de "governador", solta uma piada leve sem perder a atenção',
+    },
+    temperament: 'brincalhao',
+  },
+];
+
+export interface GuardPersonaReport {
+  phones: number;
+  traits: number;
+  temperaments: number;
+}
+
+/**
+ * Dá número, jeito e temperamento aos seguranças (Task E). Idempotente e conservador: não sobrescreve
+ * o que o mundo (ou o admin) já mudou. Mesma transação do seed da equipe.
+ */
+export async function applyGuardPersonas(client: PoolClient): Promise<GuardPersonaReport> {
+  const report: GuardPersonaReport = { phones: 0, traits: 0, temperaments: 0 };
+  for (const g of GUARD_PERSONAS) {
+    if (g.phone_number) {
+      const p = await client.query(
+        `UPDATE citizens SET phone_number = $2
+          WHERE id = $1 AND phone_number IS NULL
+            AND NOT EXISTS (SELECT 1 FROM citizens WHERE phone_number = $2)`,
+        [g.id, g.phone_number],
+      );
+      report.phones += p.rowCount ?? 0;
+    }
+    if (g.traits && g.minimal_traits) {
+      const t = await client.query(`UPDATE citizens SET traits = $2::jsonb WHERE id = $1 AND traits = $3::jsonb`, [
+        g.id,
+        JSON.stringify(g.traits),
+        JSON.stringify(g.minimal_traits),
+      ]);
+      report.traits += t.rowCount ?? 0;
+    }
+    const m = await client.query(`UPDATE gov_staff SET temperament = $2 WHERE citizen_id = $1 AND temperament IS NULL`, [g.id, g.temperament]);
+    report.temperaments += m.rowCount ?? 0;
+  }
+  return report;
+}
+
 export interface EscortRulesInput {
   thresholdACents: number;
   thresholdBCents: number;
@@ -134,6 +219,8 @@ export interface StaffSeedReport {
   inserted: { citizens: number; vehicles: number; occupations: number; staff: number };
   rules_id: number;
   rules_inserted: boolean;
+  /** Task E: só com `guards` (LW_GOV_GUARDS_ENABLED). */
+  guards?: GuardPersonaReport;
 }
 
 function validateStaffSeed(r: EscortRulesInput): void {
@@ -141,6 +228,10 @@ function validateStaffSeed(r: EscortRulesInput): void {
     traitsSchema.parse(s.traits);
     weeklyScheduleSchema.parse(s.schedule);
     if (s.phone_number !== null) npcPhoneSchema.parse(s.phone_number);
+  }
+  for (const g of GUARD_PERSONAS) {
+    if (g.traits) traitsSchema.parse(g.traits);
+    if (g.phone_number !== null) npcPhoneSchema.parse(g.phone_number);
   }
   if (r.thresholdBCents < r.thresholdACents) {
     throw new Error('escolta: LW_GOV_ESCORT_THRESHOLD_B_CENTS precisa ser ≥ LW_GOV_ESCORT_THRESHOLD_A_CENTS');
@@ -169,7 +260,7 @@ async function ensureEscortRules(client: PoolClient, r: EscortRulesInput): Promi
  * Semeia a equipe do governador. Exige o seed do Carlos (motorista e prefeitura) e o do governo
  * (o cargo `state.governor` em `offices`).
  */
-export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput): Promise<StaffSeedReport> {
+export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opts: { guards?: boolean } = {}): Promise<StaffSeedReport> {
   validateStaffSeed(rules);
   return withTransaction(pool, async (client) => {
     const report: StaffSeedReport = { inserted: { citizens: 0, vehicles: 0, occupations: 0, staff: 0 }, rules_id: 0, rules_inserted: false };
@@ -227,6 +318,7 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput): Pr
     const r = await ensureEscortRules(client, rules);
     report.rules_id = r.id;
     report.rules_inserted = r.inserted;
+    if (opts.guards) report.guards = await applyGuardPersonas(client);
     return report;
   });
 }

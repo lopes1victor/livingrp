@@ -236,6 +236,20 @@ Liga sozinha (`lw_expression_enabled` padrão 1). Para desligar no servidor e no
 4. **Outro jogador perto:** vê a boca e o rosto do NPC mexendo; a fala ambiente toca só para quem conversa (como antes).
 5. **API de reação** (`setr lw_expression_debug 1`): perto de um pedestre do GTA, `/lw_expr greet`, `stare`, `scowl`, `insult` e `guard_alert`. Ele para, vira, reage e depois volta a andar sozinho (nada de ped travado). Repetir no mesmo ped em menos de 10 s não faz nada (cooldown; o console do F8 mostra `cooldown`). Em outro recurso: `exports.lw_bridge:react(ped, 'greet', PlayerPedId())` devolve `true` ou `false, motivo`.
 
+### 3.w Seguranças do governador como personagens (capacidade guards)
+
+Motor: `LW_GOV_ENABLED=true`, `LW_GOV_ESCORT_ENABLED=true`, `LW_GOV_GUARDS_ENABLED=true` e `escort,guards` (mais `talk` para a conversa presencial) em `LW_BRIDGE_CAPABILITIES`; rode `npm run seed -- --gov` de novo (dá aos seguranças os números 5550100011 e 5550100012, o jeito e o temperamento). Sem `guards` na lista, o boot grava o alerta `gov.guards_unsupported` e os seguranças conversam, mas ficam no carro.
+
+1. **Conversa por SMS:** como governador, mande "oi" para 5550100011 (Diego, tenso) e para 5550100012 (Paulo, brincalhão). Cada um responde como segurança do governador, no jeito dele. Sem verba de IA no mês, a resposta sai do banco de frases (ex.: "Governador, fica perto de mim, por favor."). De outro personagem, o segurança pede distância e recusa pedidos.
+2. **Não abandona o posto:** "você está demitido" para um segurança: ele recusa ("eu não saio do posto. Minha função é proteger o senhor").
+3. **Corrida pedida a um segurança:** "me busca na prefeitura" para 5550100011: o Carlos vem buscar e a escolta sai como pelo chefe.
+4. **A pé:** com a comitiva seguindo, desça do carro perto dos carros da escolta. Em uns 2 s, cada segurança desce e fica ao seu lado (o do 1º carro à direita, o do 2º à esquerda), andando com você.
+5. **Alguém chega perto:** um pedestre ou outro jogador a menos de 3 m de você: o segurança mais perto reage (`guard_alert`: postura de guarda e fala de aviso).
+6. **Se afastar:** corra para mais de 30 m dos seguranças: aparece a legenda "Diego Moura: Governador, não se afaste." e a boca dele mexe. Repete no máximo a cada 20 s. Mais de 80 m: ele desiste e volta ao carro.
+7. **Embarcar:** entre no carro do Carlos. Os seguranças não tentam entrar no seu carro: cada um volta ao próprio e a escolta segue o comboio de novo.
+8. **Conversa presencial:** a pé ao lado de um segurança, `/falar` "tá tudo tranquilo?": a resposta vem em legenda, no jeito dele.
+9. **Polícia por perto:** com a patrulha ligada (`LW_POLICE_PATROL_ENABLED`), ande a pé com os seguranças perto de uma viatura: ninguém fica hostil (seguranças no relationship group `LW_GUARDS`, com respeito a jogadores e à polícia). Depois de embarcar, a formação do seu grupo volta ao normal.
+
 ### 3.z Reconhecimento do governador na rua (recognition)
 
 No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recognition` em `LW_BRIDGE_CAPABILITIES` (sem a capacidade, o boot avisa `gov.recognition_unsupported`). Na ponte: `setr lw_recognition_enabled 1`. Precisa de uma pesquisa semanal já rodada (sem ela, nada acontece: `no_poll`).

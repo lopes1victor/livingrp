@@ -1,0 +1,510 @@
+-- Task E (CONTRACT.md, capacidade guards): segurança a pé ao lado do governador. Máquina pura
+-- (modules/physical/guard.lua), payload (protect_citizenid) e o laço da escolta com natives falsas
+-- (server/physical/escort.lua + server/physical/guards.lua).
+local Guard = require 'modules.physical.guard'
+local Payload = require 'modules.physical.payload'
+local Fsm = require 'modules.physical.fsm'
+local S = Fsm.S
+local G = Guard.S
+
+local ME = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000011'
+local LEADER = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000001'
+local FRONT = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000012'
+local TASK = 'cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+local GOV = 'QBXGOV18'
+
+local function kinds(actions)
+    local out = {}
+    for i, a in ipairs(actions) do out[i] = a[1] end
+    return out
+end
+
+---Sentido padrão: governador presente a pé, perto do carro e do segurança; segurança no carro.
+local function sense(now, over)
+    local s = { now = now, gov_present = true, gov_on_foot = true, gov_dist_car = 10.0, gov_dist_guard = 10.0,
+        guard_in_car = true, guard_on_foot = false }
+    for k, v in pairs(over or {}) do s[k] = v end
+    return s
+end
+
+describe('segurança a pé: máquina (pura)', function()
+    it('desce só com o governador a pé há 2 s e a até 40 m do carro', function()
+        local g = Guard.new(0)
+        assert.are.same({}, g:step(sense(0)))
+        assert.are.same({}, g:step(sense(1000)))
+        assert.are.same({ 'exit' }, kinds(g:step(sense(2000))))
+        assert.are.equal(G.EXITING, g.state)
+        assert.is_true(g:busy())
+
+        local far = Guard.new(0)
+        for t = 0, 10000, 1000 do assert.are.same({}, far:step(sense(t, { gov_dist_car = 41.0 }))) end
+        -- a pé e no carro alternando não acumula
+        local flick = Guard.new(0)
+        flick:step(sense(0))
+        flick:step(sense(1000, { gov_on_foot = false }))
+        assert.are.same({}, flick:step(sense(2000)))
+        assert.are.same({ 'exit' }, kinds(flick:step(sense(4000))))
+        -- governador sumido (offline): nada
+        local gone = Guard.new(0)
+        for t = 0, 5000, 1000 do assert.are.same({}, gone:step(sense(t, { gov_present = false }))) end
+        assert.is_false(gone:busy())
+    end)
+
+    it('desceu: fica ao lado (bodyguard); não desceu em 8 s: volta a dirigir; governador embarcou antes: volta', function()
+        local g = Guard.new(0)
+        g:step(sense(0)); g:step(sense(2000))
+        assert.are.same({}, g:step(sense(3000)))
+        assert.are.same({ 'bodyguard' }, kinds(g:step(sense(4000, { guard_in_car = false, guard_on_foot = true }))))
+        assert.are.equal(G.ON_FOOT, g.state)
+
+        local stuck = Guard.new(0)
+        stuck:step(sense(0)); stuck:step(sense(2000))
+        assert.are.same({}, stuck:step(sense(9000)))
+        assert.are.same({ 'escort' }, kinds(stuck:step(sense(10000))))
+        assert.are.equal(G.CAR, stuck.state)
+
+        local back = Guard.new(0)
+        back:step(sense(0)); back:step(sense(2000))
+        assert.are.same({ 'escort' }, kinds(back:step(sense(3000, { gov_on_foot = false }))))
+        local half = Guard.new(0)
+        half:step(sense(0)); half:step(sense(2000))
+        assert.are.same({ 'enter' }, kinds(half:step(sense(3000, { gov_on_foot = false, guard_in_car = false, guard_on_foot = true }))))
+        assert.are.equal(G.ENTERING, half.state)
+    end)
+
+    local function on_foot(now)
+        local g = Guard.new(0)
+        g:step(sense(0)); g:step(sense(2000))
+        g:step(sense(now or 3000, { guard_in_car = false, guard_on_foot = true }))
+        assert.are.equal(G.ON_FOOT, g.state)
+        return g
+    end
+    local function foot(now, over)
+        local s = sense(now, { guard_in_car = false, guard_on_foot = true })
+        for k, v in pairs(over or {}) do s[k] = v end
+        return s
+    end
+
+    it('a pé: o governador a mais de 30 m ouve "não se afaste" no máximo a cada 20 s', function()
+        local g = on_foot()
+        assert.are.same({}, g:step(foot(4000, { gov_dist_guard = 30.0 })))
+        assert.are.same({ 'warn' }, kinds(g:step(foot(5000, { gov_dist_guard = 31.0 }))))
+        assert.are.same({}, g:step(foot(6000, { gov_dist_guard = 40.0 })))
+        assert.are.same({}, g:step(foot(24000, { gov_dist_guard = 40.0 })))
+        assert.are.same({ 'warn' }, kinds(g:step(foot(25000, { gov_dist_guard = 40.0 }))))
+    end)
+
+    it('a pé: alguém a até 3 m do governador -> alerta (8 s entre alertas; a mesma pessoa só depois de 30 s)', function()
+        local g = on_foot()
+        local p1 = { key = 'player:7', dist = 3.5, src = 7 }
+        assert.are.same({}, g:step(foot(4000, { intruder = p1 })))
+        p1.dist = 2.9
+        local a = g:step(foot(5000, { intruder = p1 }))
+        assert.are.same({ 'alert' }, kinds(a))
+        assert.are.same({ key = 'player:7', src = 7 }, a[1].intruder)
+        local p2 = { key = 'ped:44', dist = 1.0 }
+        assert.are.same({}, g:step(foot(9000, { intruder = p2 })))       -- 8 s entre alertas
+        assert.are.same({ 'alert' }, kinds(g:step(foot(13000, { intruder = p2 }))))
+        assert.are.same({}, g:step(foot(30000, { intruder = p1 })))      -- mesma pessoa antes de 30 s
+        assert.are.same({ 'alert' }, kinds(g:step(foot(35000, { intruder = p1 }))))
+    end)
+
+    it('a pé: governador embarcou há 1 s, sumiu ou ficou a mais de 80 m -> volta ao carro; sentou -> escolta', function()
+        local g = on_foot()
+        assert.are.same({}, g:step(foot(4000, { gov_on_foot = false })))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(5000, { gov_on_foot = false }))))
+        assert.are.equal(G.ENTERING, g.state)
+        assert.are.same({}, g:step(foot(6000, { gov_on_foot = false })))
+        assert.are.same({ 'escort' }, kinds(g:step(sense(7000, { gov_on_foot = false }))))
+        assert.are.equal(G.CAR, g.state)
+        assert.is_false(g:busy())
+
+        local gone = on_foot()
+        assert.are.same({ 'enter' }, kinds(gone:step(foot(4000, { gov_present = false }))))
+        local far = on_foot()
+        assert.are.same({ 'enter' }, kinds(far:step(foot(4000, { gov_dist_guard = 81.0 }))))
+    end)
+
+    it('voltando ao carro: sem sentar em 20 s, plano B (seat) a cada 20 s; governador desceu de novo perto: volta ao lado dele', function()
+        local g = on_foot()
+        g:step(foot(4000, { gov_on_foot = false }))
+        g:step(foot(5000, { gov_on_foot = false }))
+        assert.are.equal(G.ENTERING, g.state)
+        assert.are.same({}, g:step(foot(24000, { gov_on_foot = false })))
+        assert.are.same({ 'seat' }, kinds(g:step(foot(25000, { gov_on_foot = false }))))
+        assert.are.same({}, g:step(foot(30000, { gov_on_foot = false })))
+        assert.are.same({ 'seat' }, kinds(g:step(foot(45000, { gov_on_foot = false }))))
+
+        local again = on_foot()
+        again:step(foot(4000, { gov_on_foot = false }))
+        again:step(foot(5000, { gov_on_foot = false }))
+        again:step(foot(6000))
+        assert.are.same({}, again:step(foot(7000, { gov_dist_guard = 50.0 })))
+        assert.are.same({ 'bodyguard' }, kinds(again:step(foot(8000))))
+        assert.are.equal(G.ON_FOOT, again.state)
+    end)
+
+    it('escolta renovada com o segurança a pé: começa ao lado do governador e republica o bodyguard uma vez', function()
+        local g = Guard.new(0, true)
+        assert.is_true(g:busy())
+        assert.are.same({ 'bodyguard' }, kinds(g:step(foot(1000))))
+        assert.are.same({}, g:step(foot(2000)))
+    end)
+
+    it('cliente: grupo só quando o governador é o jogador local; lado pelo carro; sai do grupo ao embarcar', function()
+        assert.are.same({ mode = 'group', x = 1.5, y = -1.2 }, Guard.follow_plan(true, 1))
+        assert.are.same({ mode = 'offset', x = -1.5, y = -1.2 }, Guard.follow_plan(false, 2))
+        assert.are.same({ mode = 'offset', x = 1.5, y = -1.2 }, Guard.follow_plan(false, 'x'))
+        assert.is_true(Guard.should_ungroup(true, false))
+        assert.is_true(Guard.should_ungroup(false, true))
+        assert.is_false(Guard.should_ungroup(false, false))
+    end)
+end)
+
+describe('Guard.Group: grupo do jogador e relationship group no cliente (natives falsas)', function()
+    local LEADER_GROUP = 7
+    local function fake()
+        local N = { calls = {}, exists = {}, in_group = {}, members = 0, rel_created = false }
+        local function log(name, ...) N.calls[#N.calls + 1] = { name, ... } end
+        function N.AddRelationshipGroup(name)
+            log('AddRelationshipGroup', name)
+            if N.rel_created then return false, 0 end -- já existe (restart do recurso)
+            N.rel_created = true
+            return true, 0x1234
+        end
+        function N.GetHashKey(s) return 'h:' .. s end
+        function N.SetRelationshipBetweenGroups(r, a, b) log('rel', r, a, b) end
+        function N.SetPedRelationshipGroupHash(ped, h) log('ped_rel', ped, h) end
+        function N.GetGroupSize(_) return 0, N.members end
+        function N.SetGroupFormation(g, f) log('formation', g, f) end
+        function N.ResetGroupFormationDefaultSpacing(g) log('reset_spacing', g) end
+        function N.SetPedAsGroupMember(ped, _) N.in_group[ped] = true; N.members = N.members + 1 end
+        function N.SetPedNeverLeavesGroup() end
+        function N.SetPedCanTeleportToGroupLeader() end
+        function N.DoesEntityExist(ped) return N.exists[ped] ~= false end
+        function N.IsPedInGroup(ped) return N.in_group[ped] == true end
+        function N.IsPedGroupMember(ped, _) return N.in_group[ped] == true end
+        function N.RemovePedFromGroup(ped) log('remove', ped); N.in_group[ped] = nil; N.members = N.members - 1 end
+        return N
+    end
+    local function named(N, name)
+        local out = {}
+        for _, c in ipairs(N.calls) do if c[1] == name then out[#out + 1] = c end end
+        return out
+    end
+
+    it('LW_GUARDS: respeito a PLAYER e COP nos dois sentidos, criado uma vez; o hash vale também depois de restart', function()
+        local N = fake()
+        local g = Guard.Group.new(N)
+        g:protect(10)
+        g:protect(11)
+        assert.are.same({
+            { 'rel', 1, 0x1234, 'h:PLAYER' }, { 'rel', 1, 'h:PLAYER', 0x1234 },
+            { 'rel', 1, 0x1234, 'h:COP' }, { 'rel', 2, 'h:COP', 0x1234 },
+        }, named(N, 'rel'))
+        assert.are.same({ { 'ped_rel', 10, 0x1234 }, { 'ped_rel', 11, 0x1234 } }, named(N, 'ped_rel'))
+        assert.are.equal(1, #named(N, 'AddRelationshipGroup'))
+        -- outro cliente (ou restart): o grupo já existe, o hash vem do nome
+        local again = Guard.Group.new(N)
+        again:protect(12)
+        assert.are.same({ 'ped_rel', 12, 'h:LW_GUARDS' }, named(N, 'ped_rel')[3])
+        for _, r in ipairs(Guard.RELATIONSHIPS) do
+            assert.is_true(r.guards_to <= 2 and r.to_guards <= 2) -- nunca neutro ou hostil
+        end
+    end)
+
+    it('formação: muda só com o grupo vazio e volta ao padrão quando o último segurança sai', function()
+        local N = fake()
+        local g = Guard.Group.new(N)
+        g:join(10, LEADER_GROUP)
+        g:join(11, LEADER_GROUP)
+        assert.are.same({ { 'formation', LEADER_GROUP, Guard.GROUP_FORMATION } }, named(N, 'formation'))
+        g:leave(10, LEADER_GROUP)
+        assert.are.equal(1, #named(N, 'formation')) -- ainda há um segurança
+        g:leave(11, LEADER_GROUP)
+        assert.are.same({ 'formation', LEADER_GROUP, Guard.GROUP_DEFAULT_FORMATION }, named(N, 'formation')[2])
+        assert.are.same({ { 'reset_spacing', LEADER_GROUP } }, named(N, 'reset_spacing'))
+        assert.are.same({ { 'remove', 10 }, { 'remove', 11 } }, named(N, 'remove'))
+        -- sair de novo não restaura de novo
+        g:leave(11, LEADER_GROUP)
+        assert.are.equal(2, #named(N, 'formation'))
+    end)
+
+    it('grupo com outro membro (de outro recurso): a formação não é tocada nem restaurada', function()
+        local N = fake()
+        N.members = 1
+        local g = Guard.Group.new(N)
+        g:join(10, LEADER_GROUP)
+        g:leave(10, LEADER_GROUP)
+        assert.are.same({}, named(N, 'formation'))
+        assert.are.same({}, named(N, 'reset_spacing'))
+    end)
+
+    it('posse migrou: o dono novo tira do grupo sem lista local; o líder percebe na varredura e restaura', function()
+        local N = fake()
+        local leader = Guard.Group.new(N)
+        leader:join(10, LEADER_GROUP)
+        local new_owner = Guard.Group.new(N) -- outro cliente, lista vazia
+        new_owner:leave(10, 99)
+        assert.are.same({ { 'remove', 10 } }, named(N, 'remove'))
+        assert.is_true(leader:any())
+        leader:sweep(LEADER_GROUP)
+        assert.is_false(leader:any())
+        assert.are.same({ 'formation', LEADER_GROUP, Guard.GROUP_DEFAULT_FORMATION }, named(N, 'formation')[2])
+        -- ped que não está em grupo: nada a remover
+        new_owner:leave(20, 99)
+        assert.are.equal(1, #named(N, 'remove'))
+    end)
+
+    it('segurança apagado: a varredura esquece e restaura', function()
+        local N = fake()
+        local g = Guard.Group.new(N)
+        g:join(10, LEADER_GROUP)
+        N.exists[10] = false
+        g:sweep(LEADER_GROUP)
+        assert.is_false(g:any())
+        assert.are.equal(1, #named(N, 'reset_spacing'))
+    end)
+end)
+
+describe('npc.escort_follow: protect_citizenid', function()
+    local base = { citizen_id = ME, task_id = TASK, leader_citizen_id = LEADER, follow_citizen_id = LEADER }
+    local function with(v)
+        local p = {}
+        for k, x in pairs(base) do p[k] = x end
+        p.protect_citizenid = v
+        return p
+    end
+
+    it('opcional; quando vem, é um citizenid do Qbox', function()
+        assert.is_nil(assert(Payload.escort_follow(with(nil))).protect_citizenid)
+        assert.are.equal(GOV, assert(Payload.escort_follow(with(GOV))).protect_citizenid)
+        for _, bad in ipairs({ '', 'tem espaço', ('A'):rep(33), 12, {} }) do
+            local out, err = Payload.escort_follow(with(bad))
+            assert.is_nil(out)
+            assert.are.equal('invalid_protect_citizenid', err)
+        end
+    end)
+end)
+
+---------------------------------------------------------------------------
+-- Laço da escolta com o segurança a pé (natives falsas)
+---------------------------------------------------------------------------
+describe('segurança a pé: laço do servidor', function()
+    local Escort, Guards, clock, world, state, saved, gov, expressed, captions
+    local NAT = { 'Wait', 'GetGameTimer', 'NetworkGetNetworkIdFromEntity', 'GetVehiclePedIsIn', 'GetPedInVehicleSeat',
+        'GetPlayerPed', 'DoesEntityExist', 'GetEntityCoords', 'GetAllPeds', 'GetEntityHealth', 'Entity', 'IsPedAPlayer',
+        'NetworkGetEntityOwner', 'TriggerClientEvent' }
+    local GOV_PED, GOV_SRC = 7000, 5
+
+    setup(function()
+        saved = { spawn = package.loaded['server.physical.spawn'], escort = package.loaded['server.physical.escort'],
+            guards = package.loaded['server.physical.guards'], nat = {} }
+        for _, n in ipairs(NAT) do saved.nat[n] = _G[n] end
+        package.loaded['server.physical.spawn'] = {
+            exists = function(e) return e ~= nil and world[e] ~= nil end,
+            snapshot = function(_, veh)
+                local c = world[veh]
+                if not c then return nil end
+                return { coords = { x = c.x, y = c.y, z = c.z }, heading = 90.0, speed = 0.0 }
+            end,
+        }
+        package.loaded['server.physical.escort'] = nil
+        package.loaded['server.physical.guards'] = nil
+        Guards = require 'server.physical.guards'
+        Escort = require 'server.physical.escort'
+        Guards.express = function(net, spec)
+            expressed[#expressed + 1] = { net = net, spec = spec }
+            return true
+        end
+        _G.GetGameTimer = function() return clock.now end
+        _G.NetworkGetNetworkIdFromEntity = function(e) return e + 500 end
+        _G.GetVehiclePedIsIn = function(ped) return state.in_veh[ped] or 0 end
+        _G.GetPedInVehicleSeat = function(veh, seat) return seat == -1 and state.driver[veh] or 0 end
+        _G.GetPlayerPed = function(src) return src == GOV_SRC and gov.ped or 0 end
+        _G.DoesEntityExist = function(e) return world[e] ~= nil end
+        _G.GetEntityCoords = function(e) local c = world[e]; return { x = c.x, y = c.y, z = c.z } end
+        _G.GetAllPeds = function() return state.peds end
+        _G.GetEntityHealth = function() return 200 end
+        _G.Entity = function(e)
+            state.bags[e] = state.bags[e] or {}
+            local bag = state.bags[e]
+            return { state = setmetatable({ set = function(_, k, v) bag[k] = v end }, { __index = bag }) }
+        end
+        _G.IsPedAPlayer = function(p) return state.players[p] ~= nil end
+        _G.NetworkGetEntityOwner = function(p) return state.players[p] end
+        _G.TriggerClientEvent = function(name, src, data) captions[#captions + 1] = { name = name, src = src, data = data } end
+    end)
+
+    teardown(function()
+        package.loaded['server.physical.spawn'] = saved.spawn
+        package.loaded['server.physical.escort'] = saved.escort
+        package.loaded['server.physical.guards'] = saved.guards
+        for _, n in ipairs(NAT) do _G[n] = saved.nat[n] end
+    end)
+
+    local function car(cid, ent, st, x)
+        world[ent] = { x = x, y = 0.0, z = 30.0 }
+        world[ent + 1000] = { x = x, y = 0.0, z = 30.0 }
+        state.in_veh[ent + 1000] = ent
+        state.driver[ent] = ent + 1000
+        return { citizen_id = cid, state = st, has_vehicle = true, ped = ent + 1000, veh = ent }
+    end
+
+    ---script(tick, drives) roda a cada Wait; drives = intenções publicadas até ali.
+    local function harness(entries, script)
+        local calls = { drives = {}, events = {}, finish = nil }
+        local job = {}
+        local C = {
+            entry_of = function(cid) return entries[cid] end,
+            set_drive = function(_, intent) calls.drives[#calls.drives + 1] = intent end,
+            apply_event = function(entry, ev)
+                calls.events[#calls.events + 1] = ev
+                local r = Fsm.on_event(entry.state, ev)
+                entry.state = r.next
+                if r.fail and not job.done then job.done = true; calls.finish = { 'failed', r.fail } end
+                return r
+            end,
+            finish = function(_, j, status, detail)
+                if j.done then return end
+                j.done = true
+                calls.finish = { status, detail }
+            end,
+            stale = function(j) return j.done == true end,
+            deadline_passed = function() return false end,
+            emit_state = function() end,
+            log = function() end,
+            get_source = function(cid) return cid == GOV and gov.online and GOV_SRC or nil end,
+            name_of = function(cid) return cid == ME and 'Diego Moura' or nil end,
+            position_interval_ms = 5000,
+        }
+        local tick = 0
+        _G.Wait = function(ms)
+            clock.now = clock.now + ms
+            tick = tick + 1
+            script(tick, calls.drives)
+            if tick > 400 then error('laço não terminou') end
+        end
+        return C, job, calls
+    end
+
+    local function ops(drives)
+        local out = {}
+        for _, d in ipairs(drives) do out[#out + 1] = d.op end
+        return out
+    end
+
+    before_each(function()
+        clock = { now = 0 }
+        world, expressed, captions = {}, {}, {}
+        state = { in_veh = {}, driver = {}, peds = {}, bags = {}, players = {} }
+        gov = { ped = GOV_PED, online = true }
+        world[GOV_PED] = { x = 0.0, y = 0.0, z = 30.0 }
+        state.in_veh[GOV_PED] = 2 -- no carro do líder
+    end)
+
+    it('governador desce: o segurança desce, fica ao lado (lado 1), avisa a 30 m, alerta a 3 m, volta ao carro quando ele embarca', function()
+        local me = car(ME, 1, S.ESCORTING, -12)
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        local stranger = 8000
+        local C, job, calls = harness(entries, function(tick, drives)
+            local last = drives[#drives]
+            -- o cliente dono aplica: desce / entra
+            if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+            if last and last.op == 'enter' then state.in_veh[1001], state.driver[1] = 1, 1001 end
+            if tick == 3 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = 5.0, y = 5.0, z = 30.0 } end
+            if tick == 10 then world[GOV_PED] = { x = 40.0, y = 0.0, z = 30.0 } end       -- 40 m do segurança
+            if tick == 11 then world[GOV_PED] = { x = -10.0, y = 2.0, z = 30.0 } end      -- volta para perto
+            if tick == 12 then
+                world[stranger] = { x = -10.0, y = 4.0, z = 30.0 }                         -- 2 m do governador
+                state.peds = { GOV_PED, 1001, stranger }
+                state.players[stranger] = 9
+                state.bags[1001] = { ['lw:drive'] = { op = 'bodyguard' } }               -- o próprio segurança não conta
+            end
+            if tick == 16 then state.in_veh[GOV_PED] = 2 end                                -- embarcou
+            if tick == 25 then world[2] = nil end                                           -- líder some
+        end)
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV })))
+        assert.are.same({ 'escort', 'exit', 'bodyguard', 'enter', 'escort' }, ops(calls.drives))
+        local bg = calls.drives[3]
+        assert.are.same({ GOV_PED + 500, 1 }, { bg.target, bg.side })
+        -- aviso: legenda para o governador com o nome do diretório e a boca pela camada de expressão
+        assert.are.equal(1, #captions)
+        assert.are.same({ 'lw_bridge:talk:say', GOV_SRC }, { captions[1].name, captions[1].src })
+        assert.are.equal('Diego Moura: Governador, não se afaste.', captions[1].data.parts[1].text)
+        assert.is_true(captions[1].data.expressed)
+        local warn, alert = expressed[1], expressed[2]
+        assert.are.same({ 1001 + 500, true, 'serio', 'guarda', GOV_SRC }, { warn.net, warn.spec.talking, warn.spec.mood, warn.spec.context, warn.spec.target_src })
+        assert.are.same({ 'guard_alert', 9 }, { alert.spec.kind, alert.spec.target_src })
+        assert.are.equal(2, #expressed)
+        -- de volta ao volante, o fim é o de sempre
+        assert.is_nil(me.on_foot)
+        assert.are.same({ 'ok', 'leader_gone' }, { calls.finish[1], calls.finish[2] })
+    end)
+
+    it('a pé, o comboio não é observado: carro do líder longe por minutos não republica a escolta nem vira escort_lost', function()
+        local me = car(ME, 1, S.ESCORTING, -12)
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        local jobref
+        local C, job, calls = harness(entries, function(tick, drives)
+            local last = drives[#drives]
+            if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+            if tick == 2 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = -20.0, y = 0.0, z = 30.0 } end
+            if tick == 8 then
+                -- os dois andam juntos e o carro do líder manobra para longe (412 m do carro do segurança)
+                world[GOV_PED] = { x = -398.0, y = 0.0, z = 30.0 }
+                world[1001] = { x = -400.0, y = 0.0, z = 30.0 }
+                world[2] = { x = 400.0, y = 0.0, z = 30.0 }
+            end
+            if tick == 200 then jobref.done = true end
+        end)
+        jobref = job
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV })))
+        assert.is_nil(calls.finish)
+        assert.is_true(me.on_foot)
+        assert.are.same({ 'escort', 'exit', 'bodyguard' }, ops(calls.drives))
+    end)
+
+    it('2º carro: lado 2; sem protect_citizenid o segurança nunca desce', function()
+        local front = car(FRONT, 3, S.ESCORTING, -12)
+        local me = car(ME, 1, S.ESCORTING, -24)
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [FRONT] = front, [ME] = me }
+        local C, job, calls = harness(entries, function(tick, drives)
+            local last = drives[#drives]
+            if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+            if tick == 2 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = -20.0, y = 0.0, z = 30.0 } end
+            if tick == 10 then world[2] = nil end
+        end)
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = FRONT, protect_citizenid = GOV })))
+        assert.are.equal('bodyguard', calls.drives[3].op)
+        assert.are.equal(2, calls.drives[3].side)
+
+        clock.now = 0
+        state.in_veh[1001], state.driver[1] = 1, 1001
+        world[2] = { x = 0.0, y = 0.0, z = 30.0 }
+        me.state, me.on_foot = S.ESCORTING, nil
+        local C2, job2, calls2 = harness(entries, function(tick) if tick == 10 then world[2] = nil end end)
+        Escort.run_escort(C2, me, job2, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = FRONT })))
+        for _, d in ipairs(calls2.drives) do assert.are.equal('escort', d.op) end
+        assert.are.equal('leader_gone', calls2.finish[2])
+    end)
+
+    it('escolta renovada com o segurança a pé: não republica o comboio, volta ao lado do governador', function()
+        local me = car(ME, 1, S.ESCORTING, -12)
+        me.on_foot = true
+        state.in_veh[GOV_PED] = nil
+        world[GOV_PED] = { x = -14.0, y = 0.0, z = 30.0 }
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        state.in_veh[1001], state.driver[1] = nil, nil
+        local jobref
+        local C, job, calls = harness(entries, function(tick) if tick == 4 then jobref.done = true end end)
+        jobref = job
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV })))
+        assert.are.same({ 'bodyguard' }, ops(calls.drives))
+    end)
+end)

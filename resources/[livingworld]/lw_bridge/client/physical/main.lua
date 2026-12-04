@@ -12,6 +12,7 @@ local NO_ROUTE = 100000.0 -- CalculateTravelDistanceBetweenPoints: sem rota (ou 
 local DEST_NODES = 8      -- nós mais próximos examinados para o destino (pula rodovia e outro nível)
 
 local RoadNode = require 'modules.physical.roadnode'
+local Guard = require 'modules.physical.guard'
 
 ---Flags do nó de estrada mais próximo do ponto (GET_VEHICLE_NODE_PROPERTIES; nil = não carregado).
 local function node_flags(pos)
@@ -160,9 +161,31 @@ end
 
 local radio_off = {} -- net id do veículo -> true (já forçado a OFF por este cliente)
 
+-- Segurança a pé (capacidade guards, Task E): grupo do jogador e relationship group LW_GUARDS
+-- (modules/physical/guard.lua, Guard.Group, com as natives reais).
+local guard_group = Guard.Group.new(_G)
+
+local function ungroup(ped)
+    guard_group:leave(ped, GetPedGroupIndex(cache.ped))
+end
+
+---Segurança ao lado do governador: no grupo do jogador quando o governador é este jogador (formação
+---em volta dele); senão, segue a entidade dele com deslocamento (lado pelo carro da escolta).
+local function bodyguard(ped, target, side)
+    guard_group:protect(ped) -- LW_GUARDS: respeito a jogadores e à polícia
+    local plan = Guard.follow_plan(target == cache.ped, side)
+    if plan.mode == 'group' then
+        guard_group:join(ped, GetPedGroupIndex(cache.ped))
+    else
+        ungroup(ped)
+        TaskFollowToOffsetOfEntity(ped, target, plan.x, plan.y, 0.0, 2.0, -1, 1.0, true)
+    end
+end
+
 ---Aplica a intenção. Devolve false quando ainda não dá (alvo da escolta fora do escopo deste
 ---cliente): a mesma rev é tentada de novo no próximo ciclo.
 local function apply(ped, st)
+    if st.op ~= 'bodyguard' then ungroup(ped) end
     local veh = entity_from_net(st.veh)
     if veh == 0 then veh = GetVehiclePedIsIn(ped, false) end
     SetBlockingOfNonTemporaryEvents(ped, true)
@@ -235,6 +258,11 @@ local function apply(ped, st)
         end
     elseif st.op == 'enter' then
         TaskEnterVehicle(ped, veh, 20000, -1, 1.0, 1, 0)
+    elseif st.op == 'bodyguard' then
+        -- capacidade guards: ao lado do governador (st.target = ped dele; st.side = 1 ou 2)
+        local target = entity_from_net(st.target)
+        if target == 0 or not DoesEntityExist(target) then return false end
+        bodyguard(ped, target, st.side)
     end
     -- 'hold': só o perfil do ped (recém-materializado, parado)
 end
@@ -296,6 +324,17 @@ CreateThread(function()
                 end
             end
         end
+        -- governador (este jogador) entrando num veículo: os seguranças saem do grupo na hora, senão
+        -- entrariam no carro dele antes de a ponte mandar cada um voltar ao próprio carro
+        if guard_group:any() and Guard.should_ungroup(IsPedInAnyVehicle(cache.ped, false), GetVehiclePedIsTryingToEnter(cache.ped) ~= 0) then
+            for ped in pairs(guard_group.peds) do
+                ungroup(ped)
+                if DoesEntityExist(ped) and NetworkGetEntityOwner(ped) == PlayerId() then TaskStandStill(ped, 2000) end
+            end
+        end
+        -- segurança que sumiu ou saiu do grupo deste jogador (posse migrou e o novo dono tirou):
+        -- esquece e, sem nenhum, restaura a formação
+        guard_group:sweep(GetPedGroupIndex(cache.ped))
         for net in pairs(tracked) do
             local ped = entity_from_net(net)
             if ped == 0 or not DoesEntityExist(ped) then

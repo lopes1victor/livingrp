@@ -116,9 +116,11 @@ function speakerView(s: ReplySpeaker, self: Sex): Record<string, unknown> {
       ? `da família: ${s.family_relation ?? 'parente'}${s.name ? ` (${s.name})` : ''}`
       : s.relation === 'employer'
         ? `${g(s.sex, 'patrão', 'patroa')}${s.name ? ` (${s.name})` : ''}`
-        : s.relation === 'known'
-          ? 'alguém que já mandou mensagem antes; a pessoa não sabe o nome nem quem é'
-          : 'desconhecido: número que a pessoa não tem salvo';
+        : s.relation === 'principal'
+          ? `${g(s.sex, 'o', 'a')} ${s.label}: quem a pessoa protege no trabalho; ela sabe bem quem é`
+          : s.relation === 'known'
+            ? 'alguém que já mandou mensagem antes; a pessoa não sabe o nome nem quem é'
+            : 'desconhecido: número que a pessoa não tem salvo';
   return {
     quem,
     // Desconhecido não tem tratamento: o rótulo padrão do motor não é um vínculo.
@@ -156,6 +158,14 @@ export function renderReplyPrompt(input: ReplyComposeInput): RenderedReplyPrompt
       ...(p.likes?.length ? { gosta_de: p.likes } : {}),
       ...(p.dislikes?.length ? { nao_gosta_de: p.dislikes } : {}),
       ...(p.speech_style ? { como_fala: p.speech_style } : {}),
+      ...(p.duty
+        ? {
+            funcao: p.duty.funcao,
+            missao: p.duty.missao,
+            como_age_no_trabalho: p.duty.conduta,
+            ...(p.duty.temperamento ? { temperamento: p.duty.temperamento } : {}),
+          }
+        : {}),
       familia: p.family.length > 0 ? p.family.map((m) => `${m.relation}: ${m.name}`) : 'mora sem família',
       agora: input.now_virtual,
     },

@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { ensureEscortSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
+import { ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -227,13 +227,21 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // padrão); sem a capacidade `escort` na ponte (LW_BRIDGE_CAPABILITIES), o motorista vai sem carros de escolta.
   let escort: GovEscort | undefined;
   if (escortOn) {
-    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density });
+    const guardsOn = config.LW_GOV_GUARDS_ENABLED;
+    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density, guards: guardsOn });
     escort.register({ ticks: tickRegistry, outbox, tasks: taskEngine });
     if (!(await ensureEscortSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID()))) {
       logger.warn({ alert: 'gov.escort_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'escolta: ponte sem a capacidade escort, comitiva sem carros');
     }
+    // Task E: sem `guards` na ponte, os seguranças conversam, mas não descem do carro.
+    if (guardsOn && !(await ensureGuardsSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID()))) {
+      logger.warn({ alert: 'gov.guards_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'seguranças: ponte sem a capacidade guards, ficam no carro');
+    }
   } else if (config.LW_GOV_ESCORT_ENABLED) {
     logger.warn('escolta: LW_GOV_ESCORT_ENABLED exige LW_GOV_ENABLED; escolta desligada');
+  }
+  if (config.LW_GOV_GUARDS_ENABLED && !escortOn) {
+    logger.warn('seguranças: LW_GOV_GUARDS_ENABLED exige LW_GOV_ENABLED e LW_GOV_ESCORT_ENABLED; seguranças desligados');
   }
   // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
   // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade

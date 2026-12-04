@@ -40,7 +40,7 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   'vehicle_type_unknown', 'capacity', 'invalid_citizen_id', 'invalid_task_id', 'invalid_coords', 'invalid_heading',
   'invalid_max_snap_m', 'invalid_vehicle', 'invalid_plate', 'invalid_color', 'invalid_condition',
   'invalid_relevant_citizenid', 'invalid_arrive_radius_m', 'invalid_driving_style', 'invalid_target_citizenid',
-  'invalid_passenger_citizenid', 'invalid_park', 'invalid_timeout_s', 'invalid_seats', 'invalid_mode',
+  'invalid_passenger_citizenid', 'invalid_protect_citizenid', 'invalid_park', 'invalid_timeout_s', 'invalid_seats', 'invalid_mode',
   // dinheiro
   'invalid_citizenid', 'invalid_account', 'invalid_amount', 'amount_not_multiple_of_100', 'amount_over_limit',
   'invalid_reason', 'invalid_idempotency_key', 'idempotency_key_conflict', 'player_offline', 'insufficient_funds',
@@ -136,7 +136,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   // O conteúdo do painel (números do governo, contatos) fica no jogo, não no admin.
   'gov.panel': { show: ['citizenid', 'reply_to', 'title'], hide: ['sections', 'options', 'notice'] },
-  'npc.escort_follow': { show: ['citizen_id', 'task_id', 'leader_citizen_id', 'follow_citizen_id', 'distance_m', 'timeout_s'], hide: [] },
+  'npc.escort_follow': { show: ['citizen_id', 'task_id', 'leader_citizen_id', 'follow_citizen_id', 'distance_m', 'timeout_s', 'protect_citizenid'], hide: [] },
   'npc.patrol': { show: ['citizen_id', 'task_id', 'waypoints', 'driving_style', 'timeout_s'], hide: [] },
   'npc.stop_target': {
     show: ['citizen_id', 'task_id', 'target_citizen_id', 'target_citizenid', 'coords', 'stop_distance_m', 'siren', 'flee_distance_m',

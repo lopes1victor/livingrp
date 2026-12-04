@@ -696,6 +696,8 @@ C = {
     client_call = client_call, nobody_near = nobody_near, visible_to_someone = visible_to_someone,
     get_source = function(cid) return deps.get_source(cid) end,
     entry_of = function(cid) return entries[cid] end,
+    -- nome do NPC no diretório (legenda do segurança, Task E); nil sem diretório
+    name_of = function(cid) return deps.name_of and deps.name_of(cid) or nil end,
     log = function(level, msg) log(level, msg) end,
     players_in_bucket = function(bucket) return players_in_bucket(bucket) end,
     -- C.cfg é preenchido em M.start (config física: raios de spawn, timeout da sonda)
@@ -729,7 +731,7 @@ end
 ---------------------------------------------------------------------------
 -- Início
 ---------------------------------------------------------------------------
----@param d { dispatcher: table, emit: function, log: function, store: table, get_source: fun(cid: string): integer?, position_interval_ms: integer }
+---@param d { dispatcher: table, emit: function, log: function, store: table, get_source: fun(cid: string): integer?, position_interval_ms: integer, name_of?: fun(cid: string): string? }
 function M.start(d)
     deps = d
     cfg = PhysConfig.load(GetConvar, GetConvarInt)
