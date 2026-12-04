@@ -88,8 +88,11 @@ export interface SocialTurnInput {
   at: Date;
   /** ingest_seq do phone.message.inbound deste turno (janela da pergunta de confirmação). */
   ingestSeq: string;
-  /** Número do NPC (a janela conta só mensagens do jogador para o MESMO NPC). */
-  npcPhone: string;
+  /**
+   * Número do NPC (a janela conta só mensagens do jogador para o MESMO NPC). Null: NPC sem número
+   * (conversa presencial), e a janela conta pelo UUID (to_citizen_id).
+   */
+  npcPhone: string | null;
   speakerQboxId: string | null;
   /**
    * Há oferta VIVA deste NPC a este jogador (ADR 0004 §4.6): o "sim" é da oferta, nunca da
@@ -408,11 +411,12 @@ export class SocialActRules {
     );
     const p = rows[0];
     if (!p || BigInt(p.ingest_seq) >= BigInt(input.ingestSeq)) return null;
+    const key = input.npcPhone ? 'to_number' : 'to_citizen_id';
     const { rows: between } = await client.query<{ n: string }>(
       `SELECT count(*) AS n FROM world_events
-        WHERE type = 'phone.message.inbound' AND payload->>'to_number' = $1 AND payload->>'from_citizenid' = $2
+        WHERE type = 'phone.message.inbound' AND payload->>'${key}' = $1 AND payload->>'from_citizenid' = $2
           AND ingest_seq > $3 AND ingest_seq <= $4`,
-      [input.npcPhone, input.speakerQboxId ?? '', p.ingest_seq, input.ingestSeq],
+      [input.npcPhone ?? input.npcId, input.speakerQboxId ?? '', p.ingest_seq, input.ingestSeq],
     );
     if (Number(between[0]!.n) > this.cfg.confirmWindowMsgs) return null;
     const obj = p.object === null ? undefined : SocialObject.safeParse(p.object);

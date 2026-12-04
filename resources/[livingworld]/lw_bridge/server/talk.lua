@@ -1,5 +1,6 @@
--- Conversa presencial (capacidade talk): o jogador, a até lw_talk_range_m de um NPC materializado que
--- tem número (contato), abre uma caixa de texto (/falar ou tecla); o texto entra no MESMO pipeline do
+-- Conversa presencial (capacidade talk): o jogador, a até lw_talk_range_m de um NPC materializado (com
+-- ou sem número no diretório; o jogador não precisa de celular), abre uma caixa de texto (/falar ou
+-- tecla); o texto entra no MESMO pipeline do
 -- agente que o SMS usa (phone.message.inbound com channel "presencial"). A resposta volta como o
 -- comando npc.say: legenda nativa + fala ambiente do ped (client/talk.lua), com boca, rosto, olhar e gesto
 -- pelo tom (server/expression.lua -> client/expression.lua). Sem áudio (TTS: backlog).
@@ -82,19 +83,19 @@ function M.start(deps)
         local src = source
         if not enabled or not deps.get_citizenid(src) then return end
         if not open_throttle:allow(src, GetGameTimer()) then return end
-        local target, unlisted = target_for(src, range_m)
+        local target = target_for(src, range_m)
         if not target then
-            notify(src, unlisted and 'Essa pessoa não parece querer conversar.' or 'Não tem ninguém por perto para conversar.')
+            notify(src, 'Não tem ninguém por perto para conversar.')
             return
         end
         local token = sessions:open(src, target.citizen_id, GetGameTimer())
         -- Enquanto o jogador digita, o NPC olha para ele (e vira, se estiver a pé e parado).
         local ped_net = deps.ped_net_of(target.citizen_id)
         if ped_net then Express.express(ped_net, { kind = 'listen', target_src = src }) end
-        TriggerClientEvent('lw_bridge:talk:prompt', src, token, target.entry.display_name)
+        TriggerClientEvent('lw_bridge:talk:prompt', src, token, target.entry and target.entry.display_name or nil)
     end)
 
-    -- Passo 2: o texto digitado. Reconfere o token, o alcance e o número do jogador.
+    -- Passo 2: o texto digitado. Reconfere o token e o alcance.
     RegisterNetEvent('lw_bridge:talk:say', function(token, text)
         local src = source
         if not enabled then return end
@@ -116,10 +117,9 @@ function M.start(deps)
         end
         local okp, player = pcall(function() return exports.qbx_core:GetPlayer(src) end)
         local id = okp and Qbox.identity(player) or nil
-        local payload, reason = Talk.message_event(id, target.entry, text)
+        local payload, reason = Talk.message_event(id, target, text)
         if not payload then
             deps.log('warn', 'conversa presencial descartada: ' .. tostring(reason))
-            if reason == 'player_without_phone' then notify(src, 'Você precisa de um número de celular para conversar.') end
             return
         end
         deps.emit('phone.message.inbound', payload)

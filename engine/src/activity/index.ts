@@ -49,6 +49,15 @@ async function npcByNumber(client: PoolClient, number: string): Promise<string |
   return rows[0]?.id ?? null;
 }
 
+/** NPC da mensagem: pelo UUID (conversa presencial sem número) ou pelo número. */
+async function npcOfMessage(client: PoolClient, p: { to_citizen_id?: string | undefined; to_number?: string | undefined }): Promise<string | null> {
+  if (p.to_citizen_id) {
+    const { rows } = await client.query<{ id: string }>(`SELECT id FROM citizens WHERE kind = 'npc' AND id = $1`, [p.to_citizen_id]);
+    return rows[0]?.id ?? null;
+  }
+  return p.to_number ? npcByNumber(client, p.to_number) : null;
+}
+
 const at = (e: StoredEvent, fallback: VirtualNow) => e.virtual_time ?? fallback.now();
 
 export class ActivityService {
@@ -82,14 +91,16 @@ export class ActivityService {
     registerActivityTicks(ticks, this.deps.cfg);
     const cfg = this.deps.cfg;
     const promoteByNumber = async (e: StoredEvent, client: PoolClient, toNumber: string) => {
-      const npc = await npcByNumber(client, toNumber);
+      await promote(e, client, await npcByNumber(client, toNumber));
+    };
+    const promote = async (e: StoredEvent, client: PoolClient, npc: string | null) => {
       if (!npc) return;
       const cause = `event:${e.id}`;
       this.record(await promoteToC(client, npc, cause, at(e, this.deps.clock), cfg), npc, cause);
     };
     // Todos com replay: false (padrão): camada é estado derivado, recalculável pelo job (§6.2).
     events.on('phone.message.inbound', 'activity.promote', async (e, ctx) => {
-      await promoteByNumber(e, ctx.client, e.payload.to_number);
+      await promote(e, ctx.client, await npcOfMessage(ctx.client, e.payload));
     });
     events.on('phone.call.inbound', 'activity.promote', async (e, ctx) => {
       await promoteByNumber(e, ctx.client, e.payload.to_number);
