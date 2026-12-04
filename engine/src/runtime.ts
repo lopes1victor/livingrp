@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { ensureEscortSupport, ensureGovPanelSupport, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
+import { ensureEscortSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -235,6 +235,19 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   } else if (config.LW_GOV_ESCORT_ENABLED) {
     logger.warn('escolta: LW_GOV_ESCORT_ENABLED exige LW_GOV_ENABLED; escolta desligada');
   }
+  // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
+  // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade
+  // `recognition` na ponte, as rotas não existem e o boot grava gov.recognition_unsupported.
+  let recognition: RecognitionDeps | undefined;
+  if (config.LW_STREET_RECOGNITION_ENABLED && !config.LW_GOV_ENABLED) {
+    logger.warn('reconhecimento: LW_STREET_RECOGNITION_ENABLED exige LW_GOV_ENABLED; desligado');
+  } else if (config.LW_STREET_RECOGNITION_ENABLED) {
+    if (await ensureRecognitionSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) {
+      recognition = { pool, regionOf, virtualNow: (c) => clock.peek(c), stamp: (c, t) => clock.stamp(c, t) };
+    } else {
+      logger.warn({ alert: 'gov.recognition_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'reconhecimento: ponte sem a capacidade recognition, desligado');
+    }
+  }
   // Polícia física, Leva 1 (LW_POLICE_PATROL_ENABLED, desligada por padrão): viaturas que patrulham
   // perto do jogador e abordam por ordem do admin. Sem a capacidade `patrol` na ponte, nada é emitido e o
   // boot grava police.patrol_unsupported.
@@ -410,6 +423,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     outbox,
     metrics,
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
+    ...(recognition ? { recognition } : {}),
   });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });

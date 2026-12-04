@@ -287,6 +287,12 @@ require('server.talk').start({
     npcs = physical.npcs, ped_net_of = physical.ped_net_of,
 })
 
+-- Reconhecimento do governador na rua (capacidade recognition): o motor decide, a ponte executa.
+require('server.recognition').start({
+    http = http, log = log,
+    get_citizenid = function(src) return online[tonumber(src)] end,
+})
+
 -- Relógio do jogo = hora virtual do motor (opt-in; conflita com recursos de clima/tempo).
 if cfg.sync_game_clock then
     require('server.clock_sync').start({ http = http, log = log, interval_s = cfg.sync_game_clock_s })
