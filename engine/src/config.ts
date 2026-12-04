@@ -283,9 +283,9 @@ export const configFields = z
       .transform((v) => v === 'true' || v === '1'),
     // Presença do governador: (a) o vice e os secretários mandam SMS ao governador (jogador em
     // exercício, online) com assunto real do estado, no máximo um a cada LW_GOV_BRIEFING_INTERVAL_S
-    // segundos reais; (b) cara a cara, o cidadão comum reconhece o governador pela fama (regra do
-    // reconhecimento na rua) e responde com a opinião da coorte dele sobre o governo; (c) uma repórter
-    // pede declaração por SMS depois de projeto aprovado, lei, veto ou decreto.
+    // segundos reais (conferido no tick rápido); (b) cara a cara, o cidadão comum reconhece o governador
+    // pela fama (regra do reconhecimento na rua) e responde com a opinião da coorte dele sobre o governo.
+    // A imprensa (c) tem flag própria, LW_GOV_PRESS_ENABLED.
     // LIGADO por padrão; só vale com LW_GOV_ENABLED.
     LW_GOV_PRESENCE_ENABLED: z
       .enum(['true', 'false', '1', '0'])

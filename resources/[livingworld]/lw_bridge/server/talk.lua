@@ -2,8 +2,12 @@
 -- ou sem número no diretório; o jogador não precisa de celular), abre uma caixa de texto (/falar ou
 -- tecla); o texto entra no MESMO pipeline do
 -- agente que o SMS usa (phone.message.inbound com channel "presencial"). A resposta volta como o
--- comando npc.say: legenda nativa + fala ambiente do ped (client/talk.lua), com boca, rosto, olhar e gesto
--- pelo tom (server/expression.lua -> client/expression.lua). Sem áudio (TTS: backlog).
+-- comando npc.say: legenda nativa (client/talk.lua) com a boca e os gestos do ped pelo mesmo tempo da legenda,
+-- fala a fala, na fila do cliente; rosto, olhar e virada pelo tom (server/expression.lua -> state bag ->
+-- client/expression.lua). A fala ambiente em inglês é só uma dica opcional (convar lw_talk_ambient_speech,
+-- padrão 0). Sem áudio (TTS: backlog).
+-- Ritmo: o relógio é o da fila do cliente. Um diálogo de várias linhas é enviado de uma vez, em ordem (um
+-- talk:say por linha, sem SetTimeout no servidor); o cliente toca uma por vez com pausa entre elas.
 -- A lógica fica em modules/talk/*.lua; aqui só natives e net events.
 -- Convars: lw_talk_enabled (0), lw_talk_range_m (5.0), lw_talk_rate_ms (2000).
 local Speech = require 'modules.talk.speech'
@@ -35,21 +39,25 @@ function M.start(deps)
         if not src then return 'ok', 'player_offline', { shown = false } end
         local ped_net = deps.ped_net_of(say.npc_citizen_id)
         local entry = deps.directory:by_citizen(say.npc_citizen_id)
-        local plan = Speech.plan(say, entry and entry.display_name or nil)
-        -- Boca, rosto, olhar e gesto pelo tom, durante a legenda inteira. Com o sinal no ar, a fala
-        -- ambiente sai pelo aplicador (no cliente do jogador alvo) e o client/talk.lua não repete.
+        -- Nome na legenda: o do diretório; fora dele, o que o motor mandou (speaker_name).
+        local name = entry and entry.display_name or say.speaker_name
+        local plan = Speech.plan(say, name)
+        -- Rosto, olhar e virada pelo tom (state bag); a boca e o gesto (e a dica ambiente opcional) saem da
+        -- fila de legendas do client/talk.lua (captioned), no tempo de cada legenda.
         local expressed = ped_net ~= nil and Express.express(ped_net, {
             tone = say.tone,
             speech = plan.speech,
             target_src = src,
             duration_ms = plan.total_ms + Expression.TAIL_MS,
             talking = true,
+            captioned = 'target',
         }) or false
         TriggerClientEvent('lw_bridge:talk:say', src, {
             ped_net_id = ped_net,
-            name = entry and entry.display_name or nil,
+            name = name,
             parts = plan.parts,
             speech = plan.speech,
+            tone = say.tone,
             expressed = expressed,
         })
         return 'ok', nil, { shown = true, spoke = ped_net ~= nil }
@@ -68,10 +76,23 @@ function M.start(deps)
 
     local function entry_of(cid) return deps.directory:by_citizen(cid) end
 
-    local function target_for(src, range)
+    ---Para onde o jogador olha (x, y): a câmera que o cliente mandou (só desempata entre os NPCs que o
+    ---servidor já achou no alcance) ou, sem ela, a frente do ped.
+    local function facing_of(src, cam)
+        local f = Talk.facing(cam)
+        if f then return f end
+        local ped = GetPlayerPed(src)
+        if not ped or ped == 0 then return nil end
+        local h = math.rad(GetEntityHeading(ped))
+        return { x = -math.sin(h), y = math.cos(h) }
+    end
+
+    local function target_for(src, range, cam)
         local me = player_coords(src)
         if not me then return nil, false end
-        return Talk.pick_target(me, deps.npcs(), entry_of, range)
+        local ped = GetPlayerPed(src)
+        local veh = ped and ped ~= 0 and GetVehiclePedIsIn(ped, false) or 0
+        return Talk.pick_target(me, deps.npcs(), entry_of, range, { vehicle = veh, facing = facing_of(src, cam) })
     end
 
     local function notify(src, text)
@@ -79,11 +100,11 @@ function M.start(deps)
     end
 
     -- Passo 1: o cliente pediu para falar. O servidor escolhe o NPC (nunca o cliente).
-    RegisterNetEvent('lw_bridge:talk:open', function()
+    RegisterNetEvent('lw_bridge:talk:open', function(cam)
         local src = source
         if not enabled or not deps.get_citizenid(src) then return end
         if not open_throttle:allow(src, GetGameTimer()) then return end
-        local target = target_for(src, range_m)
+        local target = target_for(src, range_m, cam)
         if not target then
             notify(src, 'Não tem ninguém por perto para conversar.')
             return

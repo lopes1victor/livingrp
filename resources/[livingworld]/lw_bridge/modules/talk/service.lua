@@ -18,24 +18,60 @@ local function dist(a, b)
     return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 + (a.z - b.z) ^ 2)
 end
 
----NPC materializado mais próximo do jogador, dentro do alcance (com ou sem número no diretório).
+-- "Na frente": até ~50° do lado para onde o jogador olha (cosseno do ângulo).
+M.FRONT_COS = 0.64
+
+---Direção (x, y) normalizada de um vetor não confiável (a câmera vem do cliente); nil se não serve.
+---@param v any
+---@return { x: number, y: number }?
+function M.facing(v)
+    if type(v) ~= 'table' then return nil end
+    local x, y = tonumber(v.x), tonumber(v.y)
+    if not x or not y or x ~= x or y ~= y then return nil end
+    local n = math.sqrt(x * x + y * y)
+    if n < 1e-6 or n == math.huge then return nil end
+    return { x = x / n, y = y / n }
+end
+
+---Prioridade do candidato (menor = melhor): 1 no mesmo carro do jogador, 2 na frente dele, 3 o resto.
+local function rank(player_coords, c, opts)
+    if opts.vehicle and opts.vehicle ~= 0 and c.vehicle == opts.vehicle then return 1 end
+    local f = opts.facing
+    if f then
+        local dx, dy = c.coords.x - player_coords.x, c.coords.y - player_coords.y
+        local n = math.sqrt(dx * dx + dy * dy)
+        if n < 0.5 or (dx * f.x + dy * f.y) / n >= M.FRONT_COS then return 2 end
+    end
+    return 3
+end
+
+---NPC alvo da conversa, dentro do alcance (com ou sem número no diretório): primeiro o que está no
+---mesmo carro do jogador, depois o que está na frente dele (câmera), e só então o mais próximo. Dentro
+---de cada grupo, o mais perto (empate pelo citizen_id).
 ---@param player_coords { x: number, y: number, z: number }
----@param candidates { citizen_id: string, coords: table }[] NPCs materializados
+---@param candidates { citizen_id: string, coords: table, vehicle?: integer }[] NPCs materializados
 ---@param entry_of fun(citizen_id: string): table? entrada { number, citizen_id, display_name } do diretório
 ---@param range_m? number
+---@param opts? { vehicle?: integer, facing?: { x: number, y: number } } carro do jogador (0 = a pé) e para onde ele olha
 ---@return table? target { citizen_id, entry?, distance_m } (entry nil = fora do diretório: sem nome nem número)
-function M.pick_target(player_coords, candidates, entry_of, range_m)
+function M.pick_target(player_coords, candidates, entry_of, range_m, opts)
     range_m = range_m or M.DEFAULT_RANGE_M
+    opts = opts or {}
     local best
     for _, c in ipairs(candidates or {}) do
         if type(c.coords) == 'table' and uuid.is_valid(c.citizen_id) then
             local d = dist(player_coords, c.coords)
-            if d <= range_m and (not best or d < best.distance_m or (d == best.distance_m and c.citizen_id < best.citizen_id)) then
-                best = { citizen_id = c.citizen_id, distance_m = d }
+            if d <= range_m then
+                local r = rank(player_coords, c, opts)
+                if not best or r < best.rank or (r == best.rank and (d < best.distance_m or (d == best.distance_m and c.citizen_id < best.citizen_id))) then
+                    best = { citizen_id = c.citizen_id, distance_m = d, rank = r }
+                end
             end
         end
     end
-    if best then best.entry = entry_of(best.citizen_id) end
+    if not best then return nil end
+    best.rank = nil
+    best.entry = entry_of(best.citizen_id)
     return best
 end
 

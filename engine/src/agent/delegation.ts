@@ -25,7 +25,7 @@ export interface TurnDelegate {
 }
 
 export interface DelegatedPlan {
-  /** NPC endereçado (quem respondeu). */
+  /** NPC endereçado (quem respondeu); igual a executorId na chamada direta (sem delegação). */
   npcId: string;
   executorId: string;
   requesterId: string;
@@ -38,6 +38,10 @@ export interface DelegatedPlan {
 export interface TurnDelegation {
   /** Executor do turno, ou null se o NPC endereçado não delega. Roda na transação do turno. */
   resolve(client: PoolClient, input: { npcId: string; requesterId: string; at: Date }): Promise<TurnDelegate | null>;
-  /** Depois das tarefas criadas no executor, na mesma transação (ex.: montar a comitiva). */
+  /**
+   * Depois das tarefas criadas no executor, na mesma transação (ex.: montar a comitiva). Roda em todo
+   * turno com tarefas, delegado ou não (chamada direta: npcId === executorId); quem implementa decide
+   * se o pedido é dele.
+   */
   afterPlan(client: PoolClient, plan: DelegatedPlan): Promise<void>;
 }

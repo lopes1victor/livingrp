@@ -117,9 +117,9 @@ export const eventPayloadSchemas = {
   }),
   // v0.1: npwd_conversation_id e has_embed (texto vazio só com anexo). v0: npwd_message_id.
   // Conversa sem número (presencial): o NPC vai por to_citizen_id (UUID do motor) e os números ficam
-  // opcionais (NPC fora do diretório da ponte, jogador sem celular). O motor completa to_number com o
-  // número do NPC na ingestão (events/ingest.ts), então filas e janelas seguem pelo número. No SMS os
-  // dois números continuam obrigatórios.
+  // opcionais (NPC fora do diretório da ponte, jogador sem celular). Na ingestão (events/ingest.ts) o
+  // to_number vira o número do motor para esse NPC (ou sai, se ele não tem), então filas e janelas
+  // seguem pelo número certo. No SMS os dois números continuam obrigatórios e não há to_citizen_id.
   'phone.message.inbound': z
     .object({
       from_citizenid: citizenid,
@@ -138,6 +138,12 @@ export const eventPayloadSchemas = {
     .refine((p) => (p.channel === 'presencial' ? p.to_number !== undefined || p.to_citizen_id !== undefined : p.to_number !== undefined), {
       message: 'to_number obrigatório (no presencial, to_number ou to_citizen_id)',
       path: ['to_number'],
+    })
+    // No SMS o npwd endereça pelo número: to_citizen_id só no presencial (senão o UUID mandaria no NPC
+    // de um SMS mandado a outro número).
+    .refine((p) => p.channel === 'presencial' || p.to_citizen_id === undefined, {
+      message: 'to_citizen_id só no canal presencial',
+      path: ['to_citizen_id'],
     }),
   // v0.1 / ADR 0005: jogador ligou para um número de NPC.
   'phone.call.inbound': z.object({
@@ -354,6 +360,9 @@ export const commandPayloadSchemas = {
     to_citizenid: cmdCitizenid,
     text: bridgeText(500),
     tone: z.enum(SPEECH_TONES),
+    // Nome de quem fala (o primeiro nome do NPC no motor): a ponte usa na legenda quando o NPC não está
+    // no diretório dela. Opcional; ponte antiga ignora.
+    speaker_name: bridgeText(64, { singleLine: true }).optional(),
   }),
   // v0.1: sugere o contato do NPC no celular (o jogador confirma no app Contatos).
   'phone.suggest_contact': z.object({
