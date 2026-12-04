@@ -1134,16 +1134,16 @@ describe('canal presencial (extensão conversa-presencial)', () => {
     expect(s[0]!.payload).toMatchObject({ tone: 'saudacao' });
   });
 
-  it('presencial: recusa (fora do expediente) vira npc.say com tom "recusar"', async () => {
+  it('presencial: recusa (sem contrato, R02) vira npc.say com tom "recusar"', async () => {
     const boss = await newPlayer();
-    const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY, status: 'alive' });
+    const npc = await newNpc({ status: 'alive' });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
     (ev.payload as Record<string, unknown>).channel = 'presencial';
     await send(ev);
     expect(await replies(npc)).toEqual([]);
     const s = await say(npc);
     expect(s).toHaveLength(1);
-    expect(['recusar', 'neutro', 'reclamar']).toContain(String(s[0]!.payload.tone));
+    expect(s[0]!.payload.tone).toBe('recusar');
   });
 
   it('SMS (sem canal) continua igual: phone.send_message e nenhum npc.say', async () => {
