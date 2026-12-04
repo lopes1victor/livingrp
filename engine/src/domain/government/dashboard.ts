@@ -513,7 +513,7 @@ export async function feedItems(client: Db, n: number): Promise<{ date: string; 
 // Pessoas
 // --------------------------------------------------------------------------------------------
 
-export interface OfficeHolder {
+export interface PanelOfficeHolder {
   office_code: string;
   kind: string;
   title: string;
@@ -524,8 +524,8 @@ export interface OfficeHolder {
   phone: string | null;
 }
 
-export async function officeHolders(client: Db): Promise<OfficeHolder[]> {
-  const { rows } = await client.query<OfficeHolder>(
+export async function officeHolders(client: Db): Promise<PanelOfficeHolder[]> {
+  const { rows } = await client.query<PanelOfficeHolder>(
     `SELECT m.office_code, o.kind, o.title, o.region_code, m.party_code, m.role, ${fullName} AS name, c.phone_number AS phone
        FROM mandates m JOIN offices o ON o.code = m.office_code LEFT JOIN citizens c ON c.id = m.holder_citizen_id
       WHERE m.status = 'active'
