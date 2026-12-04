@@ -29,6 +29,8 @@ client_scripts {
     'client/gov.lua',
     -- Expressividade do NPC (boca, rosto, olhar, gesto; state bag lw:expr e export react).
     'client/expression.lua',
+    -- Reconhecimento do governador na rua (capacidade recognition): pedestre perto reage pela API acima.
+    'client/recognition.lua',
     -- Conversa presencial (/falar; capacidade talk): caixa de texto + legenda e fala ambiente do NPC.
     'client/talk.lua',
     -- Relógio do jogo = hora virtual do motor (opt-in: lw_sync_game_clock 1).
@@ -44,6 +46,7 @@ files {
     'modules/physical/roadnode.lua', -- flags de nó de estrada (client/physical/main.lua)
     'modules/gov/view.lua',
     'modules/talk/expression.lua',
+    'modules/talk/recognition.lua',
     'html/index.html',
     'html/style.css',
     'html/app.js',

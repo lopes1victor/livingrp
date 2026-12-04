@@ -274,6 +274,13 @@ export const configFields = z
     // LW_GOV_ENABLED e a ponte com a capacidade `escort` (npc.escort_follow, LW_BRIDGE_CAPABILITIES). Os limiares e a distância vão para
     // gov_escort_rules no seed (só com a escolta ligada) (`npm run seed -- --gov`); depois disso, mudar aqui só vale num seed
     // novo ou numa linha nova da regra.
+    // Reconhecimento do governador na rua (capacidade `recognition`): um pedestre do GTA perto do jogador
+    // reage pela aprovação da região (greet/stare/scowl/insult), no máximo 1 reação a cada 20–40 s por
+    // jogador. DESLIGADO por padrão; exige LW_GOV_ENABLED e `recognition` em LW_BRIDGE_CAPABILITIES.
+    LW_STREET_RECOGNITION_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     LW_GOV_ESCORT_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')

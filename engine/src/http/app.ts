@@ -5,6 +5,7 @@ import { PgCommandNotifier } from '../commands/notifier.js';
 import { CommandOutbox } from '../commands/outbox.js';
 import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
+import type { RecognitionDeps } from '../domain/government/recognition.js';
 import { EventHandlerRegistry } from '../events/registry.js';
 import type { EngineMetrics } from '../observability/metrics.js';
 import type { DensityWatch, PhysicalDensity } from '../tasks/density.js';
@@ -18,6 +19,7 @@ import { adminRoutes } from './routes/admin.js';
 import { bridgeCommandsRoutes } from './routes/bridge-commands.js';
 import { bridgeEventsRoutes } from './routes/bridge-events.js';
 import { bridgeNpcNumbersRoutes } from './routes/bridge-npc-numbers.js';
+import { bridgeRecognitionRoutes } from './routes/bridge-recognition.js';
 import { bridgeRoutes } from './routes/bridge.js';
 import { healthRoutes } from './routes/health.js';
 
@@ -42,6 +44,8 @@ export interface AppDeps {
   metrics?: EngineMetrics;
   /** Teto físico por região (F3-08) para physical_npcs{region} em /v1/admin/metrics. */
   physical?: { density: PhysicalDensity; watch?: DensityWatch };
+  /** Reconhecimento na rua (capacidade `recognition`): sem isto, as rotas não existem (404). */
+  recognition?: RecognitionDeps;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
@@ -98,6 +102,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     ...(deps.metrics ? { metrics: deps.metrics } : {}),
   });
   await app.register(bridgeCommandsRoutes, { prefix: '/v1/bridge', token, outbox });
+  if (deps.recognition) await app.register(bridgeRecognitionRoutes, { prefix: '/v1/bridge', token, deps: deps.recognition });
   if (deps.config.LW_ADMIN_TOKEN) {
     await app.register(adminRoutes, {
       token: deps.config.LW_ADMIN_TOKEN,

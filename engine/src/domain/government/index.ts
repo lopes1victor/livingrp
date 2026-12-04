@@ -5,6 +5,7 @@ export * from './officeLock.js';
 export * from './options.js';
 export * from './panel.js';
 export * from './player.js';
+export * from './recognition.js';
 export * from './seed.js';
 export * from './treasury.js';
 export * from './worker.js';

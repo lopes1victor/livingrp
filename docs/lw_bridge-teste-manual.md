@@ -236,6 +236,16 @@ Liga sozinha (`lw_expression_enabled` padrão 1). Para desligar no servidor e no
 4. **Outro jogador perto:** vê a boca e o rosto do NPC mexendo; a fala ambiente toca só para quem conversa (como antes).
 5. **API de reação** (`setr lw_expression_debug 1`): perto de um pedestre do GTA, `/lw_expr greet`, `stare`, `scowl`, `insult` e `guard_alert`. Ele para, vira, reage e depois volta a andar sozinho (nada de ped travado). Repetir no mesmo ped em menos de 10 s não faz nada (cooldown; o console do F8 mostra `cooldown`). Em outro recurso: `exports.lw_bridge:react(ped, 'greet', PlayerPedId())` devolve `true` ou `false, motivo`.
 
+### 3.z Reconhecimento do governador na rua (recognition)
+
+No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recognition` em `LW_BRIDGE_CAPABILITIES` (sem a capacidade, o boot avisa `gov.recognition_unsupported`). Na ponte: `setr lw_recognition_enabled 1`. Precisa de uma pesquisa semanal já rodada (sem ela, nada acontece: `no_poll`).
+
+1. **Governador a pé, perto de pedestres:** ande a menos de 8 m de pedestres comuns. De vez em quando (no máximo a cada 20–40 s) um deles reage. Com aprovação alta na região, ele acena e a legenda mostra `Pedestre: Bom dia, governador!` (ou outra fala de apoio). Com aprovação neutra, só encara (`Pedestre: É o governador?`). Com aprovação baixa, fecha a cara ou cobra (`Pedestre: Cadê a promessa, governador?`).
+2. **Quem reage:** só pedestre ambiente: nunca um NPC da ponte, de missão, dentro de carro, sentado num banco, brigando ou fugindo, nem atrás de parede. Depois de reagir, ele volta a andar sozinho.
+3. **Outro jogador (não governador):** nada acontece (o servidor pergunta uma vez e espera 2 min).
+4. **No carro:** nada acontece (só a pé).
+5. **Banco:** cada reação vira uma linha em `world_events` com `type = 'street.recognition'` e `caused_by` `bridge:recognition:<citizenid>:<janela>`; `opinion_snapshots` não muda.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do
