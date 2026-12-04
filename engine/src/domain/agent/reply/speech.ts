@@ -38,7 +38,7 @@ export function classifyTone(decision: Decision, inboundText: string): SpeechTon
  */
 export function sanitizeCaption(text: string): string {
   const clean = text
-    .replace(/~[^~]*~/g, ' ')
+    .replace(/~[A-Za-z0-9_]*~/g, ' ')
     .replace(/[~<>]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();

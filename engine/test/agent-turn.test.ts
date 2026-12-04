@@ -1183,7 +1183,7 @@ describe('canal presencial (extensão conversa-presencial)', () => {
 
   describe('com o passageiro a bordo (M4)', () => {
     /** Busca presencial, entra no carro e pede a corrida; devolve a tarefa de corrida em andamento. */
-    async function ride(boss: { id: string; citizenid: string }, npc: Npc, validator?: ValidatorConfig) {
+    async function ride(boss: { id: string; citizenid: string }, npc: Npc, validator?: ValidatorConfig, driveText = 'me leva pra prefeitura') {
       const svc = serviceWith(new RuleBasedIntentParser(), 12_000, undefined, validator);
       const talk = async (text: string) => {
         const ev = inbound(npc, boss, text);
@@ -1194,7 +1194,7 @@ describe('canal presencial (extensão conversa-presencial)', () => {
       };
       await talk('Carlos, vem me buscar na prefeitura');
       const [pickup] = await tasksOf(npc);
-      await talk('me leva pra prefeitura');
+      const driveEv = await talk(driveText);
       // O passageiro entra no carro: o snapshot do NPC lê a ocupação do último evento de estado da entidade
       // (gravado direto: sem ticks neste arquivo, a entidade física não é materializada).
       await db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'npc.entity.state', $2::jsonb, now())`, [
@@ -1204,7 +1204,7 @@ describe('canal presencial (extensão conversa-presencial)', () => {
       const { readNpcSnapshot } = await import('../src/agent/snapshot.js');
       const snap = await withTransaction(db.pool, async (c) => (await readNpcSnapshot(c, npc.id, new Date(clock.nowMs()), { defaultReservationWageCents: 15000 })).snapshot);
       expect(snap.aboard).toMatchObject({ requester_citizen_id: boss.id });
-      return { talk, svc };
+      return { talk, svc, driveEv };
     }
     const openRide = async (npc: Npc) => (await tasksOf(npc)).filter((t) => !['completed', 'failed', 'cancelled'].includes(t.status));
 
@@ -1243,15 +1243,16 @@ describe('canal presencial (extensão conversa-presencial)', () => {
       expect(await replies(npc)).toEqual([]);
     });
 
-    it('apressar ("é urgente") com a capacidade rush marca a corrida como pressa e responde em npc.say', async () => {
+    it('apressar ("é urgente") com a capacidade rush grava a pressa de fato (decisão e tarefas) e responde em npc.say', async () => {
       const boss = await newPlayer();
       const npc = await newNpc({ employers: [boss.id] });
-      const { talk } = await ride(boss, npc, { ...DEFAULT_VALIDATOR_CONFIG, rushEnabled: true, rushMaxPerDay: 3 });
-      const before = (await say(npc)).length;
-      const ev = await talk('é urgente, me leva pro hospital agora');
-      const [d] = await decisionOf(ev.id);
-      expect(d).toBeDefined();
-      expect((await say(npc)).length).toBe(before + 1);
+      const { svc, driveEv } = await ride(boss, npc, { ...DEFAULT_VALIDATOR_CONFIG, rushEnabled: true, rushMaxPerDay: 3 }, 'é urgente, me leva pra prefeitura');
+      void svc;
+      const d = await db.pool.query("SELECT outcome, decision->>'rush_request' AS rush FROM agent_decisions WHERE inbound_event_id = $1", [driveEv.id]);
+      expect(d.rows[0]).toMatchObject({ outcome: 'accept', rush: 'granted' });
+      const rushed = await db.pool.query("SELECT type FROM tasks WHERE assignee_citizen_id = $1 AND params->>'rush' = 'true'", [npc.id]);
+      expect(rushed.rowCount).toBeGreaterThan(0);
+      expect((await say(npc)).length).toBeGreaterThanOrEqual(2);
       expect(await replies(npc)).toEqual([]);
     });
   });

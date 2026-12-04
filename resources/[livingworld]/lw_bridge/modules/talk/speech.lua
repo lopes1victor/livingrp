@@ -71,7 +71,7 @@ end
 ---@return string
 function M.sanitize(text)
     local t = tostring(text or '')
-    t = t:gsub('~[^~]*~', ' ')
+    t = t:gsub('~[%w_]*~', ' ')
     t = t:gsub('[~<>]', ' ')
     t = t:gsub('%s+', ' ')
     t = t:match('^%s*(.-)%s*$')

@@ -78,6 +78,8 @@ describe('legenda segura (I1)', () => {
     expect(sanitizeCaption('aperta ~INPUT_PICKUP~ agora')).toBe('aperta agora');
     expect(sanitizeCaption("oi <font size='99'>tudo</font> bem")).toBe("oi font size='99' tudo /font bem");
     expect(sanitizeCaption('~ ~ <>')).toBe('...');
+    // ~ solto de texto legítimo não apaga o que está entre os dois (B-1).
+    expect(sanitizeCaption('chego em ~5 min, no máximo ~10')).toBe('chego em 5 min, no máximo 10');
     expect(sanitizeCaption('~r~')).toBe('...');
     expect(sanitizeCaption('sem códigos, ação ok')).toBe('sem códigos, ação ok');
   });

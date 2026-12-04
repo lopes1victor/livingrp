@@ -198,6 +198,8 @@ describe('legenda segura (I1)', function()
         assert.are.equal('aperta agora', Speech.sanitize('aperta ~INPUT_PICKUP~ agora'))
         assert.is_nil(Speech.sanitize("<font size='99'>oi<C>"):find('[<>~]'))
         assert.are.equal('...', Speech.sanitize('~r~ ~ <>'))
+        -- ~ solto de texto legítimo não apaga o que está entre os dois (B-1)
+        assert.are.equal('chego em 5 min, no máximo 10', Speech.sanitize('chego em ~5 min, no máximo ~10'))
         assert.are.equal(Speech.sanitize(Speech.sanitize('a ~r~ b')), Speech.sanitize('a ~r~ b'))
     end)
 
