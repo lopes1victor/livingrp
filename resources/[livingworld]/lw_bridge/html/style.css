@@ -33,7 +33,7 @@ button, input, select { font-family: inherit; }
 }
 
 .gov-window {
-  width: min(1320px, 92vw); height: min(800px, 88vh);
+  width: min(1560px, 92vw); height: min(920px, 88vh);
   display: grid; grid-template-columns: 250px 1fr;
   background: var(--bg); border: 1px solid var(--line); border-radius: 14px;
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
@@ -219,3 +219,285 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
   .gov-grid.cols-3 { grid-template-columns: 1fr 1fr; }
   .gov-window { grid-template-columns: 210px 1fr; }
 }
+
+/* ------------------------------------------------------------------------------------------------
+ * Gabinete v2 (painéis a partir do campo `data` do gov.panel)
+ * ---------------------------------------------------------------------------------------------- */
+.gov-dash-title { color: var(--muted); font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.7px; margin: 2px 0 10px; }
+.gov-sublabel { color: var(--muted); font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600; margin: 4px 0 6px; }
+.gov-note { color: var(--faint); font-size: 12.5px; margin-top: 10px; line-height: 1.45; }
+.gov-strong { font-weight: 600; color: var(--text); }
+.gov-pdot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: 0; flex: none; background: var(--faint); }
+
+/* KPIs */
+.gov-kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 12px; }
+.gov-kpi { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 13px 15px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.gov-kpi-label { color: var(--muted); font-size: 12.5px; }
+.gov-kpi-value { font-size: 24px; font-weight: 650; letter-spacing: -0.3px; font-variant-numeric: tabular-nums; }
+.gov-kpi-value.neg { color: var(--bad); }
+.gov-kpi-foot { min-height: 17px; }
+.gov-kpi-note { color: var(--faint); font-size: 11.5px; }
+.gov-delta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.gov-delta.ok { color: var(--ok); }
+.gov-delta.bad { color: var(--bad); }
+
+/* Sparkline e gráficos */
+.gov-spark { width: 100%; height: 30px; display: block; overflow: visible; }
+.gov-spark-line { fill: none; stroke: var(--info); stroke-width: 1.6; vector-effect: non-scaling-stroke; }
+.gov-spark-line.ok { stroke: var(--ok); }
+.gov-spark-line.bad { stroke: var(--bad); }
+.gov-spark-dot { fill: var(--info); }
+.gov-spark-dot.ok { fill: var(--ok); }
+.gov-spark-dot.bad { fill: var(--bad); }
+.gov-spark-zero { stroke: var(--faint); stroke-width: 1; stroke-dasharray: 2 3; vector-effect: non-scaling-stroke; }
+.gov-chart2 { width: 100%; height: auto; display: block; }
+.gov-grid-line { stroke: var(--line); stroke-width: 1; }
+.gov-zero-line { stroke: var(--faint); stroke-width: 1; }
+.gov-svg-label { fill: var(--muted); font-size: 11.5px; font-family: var(--font); }
+.gov-donut-num { fill: var(--text); font-size: 17px; font-weight: 650; font-family: var(--font); }
+.gov-donut { width: 180px; height: 180px; display: block; }
+.gov-hemi { width: 100%; max-width: 320px; display: block; margin: 0 auto 8px; }
+
+/* Tabelas em grade */
+.gov-table { display: flex; flex-direction: column; min-width: 0; }
+.gov-tr { display: grid; gap: 12px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.gov-tr:last-child { border-bottom: 0; }
+.gov-th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.5px; padding-top: 0; }
+.gov-tfoot { color: var(--muted); border-top: 1px solid var(--line); }
+.gov-table-taxes .gov-tr { grid-template-columns: 1.3fr 1.2fr 1.1fr 0.9fr 0.9fr 110px 140px; }
+.gov-table-budget .gov-tr { grid-template-columns: 1.2fr 1.2fr 0.9fr 1fr 1fr 0.8fr; }
+.gov-tr-act { text-align: right; }
+.gov-rate { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gov-rate b { font-size: 17px; }
+.gov-mini-track { height: 5px; background: var(--panel-2); border-radius: 3px; overflow: hidden; margin-top: 5px; }
+.gov-mini-fill { height: 100%; background: var(--accent); }
+.gov-budget { display: grid; grid-template-columns: 190px 1fr; gap: 20px; align-items: center; }
+
+/* Projetos v2 */
+.gov-author { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; }
+.gov-effects { margin: 0; padding-left: 18px; color: var(--text); font-size: 14px; }
+.gov-effects li { margin: 2px 0; }
+.gov-steps { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13.5px; }
+.gov-forecast { background: var(--panel-2); border-radius: 8px; padding: 12px 14px; }
+.gov-pvotes { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; }
+.gov-pvote { display: grid; grid-template-columns: 1.5fr auto 1fr 74px; gap: 10px; align-items: center; font-size: 13.5px; }
+.gov-pvote-name { display: flex; align-items: center; min-width: 0; }
+.gov-pvote-num { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+.gov-score.thin { height: 6px; }
+
+/* Aprovação v2 */
+.gov-approval-hero { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.gov-approval-hero .gov-spark { width: 200px; height: 54px; }
+.gov-div.gov-div-spark { grid-template-columns: 140px 1fr 46px 70px; }
+.gov-div-spark .gov-spark { height: 20px; }
+.gov-heat { display: grid; gap: 4px; font-size: 13.5px; }
+.gov-heat-h { color: var(--muted); font-size: 12px; text-align: center; }
+.gov-heat-r { color: var(--muted); align-self: center; }
+.gov-heat-c { text-align: center; padding: 9px 0; border-radius: 5px; font-weight: 600; background: var(--panel-2); }
+
+@media (max-width: 1100px) {
+  .gov-budget { grid-template-columns: 1fr; }
+  .gov-table-taxes .gov-tr { grid-template-columns: 1.3fr 1.2fr 1fr 0.9fr 0.9fr 120px; }
+  .gov-table-taxes .gov-tr > span:nth-child(6) { display: none; }
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Gabinete v2, rodada 2: barra do topo, menu por área, Fazenda (impostos/orçamento/pasta), projetos
+ * em linhas + ficha, confirmações explicadas. Visual próprio: escuro, plano, sem moldura de jogo.
+ * ------------------------------------------------------------------------------------------------ */
+.gov-content { font-variant-numeric: tabular-nums; }
+.gov-nav-group { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.9px; font-weight: 700; padding: 14px 14px 4px; }
+.gov-nav-group:first-child { padding-top: 0; }
+.gov-tab.sub { padding: 8px 14px 8px 22px; font-size: 14.5px; }
+
+.gov-header { align-items: center; gap: 18px; }
+.gov-hbar { flex: 1; display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; min-width: 0; }
+.gov-hchip, .gov-hstat { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 7px 12px; }
+.gov-hstat { flex-direction: column; align-items: flex-start; gap: 1px; min-width: 96px; }
+.gov-hchip-name { font-size: 13.5px; font-weight: 600; white-space: nowrap; }
+.gov-hchip-sub { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.gov-hstat-label { color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600; }
+.gov-hstat-value { font-size: 15px; font-weight: 650; }
+.gov-hstat-value.neg, .gov-gauge-head b.neg { color: var(--bad); }
+.gov-avatar { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; border-radius: 50%; border: 2px solid var(--line); background: var(--panel-2); font-weight: 700; font-size: 14px; flex: none; letter-spacing: 0.5px; }
+.gov-avatar.sm { width: 30px; height: 30px; font-size: 11.5px; }
+.gov-mood { width: 16px; height: 16px; flex: none; }
+.gov-mood circle, .gov-mood path { stroke: currentColor; }
+.gov-mood .eye { fill: currentColor; stroke: none; }
+.gov-mood.ok { color: var(--ok); } .gov-mood.bad { color: var(--bad); } .gov-mood.mid { color: var(--warn); }
+
+.gov-tip { position: fixed; z-index: 50; pointer-events: none; background: #0a0d11; border: 1px solid var(--line); color: var(--text); font-size: 12.5px; padding: 6px 9px; border-radius: 6px; max-width: 320px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+.gov-bar-hover:hover, .gov-slice:hover { filter: brightness(1.25); }
+.gov-dash-block { min-width: 0; }
+
+.gov-gauges { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+.gov-gauge { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; }
+.gov-gauge-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; color: var(--muted); }
+.gov-gauge-head b { font-size: 20px; color: var(--text); font-weight: 650; }
+.gov-gauge-track { position: relative; height: 8px; border-radius: 4px; margin: 10px 0 6px; background: linear-gradient(90deg, var(--bad-soft), var(--panel-2) 45%, var(--panel-2) 55%, var(--ok-soft)); }
+.gov-gauge-track .mid { position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1px; background: var(--faint); }
+.gov-gauge-track .mark { position: absolute; top: -4px; width: 4px; height: 16px; margin-left: -2px; border-radius: 2px; background: var(--muted); }
+.gov-gauge-track .mark.ok { background: var(--ok); } .gov-gauge-track .mark.bad { background: var(--bad); }
+.gov-gauge-scale { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--faint); }
+
+.gov-fazenda { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; align-items: start; }
+.gov-donut-wrap { display: flex; justify-content: center; }
+.gov-donut-wrap .gov-donut { width: 190px; height: 190px; }
+.gov-compare { display: flex; justify-content: space-around; gap: 12px; text-align: center; margin: 10px 0; }
+.gov-compare b { font-size: 17px; }
+.gov-legend-col { flex-direction: column; align-items: flex-start; gap: 4px; }
+.gov-person-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.gov-resp-approval { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+
+.gov-tabcard { padding: 0; overflow: hidden; }
+.gov-itabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); padding: 0 12px; background: var(--panel-2); }
+.gov-itabs button { all: unset; cursor: pointer; padding: 12px 16px; font-size: 14px; color: var(--muted); border-bottom: 2px solid transparent; }
+.gov-itabs button:hover { color: var(--text); }
+.gov-itabs button.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.gov-tabbody { padding: 16px 20px 18px; }
+
+.gov-tax-head { display: grid; grid-template-columns: 1.1fr 1.3fr 1fr; gap: 14px; color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.gov-tax-head span:last-child, .gov-tax-money { text-align: right; }
+.gov-tax-row { display: grid; grid-template-columns: 1.1fr 1.3fr 1fr; gap: 14px; align-items: center; padding: 14px 10px; margin: 0 -10px; border-bottom: 1px solid var(--line); border-radius: 8px; }
+.gov-tax-row.changed, .gov-dec-row.changed { background: var(--accent-soft); }
+.gov-meta.info { color: var(--info); }
+.gov-tax-ctl { display: flex; flex-direction: column; gap: 6px; }
+.gov-stepper { display: flex; align-items: center; gap: 6px; }
+.gov-step { all: unset; cursor: pointer; width: 30px; height: 30px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel-2); text-align: center; line-height: 29px; font-size: 18px; color: var(--text); }
+.gov-step:hover { border-color: var(--accent); }
+.gov-step[disabled] { opacity: 0.35; pointer-events: none; }
+.gov-rate-box { display: inline-flex; align-items: center; gap: 2px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); padding: 0 8px; height: 30px; }
+.gov-rate-input { all: unset; width: 52px; text-align: right; font-size: 15px; font-weight: 650; }
+.gov-rate-box span { color: var(--muted); font-size: 13px; }
+.gov-range { position: relative; height: 5px; border-radius: 3px; background: var(--panel-2); max-width: 240px; }
+.gov-range-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); border-radius: 3px; }
+.gov-range-now { position: absolute; top: -3px; width: 2px; height: 11px; margin-left: -1px; background: var(--text); opacity: 0.7; }
+.gov-range-scale { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--faint); margin-top: 4px; }
+.gov-tax-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 12px 0 4px; font-size: 14px; }
+.gov-tax-foot b { font-size: 16px; }
+.gov-tax-editor .gov-form-foot, .gov-stack > .gov-form-foot { margin-top: 12px; }
+.gov-empty-state { padding: 26px 8px; color: var(--muted); }
+.gov-empty-state b { color: var(--text); display: block; margin-bottom: 6px; }
+.gov-table-taxes .gov-tr { grid-template-columns: 1.3fr 1.1fr 0.9fr 0.9fr 0.9fr 120px; }
+.gov-table-stats .gov-tr { grid-template-columns: 1.4fr 1fr 1fr; }
+.gov-th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600; }
+.gov-tfoot { font-weight: 600; }
+
+.gov-dec-row { display: grid; grid-template-columns: 190px minmax(0, 1fr) 150px 120px; gap: 14px; align-items: center; padding: 10px; margin: 0 -10px; border-bottom: 1px solid var(--line); border-radius: 8px; }
+.gov-dec-name { all: unset; cursor: pointer; display: flex; align-items: center; gap: 4px; }
+.gov-dec-name:hover .gov-strong { color: var(--accent); }
+.gov-segs { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; }
+.gov-seg-cell { all: unset; cursor: pointer; height: 16px; border-radius: 3px; background: var(--panel-2); overflow: hidden; position: relative; }
+.gov-seg-cell i { position: absolute; left: 0; top: 0; bottom: 0; }
+.gov-seg-cell:hover { outline: 1px solid var(--muted); }
+.gov-seg-cell[disabled] { cursor: default; pointer-events: none; }
+.gov-dec-val { min-width: 62px; text-align: center; font-weight: 650; }
+.gov-dec-money { text-align: right; }
+.gov-sum { display: flex; gap: 8px; align-items: baseline; }
+.gov-sum.ok b { color: var(--ok); } .gov-sum.bad b { color: var(--bad); }
+.gov-pasta-head { display: flex; align-items: center; gap: 14px; }
+.gov-pasta-title { font-size: 18px; font-weight: 650; display: flex; align-items: center; }
+
+.gov-bills-card { padding: 16px 18px; }
+.gov-bills-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.gov-bills-top h3 { margin: 0; }
+.gov-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+.gov-filters button { all: unset; cursor: pointer; padding: 5px 12px; border-radius: 999px; border: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.gov-filters button .n { color: var(--faint); font-size: 12px; }
+.gov-filters button.on { border-color: var(--accent); color: var(--text); background: var(--accent-soft); }
+.gov-bill-row { all: unset; box-sizing: border-box; cursor: pointer; display: grid; grid-template-columns: minmax(0, 2.4fr) 1.1fr 1fr 0.8fr 0.9fr; gap: 12px; align-items: center; width: 100%; padding: 11px 10px; border-bottom: 1px solid var(--line); border-radius: 8px; font-size: 13.5px; }
+.gov-bill-row:hover { background: var(--panel-2); }
+.gov-bill-headrow { cursor: default; color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600; padding-top: 4px; }
+.gov-bill-headrow:hover { background: transparent; }
+.gov-bill-theme, .gov-bill-author { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.gov-bill-sum { min-width: 0; }
+.gov-bill-sum .gov-meta, .gov-bill-sum .gov-strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gov-bill-dates { font-size: 12.5px; line-height: 1.5; }
+.gov-bill-dates .warn { color: var(--warn); }
+.gov-cat { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); font-weight: 700; color: var(--muted); flex: none; }
+.gov-cat.tax { color: var(--accent); } .gov-cat.spending { color: var(--ok); } .gov-cat.budget { color: var(--info); }
+.gov-chip-ic { margin-right: 4px; }
+.gov-chip.mine { color: var(--accent); border-color: rgba(201, 167, 93, 0.45); margin-left: 4px; }
+
+.gov-sheet-backdrop { position: fixed; inset: 0; z-index: 20; background: rgba(3, 4, 6, 0.62); display: flex; align-items: center; justify-content: center; }
+.gov-modal-backdrop { z-index: 30; }
+.gov-toast { z-index: 40; }
+.gov-sheet { width: 880px; max-width: 94vw; max-height: 90vh; overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px 26px; box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6); }
+.gov-sheet-head { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 14px; }
+.gov-sheet-head h2 { margin: 2px 0 8px; font-size: 21px; }
+.gov-sheet-head .gov-cat { width: 44px; height: 44px; font-size: 20px; }
+.gov-sheet-grid { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 18px; align-items: start; }
+.gov-objective p { margin: 0 0 8px; line-height: 1.5; font-size: 14.5px; }
+.gov-proposal { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.gov-proposal-val { font-size: 30px; font-weight: 700; margin: 2px 0 4px; }
+.gov-proposal .gov-range { max-width: none; margin-top: 10px; }
+.gov-effects { margin: 0; padding-left: 18px; font-size: 14px; line-height: 1.6; }
+.gov-timeline { border-left: 2px solid var(--line); margin-left: 5px; padding-left: 16px; }
+.gov-tl-item { position: relative; display: flex; gap: 12px; font-size: 13.5px; padding: 4px 0; }
+.gov-tl-item i { position: absolute; left: -22px; top: 9px; width: 10px; height: 10px; border-radius: 50%; background: var(--faint); }
+.gov-tl-item.ok i { background: var(--ok); } .gov-tl-item.bad i { background: var(--bad); } .gov-tl-item.info i { background: var(--info); }
+.gov-tl-item.next { color: var(--muted); } .gov-tl-item.next i { background: transparent; border: 2px dashed var(--faint); }
+.gov-tl-item time { color: var(--muted); min-width: 90px; }
+.gov-details summary { cursor: pointer; color: var(--muted); font-size: 13.5px; margin-top: 10px; }
+.gov-sheet-foot { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+.gov-radios { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.gov-radio { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; font-size: 14px; }
+.gov-radio.on { border-color: var(--accent); background: var(--accent-soft); }
+.gov-radio input { accent-color: #c9a75d; margin: 0; }
+
+.gov-explain { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; }
+.gov-explain-row + .gov-explain-row { margin-top: 10px; }
+.gov-explain-row b { display: block; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--faint); margin-bottom: 3px; }
+.gov-modal .gov-explain p { color: var(--text); margin: 0 0 4px; font-size: 14px; line-height: 1.45; }
+.gov-explain-row.final p { color: var(--warn) !important; }
+.gov-modal { width: 540px; }
+
+@media (max-width: 1350px) {
+  .gov-fazenda { grid-template-columns: 1fr; }
+  .gov-bill-row { grid-template-columns: minmax(0, 2fr) 1fr 1fr 0.8fr; }
+  .gov-bill-row > :nth-child(5) { display: none; }
+}
+
+/* Resumo denso (Gabinete v2): grade de áreas fixas, cartões esticam até o fim da linha. */
+.gov-kpis.fill-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.gov-kpis.fill-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.gov-sumgrid { display: grid; gap: 16px; margin-top: 16px; align-items: stretch; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.gov-sumgrid > .gov-card { margin: 0; display: flex; flex-direction: column; }
+.gov-sumgrid > .span-2 { grid-column: span 2; } .gov-sumgrid > .span-3 { grid-column: span 3; } .gov-sumgrid > .span-all { grid-column: 1 / -1; }
+/* Linha com altura do vizinho: a lista distribui as linhas em vez de deixar um vão no fim do cartão. */
+.gov-sumgrid > .gov-card > :last-child { flex: 1 1 auto; }
+.gov-sumgrid .gov-log, .gov-sumgrid .gov-rows { display: flex; flex-direction: column; justify-content: space-evenly; }
+.gov-countdown { display: flex; align-items: center; gap: 14px; padding-bottom: 12px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
+.gov-countdown-num { font-size: 40px; font-weight: 700; color: var(--accent); line-height: 1; min-width: 56px; }
+.gov-quick { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+.gov-quick-btn { all: unset; cursor: pointer; display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); min-width: 0; }
+.gov-quick-btn:hover { border-color: var(--accent); }
+.gov-quick-btn .gov-meta { font-size: 12px; }
+@media (max-width: 1100px) {
+  .gov-sumgrid { grid-template-columns: minmax(0, 1fr); }
+  .gov-sumgrid > .span-2, .gov-sumgrid > .span-3 { grid-column: 1 / -1; }
+}
+
+/* Foco visível nos botões sem estilo nativo (all: unset tira o contorno). */
+.gov-quick-btn:focus-visible, .gov-bill-row:focus-visible, .gov-dec-name:focus-visible, .gov-seg-cell:focus-visible,
+.gov-step:focus-visible, .gov-itabs button:focus-visible, .gov-filters button:focus-visible, .gov-tab:focus-visible,
+.gov-kinds button:focus-visible, .gov-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Resumo: faixa compacta dos indicadores sem série; orientação das bancadas; assembleia larga. */
+.gov-kstrip { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.gov-kstrip-item { flex: 1 1 180px; display: flex; align-items: baseline; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; min-width: 0; }
+.gov-kstrip-item b { font-size: 18px; font-weight: 650; }
+.gov-kstrip-item b.neg { color: var(--bad); }
+.gov-kstrip-item .gov-meta { font-size: 12px; margin-left: auto; text-align: right; }
+.gov-ldots { display: flex; gap: 5px; margin-bottom: 3px; }
+.gov-ldots i { width: 10px; height: 10px; border-radius: 50%; background: var(--faint); }
+.gov-ldots i.ok { background: var(--ok); } .gov-ldots i.bad { background: var(--bad); }
+.gov-pline { grid-template-columns: minmax(0, 1fr) auto; }
+.gov-seats-wide { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); gap: 24px; align-items: center; }
+/* Aprovação no Resumo: duas colunas estreitas (região | renda), sem a mini-série por linha. */
+.gov-sumgrid .gov-div.gov-div-spark { grid-template-columns: minmax(64px, 1fr) minmax(36px, 1fr) 40px; gap: 8px; }
+.gov-sumgrid .gov-div.gov-div-spark > :last-child { display: none; }
+/* Cartões de indicador da mesma linha com conteúdo diferente: a mini-série desce para o pé. */
+.gov-kpi > .gov-spark { margin-top: auto; }
+.gov-hemi { overflow: visible; }
+.gov-seats-wide .gov-hemi { max-height: 190px; }

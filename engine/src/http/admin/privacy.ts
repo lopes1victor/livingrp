@@ -135,7 +135,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   'money.charge_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   // O conteúdo do painel (números do governo, contatos) fica no jogo, não no admin.
-  'gov.panel': { show: ['citizenid', 'reply_to', 'title'], hide: ['sections', 'options', 'notice'] },
+  'gov.panel': { show: ['citizenid', 'reply_to', 'title'], hide: ['sections', 'options', 'notice', 'data'] },
   'npc.escort_follow': { show: ['citizen_id', 'task_id', 'leader_citizen_id', 'follow_citizen_id', 'distance_m', 'timeout_s', 'protect_citizenid'], hide: [] },
   'npc.patrol': { show: ['citizen_id', 'task_id', 'waypoints', 'driving_style', 'timeout_s'], hide: [] },
   'npc.stop_target': {
