@@ -6,6 +6,7 @@ M.DEFAULT_PED_MODELS = table.concat({
     'a_m_m_business_01', 'a_m_y_business_01', 'a_m_y_business_02', 'a_m_m_bevhills_01',
     'a_m_y_downtown_01', 'a_m_m_eastsa_01', 'a_m_m_genfat_01', 'a_f_y_business_01',
     'a_f_m_business_02', 's_m_m_gentransport',
+    's_m_m_highsec_01', -- segurança do governador (escolta, F5-18)
 }, ',')
 
 -- O tipo do veículo vem do modelo (qbx_core GetVehiclesByHash); modelo fora da tabela do qbx é
@@ -13,6 +14,7 @@ M.DEFAULT_PED_MODELS = table.concat({
 M.DEFAULT_VEHICLE_MODELS = table.concat({
     'asea', 'premier', 'stanier', 'primo', 'intruder', 'emperor', 'washington',
     'glendale', 'ingot', 'taxi',
+    'baller', -- SUV da escolta do governador (F5-18)
 }, ',')
 
 M.DEFAULTS = {

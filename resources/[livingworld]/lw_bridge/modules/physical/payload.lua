@@ -140,6 +140,29 @@ function M.wait_for_player(p)
     return out
 end
 
+M.ESCORT_DEFAULT_DISTANCE_M = 12.0
+M.ESCORT_DEFAULT_TIMEOUT_S = 3600
+
+---npc.escort_follow (extensão escort) { citizen_id, task_id, leader_citizen_id, follow_citizen_id, distance_m?, timeout_s? }
+---`follow_citizen_id` é o carro logo à frente (o líder, ou o carro de escolta anterior); ninguém
+---segue a si mesmo.
+---@return table? normalized, string? err
+function M.escort_follow(p)
+    local out, err = base(p)
+    if not out then return nil, err end
+    if not uuid.is_valid(p.leader_citizen_id) then return nil, 'invalid_leader_citizen_id' end
+    out.leader_citizen_id = p.leader_citizen_id:lower()
+    if out.leader_citizen_id == out.citizen_id then return nil, 'invalid_leader_citizen_id' end
+    if not uuid.is_valid(p.follow_citizen_id) then return nil, 'invalid_follow_citizen_id' end
+    out.follow_citizen_id = p.follow_citizen_id:lower()
+    if out.follow_citizen_id == out.citizen_id then return nil, 'invalid_follow_citizen_id' end
+    if p.distance_m ~= nil and not num(p.distance_m, 5, 40) then return nil, 'invalid_distance_m' end
+    out.distance_m = (p.distance_m or M.ESCORT_DEFAULT_DISTANCE_M) + 0.0
+    if p.timeout_s ~= nil and not num(p.timeout_s, 30, 7200) then return nil, 'invalid_timeout_s' end
+    out.timeout_s = p.timeout_s or M.ESCORT_DEFAULT_TIMEOUT_S
+    return out
+end
+
 ---@return table? normalized, string? err
 function M.dematerialize(p, cfg)
     local out, err = base(p)

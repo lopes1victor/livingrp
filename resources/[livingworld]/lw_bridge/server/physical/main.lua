@@ -1,5 +1,5 @@
 -- Orquestrador físico do NPC (ADR 0002; F2-08 + F2-09). Direção, estacionar, espera e a escada
--- de stuck ficam em server/physical/drive.lua.
+-- de stuck ficam em server/physical/drive.lua; a escolta em comboio (extensão escort) em server/physical/escort.lua.
 -- Comandos npc.* são ASSÍNCRONOS: o handler aceita, roda numa thread própria e reporta o
 -- resultado no fim; o progresso vai por eventos npc.entity.state.
 -- A ponte só executa e reporta: decidir abortar, trocar de carro etc. é do motor.
@@ -15,6 +15,7 @@ local Journal = require 'modules.command_journal'
 local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
+local Escort = require 'server.physical.escort'
 
 local M = {}
 
@@ -317,6 +318,11 @@ end
 local function run_wait(entry, job, p) return Drive.run_wait(C, entry, job, p, seat_of) end
 
 ---------------------------------------------------------------------------
+-- npc.escort_follow (extensão escort; server/physical/escort.lua)
+---------------------------------------------------------------------------
+local function run_escort(entry, job, p) return Escort.run_escort(C, entry, job, p) end
+
+---------------------------------------------------------------------------
 -- npc.dematerialize (when_hidden | now) e despawn interno (safety_ttl)
 ---------------------------------------------------------------------------
 local function visible_to_someone(entry, coords)
@@ -433,6 +439,7 @@ local RUNNERS = {
     ['npc.drive_to'] = { validate = Payload.drive_to, run = run_drive },
     ['npc.wait_for_player'] = { validate = Payload.wait_for_player, run = run_wait },
     ['npc.dematerialize'] = { validate = Payload.dematerialize, run = run_dematerialize },
+    ['npc.escort_follow'] = { validate = Payload.escort_follow, run = run_escort },
 }
 
 local function count_physical()
@@ -455,8 +462,16 @@ local function make_handler(cmd_type)
         if cmd_type == 'npc.materialize' and entry.state == Fsm.S.IDLE and count_physical() >= cfg.max_physical then
             return 'rejected', 'capacity'
         end
-        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player') and not entry.has_vehicle then
+        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player' or cmd_type == 'npc.escort_follow')
+            and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
+        end
+        -- Escolta: o líder precisa estar no mundo com carro (senão não há o que seguir).
+        if cmd_type == 'npc.escort_follow' then
+            local leader = entries[p.leader_citizen_id]
+            if not leader or not Fsm.has_entity(leader.state) or not leader.has_vehicle then
+                return 'rejected', 'leader_not_materialized'
+            end
         end
         -- Jogador dentro do carro (bug 18: "cancela"/"para aqui" a bordo): nunca apaga com ele dentro,
         -- mas PARA o carro com segurança e espera ele sair (run_dematerialize); com o jogador ainda
@@ -647,6 +662,7 @@ C = {
     emit_state = emit_state, deadline_passed = deadline_passed, player_coords = player_coords,
     client_call = client_call, nobody_near = nobody_near, visible_to_someone = visible_to_someone,
     get_source = function(cid) return deps.get_source(cid) end,
+    entry_of = function(cid) return entries[cid] end,
     log = function(level, msg) log(level, msg) end,
 }
 

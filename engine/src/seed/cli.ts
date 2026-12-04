@@ -8,7 +8,10 @@ import { loadJusticeRules } from '../domain/justice/rules.js';
 
 // `npm run seed` — popula o Carlos e a família Ramos, os lugares do slice e a população do MVP; com
 // LW_GOV_ENABLED=true ou `npm run seed -- --gov`, também o governo do estado (ADR 0011: Paleto Bay,
-// eleição fictícia, mandatos, fiscal_params). Idempotente; exige `npm run migrate` antes.
+// eleição fictícia, mandatos, fiscal_params). A equipe do governador (F5-18: chefe da segurança,
+// seguranças com as SUVs da escolta, o Carlos como motorista e a regra da escolta) só entra com o
+// governo E LW_GOV_ESCORT_ENABLED=true: com a escolta desligada, o mundo é o mesmo do main.
+// Idempotente; exige `npm run migrate` antes.
 const seedConfig = configFields.pick({
   LW_DATABASE_URL: true,
   LW_LOG_LEVEL: true,
@@ -20,6 +23,10 @@ const seedConfig = configFields.pick({
   LW_GOV_COHORT_WAGE: true,
   LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER: true,
   LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA: true,
+  LW_GOV_ESCORT_ENABLED: true,
+  LW_GOV_ESCORT_THRESHOLD_A_CENTS: true,
+  LW_GOV_ESCORT_THRESHOLD_B_CENTS: true,
+  LW_GOV_ESCORT_FOLLOW_DISTANCE_M: true,
 });
 
 async function main(): Promise<void> {
@@ -57,6 +64,15 @@ async function main(): Promise<void> {
         govCohortWage: c.LW_GOV_COHORT_WAGE,
         govCapWagePerWorker: c.LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER,
         govCapConsumptionPerCapita: c.LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA,
+        ...(c.LW_GOV_ESCORT_ENABLED
+          ? {
+              govStaff: {
+                thresholdACents: c.LW_GOV_ESCORT_THRESHOLD_A_CENTS,
+                thresholdBCents: c.LW_GOV_ESCORT_THRESHOLD_B_CENTS,
+                followDistanceM: c.LW_GOV_ESCORT_FOLLOW_DISTANCE_M,
+              },
+            }
+          : {}),
       },
       logger,
     );

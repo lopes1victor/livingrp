@@ -17,6 +17,8 @@ M.COMMAND_TYPES = {
     ['money.pay_player'] = true,
     -- v0.5 (ADR 0011 §5.1): painel do governador; sem lw_gov_enabled fica sem handler (not_implemented).
     ['gov.panel'] = true,
+    -- extensão escort (F5-18 etapa 2): carro de escolta seguindo o líder em comboio.
+    ['npc.escort_follow'] = true,
 }
 
 local function is_short_string(v, max)

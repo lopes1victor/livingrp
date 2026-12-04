@@ -111,6 +111,8 @@ end
 
 local radio_off = {} -- net id do veículo -> true (já forçado a OFF por este cliente)
 
+---Aplica a intenção. Devolve false quando ainda não dá (alvo da escolta fora do escopo deste
+---cliente): a mesma rev é tentada de novo no próximo ciclo.
 local function apply(ped, st)
     local veh = entity_from_net(st.veh)
     if veh == 0 then veh = GetVehiclePedIsIn(ped, false) end
@@ -150,6 +152,14 @@ local function apply(ped, st)
         SetVehicleEngineOn(veh, true, true, false)
         hazard(veh, false)
         TaskVehicleDriveWander(ped, veh, st.speed + 0.0, st.flags)
+    elseif st.op == 'escort' then
+        -- comboio (extensão escort): segue o carro alvo atrás (mode -1) a st.distance metros
+        local target = entity_from_net(st.target)
+        if target == 0 or not DoesEntityExist(target) then return false end
+        SetVehicleEngineOn(veh, true, true, false)
+        hazard(veh, false)
+        TaskVehicleEscort(ped, veh, target, tonumber(st.mode) or -1, (tonumber(st.speed) or 24.0) + 0.0,
+            tonumber(st.flags) or 786603, (tonumber(st.distance) or 12.0) + 0.0, 0, 20.0)
     elseif st.op == 'stop' then
         TaskVehicleTempAction(ped, veh, 27, 10000) -- frear até parar
         hazard(veh, true)                          -- pisca-alerta
@@ -223,7 +233,7 @@ CreateThread(function()
                 local st = Entity(ped).state['lw:drive']
                 if type(st) == 'table' and applied[net] ~= st.rev then
                     applied[net] = st.rev
-                    apply(ped, st)
+                    if apply(ped, st) == false then applied[net] = nil end
                 end
                 owner_probes(net, ped, st)
             else

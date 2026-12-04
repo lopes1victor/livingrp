@@ -52,6 +52,9 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   'no_legal_basis', 'target_is_player', 'target_absent', 'below_request_min', 'case_not_open',
   // justiça (ADR 0009, etapa 2)
   'target_lost', 'recipient_in_custody', 'basis_expired', 'in_custody',
+  // escolta do governador (extensão escort do contrato)
+  'leader_gone', 'escort_lost', 'leader_not_materialized', 'invalid_leader_citizen_id', 'invalid_follow_citizen_id',
+  'invalid_distance_m',
 ]);
 
 /** Sufixos `:<sub>` conhecidos (spawn_error:vehicle, recover:3:skipped) além de dígitos. */
@@ -129,6 +132,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   // O conteúdo do painel (números do governo, contatos) fica no jogo, não no admin.
   'gov.panel': { show: ['citizenid', 'reply_to', 'title'], hide: ['sections', 'options', 'notice'] },
+  'npc.escort_follow': { show: ['citizen_id', 'task_id', 'leader_citizen_id', 'follow_citizen_id', 'distance_m', 'timeout_s'], hide: [] },
 };
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */
@@ -142,6 +146,7 @@ export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
   'money.charge_player': { show: ['charged', 'uncertain'], hide: [] },
   'money.pay_player': { show: ['paid', 'uncertain'], hide: [] },
   'gov.panel': { show: ['shown'], hide: [] },
+  'npc.escort_follow': { show: ['coords', 'heading', 'distance_m'], hide: [] },
 };
 
 /** Envelope do resultado gravado (StoredResult). `detail` aparece só se for código conhecido. */

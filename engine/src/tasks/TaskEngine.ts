@@ -241,6 +241,11 @@ export class TaskEngine {
   readonly density: PhysicalDensity;
   /** Vigia do teto (tick rápido): ocupação por região e alerta de teto cheio. */
   readonly densityWatch: DensityWatch;
+  /**
+   * Donos de task_id que não são tarefas (ex.: os carros da escolta do governador, F5-18, que usam
+   * o id do membro da comitiva): o npc.entity.state deles não vira task.signal_ignored.
+   */
+  private readonly signalOwners: Array<(client: PoolClient, taskId: string) => Promise<boolean>> = [];
 
   constructor(
     private readonly deps: {
@@ -290,11 +295,19 @@ export class TaskEngine {
     });
   }
 
+  /** Registra um dono de task_id fora de `tasks` (ver signalOwners). */
+  registerSignalOwner(owner: (client: PoolClient, taskId: string) => Promise<boolean>): void {
+    this.signalOwners.push(owner);
+  }
+
   async onEntityState(client: PoolClient, eventId: string, p: EventPayload<'npc.entity.state'>): Promise<SignalOutcome | null> {
     const { rows } = await client.query<{ assignee_citizen_id: string }>(
       'SELECT assignee_citizen_id FROM tasks WHERE id = $1',
       [p.task_id],
     );
+    if (!rows[0]) {
+      for (const owns of this.signalOwners) if (await owns(client, p.task_id)) return null;
+    }
     if (!rows[0] || rows[0].assignee_citizen_id !== p.citizen_id) {
       await this.recordEvent(client, await this.deps.clock.peek(client), 'task.signal_ignored', `event:${eventId}`, {
         task_id: p.task_id,

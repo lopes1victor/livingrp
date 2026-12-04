@@ -43,6 +43,7 @@ import {
   type ReplyMetricsSink,
   type ReplyTextComposer,
 } from '../domain/agent/index.js';
+import type { NpcSnapshot } from '../domain/agent/validate/types.js';
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
 import type { PoliticsPort } from '../domain/relations/politics.js';
@@ -53,6 +54,7 @@ import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
 import { readReplyContext } from './ReplyContext.js';
+import type { TurnDelegate, TurnDelegation } from './delegation.js';
 import { applyOfferEffects, loadPendingOffers } from './offers.js';
 import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
 
@@ -193,6 +195,37 @@ export interface AgentDeps {
   replyMetrics?: ReplyMetricsSink;
   /** Gatilho de provocação da agressão autônoma (ADR 0013 §4.2). Sem ele (agressão desligada), nada acontece. */
   provocation?: ProvocationHook;
+  /**
+   * Delegação do turno (F5-18): o NPC endereçado responde e outro executa (o chefe da segurança
+   * delega ao motorista do governador). Ausente (LW_GOV_ESCORT_ENABLED=false): turno de sempre.
+   */
+  delegation?: TurnDelegation;
+}
+
+/**
+ * Estado que o Validator vê num turno delegado: o do executor (carro, tarefas, posição), de
+ * plantão para o principal (expediente e atividade não recusam; morto, preso ou incapacitado
+ * continua recusando), com o vínculo e as ofertas do NPC endereçado.
+ */
+export function delegatedSnapshot(exec: NpcSnapshot, addressed: NpcSnapshot): NpcSnapshot {
+  const { shift_ends_at: _ignored, pending_offers: _execOffers, ...rest } = exec;
+  return {
+    ...rest,
+    display_name: addressed.display_name,
+    activity: { name: exec.activity.name, interruptible: true },
+    on_shift: true,
+    employer_citizen_id: addressed.employer_citizen_id,
+    reservation_wage_cents_per_day: addressed.reservation_wage_cents_per_day,
+    ...(addressed.pending_offers ? { pending_offers: addressed.pending_offers } : {}),
+  };
+}
+
+/**
+ * O principal (governador em exercício) tem vínculo com a equipe que o serve (R01/R02) e é chamado
+ * pelo rótulo do cargo (ex.: 'governador'), não por 'chefe'.
+ */
+function withPrincipal<R extends { has_active_contract: boolean; label: string }>(req: R, d: TurnDelegate | null): R {
+  return d?.principal ? { ...req, has_active_contract: true, label: d.principalLabel ?? req.label } : req;
 }
 
 /** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
@@ -625,7 +658,15 @@ export class AgentService {
       defaultReservationWageCents: this.cfg.defaultReservationWageCents,
       lock: false,
     });
-    const req = await readRequesterSnapshot(client, snapshot, requesterId, vt);
+    const delegate = this.deps.delegation ? await this.deps.delegation.resolve(client, { npcId, requesterId, at: vt }) : null;
+    const req = withPrincipal(await readRequesterSnapshot(client, snapshot, requesterId, vt), delegate);
+    // Turno delegado: o parser vê o estado de quem vai dirigir (carro, plantão).
+    const self = delegate
+      ? delegatedSnapshot(
+          (await readNpcSnapshot(client, delegate.executorId, vt, { defaultReservationWageCents: this.cfg.defaultReservationWageCents, lock: false })).snapshot,
+          snapshot,
+        )
+      : snapshot;
     // Proposta viva (só para o parser entender o rumo da conversa; quem a resolve é o Validator).
     const live = (await loadPendingOffers(client, npcId, requesterId)).find((o) => Date.parse(o.expires_at) > vt.getTime());
     const context = await this.assembler.assemble(client, {
@@ -636,12 +677,13 @@ export class AgentService {
       received_at: route.receivedAt.toISOString(),
       now_virtual: vt.toISOString(),
       self_state: {
-        activity: snapshot.activity.name,
-        logical_place_label: snapshot.logical_place_label ?? '',
-        on_shift: snapshot.on_shift,
-        ...(snapshot.shift_ends_at ? { shift_ends_at: snapshot.shift_ends_at } : {}),
-        vehicle_ok: snapshot.vehicle?.state === 'ok',
-        ...(snapshot.aboard?.requester_citizen_id === requesterId ? { passageiro_a_bordo: true } : {}),
+        activity: self.activity.name,
+        logical_place_label: self.logical_place_label ?? '',
+        on_shift: self.on_shift,
+        ...(self.shift_ends_at ? { shift_ends_at: self.shift_ends_at } : {}),
+        vehicle_ok: self.vehicle?.state === 'ok',
+        // Turno delegado: quem está a bordo é do carro do executor (o motorista), não do NPC chamado.
+        ...(self.aboard?.requester_citizen_id === requesterId ? { passageiro_a_bordo: true } : {}),
       },
       ...(live
         ? {
@@ -681,15 +723,25 @@ export class AgentService {
     const { snapshot, phone_number: npcPhone } = await readNpcSnapshot(client, npcId, vt, {
       defaultReservationWageCents: this.cfg.defaultReservationWageCents,
     });
-    const req = await readRequesterSnapshot(client, snapshot, requesterId, vt);
+    const delegate = this.deps.delegation ? await this.deps.delegation.resolve(client, { npcId, requesterId, at: vt }) : null;
+    const req = withPrincipal(await readRequesterSnapshot(client, snapshot, requesterId, vt), delegate);
     // Oferta pendente gravada (só a mais recente do par vale): o "sim" responde a ela.
     snapshot.pending_offers = await loadPendingOffers(client, npcId, requesterId);
+    // Turno delegado (F5-18): trava e lê o executor depois do NPC endereçado (ordem fixa
+    // endereçado → executor; o turno do próprio executor só trava ele mesmo).
+    let validationSnap = snapshot;
+    if (delegate) {
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [NPC_LOCK_CLASS, delegate.executorId]);
+      const exec = await readNpcSnapshot(client, delegate.executorId, vt, { defaultReservationWageCents: this.cfg.defaultReservationWageCents });
+      validationSnap = delegatedSnapshot(exec.snapshot, snapshot);
+    }
+    const executorId = delegate?.executorId ?? npcId;
     const resolved = await this.resolver.resolve(client, turn.intents, {
-      npc_citizen_id: npcId,
+      npc_citizen_id: executorId,
       requester_citizen_id: requesterId,
       requester_qbox_citizenid: req.qbox_citizenid,
     });
-    const validated = validate(resolved, snapshot, req, { now: vt.toISOString() }, this.cfg.validator, {
+    const validated = validate(resolved, validationSnap, req, { now: vt.toISOString() }, this.cfg.validator, {
       message_text: spokenText(msg.text),
       inbound_event_id: eventId,
     });
@@ -779,7 +831,7 @@ export class AgentService {
     let taskIds: string[] = [];
     if (decision.outcome === 'accept' && decision.plan.length > 0) {
       taskIds = await this.deps.engine.insertPlan(client, {
-        npc_citizen_id: npcId,
+        npc_citizen_id: executorId,
         requester_citizen_id: requesterId,
         requester_label: req.label,
         decision_id: decisionId,
@@ -827,6 +879,17 @@ export class AgentService {
         causedBy: `decision:${decisionId}`,
         at: vt,
         delta: (_cur, temp) => eventDelta({ anger: 1 }, temp),
+      });
+    }
+    if (delegate && taskIds.length > 0) {
+      await this.deps.delegation!.afterPlan(client, {
+        npcId,
+        executorId,
+        requesterId,
+        decisionId,
+        taskIds,
+        causedBy: `decision:${decisionId}`,
+        at: vt,
       });
     }
     if (decision.cancel && decision.cancel.task_ids.length > 0) {
