@@ -2,7 +2,7 @@ import type { Logger } from 'pino';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { AREAS } from './options.js';
 import { stateJurisdictionId } from './seed.js';
-import { cohortTaxOf, fiscalParamsFor, spendFor } from './treasury.js';
+import { cohortTaxOf, fiscalParamsFor, initialTreasuryWeek, spendFor } from './treasury.js';
 
 /**
  * E6, conferência do tesouro (ADR 0011 §6.4): exata, por semana de atribuição (a semana vem na
@@ -16,8 +16,8 @@ import { cohortTaxOf, fiscalParamsFor, spendFor } from './treasury.js';
  *    na semana (mudar a config depois não quebra a E6 de semanas antigas), e o lançamento existe
  *    se e só se o valor > 0;
  *  - `gov:spend:` de cada área em W = floor100(gasto semanal × fatia / 10000) da linha vigente em
- *    W se a receita gravada de W é > 0 (senão, zero), exatamente um por área com valor > 0, e
- *    nenhum outro;
+ *    W (zero só na semana inicial do tesouro sem receita gravada), exatamente um por área com
+ *    valor > 0, e nenhum outro;
  *  - `gov:tax:income:` / `gov:tax:consumption:`: a retenção no fechamento do domicílio ainda não
  *    existe nesta versão (parte seguinte do ADR 0011); qualquer linha dessas famílias é divergência
  *    até o verificador da fonte (econ:wage:/econ:expense:) entrar com ela.
@@ -122,8 +122,9 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
     }
   }
 
-  // Gasto: exatamente um por área com valor > 0, com o valor da linha vigente em W (zero sem receita).
-  const expected = fiscal ? spendFor(fiscal, revenue) : null;
+  // Gasto: exatamente um por área com valor > 0, com o valor da linha vigente em W (zero só na
+  // semana inicial sem receita).
+  const expected = fiscal ? spendFor(fiscal, revenue, week === (await initialTreasuryWeek(client))) : null;
   const spendKeys = new Set<string>();
   for (const a of AREAS) {
     const key = `gov:spend:${week}:${a}`;

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { economyPricesOverrideSchema } from './domain/economy/prices.js';
-import { govCohortWageOverrideSchema } from './domain/government/options.js';
+import { govCohortWageOverrideSchema, govVoteWeightsOverrideSchema } from './domain/government/options.js';
 import { migrationRatesOverrideSchema } from './domain/population/migration-rates.js';
 import { populationRatesOverrideSchema } from './domain/population/rates.js';
 
@@ -159,9 +159,9 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
-    // Economia dos NPCs (ADR 0008 §10). DESLIGADA por padrão até a calibração de preços, salários
-    // e renda mínima (decisão de produto no #58): sem ela, os domicílios sem renda são despejados
-    // em poucas semanas. Valores ilustrativos; tabela de preços em JSON parcial.
+    // Economia dos NPCs (ADR 0008 §10). DESLIGADA por padrão; a calibração do F4-01 (preços,
+    // renda mínima, consumo discricionário e faixa da E5; docs/economia-calibracao.md) a deixa
+    // pronta para ligar. Tabela de preços em JSON parcial sobre os padrões de prices.ts.
     LW_ECON_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')
@@ -178,10 +178,12 @@ export const configFields = z
         }
       }),
     LW_ECON_WAGE_CAP_PER_WORKER_WEEK: z.coerce.number().int().min(0).max(100_000_000).default(250_000),
-    // Faixa da emissão líquida por pessoa e semana (centavos), "mín,máx".
+    // Faixa da emissão líquida por pessoa e semana (centavos), "mín,máx". Calibração F4-01: a
+    // simulação de 8 semanas dá +US$ 75–85 sem o governo e +US$ 120–160 com ele (faixa observada em várias
+    // execuções, 128–159; o seed não é determinístico).
     LW_ECON_NET_ISSUE_BAND: z
       .string()
-      .default('-20000,20000')
+      .default('-10000,20000')
       .transform((value, ctx) => {
         const parts = value.split(',').map((x) => Number(x.trim()));
         if (parts.length !== 2 || parts.some((x) => !Number.isFinite(x)) || parts[0]! > parts[1]!) {
@@ -195,6 +197,9 @@ export const configFields = z
     LW_ECON_HARDSHIP_WEEKS: z.coerce.number().int().min(1).max(52).default(6),
     LW_ECON_ROUTE_FACTOR: z.coerce.number().min(1).max(5).default(1.3),
     LW_ECON_MAX_WEEKS_PER_RUN: z.coerce.number().int().min(1).max(520).default(8),
+    // Intervalo (ms reais) entre as passadas da economia e do tesouro. Cada passada só fecha semanas
+    // virtuais que já terminaram; baixar só faz a semana aparecer mais cedo depois de terminar.
+    LW_ECON_PASS_INTERVAL_MS: z.coerce.number().int().min(100).max(3_600_000).default(10_000),
     // Domicílio com slice_protagonist: fecha a semana, mas sem despejo, perdão de dívida,
     // indicador de aperto nem memórias (ADR 0008 §6.3).
     LW_ECON_PROTECT_SLICE: z
@@ -228,6 +233,27 @@ export const configFields = z
     // Tetos próprios da cohort_tax, por parte (§6.3): centavos por trabalhador e por pessoa, por semana.
     LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER: z.coerce.number().int().min(0).max(100_000_000).default(150_000),
     LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA: z.coerce.number().int().min(0).max(100_000_000).default(100_000),
+    // Projetos de lei e votação (ADR 0011 §4): prazos em dias virtuais, pesos em milésimos.
+    LW_GOV_VOTING_DAYS: z.coerce.number().int().min(1).max(60).default(2),
+    LW_GOV_SANCTION_DAYS: z.coerce.number().int().min(1).max(60).default(2),
+    // JSON parcial sobre {"party":400,"gov":300,"base":300,"deal":250,"theta":100,"epsilon":20}.
+    LW_GOV_VOTE_WEIGHTS: z
+      .string()
+      .default('{}')
+      .transform((value, ctx) => {
+        try {
+          return govVoteWeightsOverrideSchema.parse(JSON.parse(value));
+        } catch {
+          ctx.addIssue({ code: 'custom', message: 'JSON de LW_GOV_VOTE_WEIGHTS inválido (party, gov, base, deal, theta, epsilon em milésimos inteiros)' });
+          return z.NEVER;
+        }
+      }),
+    LW_GOV_OFFER_APPOINT: z.coerce.number().int().min(0).max(10_000).default(250),
+    LW_GOV_TAX_MIN_BPS: z.coerce.number().int().min(0).max(10_000).default(0),
+    LW_GOV_TAX_MAX_BPS: z.coerce.number().int().min(0).max(10_000).default(4000),
+    LW_GOV_OPEN_BILLS_MAX: z.coerce.number().int().min(1).max(50).default(3),
+    // Semente do desempate ε do voto (§4.3): texto fixo, o mesmo em qualquer banco.
+    LW_GOV_WORLD_SEED: z.string().min(1).max(64).default('livingworld'),
     // Painel do governador (ADR 0011 §5.3, §10): remanejamento por decreto contra a última lei
     // vigente, em bps por área, e o limite de ações de mudança por jogador (defesa do motor; a
     // ponte corta antes com lw_gov_action_rate), no formato "<n>/<s>s".

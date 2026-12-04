@@ -45,6 +45,7 @@ import {
 } from '../domain/agent/index.js';
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
+import type { PoliticsPort } from '../domain/relations/politics.js';
 import { SocialActRules, type ProvocationHook } from '../domain/relations/SocialActRules.js';
 import { eventDelta } from '../domain/relations/math.js';
 import { writeEntry } from '../domain/relations/repository.js';
@@ -179,6 +180,8 @@ export interface AgentDeps {
   config?: Partial<AgentConfig>;
   /** Relações, atos sociais e carma (ADR 0010). Padrão: DEFAULT_REL_CONFIG (LW_REL_*). */
   relations?: RelConfig;
+  /** Fatos e lobby do governo (ADR 0011 §4.3), só com LW_GOV_ENABLED; sem ele, ask_support de voto não acha o projeto. */
+  politics?: PoliticsPort;
   /** Contador de rejeições do ImmersionGuard (immersion_guard_rejections_total). */
   metrics?: ImmersionMetricsSink;
   /**
@@ -283,7 +286,7 @@ export class AgentService {
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
     this.relCfg = deps.relations ?? DEFAULT_REL_CONFIG;
-    this.social = new SocialActRules(this.relCfg, deps.provocation);
+    this.social = new SocialActRules(this.relCfg, deps.provocation, deps.politics);
   }
 
   get parserName(): IntentParser['name'] {

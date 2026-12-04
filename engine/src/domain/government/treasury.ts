@@ -13,8 +13,10 @@ import { cohortBases, treasuryAccountId } from './seed.js';
  *     tesouro), por região em ordem de código, gravando gov_cohort_tax_bases (bases, alíquotas,
  *     tetos e valor, para a E6 recalcular);
  *  2. `gov:spend:<semana>:<área>`: gasto por área (tesouro → sys:world), na ordem security, health,
- *     education, infrastructure, SÓ se a semana teve receita (soma da cohort_tax de W > 0): semana
- *     sem receita não gasta, e o governo não nasce endividado;
+ *     education, infrastructure. Só a SEMANA INICIAL do tesouro sem receita (soma da cohort_tax de
+ *     W = 0) não gasta: o governo não nasce endividado. Fora dela, o gasto é o fixado por lei mesmo
+ *     sem receita (uma lei que zera as alíquotas), e o tesouro pode ficar negativo: dívida pública
+ *     (decisão do guardião na revisão do #80, BACKLOG);
  *  3. o marcador da semana.
  *
  * A primeira semana do tesouro é a da primeira linha de `fiscal_params`, que o seed grava como a
@@ -104,10 +106,18 @@ export function spendOf(f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps
   return Object.fromEntries(AREAS.map((a) => [a, applyBps(f.spending_weekly_cents, f.shares_bps[a])])) as Record<Area, number>;
 }
 
-/** Gasto de W dada a receita das coortes de W: zero em todas as áreas se nada foi arrecadado. */
-export function spendFor(f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps'>, revenueCents: number): Record<Area, number> {
-  if (revenueCents > 0) return spendOf(f);
+/**
+ * Gasto de W dada a receita das coortes de W: zero em todas as áreas só na semana INICIAL do
+ * tesouro sem receita. Nas outras, o gasto fixado por lei, com ou sem receita.
+ */
+export function spendFor(f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps'>, revenueCents: number, initialWeek: boolean): Record<Area, number> {
+  if (revenueCents > 0 || !initialWeek) return spendOf(f);
   return Object.fromEntries(AREAS.map((a) => [a, 0])) as Record<Area, number>;
+}
+
+/** A semana inicial do tesouro: a da primeira linha de fiscal_params (a do seed). */
+export async function initialTreasuryWeek(client: Pick<PoolClient, 'query'>): Promise<string | null> {
+  return (await client.query<{ w: string }>('SELECT valid_from_week AS w FROM fiscal_params ORDER BY id LIMIT 1')).rows[0]?.w ?? null;
 }
 
 /** Próxima semana do tesouro: a seguinte à última fechada, ou a da primeira linha de fiscal_params. */
@@ -200,9 +210,9 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
     }
   }
 
-  // 2. Gasto por área (tesouro → mundo), só em semana com receita. O tesouro pode ficar negativo
-  //    (dívida pública), mas não por gasto numa semana em que nada foi arrecadado.
-  summary.spend = spendFor(fiscal, revenue);
+  // 2. Gasto por área (tesouro → mundo). O tesouro pode ficar negativo (dívida pública); só a
+  //    semana inicial sem receita não gasta.
+  summary.spend = spendFor(fiscal, revenue, w.period === (await initialTreasuryWeek(client)));
   for (const a of AREAS) {
     const amount = summary.spend[a];
     if (amount <= 0) continue;

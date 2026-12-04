@@ -11,14 +11,16 @@ import { classifySocial } from '../../social/lexicon.js';
  * Atos sociais pelo léxico e pelos padrões fixos (ADR 0010 §5.2), com a IA desligada. Só entra
  * no ParsedTurn quando há algum (a forma do turno sem atos não muda).
  */
-function socialActs(text: string): { social_acts?: SocialAct[] } {
-  const acts = normalizeActs(classifySocial(text)).map(({ act, intensity, object }) => ({ act, intensity, ...(object ? { object } : {}) }));
+function socialActs(text: string, gov: boolean): { social_acts?: SocialAct[] } {
+  const acts = normalizeActs(classifySocial(text, { gov })).map(({ act, intensity, object }) => ({ act, intensity, ...(object ? { object } : {}) }));
   return acts.length > 0 ? { social_acts: acts } : {};
 }
 
 export interface RuleParserOptions {
   /** LW_NOTIFY_ETA_MIN: minutos de ETA para "avisa que estou chegando". Padrão 5. */
   notifyEtaMinutes?: number;
+  /** Governo ligado (LW_GOV_ENABLED): padrões v2 de pedido de voto. Padrão: desligado. */
+  gov?: boolean;
 }
 
 type Relation = Extract<ContactMention, { kind: 'relation_of_requester' }>['relation'];
@@ -117,9 +119,11 @@ interface Built {
 export class RuleBasedIntentParser implements IntentParser {
   readonly name = 'rules' as const;
   private readonly notifyEtaMinutes: number;
+  private readonly gov: boolean;
 
   constructor(opts: RuleParserOptions = {}) {
     this.notifyEtaMinutes = opts.notifyEtaMinutes ?? 5;
+    this.gov = opts.gov === true;
   }
 
   async parse(input: ParseInput): Promise<ParsedTurn> {
@@ -178,11 +182,11 @@ export class RuleBasedIntentParser implements IntentParser {
         intents: [{ kind: 'ASK_CLARIFICATION', missing: ['intent'], urgency, when: { type: 'now' }, evidence: clip(normalized) }],
         parser: 'rules',
         confidence: 0.3,
-        ...socialActs(original),
+        ...socialActs(original, this.gov),
       });
     }
     const confidence = built.some((b) => b.defaulted) ? 0.6 : 0.9;
-    return ParsedTurn.parse({ intents: built.map((b) => b.intent), parser: 'rules', confidence, ...socialActs(original) });
+    return ParsedTurn.parse({ intents: built.map((b) => b.intent), parser: 'rules', confidence, ...socialActs(original, this.gov) });
   }
 
   private parseClause(

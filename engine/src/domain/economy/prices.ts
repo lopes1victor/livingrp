@@ -20,17 +20,35 @@ export interface EconomyPrices {
   cohortOther: { none: number; low: number; mid: number; high: number };
   /** Teto do dote por pessoa, pela faixa de renda dela na semana do dote (§3.4). */
   endowmentCap: { none: number; low: number; mid: number; high: number };
+  /**
+   * Renda mínima por semana e unidade econômica com adulto (18+), por região (F4-01): o fechamento
+   * completa a renda da semana até este piso (chave econ:wage:floor:). Região sem valor usa o piso
+   * calculado: aluguel de 1 pessoa + comida de 1 adulto (gastos básicos de um domicílio de 1
+   * adulto, decisão do guardião). 0 desliga a renda mínima na região.
+   */
+  minIncome: Record<string, number>;
+  /**
+   * Consumo discricionário (lazer e bens, F4-01): fração, em pontos-base, da sobra de renda da
+   * semana (renda − despesas devidas) que a unidade gasta, só do saldo disponível e sem nunca virar
+   * dívida. 0 desliga.
+   */
+  discretionaryBps: number;
 }
 
 export const DEFAULT_ECONOMY_PRICES: EconomyPrices = {
   // paleto_bay só tem coortes depois do seed do governo (ADR 0011 §3.1); interior, mais barato que Los Santos.
-  rent: { los_santos: [25_000, 32_000, 40_000, 50_000], sandy_shores: [15_000, 19_000, 24_000, 30_000], paleto_bay: [17_000, 21_000, 27_000, 33_000] },
+  // Calibração F4-01: aluguel de 1 pessoa em Los Santos a ~45% do salário baixo do gerador, e o
+  // degrau por tamanho menor (a casa de família custa pouco mais), para o domicílio de renda baixa
+  // com filhos não fechar no vermelho toda semana.
+  rent: { los_santos: [20_000, 23_000, 26_000, 30_000], sandy_shores: [12_000, 14_000, 16_000, 19_000], paleto_bay: [14_000, 16_000, 18_000, 21_000] },
   food: { child04: 3_000, child514: 5_000, adult: 8_000, elder: 7_000 },
   transportPerDay: 600,
   fuelPerLiter: 180,
   litersPer100Km: 9,
   cohortOther: { none: 2_000, low: 5_000, mid: 12_000, high: 30_000 },
   endowmentCap: { none: 20_000, low: 60_000, mid: 120_000, high: 200_000 },
+  minIncome: {},
+  discretionaryBps: 6_000,
 };
 
 const cents = z.number().int().min(0).max(100_000_000);
@@ -45,6 +63,8 @@ export const economyPricesOverrideSchema = z
     litersPer100Km: z.number().min(0).max(100).optional(),
     cohortOther: z.object({ none: dollars, low: dollars, mid: dollars, high: dollars }).partial().strict().optional(),
     endowmentCap: z.object({ none: dollars, low: dollars, mid: dollars, high: dollars }).partial().strict().optional(),
+    minIncome: z.record(z.string().regex(/^[a-z0-9_]+$/), dollars).optional(),
+    discretionaryBps: z.number().int().min(0).max(10_000).optional(),
   })
   .strict();
 export type EconomyPricesOverride = z.infer<typeof economyPricesOverrideSchema>;
@@ -68,7 +88,16 @@ export function resolveEconomyPrices(o: EconomyPricesOverride = {}): EconomyPric
     litersPer100Km: o.litersPer100Km ?? DEFAULT_ECONOMY_PRICES.litersPer100Km,
     cohortOther: pick(DEFAULT_ECONOMY_PRICES.cohortOther, o.cohortOther),
     endowmentCap: pick(DEFAULT_ECONOMY_PRICES.endowmentCap, o.endowmentCap),
+    minIncome: { ...DEFAULT_ECONOMY_PRICES.minIncome, ...(o.minIncome ?? {}) },
+    discretionaryBps: o.discretionaryBps ?? DEFAULT_ECONOMY_PRICES.discretionaryBps,
   };
+}
+
+/** Piso da renda mínima semanal na região (F4-01): o configurado, ou aluguel de 1 pessoa + comida de 1 adulto. */
+export function minIncomeFor(region: string, p: EconomyPrices): number {
+  const set = p.minIncome[region];
+  if (set !== undefined) return set;
+  return (p.rent[region] ?? p.rent.los_santos!)[0] + p.food.adult;
 }
 
 /** JSON com chaves ordenadas (a versão não depende da ordem em que o JSON foi escrito). */

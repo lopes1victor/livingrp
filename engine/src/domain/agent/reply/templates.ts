@@ -183,6 +183,9 @@ const SOCIAL_ANSWER: Record<SocialAnswer, string> = {
   noted: 'Tá anotado, {req}.',
   noted_political: 'Vou pensar nisso, {req}.',
   ack: 'Entendi, {req}.',
+  // Aceite do lobby (ADR 0011 §4.3): a regra decide; o texto só comunica.
+  support_accepted: 'Pode contar com o meu voto, {req}.',
+  support_refused: 'Desse jeito eu não consigo, {req}.',
 };
 
 /** Variante de conversa pelo tom (ADR 0010 §8.2): só faixas, nunca números. */

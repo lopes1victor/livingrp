@@ -8,3 +8,4 @@ export * from './SocialActRules.js';
 export * from './consumer.js';
 export * from './commitments.js';
 export * from './reputation.js';
+export * from './politics.js';

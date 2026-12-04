@@ -29,6 +29,13 @@ export interface SocialWorldFacts {
   person_known(text: string): boolean;
   /** Nome de exibição da pessoa resolvida (para a pergunta), se houver. */
   person_label?(text: string): string | undefined;
+  /**
+   * Governo ligado (porta de política presente): vale o `ask_support` com objeto `vote`. Sem isso
+   * (padrão), o pedido de apoio passa como na versão sem governo, qualquer que seja o objeto.
+   */
+  gov?: boolean;
+  /** O falante tem mandato de deputado em exercício (só com o governo ligado): quem não é deputado não promete voto. */
+  speaker_is_deputy?: boolean;
 }
 
 export type SocialRejection =
@@ -38,6 +45,7 @@ export type SocialRejection =
   | 'bill_not_open'
   | 'office_not_found'
   | 'cannot_appoint'
+  | 'not_a_deputy'
   | 'not_a_party'
   | 'amount_mismatch'
   | 'deadline_missing'
@@ -60,6 +68,8 @@ const no = (reason: SocialRejection): ObjectCheck => ({ ok: false, reason });
 const OBJECT_KINDS: Partial<Record<SocialActKind, ReadonlyArray<SocialObject['kind']>>> = {
   promise: ['vote', 'appoint', 'amend', 'pay', 'meet', 'deliver_task'],
   offer_appointment: ['appoint'],
+  // Pedido de voto num projeto (ADR 0011 §4.3); sem objeto, o pedido genérico de apoio passa direto.
+  ask_support: ['vote'],
   offer_amendment: ['amend'],
   offer_bribe: ['bribe'],
   pressure_arrest: ['arrest'],
@@ -73,12 +83,15 @@ function amountMatches(cents: number, facts: SocialWorldFacts): boolean {
 export function checkSocialObject(act: SocialActKind, object: SocialObject | undefined, facts: SocialWorldFacts): ObjectCheck {
   if (act === 'pressure_arrest' && facts.target_public_role !== 'police') return no('target_not_police');
   if (act === 'offer_bribe' && facts.target_public_role === null) return no('no_public_role');
-  const kinds = OBJECT_KINDS[act];
+  const kinds = act === 'ask_support' && facts.gov !== true ? undefined : OBJECT_KINDS[act];
   if (!kinds) return ok;
+  if (!object && act === 'ask_support') return ok;
   if (!object) return act === 'offer_bribe' ? no('no_quid_pro_quo') : no('no_object');
   if (!kinds.includes(object.kind)) return no('object_kind_invalid');
   switch (object.kind) {
     case 'vote': {
+      // Promessa de voto (o falante é o devedor): só quem vota, o deputado. O governador não promete voto.
+      if (act === 'promise' && facts.gov === true && facts.speaker_is_deputy === false) return no('not_a_deputy');
       const b = facts.bill(object.bill_ref);
       if (!b) return no('bill_not_found');
       return b.status === 'voting' ? ok : no('bill_not_in_voting');
@@ -209,6 +222,9 @@ export function confirmationQuestion(act: SocialActKind, object: SocialObject | 
     case 'offer_amendment':
       return object?.kind === 'amend' ? `Você vai apresentar uma emenda ao projeto ${object.bill_ref}?` : 'Você vai apresentar uma emenda?';
     case 'ask_support':
+      if (object?.kind === 'vote') {
+        return `Você está me pedindo para votar ${object.position === 'yes' ? 'sim' : object.position === 'no' ? 'não' : 'em branco'} no projeto ${object.bill_ref}?`;
+      }
       return 'Você está pedindo o meu apoio?';
     default:
       return 'Foi isso mesmo que você quis dizer?';

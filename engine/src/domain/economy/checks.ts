@@ -1,5 +1,6 @@
 import type { PoolClient } from '../../db.js';
 import type { EconomyOptions } from './close.js';
+import { minIncomeFor } from './prices.js';
 import { weekByPeriod } from './weeks.js';
 
 /**
@@ -11,7 +12,9 @@ import { weekByPeriod } from './weeks.js';
  *  E2 para TODO período abstrato que terminou na semana (de NPC contado no fim do período):
  *     pago (econ:wage:<occ>:<n>) + atraso criado na semana = salário do período; e nenhum
  *     pagamento sem período devido (os pagamentos de atraso, econ:wage:<occ>:<n>:arrears:<semana>,
- *     ficam de fora);
+ *     ficam de fora); e a renda mínima (econ:wage:floor:<unidade>:<semana>, F4-01): cada pagamento
+ *     da semana = o min_income gravado no marcador fechado da unidade em W, e nenhum acima do teto
+ *     (maior piso das regiões + a maior comida por membro além do primeiro);
  *  E3 nenhuma conta de NPC/domicílio negativa;
  *  E4 cada dívida: Σ pagamentos = Σ das transações econ:debt:<id>:*;
  *  E5 balanço exato das contas de NPC na semana, separando o congelado: ΔM_ativo = emitido +
@@ -113,6 +116,32 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
   ).rows
     .map((r) => ({ key: r.key, paid: Number(r.paid), arrears: Number(r.arrears), salary: Number(r.salary) }))
     .filter((r) => r.paid + r.arrears !== r.salary);
+
+  // E2, renda mínima: pago na semana × marcador da unidade, limitado pelo teto (maior piso das
+  // regiões + a maior comida por pessoa para cada membro além do de referência).
+  const maxFloor = Math.max(0, ...[...new Set([...Object.keys(o.prices.rent), ...Object.keys(o.prices.minIncome)])].map((r) => minIncomeFor(r, o.prices)));
+  const maxFood = Math.max(...Object.values(o.prices.food));
+  const floorRows = (
+    await client.query<{ key: string; paid: string; expected: string }>(
+      `WITH paid AS (
+         SELECT x.idempotency_key AS key, sum(e.amount_cents) AS s
+           FROM ledger_transactions x JOIN ledger_entries e ON e.transaction_id = x.id AND e.amount_cents > 0
+          WHERE x.idempotency_key LIKE 'econ:wage:floor:%' AND x.virtual_time >= $1 AND x.virtual_time < $2
+          GROUP BY 1
+       ), expected AS (
+         SELECT 'econ:wage:floor:' || k.household_id || ':' || k.period AS key,
+                least((k.summary->'income'->>'min_income')::bigint, $4 + greatest(0, (k.summary->>'members')::int - 1) * $5) AS s
+           FROM economy_household_weeks k
+          WHERE k.period = $3 AND k.status = 'closed' AND coalesce((k.summary->'income'->>'min_income')::bigint, 0) > 0
+       )
+       SELECT coalesce(expected.key, paid.key) AS key, coalesce(paid.s, 0) AS paid, coalesce(expected.s, 0) AS expected
+         FROM expected FULL JOIN paid ON paid.key = expected.key`,
+      [w.start, w.end, period, maxFloor, maxFood],
+    )
+  ).rows
+    .map((r) => ({ key: r.key, paid: Number(r.paid), arrears: 0, salary: Number(r.expected) }))
+    .filter((r) => r.paid !== r.salary);
+  e2.push(...floorRows);
 
   const e3 = (
     await client.query<{ id: string }>(
