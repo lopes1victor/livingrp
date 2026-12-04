@@ -69,7 +69,11 @@ export class GovernmentPolitics implements PoliticsPort {
         offices.set(ob.office, { speaker_can_appoint: await canAppoint(client, speakerId, code) });
       }
     }
-    return { bill: (ref) => bills.get(ref) ?? null, office: (text) => offices.get(text) ?? null };
+    const dep = await client.query(
+      `SELECT 1 FROM mandates m JOIN offices o ON o.code = m.office_code WHERE o.kind = 'deputy' AND m.status = 'active' AND m.holder_citizen_id = $1 LIMIT 1`,
+      [speakerId],
+    );
+    return { bill: (ref) => bills.get(ref) ?? null, office: (text) => offices.get(text) ?? null, speaker_is_deputy: (dep.rowCount ?? 0) > 0 };
   }
 
   async lobby(client: PoolClient, input: LobbyInput): Promise<LobbyOutcome> {

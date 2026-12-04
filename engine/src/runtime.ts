@@ -7,11 +7,11 @@ import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
-import { EconomyWorker, resolveEconomyPrices } from './domain/economy/index.js';
-import { economyOptionsFromConfig } from './domain/economy/from-config.js';
+import { EconomyWorker } from './domain/economy/index.js';
+import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy/from-config.js';
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
-import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, ensureGovPanelSupport, govOptions, registerGovPanel, resolveCohortWage, resolveVoteWeights } from './domain/government/index.js';
+import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, ensureGovPanelSupport, govOptions, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -236,13 +236,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   await warmRulesVersion(pool, relations.rules);
   // Governo (ADR 0011): opções únicas para o tesouro, o legislativo e o lobby por conversa.
   const govOpts = govOptions({
-    termDays: config.LW_GOV_TERM_DAYS,
-    turnoutBps: config.LW_GOV_TURNOUT_BPS,
-    cohortWage: resolveCohortWage(config.LW_GOV_COHORT_WAGE),
-    capWagePerWorker: config.LW_GOV_COHORT_TAX_CAP_WAGE_PER_WORKER,
-    capConsumptionPerCapita: config.LW_GOV_COHORT_TAX_CAP_CONSUMPTION_PER_CAPITA,
-    prices: resolveEconomyPrices(config.LW_ECON_PRICES),
-    maxWeeksPerRun: config.LW_ECON_MAX_WEEKS_PER_RUN,
+    ...govOptionsFromConfig(config),
     votingDays: config.LW_GOV_VOTING_DAYS,
     sanctionDays: config.LW_GOV_SANCTION_DAYS,
     voteWeights: resolveVoteWeights(config.LW_GOV_VOTE_WEIGHTS),

@@ -527,16 +527,19 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
   });
 
   it('decisão do guardião (parte 2): lei que zera as alíquotas a partir de W6 não zera o gasto; o tesouro pode ficar negativo, e a E6 espera o gasto da lei', async () => {
-    await pool.query(
-      `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
-       SELECT $1, 0, 0, spending_weekly_cents, shares_bps, 'decree:teste_zero' FROM fiscal_params ORDER BY id LIMIT 1`,
-      [P(6)],
-    );
     await closeCohortsUntil(at(7));
     const closed: Array<{ week: string; spend: Record<string, number>; tax: number }> = [];
     while (await withTransaction(pool, (c) => closeTreasuryWeek(c, at(6), GOV)));
     const treasury = await treasuryAccountId(pool);
     const before = Number((await getBalance(pool, { account_id: treasury })).balance_cents);
+    // Força o déficit: o gasto da lei passa do saldo (a calibração da economia muda o saldo de partida,
+    // então o teste não depende dele). A conta do tesouro tem de aceitar o saldo negativo.
+    const spending = Math.ceil(Math.max(before, 0) / 100) * 100 + 1_000_000;
+    await pool.query(
+      `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
+       SELECT $1, 0, 0, greatest(spending_weekly_cents, $2::bigint), shares_bps, 'decree:teste_zero' FROM fiscal_params ORDER BY id LIMIT 1`,
+      [P(6), spending],
+    );
     for (;;) {
       const s = await withTransaction(pool, (c) => closeTreasuryWeek(c, at(7), GOV));
       if (!s) break;
@@ -552,7 +555,7 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
     // o teste confere a baixa exata e não o sinal; a dívida pública aparece quando o saldo é menor que o gasto).
     const after = Number((await getBalance(pool, { account_id: treasury })).balance_cents);
     expect(after).toBe(before - Object.values(spendOf(law)).reduce((a, b) => a + b, 0));
-    expect(after).toBeLessThan(before);
+    expect(after).toBeLessThan(0);
     const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(6)));
     expect(e6.detail, JSON.stringify(e6.detail)).toMatchObject({ cohort_tax: [], spend: [] });
   });

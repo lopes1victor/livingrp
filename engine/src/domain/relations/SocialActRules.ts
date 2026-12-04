@@ -169,6 +169,7 @@ async function worldFacts(
     target_public_role: publicRoleOf(occ.rows.map((r) => r.title)),
     message_amounts_cents: amounts,
     gov: politics !== undefined,
+    ...(pol ? { speaker_is_deputy: pol.speaker_is_deputy } : {}),
     bill: (ref): BillFact | null => pol?.bill(ref) ?? null,
     office: (text) => pol?.office(text) ?? null,
     place_known: (t) => places.has(t),

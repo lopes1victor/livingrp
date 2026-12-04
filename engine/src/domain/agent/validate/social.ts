@@ -34,6 +34,8 @@ export interface SocialWorldFacts {
    * (padrão), o pedido de apoio passa como na versão sem governo, qualquer que seja o objeto.
    */
   gov?: boolean;
+  /** O falante tem mandato de deputado em exercício (só com o governo ligado): quem não é deputado não promete voto. */
+  speaker_is_deputy?: boolean;
 }
 
 export type SocialRejection =
@@ -43,6 +45,7 @@ export type SocialRejection =
   | 'bill_not_open'
   | 'office_not_found'
   | 'cannot_appoint'
+  | 'not_a_deputy'
   | 'not_a_party'
   | 'amount_mismatch'
   | 'deadline_missing'
@@ -87,6 +90,8 @@ export function checkSocialObject(act: SocialActKind, object: SocialObject | und
   if (!kinds.includes(object.kind)) return no('object_kind_invalid');
   switch (object.kind) {
     case 'vote': {
+      // Promessa de voto (o falante é o devedor): só quem vota, o deputado. O governador não promete voto.
+      if (act === 'promise' && facts.gov === true && facts.speaker_is_deputy === false) return no('not_a_deputy');
       const b = facts.bill(object.bill_ref);
       if (!b) return no('bill_not_found');
       return b.status === 'voting' ? ok : no('bill_not_in_voting');

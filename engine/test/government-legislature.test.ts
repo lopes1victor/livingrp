@@ -840,6 +840,31 @@ describe('fala, métricas', () => {
     ]);
   });
 
+  it('promessa de voto de quem não é deputado (o jogador) é recusada com not_a_deputy e não gera compromisso vote', async () => {
+    const t = plus(T1, 40 * DAY);
+    const bill = await withTransaction(pool, (c) => openBill(c, GOV, { authorRef: 'party:popular', title: 'Teste not_a_deputy', effects: INCOME_900 as never, at: t, causedBy: `event:${randomUUID()}` }));
+    const noDep = { target_public_role: null, message_amounts_cents: [], bill: () => ({ status: 'voting' as const }), office: () => null, place_known: () => false, task: () => null, person_known: () => false, gov: true };
+    const vote = { kind: 'vote', bill_ref: String(bill.number), position: 'yes' } as const;
+    // Validador puro: promessa de quem não é deputado recusada; de deputado e pedido de voto (ask_support) seguem.
+    expect(checkSocialObject('promise', vote, { ...noDep, speaker_is_deputy: false })).toEqual({ ok: false, reason: 'not_a_deputy' });
+    expect(checkSocialObject('promise', vote, { ...noDep, speaker_is_deputy: true })).toEqual({ ok: true });
+    expect(checkSocialObject('ask_support', vote, { ...noDep, speaker_is_deputy: false })).toEqual({ ok: true });
+    // No motor: o jogador diz "voto sim no projeto N" a um NPC.
+    const npc = (await pool.query<{ h: string }>(`SELECT holder_citizen_id AS h FROM mandates WHERE office_code LIKE 'state.deputy.los_santos.%' AND status = 'active' ORDER BY office_code LIMIT 1`)).rows[0]!.h;
+    const text = `voto sim no projeto ${bill.number}`;
+    const eventId = randomUUID();
+    const turn = { parser: 'rules', social_acts: classifySocial(text, { gov: true }).map((a) => ({ act: a.act, intensity: a.intensity, ...(a.object ? { object: a.object } : {}) })) } as unknown as ParsedTurn;
+    const decision = { outcome: 'reply_only', reasons: [], plan: [], primary_intent: 'smalltalk', reply_facts: {} } as unknown as Decision;
+    const before = await count(`SELECT count(*) AS n FROM commitments WHERE debtor_ref = 'citizen:' || $1 AND object->>'kind' = 'vote'`, [player]);
+    await withTransaction(pool, (c) =>
+      new SocialActRules(REL, undefined, politics).apply(c, { eventId, npcId: npc, speakerId: player, speakerLabel: 'Governador', text, turn, decision, at: plus(t, HOUR), ingestSeq: '1', npcPhone: '5550000003', speakerQboxId: 'QBXGOV' }),
+    );
+    expect((await pool.query(`SELECT act, status, rejected_reason FROM social_acts WHERE inbound_event_id = $1 AND act = 'promise'`, [eventId])).rows).toEqual([
+      { act: 'promise', status: 'registered', rejected_reason: 'not_a_deputy' },
+    ]);
+    expect(await count(`SELECT count(*) AS n FROM commitments WHERE debtor_ref = 'citizen:' || $1 AND object->>'kind' = 'vote'`, [player])).toBe(before);
+  });
+
   it('GOV-19: /metrics só com contagens globais, sem id, nome, voto nominal nem valor', async () => {
     const m = await collectMetrics(pool, { windowS: 3600, virtualDays: 1 });
     const g = m.government;

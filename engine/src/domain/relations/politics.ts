@@ -8,6 +8,8 @@ import type { BillFact, SocialObject } from '../agent/index.js';
 export interface PoliticalFacts {
   bill(ref: string): BillFact | null;
   office(text: string): { speaker_can_appoint: boolean } | null;
+  /** O falante tem mandato de deputado em exercício (a promessa de voto é de quem vota). */
+  speaker_is_deputy: boolean;
 }
 
 export interface LobbyInput {
