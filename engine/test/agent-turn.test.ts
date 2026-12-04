@@ -1096,3 +1096,62 @@ describe('esperas de backoff não vazam para o teste seguinte (PR #65)', () => {
     expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new TurnDeadlineError(400)) });
   });
 });
+
+describe('canal presencial (extensão conversa-presencial)', () => {
+  const say = async (npc: Npc) => {
+    const { rows } = await db.pool.query<{ type: string; payload: Record<string, unknown> }>(
+      `SELECT type, payload FROM bridge_commands WHERE type = 'npc.say' AND payload->>'npc_citizen_id' = $1 ORDER BY seq`,
+      [npc.id],
+    );
+    return rows;
+  };
+
+  it('presencial: a resposta sai como npc.say (texto + tom), nunca como SMS', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await send(ev);
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept' });
+    expect(await replies(npc)).toEqual([]);
+    const s = await say(npc);
+    expect(s).toHaveLength(1);
+    expect(s[0]!.payload).toMatchObject({ npc_citizen_id: npc.id, to_citizenid: boss.citizenid, tone: 'concordar' });
+    expect(String(s[0]!.payload.text)).toMatch(ACCEPT_RE);
+    // As tarefas e os comandos físicos são os mesmos do SMS.
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER', status: 'en_route' }]);
+  });
+
+  it('presencial: conversa fiada de saudação sai com tom "saudacao"', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'oi Carlos, tudo bem?');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await send(ev);
+    const s = await say(npc);
+    expect(s).toHaveLength(1);
+    expect(s[0]!.payload).toMatchObject({ tone: 'saudacao' });
+  });
+
+  it('presencial: recusa (fora do expediente) vira npc.say com tom "recusar"', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY, status: 'alive' });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await send(ev);
+    expect(await replies(npc)).toEqual([]);
+    const s = await say(npc);
+    expect(s).toHaveLength(1);
+    expect(['recusar', 'neutro', 'reclamar']).toContain(String(s[0]!.payload.tone));
+  });
+
+  it('SMS (sem canal) continua igual: phone.send_message e nenhum npc.say', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'oi Carlos');
+    await send(ev);
+    expect((await replies(npc)).length).toBe(1);
+    expect(await say(npc)).toEqual([]);
+  });
+});

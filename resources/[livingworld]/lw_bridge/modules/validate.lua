@@ -22,6 +22,8 @@ M.COMMAND_TYPES = {
     -- extensão patrol (polícia física, Leva 1): viatura que patrulha e aborda um alvo.
     ['npc.patrol'] = true,
     ['npc.stop_target'] = true,
+    -- conversa-presencial: fala presencial do NPC (legenda + fala ambiente). Sempre com handler.
+    ['npc.say'] = true,
 }
 
 local function is_short_string(v, max)

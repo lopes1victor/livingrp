@@ -1,0 +1,115 @@
+-- Conversa presencial (extensão conversa-presencial): o jogador, a até lw_talk_range_m de um NPC materializado que
+-- tem número (contato), abre uma caixa de texto (/falar ou tecla); o texto entra no MESMO pipeline do
+-- agente que o SMS usa (phone.message.inbound com channel "presencial"). A resposta volta como o
+-- comando npc.say: legenda nativa + fala ambiente do ped (client/talk.lua). Sem áudio (TTS: backlog).
+-- A lógica fica em modules/talk/*.lua; aqui só natives e net events.
+-- Convars: lw_talk_enabled (0), lw_talk_range_m (5.0), lw_talk_rate_ms (2000).
+local Speech = require 'modules.talk.speech'
+local Talk = require 'modules.talk.service'
+local Throttle = require 'modules.throttle'
+local Qbox = require 'server.qbox'
+local uuid = require 'modules.uuid'
+
+local M = {}
+
+local SESSION_TTL_MS = 60000
+
+---@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), directory: table, get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, npcs: fun(): table[], ped_net_of: fun(citizen_id: string): integer? }
+function M.start(deps)
+    local enabled = GetConvarInt('lw_talk_enabled', 0) == 1
+    local range_m = tonumber(GetConvar('lw_talk_range_m', tostring(Talk.DEFAULT_RANGE_M))) or Talk.DEFAULT_RANGE_M
+    if range_m < 1.0 then range_m = 1.0 elseif range_m > 15.0 then range_m = 15.0 end
+    local rate_ms = GetConvarInt('lw_talk_rate_ms', 2000)
+
+    -- NPC -> jogador: legenda + fala ambiente. Sempre registrado (o motor só manda se o jogador falou).
+    deps.dispatcher:register('npc.say', function(cmd)
+        local say, err = Speech.parse_say(cmd.payload)
+        if not say then return 'rejected', 'invalid_payload:' .. tostring(err) end
+        local src = deps.get_source(say.to_citizenid)
+        if not src then return 'ok', 'player_offline', { shown = false } end
+        local plan = Speech.plan(say)
+        local ped_net = deps.ped_net_of(say.npc_citizen_id)
+        local entry = deps.directory:by_citizen(say.npc_citizen_id)
+        TriggerClientEvent('lw_bridge:talk:say', src, {
+            ped_net_id = ped_net,
+            name = entry and entry.display_name or nil,
+            parts = plan.parts,
+            speech = plan.speech,
+        })
+        return 'ok', nil, { shown = true, spoke = ped_net ~= nil }
+    end)
+
+    local sessions = Talk.Sessions.new({ gen_token = uuid.v4, ttl_ms = SESSION_TTL_MS })
+    local open_throttle = Throttle.new(rate_ms)
+    local send_throttle = Throttle.new(rate_ms)
+
+    local function player_coords(src)
+        local ped = GetPlayerPed(src)
+        if not ped or ped == 0 or not DoesEntityExist(ped) then return nil end
+        local c = GetEntityCoords(ped)
+        return { x = c.x, y = c.y, z = c.z }
+    end
+
+    local function target_for(src, range)
+        local me = player_coords(src)
+        if not me then return nil end
+        return Talk.pick_target(me, deps.npcs(), function(cid) return deps.directory:by_citizen(cid) end, range)
+    end
+
+    local function notify(src, text)
+        lib.notify(src, { title = 'Conversa', description = text, type = 'inform' })
+    end
+
+    -- Passo 1: o cliente pediu para falar. O servidor escolhe o NPC (nunca o cliente).
+    RegisterNetEvent('lw_bridge:talk:open', function()
+        local src = source
+        if not enabled or not deps.get_citizenid(src) then return end
+        if not open_throttle:allow(src, GetGameTimer()) then return end
+        local target = target_for(src, range_m)
+        if not target then
+            notify(src, 'Não tem ninguém por perto para conversar.')
+            return
+        end
+        local token = sessions:open(src, target.citizen_id, GetGameTimer())
+        TriggerClientEvent('lw_bridge:talk:prompt', src, token, target.entry.display_name)
+    end)
+
+    -- Passo 2: o texto digitado. Reconfere o token, o alcance e o número do jogador.
+    RegisterNetEvent('lw_bridge:talk:say', function(token, text)
+        local src = source
+        if not enabled then return end
+        local citizen_id, why = sessions:take(token, src, GetGameTimer())
+        if not citizen_id then
+            deps.log('debug', 'conversa presencial: token recusado (' .. tostring(why) .. ')')
+            return
+        end
+        if not send_throttle:allow(src, GetGameTimer()) then return end
+        local citizenid = deps.get_citizenid(src)
+        if not citizenid then return end
+        local target = target_for(src, range_m + Talk.SEND_SLACK_M)
+        if not target or target.citizen_id ~= citizen_id then
+            notify(src, 'Você se afastou, a conversa não foi enviada.')
+            return
+        end
+        local okp, player = pcall(function() return exports.qbx_core:GetPlayer(src) end)
+        local id = okp and Qbox.identity(player) or nil
+        local payload, reason = Talk.message_event(id, target.entry, text)
+        if not payload then
+            deps.log('warn', 'conversa presencial descartada: ' .. tostring(reason))
+            if reason == 'player_without_phone' then notify(src, 'Você precisa de um número de celular para conversar.') end
+            return
+        end
+        deps.emit('phone.message.inbound', payload)
+    end)
+
+    AddEventHandler('playerDropped', function()
+        local src = source
+        sessions:forget(src)
+        open_throttle:forget(src)
+        send_throttle:forget(src)
+    end)
+
+    deps.log('info', ('conversa presencial: %s (alcance %.1f m)'):format(enabled and 'ligada' or 'desligada', range_m))
+end
+
+return M

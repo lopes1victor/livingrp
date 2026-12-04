@@ -218,6 +218,14 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 | F27 | Condição do carro | `materialize` com `vehicle.condition {engine_health:300, body_health:500}` (via `raw`) | `GetVehicleEngineHealth` ≈ 300 no dono; trocar de dono não conserta o carro |
 | F28 | Bucket | jogador num routing bucket ≠ 0 (ex.: `/setbucket` do txAdmin) e `materialize` | carro e ped criados no bucket do jogador (`GetEntityRoutingBucket`), sem aparecer para quem está no bucket 0 |
 
+### 3.x Conversa presencial (conversa-presencial)
+
+1. Com `set lw_talk_enabled 1`, materialize um NPC com número (ex.: pedir o Carlos) e chegue a menos de 5 m dele (ou entre no carro dele).
+2. `/falar` (ou a tecla em Configurações > Teclas > FiveM): abre a caixa do ox_lib "Falar com <nome>". Longe do NPC, aparece "Não tem ninguém por perto".
+3. Digite "oi": o motor recebe `phone.message.inbound` com `channel: presencial` e responde `npc.say` (`tone: saudacao`). A legenda aparece embaixo e o ped fala (ou fica em silêncio, sem erro, se não tiver a fala).
+4. Com o passageiro a bordo: "para aqui", "cancela", "anda logo" e "quanto falta?" funcionam como no SMS; a resposta vem em legenda, não em SMS.
+5. Resposta longa quebra em várias legendas em sequência.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

@@ -80,7 +80,7 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
   'player.dropped': { show: ['citizenid'], hide: ['reason'] },
   'player.position': { show: ['citizenid', 'coords', 'heading', 'in_vehicle_net_id'], hide: [] },
   'phone.message.inbound': {
-    show: ['from_citizenid', 'has_embed', 'npwd_conversation_id', 'npwd_message_id'],
+    show: ['from_citizenid', 'has_embed', 'channel', 'npwd_conversation_id', 'npwd_message_id'],
     hide: ['from_number', 'to_number', 'text'],
   },
   'phone.call.inbound': { show: ['from_citizenid', 'outcome'], hide: ['from_number', 'to_number'] },
@@ -130,6 +130,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   // from_number é número de NPC (§4), público no jogo; o do jogador e o texto não.
   'phone.send_message': { show: ['from_number', 'to_citizenid'], hide: ['to_number', 'text'] },
   'phone.suggest_contact': { show: ['to_citizenid', 'number', 'display_name', 'avatar_url'], hide: [] },
+  'npc.say': { show: ['npc_citizen_id', 'to_citizenid', 'tone'], hide: ['text'] },
   // reason é texto (ex.: "salário de Fulano"): sempre mascarado.
   'money.charge_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
@@ -152,6 +153,7 @@ export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
   'npc.dematerialize': { show: ['coords', 'heading', 'hidden', 'vehicle_condition'], hide: [] },
   'phone.send_message': { show: ['delivered', 'online', 'uncertain'], hide: [] },
   'phone.suggest_contact': { show: ['shown'], hide: [] },
+  'npc.say': { show: ['shown', 'spoke'], hide: [] },
   'money.charge_player': { show: ['charged', 'uncertain'], hide: [] },
   'money.pay_player': { show: ['paid', 'uncertain'], hide: [] },
   'gov.panel': { show: ['shown'], hide: [] },

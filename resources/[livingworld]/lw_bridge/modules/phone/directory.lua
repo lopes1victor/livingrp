@@ -101,6 +101,18 @@ function Directory:lookup(v)
     return n and self.by_number[n] or nil
 end
 
+---Entrada do NPC pelo citizen_id (conversa presencial). Varredura linear: ≤ MAX_ENTRIES e só no clique.
+---@param citizen_id any
+---@return table? entry
+function Directory:by_citizen(citizen_id)
+    if type(citizen_id) ~= 'string' then return nil end
+    local id = citizen_id:lower()
+    for _, e in pairs(self.by_number) do
+        if e.citizen_id == id then return e end
+    end
+    return nil
+end
+
 ---@return string[] numbers ordenados
 function Directory:numbers()
     local out = {}
