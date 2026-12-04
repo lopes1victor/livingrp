@@ -191,9 +191,10 @@ describe('regra de viaturas e rota', () => {
     expect(patrolRoute(HOME, 250, 1)).toEqual(a); // determinística
   });
 
-  it('a verba de segurança da W02 vem da lei fiscal do seed (W01: nenhuma)', async () => {
-    expect((await weeklySecurityBudget(pool, PLAY_VT)).weekly_cents).toBeGreaterThan(0);
-    expect(await weeklySecurityBudget(pool, SEED_VT)).toEqual({ week: '2027-W01', weekly_cents: 0, initial_week: false, revenue_cents: null });
+  it('a verba de segurança da W02 vem da lei fiscal do seed; a W01 (antes da 1ª lei) usa a mesma lei', async () => {
+    const w2 = await weeklySecurityBudget(pool, PLAY_VT);
+    expect(w2.weekly_cents).toBeGreaterThan(0);
+    expect(await weeklySecurityBudget(pool, SEED_VT)).toEqual({ week: '2027-W01', weekly_cents: w2.weekly_cents, initial_week: false, revenue_cents: null });
   });
 });
 

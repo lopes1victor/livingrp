@@ -12,6 +12,8 @@ export interface AssembleInput {
   received_at: string;
   now_virtual: string;
   self_state: AgentContext['self_state'];
+  /** Vínculo que o NPC sabe ter com o contato sem emprego (ex.: o governador que ele serve). */
+  requester_relationship?: string;
   /** Proposta viva do NPC para este solicitante (a mais recente), lida pelo motor. */
   pending_offer?: PendingOfferSummary;
 }
@@ -87,7 +89,7 @@ export class BasicContextAssembler implements ContextAssembler {
       now_virtual: input.now_virtual,
       self_state: input.self_state,
       active_tasks: [],
-      requester: { known_as: input.requester_label },
+      requester: { known_as: input.requester_label, ...(input.requester_relationship ? { relationship: input.requester_relationship } : {}) },
       memories: [],
       recent_dialogue: await readRecentDialogue(client, input.npc_citizen_id, input.requester_citizen_id, input.now_virtual),
       ...(input.pending_offer ? { pending_offer: input.pending_offer } : {}),

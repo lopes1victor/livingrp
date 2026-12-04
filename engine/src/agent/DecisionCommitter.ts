@@ -246,6 +246,11 @@ function withPrincipal<R extends { has_active_contract: boolean; label: string }
   return d?.principal ? { ...req, has_active_contract: true, label: d.principalLabel ?? req.label } : req;
 }
 
+/** Vínculo do principal no contexto do parser: a pessoa sabe quem é e trabalha para ele. */
+export function principalRelationship(label: string): string {
+  return `${label} em exercício, a quem a pessoa serve no trabalho (chefe dela; ela sabe bem quem é)`;
+}
+
 /** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
 interface ReplyTarget {
   from_number: string;
@@ -779,6 +784,8 @@ export class AgentService {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_label: req.label,
+      // Equipe do governo: o parser sabe que quem escreve é o governador que a pessoa serve.
+      ...(req.relation === 'governor' || delegate?.principal ? { requester_relationship: principalRelationship(req.label) } : {}),
       message_text: msg.text,
       received_at: route.receivedAt.toISOString(),
       now_virtual: vt.toISOString(),
