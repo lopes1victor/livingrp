@@ -224,24 +224,30 @@ local function run_materialize(entry, job, p)
     local bucket = GetPlayerRoutingBucket(src)
     local me = player_coords(src)
     if not me then return abort('failed', 'player_unreachable') end
-    if geo.dist2d(me, p.anchor) > cfg.max_spawn_m + p.max_snap_m then
-        return abort('failed', 'no_hidden_spawn')
-    end
+    -- Âncora fora da faixa de spawn (bug 16): colada no jogador ou longe demais -> empurra para
+    -- dentro da faixa, ao longo da reta jogador -> âncora (o motor também faz isto).
+    local anchor = SpawnPick.push_anchor(p.anchor, me, cfg.min_spawn_m + 30.0, cfg.max_spawn_m - 30.0)
 
-    local raw = client_call('lw_bridge:physical:probe', src, cfg.probe_timeout_ms, { anchor = p.anchor, n = 30 })
-    if stale(job) then return release_if_orphan() end
-    if type(raw) ~= 'table' then return abort('failed', 'probe_timeout') end
-
-    local everyone = players_in_bucket(bucket)
-    me = player_coords(src) or me
-    local others = {}
-    for _, pl in ipairs(everyone) do
-        if pl.src ~= src then others[#others + 1] = pl.coords end
+    -- Antes de desistir, amplia o raio máximo e o desvio da âncora (nunca o mínimo nem a invisibilidade).
+    local picks, rejected, raw
+    for n_try, att in ipairs(SpawnPick.attempts({ min_spawn_m = cfg.min_spawn_m, max_spawn_m = cfg.max_spawn_m, max_snap_m = p.max_snap_m })) do
+        raw = client_call('lw_bridge:physical:probe', src, cfg.probe_timeout_ms, { anchor = anchor, n = att.nodes })
+        if stale(job) then return release_if_orphan() end
+        if type(raw) ~= 'table' then return abort('failed', 'probe_timeout') end
+        me = player_coords(src) or me
+        local others = {}
+        for _, pl in ipairs(players_in_bucket(bucket)) do
+            if pl.src ~= src then others[#others + 1] = pl.coords end
+        end
+        picks, rejected = SpawnPick.pick(raw, {
+            player = me, anchor = anchor, others = others,
+            min_spawn_m = cfg.min_spawn_m, max_spawn_m = att.max_spawn_m, max_snap_m = att.max_snap_m,
+        })
+        if #picks > 0 then
+            if n_try > 1 then log('info', ('%s: ponto escondido só com o raio ampliado (tentativa %d)'):format(entry.citizen_id, n_try)) end
+            break
+        end
     end
-    local picks, rejected = SpawnPick.pick(raw, {
-        player = me, anchor = p.anchor, others = others,
-        min_spawn_m = cfg.min_spawn_m, max_spawn_m = cfg.max_spawn_m, max_snap_m = p.max_snap_m,
-    })
     if #picks == 0 then
         local why = {}
         for k, v in pairs(rejected) do why[#why + 1] = k .. '=' .. v end
@@ -344,7 +350,12 @@ local function run_dematerialize(entry, job, p)
         local snap = Spawn.snapshot(entry.ped, entry.veh)
         local delete, detail = false, p.internal_detail
         if has_passenger(entry) then
-            -- jogador a bordo: nunca apagar com ele dentro (seria teleporte visível). Espera sair.
+            -- jogador a bordo: nunca apagar com ele dentro (seria teleporte visível). Freia e espera sair.
+            if not entry.safe_stopped and entry.ped then
+                entry.safe_stopped = true
+                if entry.health then entry.health:stop_drive() end
+                set_drive(entry, { op = 'stop' })
+            end
             if timed_out then
                 finish(entry, job, 'failed', 'passenger_aboard')
                 despawn_aborted(entry)
@@ -362,6 +373,10 @@ local function run_dematerialize(entry, job, p)
             elseif far and not visible_to_someone(entry, snap.coords) then
                 delete = true -- inclusive carro quebrado: espera ficar escondido (não some à vista)
             elseif timed_out and far then
+                delete, detail = true, detail or 'forced'
+            elseif now - t0 >= p.timeout_s * 2000 and p.mode ~= 'now' then
+                -- Último recurso (bug 14): o NPC não conseguiu sair da vista (preso, jogador colado) e
+                -- ficaria parado para sempre; já passou o dobro do prazo, apaga mesmo à vista.
                 delete, detail = true, detail or 'forced'
             end
             if stale(job) then return end
@@ -384,6 +399,7 @@ local function run_dematerialize(entry, job, p)
 
         if not moved_away and entry.has_vehicle and not entry.broken and not has_passenger(entry) then
             moved_away = true
+            entry.safe_stopped = nil
             local st = Style.resolve('normal')
             if p.away_hint then
                 set_drive(entry, { op = 'longrange', x = p.away_hint.x, y = p.away_hint.y, z = p.away_hint.z,
@@ -442,10 +458,9 @@ local function make_handler(cmd_type)
         if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player') and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
         end
-        -- Jogador dentro do carro: nem when_hidden nem now apagam com ele a bordo.
-        if cmd_type == 'npc.dematerialize' and entry.veh and has_passenger(entry) then
-            return 'rejected', 'passenger_aboard'
-        end
+        -- Jogador dentro do carro (bug 18: "cancela"/"para aqui" a bordo): nunca apaga com ele dentro,
+        -- mas PARA o carro com segurança e espera ele sair (run_dematerialize); com o jogador ainda
+        -- dentro no prazo, responde failed passenger_aboard.
 
         supersede(entry)
         entry.task_id = p.task_id

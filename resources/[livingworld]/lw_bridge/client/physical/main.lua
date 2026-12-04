@@ -3,7 +3,7 @@
 -- servidor no state bag 'lw:drive' quando é o dono do ped. Não decide nada e não cria entidades.
 -- Tudo o que ele devolve é revalidado no servidor (distâncias, limites do mapa).
 
-local MAX_NODES = 30
+local MAX_NODES = 60 -- a ponte pede 30 e, ao ampliar o raio antes de desistir, 60
 -- GetNthClosestVehicleNodeWithHeading: nodeFlags 4 = sem slip lanes; sem a flag 1, nós desligados
 -- (trilhas, vias fechadas) ficam de fora (revisão do ADR: 1 = INCLUDE_SWITCHED_OFF_NODES).
 local NODE_FLAGS = 4
@@ -109,6 +109,8 @@ local function hazard(veh, on)
     SetVehicleIndicatorLights(veh, 1, on)
 end
 
+local radio_off = {} -- veículo -> true (já forçado a OFF por este cliente)
+
 local function apply(ped, st)
     local veh = entity_from_net(st.veh)
     if veh == 0 then veh = GetVehiclePedIsIn(ped, false) end
@@ -119,6 +121,12 @@ local function apply(ped, st)
     SetDriverAbility(ped, tonumber(st.ability) or 1.0)
     SetDriverAggressiveness(ped, tonumber(st.aggressiveness) or 0.0)
     if veh == 0 or not DoesEntityExist(veh) then return end
+    -- Rádio do carro do NPC nasce DESLIGADO (bug 10), uma vez por carro: o passageiro pode ligar
+    -- depois pela roda de rádio e a próxima intenção de direção não o desliga de novo.
+    if not radio_off[veh] then
+        radio_off[veh] = true
+        SetVehRadioStation(veh, 'OFF')
+    end
     local fuel = tonumber(Entity(veh).state.fuel)
     if fuel then SetVehicleFuelLevel(veh, fuel + 0.0) end -- combustível nativo segue o state bag (ox_fuel)
     apply_condition(veh)

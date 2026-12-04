@@ -305,7 +305,7 @@ export const commandPayloadSchemas = {
     task_id: z.uuid(),
     destination: coordsSchema,
     arrive_radius_m: z.number().min(1).max(200).optional(),
-    driving_style: z.enum(['normal', 'careful']).optional(),
+    driving_style: z.enum(['normal', 'careful', 'rush']).optional(),
     target_citizenid: cmdCitizenid.optional(),
     passenger_citizenid: cmdCitizenid.optional(),
     park: z.boolean().optional(),

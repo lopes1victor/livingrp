@@ -18,6 +18,36 @@ M.DEFAULTS = {
     wrong_way_penalty_m = 50.0,
 }
 
+---Empurra a âncora para a faixa [min_m, max_m] do jogador, ao longo da reta jogador -> âncora
+---(bug 16: âncora colada no jogador não tem nó escondido além de min_spawn_m). Sem direção
+---conhecida (âncora em cima do jogador), usa o eixo x.
+---@param anchor table { x, y, z }
+---@param player table { x, y, z }
+---@param min_m number
+---@param max_m number
+---@return table anchor { x, y, z }
+function M.push_anchor(anchor, player, min_m, max_m)
+    local dx, dy = anchor.x - player.x, anchor.y - player.y
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d >= min_m and d <= max_m then return { x = anchor.x, y = anchor.y, z = anchor.z } end
+    local target = math.min(max_m, math.max(min_m, d))
+    local ux, uy = 1.0, 0.0
+    if d > 1e-6 then ux, uy = dx / d, dy / d end
+    return { x = player.x + ux * target, y = player.y + uy * target, z = anchor.z }
+end
+
+---Tentativas de escolha do ponto, da mais estrita à mais larga: antes de desistir (no_hidden_spawn),
+---amplia o raio máximo (sempre < 424, escopo OneSync) e o desvio da âncora, e pede mais nós ao cliente.
+---A regra de invisibilidade e o raio MÍNIMO nunca são relaxados.
+---@param base { min_spawn_m: number, max_spawn_m: number, max_snap_m: number }
+---@return table[] attempts { max_spawn_m, max_snap_m, nodes }
+function M.attempts(base)
+    return {
+        { max_spawn_m = base.max_spawn_m, max_snap_m = base.max_snap_m, nodes = 30 },
+        { max_spawn_m = math.min(base.max_spawn_m + 60.0, 410.0), max_snap_m = math.min(base.max_snap_m * 2.0, 600.0), nodes = 60 },
+    }
+end
+
 ---O ponto está escondido da câmera do jogador relevante?
 ---Fora do cone (ângulo > FOV/2 + margem) OU (linha de visão bloqueada E esfera não visível).
 ---@param c table candidato medido pelo cliente

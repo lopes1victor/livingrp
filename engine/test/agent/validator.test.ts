@@ -129,7 +129,7 @@ describe('Validator: aceite', () => {
       CFG,
     );
     expect(status).toMatchObject({ outcome: 'reply_only', reply_facts: { eta_minutes: 7 } });
-    expect(replyOf(status)).toBe('Tô a caminho, chego em uns 7 minutos.');
+    expect(replyOf(status)).toBe('Tô indo te buscar, chego em uns 7 minutos.');
     expect(checkReply(replyOf(status), status)).toEqual([]);
   });
 
@@ -222,12 +222,19 @@ describe('Validator: um caso por código de recusa', () => {
     expect(run('vem me buscar na prefeitura', { activity: { name: 'dormindo', interruptible: false } }).reasons).toEqual(['R04_NPC_UNAVAILABLE']);
   });
 
-  it('R05: novo DRIVE_TO com DRIVE_TO ativo é recusado (decisão do slice)', () => {
+  it('R05: DRIVE_TO com DRIVE_TO ativo de OUTRO solicitante é recusado (decisão do slice)', () => {
     const d = run('me leva pra casa', {
-      tasks: [{ task_id: 'd', type: 'DRIVE_TO', status: 'en_route', is_movement: true, requester_citizen_id: PLAYER, chain_id: null }],
+      tasks: [{ task_id: 'd', type: 'DRIVE_TO', status: 'en_route', is_movement: true, requester_citizen_id: 'outro-cidadao', chain_id: null }],
     });
     expect(d).toMatchObject({ outcome: 'decline', reasons: ['R05_MOVEMENT_TASK_ACTIVE'], plan: [] });
     expect(replyOf(d)).toMatch(/cancela e me pede de novo/);
+  });
+
+  it('R05: a própria corrida do solicitante em andamento vira reply_only com o status (bug 4)', () => {
+    const d = run('me leva pra casa', {
+      tasks: [{ task_id: 'd', type: 'DRIVE_TO', status: 'en_route', is_movement: true, requester_citizen_id: PLAYER, chain_id: null }],
+    });
+    expect(d).toMatchObject({ outcome: 'reply_only', reasons: ['R05_MOVEMENT_TASK_ACTIVE'], plan: [] });
   });
 
   it('R14: ACCEPT_JOB sem salário → negotiate(salary) pela reserva; com salário → confirmação, nunca aceite direto', () => {

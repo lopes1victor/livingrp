@@ -202,7 +202,7 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 | F11 | Desmaterializar escondido | `dematerialize` com você olhando o carro | NPC sai vagando; some só fora da sua visão e a ≥ 120 m: `dematerialized` + `ok {hidden:true, vehicle_condition}` |
 | F12 | Desmaterializar forçado | `dematerialize --timeout 10` e siga o carro de longe (> 120 m), olhando | após 10 s: `ok` com `detail:"forced"`, `hidden:false` |
 | F13 | `now` | `dematerialize --now` | apaga na hora (`detail:"now"`) |
-| F14 | Passageiro a bordo | entre no carro do NPC (está destrancado) e mande `dematerialize` | `rejected passenger_aboard`; eventos `player_entered_vehicle`/`player_left_vehicle`; ao sair, o carro tranca |
+| F14 | Passageiro a bordo | entre no carro do NPC (está destrancado) com ele dirigindo e mande `dematerialize` | o carro **freia e para** (pisca-alerta) e nada é apagado com você dentro; ao sair, ele some (ou `failed passenger_aboard` se estourar `--timeout`); eventos `player_entered_vehicle`/`player_left_vehicle`; ao sair, o carro tranca |
 | F15 | Jogador cai | `drive --follow CID` e desconecte | `player_unreachable {detail:"dropped"}` + `failed player_dropped`; o carro para |
 | F16 | Fora do escopo | `/tp` para 2 km | após 10 s: `left_relevance`; `dematerialize` apaga direto (órfão) |
 | F17 | Reinício da ponte | com o NPC no mundo: `restart lw_bridge` | nenhuma entidade da ponte sobra; `dematerialized {detail:"bridge_restart"}` com `task_id`/`command_id` do registro do servidor (KVP); comando que estava em execução, se reentregue, recebe `failed bridge_restart` (nunca reexecuta). Uma entidade **sua** marcada à mão com `lw:citizen_id` (script de cliente) é **ignorada** (não apagada) e aparece no log como marca fora do registro |

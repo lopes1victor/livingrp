@@ -286,7 +286,7 @@ describe('turno do agente', () => {
     await worker.drain();
     expect(results.flatMap((r) => r.accepted).sort()).toEqual([e1.id, e2.id].sort());
     const outcomes = [...(await decisionOf(e1.id)), ...(await decisionOf(e2.id))].map((d) => d.outcome).sort();
-    expect(outcomes).toEqual(['accept', 'decline']);
+    expect(outcomes).toEqual(['accept', 'reply_only']);
     const active = (await tasksOf(npc)).filter((t) => ['accepted', 'en_route', 'arrived', 'in_progress'].includes(t.status));
     expect(active).toHaveLength(1);
   });
@@ -643,7 +643,7 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     const [d3] = await decisionOf(elsewhere.id);
     // Na ordem de chegada: a 1ª aceita e a 2ª é recusada por já haver deslocamento ativo.
     expect(d1).toMatchObject({ outcome: 'accept' });
-    expect(d2).toMatchObject({ outcome: 'decline', reasons: ['R05_MOVEMENT_TASK_ACTIVE'] });
+    expect(d2).toMatchObject({ outcome: 'reply_only', reasons: ['R05_MOVEMENT_TASK_ACTIVE'] });
     expect(d1.created_at.getTime()).toBeLessThanOrEqual(d2.created_at.getTime());
     // O outro NPC roda em paralelo: decide antes da 1ª (que está presa no parse lento).
     expect(d3).toMatchObject({ outcome: 'accept' });
@@ -662,7 +662,7 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     expect(await agent.processInbound(second.id)).toEqual({ status: 'deferred' });
     expect(await decisionOf(second.id)).toEqual([]);
     expect(await agent.processInbound(first.id)).toMatchObject({ status: 'decided', outcome: 'accept' });
-    expect(await agent.processInbound(second.id)).toMatchObject({ status: 'decided', outcome: 'decline' });
+    expect(await agent.processInbound(second.id)).toMatchObject({ status: 'decided', outcome: 'reply_only' });
   });
 
   it('recusa sem tarefa pelo worker: decline com zero tarefas e zero comandos físicos; só a resposta, causada pela decisão', async () => {

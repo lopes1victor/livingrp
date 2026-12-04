@@ -15,6 +15,8 @@ M.DEFAULTS = {
     lw_money_kvp_ttl_days = 30, -- retenção das idempotency_key aplicadas (KVP money:*)
     lw_deadline_grace_s = 2,    -- tolerância de relógio no deadline
     lw_debug = 0,
+    lw_sync_game_clock = 0,      -- 1 = força o relógio do jogo à hora virtual do motor (bug 1)
+    lw_sync_game_clock_s = 60,
 }
 
 local function clamp(v, lo, hi)
@@ -47,6 +49,8 @@ function M.load(get_string, get_int)
         money_kvp_ttl_days = clamp(get_int('lw_money_kvp_ttl_days', d.lw_money_kvp_ttl_days), 1, 3650),
         deadline_grace_s = clamp(get_int('lw_deadline_grace_s', d.lw_deadline_grace_s), 0, 60),
         debug = get_int('lw_debug', d.lw_debug) ~= 0,
+        sync_game_clock = get_int('lw_sync_game_clock', d.lw_sync_game_clock) ~= 0,
+        sync_game_clock_s = clamp(get_int('lw_sync_game_clock_s', d.lw_sync_game_clock_s), 10, 3600),
     }
 end
 

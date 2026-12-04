@@ -63,6 +63,20 @@ export const configFields = z
     LW_POP_DEMOTION_RECENT_DAYS: z.coerce.number().int().min(1).max(365).default(30),
     // Raio (m) entre a posição lógica do NPC e o jogador em que o PICKUP fora de cena materializa.
     LW_MATERIALIZE_RADIUS_M: z.coerce.number().positive().max(2000).default(300),
+    // Âncora de materialização (bug 16): distância mínima/máxima ao jogador (m). Mínimo acima do
+    // lw_npc_min_spawn_m da ponte (120) com folga; máximo abaixo do lw_npc_max_spawn_m (350).
+    // Antecedência (s): o PICKUP materializa antes de entrar no raio (o tick rápido é de 60 s
+    // virtuais; sem isso o carro "pula" o raio e o 3 min de demora do bug 5).
+    LW_MATERIALIZE_MIN_DISTANCE_M: z.coerce.number().min(50).max(400).default(150),
+    LW_MATERIALIZE_MAX_DISTANCE_M: z.coerce.number().min(100).max(420).default(330),
+    LW_MATERIALIZE_LEAD_S: z.coerce.number().min(0).max(600).default(90),
+    // Apressar (urgência alta): desligado por padrão. Ligado, materializa mais perto/cedo e dirige
+    // mais agressivo; custo = irritação do NPC e teto de pedidos por dia virtual.
+    LW_RUSH_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    LW_RUSH_MAX_PER_DAY: z.coerce.number().int().min(1).max(50).default(3),
     // Densidade física (F3-08, documento §5.5): teto de NPCs materializados por região (10–20) e
     // minutos reais de teto cheio até virar alerta (system_alerts physical.region_density_full).
     LW_PHYS_MAX_PER_REGION: z.coerce.number().int().min(10).max(20).default(15),
@@ -118,6 +132,8 @@ export const configFields = z
     LW_POP_MIGRATION_RATES: z
       .string()
       .default('{}')
+      // Vazio (`LW_POP_MIGRATION_RATES=` no .env) = padrões, em vez de quebrar o boot.
+      .transform((value) => (value.trim() === '' ? '{}' : value))
       .transform((value, ctx) => {
         try {
           return migrationRatesOverrideSchema.parse(JSON.parse(value));

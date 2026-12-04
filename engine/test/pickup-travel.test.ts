@@ -56,7 +56,7 @@ beforeAll(async () => {
   playerId = rows[0]!.id;
   clock = await VirtualClock.resume(db.pool, { scale: 60, realNow: () => real.t });
   // Histerese de 5 s reais (o relógio real falso anda 1 s por tick rápido) e virtuais.
-  engine = new TaskEngine({ clock, logger }, { materializeRadiusM: RADIUS, rematerializeMinIntervalS: 5, realNowMs: () => real.t });
+  engine = new TaskEngine({ clock, logger }, { materializeRadiusM: RADIUS, materializeLeadS: 0, rematerializeMinIntervalS: 5, realNowMs: () => real.t });
   events = new EventHandlerRegistry();
   outbox = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
   engine.register({ events, outbox, ticks: new TickRegistry() });
@@ -215,7 +215,8 @@ describe('CON-05: busca a partir de Sandy Shores', () => {
     }
     expect(materialize).toBeDefined();
     const anchor = materialize!.coords as { x: number; y: number; z: number };
-    expect(distanceM(anchor, CITY_HALL.coords)).toBeLessThanOrEqual(RADIUS);
+    // Âncora empurrada para a faixa [min, max] de spawn em torno do jogador (bug 16), não colada nele.
+    expect(distanceM(anchor, CITY_HALL.coords)).toBeLessThanOrEqual(330 + 1);
     expect(materialize).toMatchObject({ relevant_citizenid: 'ABC123', citizen_id: npc, task_id: task });
     // Encadeamento por resultados (#35): só o materialize; o drive_to sai com a entidade criada.
     expect((await commands(task)).map((c) => c.type)).toEqual(['npc.materialize']);
@@ -254,7 +255,9 @@ describe('jogador fora do raio', () => {
     await fastTick();
     const cmds = await commands(task);
     expect(cmds.map((c) => c.type)).toEqual(['phone.send_message', 'npc.materialize']);
-    expect(cmds[1]!.payload.coords).toEqual(CITY_HALL.coords);
+    // Embarque a 50 m do jogador: a âncora é empurrada para fora do raio mínimo de spawn (150 m), no lado do embarque.
+    const a = cmds[1]!.payload.coords as { x: number; y: number; z: number };
+    expect(distanceM(a, { x: CITY_HALL.coords.x + 50, y: CITY_HALL.coords.y, z: CITY_HALL.coords.z })).toBeCloseTo(150, 0);
   });
 
   it('materializado e fora do escopo (left_relevance): desmaterializa e volta à viagem abstrata de onde estava', async () => {
@@ -366,8 +369,9 @@ describe('revisão do #30: episódio físico e laço de escopo', () => {
     const ev = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'task.position_jump' AND payload->>'task_id' = $1`, [task]);
     expect(ev.rowCount).toBe(1);
     // Retoma a viagem abstrata a partir da âncora do materialize, não de Paleto Bay.
+    // (a âncora foi empurrada de +80 para +150 m do jogador, a distância mínima de spawn)
     const pos = (await getCitizen(db.pool, npc))!.logical_position;
-    expect(pos).toMatchObject({ kind: 'in_transit', from: { x: CITY_HALL.coords.x + 80, y: CITY_HALL.coords.y, z: CITY_HALL.coords.z } });
+    expect(pos).toMatchObject({ kind: 'in_transit', from: { x: CITY_HALL.coords.x + 150, y: CITY_HALL.coords.y, z: CITY_HALL.coords.z } });
   });
 
   it('player.position velho (além de LW_PLAYER_POSITION_TTL_S) não conta: vale o ponto de embarque', async () => {

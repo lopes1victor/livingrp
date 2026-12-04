@@ -66,8 +66,11 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
     is_movement: boolean;
     requester_citizen_id: string | null;
     chain_id: string | null;
+    eta_virtual: Date | null;
+    place_label: string | null;
   }>(
-    `SELECT id, type, status, is_movement, requester_citizen_id, chain_id FROM tasks
+    `SELECT id, type, status, is_movement, requester_citizen_id, chain_id, eta_virtual,
+            coalesce(params->'destination'->>'label', params->'pickup'->>'label') AS place_label FROM tasks
       WHERE assignee_citizen_id = $1 AND status NOT IN ('completed', 'failed', 'cancelled')
       ORDER BY created_at`,
     [npcId],
@@ -77,6 +80,31 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
       WHERE citizen_id = $1 AND employer_citizen_id IS NOT NULL
         AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2)
       ORDER BY valid_from DESC LIMIT 1`,
+    [npcId, now],
+  );
+
+  // Passageiro a bordo (bug 13): o último estado de ocupação/presença da entidade do NPC vem da ponte
+  // (npc.entity.state). Aboard = o último entre entrou/saiu/apagada é "player_entered_vehicle".
+  const occ = await client.query<{ state: string; task_id: string | null }>(
+    `SELECT payload->>'state' AS state, payload->>'task_id' AS task_id FROM world_events
+      WHERE type = 'npc.entity.state' AND payload->>'citizen_id' = $1
+        AND payload->>'state' IN ('player_entered_vehicle', 'player_left_vehicle', 'dematerialized')
+      ORDER BY ingest_seq DESC LIMIT 1`,
+    [npcId],
+  );
+  let aboard: NpcSnapshot['aboard'];
+  if (occ.rows[0]?.state === 'player_entered_vehicle' && occ.rows[0].task_id) {
+    const owner = await client.query<{ requester_citizen_id: string | null }>(
+      `SELECT requester_citizen_id FROM tasks WHERE id = $1 AND assignee_citizen_id = $2`,
+      [occ.rows[0].task_id, npcId],
+    );
+    const rq = owner.rows[0]?.requester_citizen_id;
+    if (rq) aboard = { task_id: occ.rows[0].task_id, requester_citizen_id: rq };
+  }
+  // Pedidos de pressa do dia virtual (teto diário do apressar).
+  const rush = await client.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM tasks
+      WHERE assignee_citizen_id = $1 AND params->>'rush' = 'true' AND virtual_created_at > $2::timestamptz - interval '24 hours'`,
     [npcId, now],
   );
 
@@ -109,8 +137,14 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
         is_movement: t.is_movement,
         requester_citizen_id: t.requester_citizen_id,
         chain_id: t.chain_id,
+        ...(t.eta_virtual && ['en_route', 'arrived', 'in_progress'].includes(t.status)
+          ? { eta_minutes: Math.max(0, (t.eta_virtual.getTime() - now.getTime()) / 60_000) }
+          : {}),
+        ...(t.place_label ? { place_label: t.place_label } : {}),
       }),
     ),
+    ...(aboard ? { aboard } : {}),
+    rush_count_today: rush.rows[0]?.n ?? 0,
     employer_citizen_id: employer.rows[0]?.employer_citizen_id ?? null,
     reservation_wage_cents_per_day: c.reservation ? Number(c.reservation) : cfg.defaultReservationWageCents,
   };

@@ -22,7 +22,13 @@ export async function healthRoutes(app: FastifyInstance, opts: { pool: Pool; clo
       }
       const now = opts.clock?.nowMs();
       const virtualTime = now !== undefined && now > persisted.getTime() ? new Date(now) : persisted;
-      return { ok: true, version: ENGINE_VERSION, virtual_time: virtualTime.toISOString() };
+      return {
+        ok: true,
+        version: ENGINE_VERSION,
+        virtual_time: virtualTime.toISOString(),
+        // Segundos virtuais por segundo real: a ponte regula o relógio do jogo (lw_sync_game_clock).
+        ...(opts.clock ? { time_scale: opts.clock.scale } : {}),
+      };
     } catch (error) {
       request.log.error({ err: error }, 'health: banco indisponível');
       return reply.code(503).send({ ok: false, version: ENGINE_VERSION, error: 'database_unavailable' });

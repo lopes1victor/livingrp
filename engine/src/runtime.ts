@@ -29,6 +29,7 @@ import { registerReplayableHandlers } from './events/replay-check.js';
 import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
+import { DEFAULT_VALIDATOR_CONFIG } from './domain/agent/index.js';
 import { AgentTurnWorker } from './agent/TurnWorker.js';
 import { provocationHook } from './domain/aggression/triggers.js';
 import { loadRelConfig } from './domain/relations/config.js';
@@ -216,7 +217,13 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
         regionOf: regionOfFor(new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code))),
       }),
     },
-    { materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M, playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S },
+    {
+      materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M,
+      playerPositionTtlS: config.LW_PLAYER_POSITION_TTL_S,
+      materializeMinDistanceM: config.LW_MATERIALIZE_MIN_DISTANCE_M,
+      materializeMaxDistanceM: config.LW_MATERIALIZE_MAX_DISTANCE_M,
+      materializeLeadS: config.LW_MATERIALIZE_LEAD_S,
+    },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
   // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
@@ -259,7 +266,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     replyMetrics: metrics,
     relations,
     ...(provocation ? { provocation } : {}),
-    config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
+    config: {
+      turnTimeoutMs: turnTimeout.ms,
+      inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,
+      validator: { ...DEFAULT_VALIDATOR_CONFIG, rushEnabled: config.LW_RUSH_ENABLED, rushMaxPerDay: config.LW_RUSH_MAX_PER_DAY },
+    },
   });
   logger.info({ parser: agent.parserName, reply: replyComposer ? 'llm' : 'template' }, 'agente: parser do turno');
   const agentWorker = new AgentTurnWorker(

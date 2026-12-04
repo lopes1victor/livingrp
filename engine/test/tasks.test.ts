@@ -16,6 +16,7 @@ import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { PhysicalDensity } from '../src/tasks/density.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
+import { distanceM } from '../src/domain/routine/plan.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 import { insertNpc } from './helpers/npc.js';
 
@@ -716,8 +717,12 @@ describe('follow-up do #37: trilha de posição', () => {
     await entity(npc, d!, 'player_left_vehicle');
     const t = await trail(npc, d!);
     expect(t.map((p) => p.kind)).toEqual(['coords', 'in_transit', 'at_place']);
-    expect(t[0]!.x as number).toBeCloseTo(anchor.x, 3);
-    expect(t[0]!.y as number).toBeCloseTo(anchor.y, 3);
+    // O ponto de saída é o interpolado da rotina no instante do materialize (1 min de 11 do trajeto a partir da Prefeitura);
+    // a âncora enviada à ponte agora é empurrada para a faixa de spawn (bug 16) e não é a posição lógica.
+    const from = t[0] as unknown as { x: number; y: number; z: number };
+    expect(distanceM(from, CITY_HALL.coords)).toBeLessThan(150);
+    expect(distanceM(from, HOSPITAL.coords)).toBeGreaterThan(300);
+    expect(anchor).toBeDefined();
     expect(t[2]).toEqual({ kind: 'at_place', place_id: HOSPITAL.place_id });
   });
 

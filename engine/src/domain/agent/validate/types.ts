@@ -67,6 +67,13 @@ export interface NpcSnapshot {
   reservation_wage_cents_per_day: number;
   /** Ofertas pendentes registradas pelo motor (PendingOfferStore), para CONFIRM_OFFER. */
   pending_offers?: PendingOffer[];
+  /**
+   * O passageiro (solicitante) está a bordo do carro do NPC já materializado (bug 13): pedido de
+   * destino vira só DRIVE_TO sobre a entidade existente, sem novo materialize.
+   */
+  aboard?: { task_id: string; requester_citizen_id: string };
+  /** Pedidos de pressa aceitos deste solicitante no dia virtual (teto LW_RUSH_MAX_PER_DAY). */
+  rush_count_today?: number;
 }
 
 /**
@@ -143,6 +150,12 @@ export interface ValidatorConfig {
   offerTtlMinutes: number;
   /** Conversão de hora/semana/mês para diária. */
   wageRules: WageRules;
+  /** LW_RUSH_ENABLED (apressar): padrão desligado. */
+  rushEnabled: boolean;
+  /** LW_RUSH_MAX_PER_DAY: pedidos de pressa por solicitante e dia virtual; acima, vai no ritmo normal. */
+  rushMaxPerDay: number;
+  /** Minutos para o NPC dormindo acordar e sair, quando o patrão pede (bug 2). */
+  wakeUpMinutes: number;
 }
 
 export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
@@ -159,6 +172,9 @@ export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
   maxWageCentsPerDay: 200_000,
   offerTtlMinutes: 30,
   wageRules: DEFAULT_WAGE_RULES,
+  rushEnabled: false,
+  rushMaxPerDay: 3,
+  wakeUpMinutes: 10,
 };
 
 export type Outcome = 'accept' | 'decline' | 'negotiate' | 'clarify' | 'reply_only';
@@ -194,8 +210,17 @@ export type StartCondition =
   | { type: 'at_virtual_time'; at: string };
 
 export type PlannedTask =
-  | PlannedBase<'PICKUP_PLAYER', { pickup: ResolvedLocation; requester_citizen_id: string }>
-  | PlannedBase<'DRIVE_TO', { destination: ResolvedLocation; requester_citizen_id: string }>
+  | PlannedBase<'PICKUP_PLAYER', { pickup: ResolvedLocation; requester_citizen_id: string; rush?: true }>
+  | PlannedBase<
+      'DRIVE_TO',
+      {
+        destination: ResolvedLocation;
+        requester_citizen_id: string;
+        rush?: true;
+        /** Passageiro a bordo: a tarefa herda a entidade materializada desta tarefa (sem novo materialize). */
+        inherit_entity_from_task_id?: string;
+      }
+    >
   | PlannedBase<'NOTIFY_CONTACT', { contact: ResolvedContact; topic: NotifyTopic; requester_citizen_id: string }>;
 
 interface PlannedBase<T extends string, P> {
@@ -239,6 +264,8 @@ export interface ReplyFacts {
   status_text?: string;
   /** Pergunta meta do jogador (ADR 0013 §3.2): o template responde que a pessoa não entendeu. */
   deflect?: boolean;
+  /** R04 por sono: o template diz que está dormindo (bug 2). */
+  unavailable?: 'sleeping';
 }
 
 export type JobAction =
@@ -256,6 +283,8 @@ export interface Decision {
   reply_facts: ReplyFacts;
   /** Intenção que define o template da resposta. */
   primary_intent: IntentKind;
+  /** Pedido de pressa: concedido (rush nas tarefas) ou negado por abuso (ritmo normal, com custo na relação). */
+  rush_request?: 'granted' | 'refused';
   /** Cancelamento validado (CANCEL_TASK): tarefas abertas do solicitante. */
   cancel?: { scope: 'current' | 'chain'; task_ids: string[] };
   /** Ação de contrato para C5 (F2-10) executar; nenhum dinheiro se move aqui. */

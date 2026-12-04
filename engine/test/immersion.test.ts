@@ -40,7 +40,7 @@ function sink() {
 }
 
 describe('IMM-01: nenhum texto do mundo com termo barrado', () => {
-  const NOTICE_KINDS = ['pickup_arrived', 'pickup_waiting', 'destination_arrived', 'no_show', 'stuck_failed', 'delayed'] as const;
+  const NOTICE_KINDS = ['pickup_arrived', 'pickup_waiting', 'destination_arrived', 'no_show', 'stuck_failed', 'delayed', 'failed_no_spawn', 'failed_generic', 'ride_done'] as const;
   const TOPICS: NotifyTopic[] = ['arriving_home', 'on_the_way', 'running_late', 'arrived', 'generic_heads_up'];
   const personaStrings = (t: typeof CARLOS_TRAITS): string[] => [...(t.tags ?? []), ...(t.values ?? []), ...(t.likes ?? []), ...(t.dislikes ?? []), t.speech_style ?? ''];
 

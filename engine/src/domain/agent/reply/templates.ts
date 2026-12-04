@@ -42,7 +42,7 @@ const DECLINE: Partial<Record<ReasonCode, Template[]>> = {
   R03_OFF_SHIFT: [
     (v) => `Hoje não dá, ${v.req}, meu expediente acabou${v.shift ? ` às ${v.shift}` : ''}. Amanhã cedo eu tô na ativa.`,
   ],
-  R04_NPC_UNAVAILABLE: ['Agora não consigo, {req}. Depois te falo.'],
+  R04_NPC_UNAVAILABLE: [(v) => (v.sleeping ? `Tô dormindo agora, ${v.req}. Me chama quando eu acordar.` : `Agora não consigo, ${v.req}. Depois te falo.`)],
   R05_MOVEMENT_TASK_ACTIVE: ['Tô no meio de outra corrida agora. Se quiser mudar, cancela e me pede de novo.'],
   R06_NO_VEHICLE: ['Tô sem carro no momento, {req}, não tenho como ir.'],
   R08_TOO_FAR_OR_LATE: ['Fica longe demais pra mim agora, {req}. Não vai dar.'],
@@ -157,6 +157,7 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
     place: safeLabel(f.place_label, 'aí'),
     contact: safeLabel(f.contact_label, 'a pessoa'),
     status: f.status_text,
+    sleeping: f.unavailable === 'sleeping' ? 'sim' : undefined,
     shift: hhmm(f.shift_ends_at),
     amount: d.counter_offer?.amount_cents !== undefined ? formatBrl(d.counter_offer.amount_cents) : undefined,
     delay: d.counter_offer?.delay_minutes,
@@ -246,7 +247,7 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
     }
     case 'reply_only':
       if (d.reasons.includes('R11_RATE_LIMITED')) return fill(MISC.rate_limited, v);
-      if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER')) return String(v.status);
+      if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER' || d.reasons.includes('R05_MOVEMENT_TASK_ACTIVE'))) return String(v.status);
       t = (d.primary_intent === 'SMALL_TALK' ? toneSmallTalk(d) : undefined) ?? pick(REPLY_ONLY[d.primary_intent], seed) ?? MISC.reply_default;
       return fill(t, v);
   }
@@ -318,5 +319,6 @@ export function allTemplateTexts(): string[] {
     if (n.withEta) out.push(fill(n.withEta, vars));
   }
   out.push(fill('{place}', { place: 'aí' }));
+  addList(DECLINE.R04_NPC_UNAVAILABLE?.map((t): Template => (typeof t === 'function' ? (v) => t({ ...v, sleeping: 'sim' }) : t)));
   return out;
 }

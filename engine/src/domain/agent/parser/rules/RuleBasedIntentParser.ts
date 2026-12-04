@@ -55,6 +55,9 @@ const NAME_STOPWORDS = new Set([
 ]);
 
 const CANCEL_RE = /\b(?:cancela|cancele|cancelar|cancelou|deixa para la|nao precisa mais|(?<!nao )esquece)\b/;
+// Parada imediata com o passageiro a bordo (bug 18): vira CANCEL_TASK da corrida atual; o carro para
+// com segurança e o NPC espera o passageiro descer. Só frases de parada explícitas ("para aqui").
+const STOP_RE = /\b(?:pode parar|pare|parar|encosta|encoste|para (?:aqui|ai|ali|ja|agora|o carro)|chega de andar)\b/;
 const QUIT_EMPLOYER_RE =
   /\b(?:(?:voce )?esta demitido|voce foi demitido|vou te demitir|te demito|nao preciso mais (?:de voce|dos seus servicos))\b/;
 // "quer trabalhar de motorista pra mim", "trabalhar pra mim", "quer ser meu motorista". Só
@@ -232,6 +235,9 @@ export class RuleBasedIntentParser implements IntentParser {
         return { intent: { kind: 'DRIVE_TO', destination: mapPlace(text), when, ...common }, defaulted: false };
       }
     }
+    if (STOP_RE.test(c)) {
+      return { intent: { kind: 'CANCEL_TASK', scope: 'current', when: { type: 'now' }, ...common }, defaulted: false };
+    }
 
     if (STATUS_LOCATION_RE.test(c)) {
       return { intent: { kind: 'STATUS_QUERY', about: 'location', when: { type: 'now' }, ...common }, defaulted: false };
@@ -342,8 +348,9 @@ function clip(text: string): string {
 
 function detectUrgency(c: string): Urgency {
   if (/\b(?:socorro|emergencia)\b/.test(c)) return 'emergency';
-  if (/\b(?:urgente|urgencia|rapido|correndo)\b/.test(c)) return 'high';
   if (/\b(?:sem pressa|quando puder)\b/.test(c)) return 'low';
+  // "Apressar": pressa explicita pelo texto cru (o Validator decide o custo e o teto diario).
+  if (/\b(?:urgente|urgencia|rapido|correndo|depressa|anda logo|vai logo|bem logo|com pressa|corre|acelera|ligeiro)\b/.test(c)) return 'high';
   return 'normal';
 }
 

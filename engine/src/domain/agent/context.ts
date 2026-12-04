@@ -53,6 +53,8 @@ export interface AgentContext {
     on_shift: boolean;
     shift_ends_at?: string;
     vehicle_ok: boolean;
+    /** O solicitante já está dentro do carro do NPC (pedido de destino vira DRIVE_TO). */
+    passageiro_a_bordo?: boolean;
   };
   active_tasks: TaskSummary[];
   requester: { known_as: string; relationship?: string; trust?: number };
