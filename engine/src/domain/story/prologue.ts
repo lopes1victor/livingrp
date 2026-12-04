@@ -7,13 +7,18 @@ import { stableUuid } from '../population/random.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
 import type { SpeechTone } from '../agent/reply/speech.js';
 import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, type Deputy } from './legionSquare.js';
+import { SEED_IDS } from '../../seed/carlos.js';
+import { choiceOf, choose, flagOf, openDecision, promptOp, setFlag, type DecisionDef } from './decisions.js';
+import { basicTransitionReport } from './report.js';
 import type { Next, StepDef, StepEnv, StoryDef, Vec3 } from './types.js';
 
 /**
  * Prólogo "A Posse" (roteiro v1 §4). Parte (a): P1 (estacionamento do tribunal) e P2 (a porta do
  * carro) até o embarque, que é o CP1. Parte (b): P3 (comboio, a ligação da Denise), P4 (Legion Square:
  * multidão, deputados por partido, o elenco), P5 (a escadaria, CP2 ao chegar) e P6 (o juramento, que
- * não pula; "Juro." é o CP3 e encerra o prólogo). As decisões P-B e P-C e o P7 entram na parte (c).
+ * não pula; "Juro." é o CP3). Parte (c): a P-B (Porto Livre) fecha a escadaria; o "Juro." grava
+ * `prologo_concluido` e abre a P-C (o discurso); o P7 leva ao gabinete (o Carlos, o relatório da Helena
+ * e a Denise), e chegar lá grava `capitulo = 1` e encerra a história. Decisões e flags na 0049.
  *
  * O carro é o de verdade: a busca do motorista do governador (PICKUP_PLAYER seguida de DRIVE_TO até a
  * Legion Square), com a comitiva da escolta quando ligada. Com a prontidão (Task F), ele nasce escondido
@@ -175,6 +180,10 @@ export const LINES = {
     'Juro manter a Constituição do Estado de San Andreas, cumprir e fazer cumprir as leis, e governar com igual respeito a Los Santos, Sandy Shores e Paleto Bay, prestando contas à Assembleia e ao povo.',
   juro: 'Juro.',
   ademarEmpossado: 'Declaro empossado o Governador do Estado de San Andreas.',
+  // P7
+  robertoGabinete: 'Gabinete em vinte minutos, senhor.',
+  helenaRelatorio: 'Governador, o relatório de transição. São três páginas.',
+  deniseGoverno: 'Abre o /governo. É a sua mesa.',
 } as const;
 
 /** Nome na legenda da ligação (P3): a Denise não está na cena, fala pelo telefone. */
@@ -227,11 +236,11 @@ export async function cancelCarTasks(env: StepEnv): Promise<void> {
 }
 
 /**
- * Busca do governador pelo motorista oficial: PICKUP_PLAYER no meio-fio do estacionamento e, depois do
- * embarque, DRIVE_TO até a Legion Square. A comitiva (escolta) vem pela mesma regra da chamada direta.
+ * Busca do governador pelo motorista oficial: PICKUP_PLAYER em `pickupAt` (o meio-fio do estacionamento;
+ * no P7, o da Legion Square) e, depois do embarque, DRIVE_TO até `dropAt`. A comitiva (escolta) vem pela mesma regra da chamada direta.
  * Devolve false sem motorista.
  */
-async function planCar(env: StepEnv, parking: Place, posse: Place): Promise<boolean> {
+async function planCar(env: StepEnv, from: Place, pickupAt: Vec3, to: Place, dropAt: Vec3): Promise<boolean> {
   const driver = await driverOf(env.client);
   if (!driver) {
     env.log.warn({ run_id: env.run.id }, 'prólogo: governador sem motorista em gov_staff (seed --gov); o jogador vai por conta própria');
@@ -240,8 +249,8 @@ async function planCar(env: StepEnv, parking: Place, posse: Place): Promise<bool
   const d = car(env);
   const scale = env.services.timeScale;
   const addReal = (min: number) => new Date(env.at.getTime() + min * 60_000 * scale).toISOString();
-  const pickup: ResolvedLocation = { kind: 'place', place_id: parking.id, code: parking.code, label: parking.name, coords: curbOf(parking), heading: parking.heading };
-  const destination: ResolvedLocation = { kind: 'place', place_id: posse.id, code: posse.code, label: posse.name, coords: curbOfPosse(posse), heading: posse.heading };
+  const pickup: ResolvedLocation = { kind: 'place', place_id: from.id, code: from.code, label: from.name, coords: pickupAt, heading: from.heading };
+  const destination: ResolvedLocation = { kind: 'place', place_id: to.id, code: to.code, label: to.name, coords: dropAt, heading: to.heading };
   const plan: PlannedTask[] = [
     {
       seq: 0,
@@ -373,7 +382,7 @@ const p1Carro: StepDef = {
     const parking = await place(env.client, PROLOGUE_PLACES.parking);
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
     await cancelCarTasks(env);
-    if (!(await planCar(env, parking, posse))) {
+    if (!(await planCar(env, parking, curbOf(parking), posse, curbOfPosse(posse)))) {
       car(env).no_car = true;
       return 'p2_embarcado';
     }
@@ -552,10 +561,54 @@ const p4Legion: StepDef = {
   },
 };
 
-/** As falas da escadaria têm uns segundos para passar antes do juramento (a parte (c) põe a P-B aqui). */
-export const STAIRS_HOLD_S = 16;
+/** Decisão P-B (roteiro P5): a resposta à Nair define a posição do governo no Porto Livre (K4). */
+export const DECISION_PB: DecisionDef = {
+  key: 'p_b',
+  title: 'Porto Livre',
+  text: `Nair Bastos: ${LINES.nairPorto}`,
+  options: [
+    {
+      id: 'sim',
+      label: 'Sim. (o Porto Livre vira prioridade; a União do Interior cobra a contrapartida)',
+      flags: { porto_promessa: 'sim' },
+      effects: { porto_livre: 'prioridade', uniao_interior: 'cobra_contrapartida' },
+    },
+    { id: 'duvida', label: 'Vamos ver. (o sindicato do porto fica em alerta)', flags: { porto_promessa: 'duvida' }, effects: { sindicato_porto: 'alerta' } },
+    { id: 'silencio', label: 'Ficar em silêncio. (a Lívia fica com a palavra)', flags: { porto_promessa: 'silencio' }, effects: { livia: 'lidera_critica' } },
+  ],
+};
 
-/** P5: a escadaria (CP2). Ademar, Fátima, Lívia e o grito da Nair. */
+/** Decisão P-C (roteiro P6): o tom do discurso define a prioridade inicial do orçamento (K16). */
+export const DECISION_PC: DecisionDef = {
+  key: 'p_c',
+  title: 'Discurso de posse',
+  text: 'Qual é a prioridade do governo?',
+  options: [
+    {
+      id: 'obras',
+      label: 'Vamos construir obras nas três regiões. (+2 em Sandy Shores; a pressão das obras cresce)',
+      flags: { tom_discurso: 'obras' },
+      effects: { orcamento: 'infraestrutura', aprovacao: { sandy_shores: 2 } },
+    },
+    {
+      id: 'seguranca',
+      label: 'A segurança do cidadão vem primeiro. (+2 em Paleto Bay; a conta da polícia cresce)',
+      flags: { tom_discurso: 'seguranca' },
+      effects: { orcamento: 'seguranca', aprovacao: { paleto_bay: 2 } },
+    },
+    {
+      id: 'contas',
+      label: 'Vou colocar as contas em dia. (-1 em Los Santos; a Helena ganha força)',
+      flags: { tom_discurso: 'contas' },
+      effects: { orcamento: 'apertado', helena: 'forte', aprovacao: { los_santos: -1 } },
+    },
+  ],
+};
+
+/** As quatro falas da escadaria passam antes do cartão da P-B. */
+export const STAIRS_LINES_MS = 9000;
+
+/** P5: a escadaria (CP2). Ademar, Fátima, Lívia e o grito da Nair; a resposta é a P-B. */
 const p5Escadaria: StepDef = {
   id: 'p5_escadaria',
   checkpoint: 'CP2',
@@ -567,15 +620,24 @@ const p5Escadaria: StepDef = {
       await cancelCarTasks(env);
       await legionOps(env, posse, stepsFootOf(posse));
     }
+    // Voltou depois de responder (caiu no juramento): a praça remontada e segue para o juramento.
+    if ((await choiceOf(env.client, env.run.id, DECISION_PB.key)) !== null) return 'p6_juramento';
+    await openDecision(env, DECISION_PB);
     env.ops.push(
       { op: 'objective', text: null },
       line('ademar', 'Ademar Sudré', LINES.ademarAguarda),
       line('fatima', 'Fátima Rezende', LINES.fatimaPrometeu, 'reclamar'),
       line('livia', 'Lívia Canto', LINES.liviaCumprir),
       line('nair', 'Nair Bastos', LINES.nairPorto),
+      { op: 'wait', ms: STAIRS_LINES_MS },
+      promptOp(DECISION_PB),
     );
+    return null;
   },
-  react: async (_env, t) => (t.kind === 'tick' && t.elapsedS >= STAIRS_HOLD_S ? 'p6_juramento' : null),
+  async react(env, t) {
+    if (t.kind !== 'choice' || t.promptId !== DECISION_PB.key) return null;
+    return (await choose(env, DECISION_PB, t.option)) ? 'p6_juramento' : null;
+  },
 };
 
 export const OATH_PROMPT = 'juramento';
@@ -597,21 +659,124 @@ const p6Juramento: StepDef = {
   react: async (_env, t) => (t.kind === 'choice' && t.promptId === OATH_PROMPT && t.option === OATH_OPTION ? 'p6_jurado' : null),
 };
 
-/** CP3 (fim de P6): empossado. Na parte (b) o prólogo termina aqui (a (c) segue para a P-C e o P7). */
+/** Flag gravada no juramento (roteiro §4.2): o prólogo nunca se repete depois dela. */
+export const PROLOGUE_DONE_FLAG = 'prologo_concluido';
+/** A declaração do Ademar passa antes do cartão do discurso. */
+export const SPEECH_PROMPT_AFTER_MS = 4000;
+
+/** CP3 (fim de P6): empossado (`prologo_concluido`). O discurso é a P-C. */
 const p6Jurado: StepDef = {
   id: 'p6_jurado',
   checkpoint: 'CP3',
   resume: 'p6_jurado',
+  skip: 'p7_relatorio',
   async enter(env) {
-    if (env.via === 'advance') env.ops.push(line(undefined, 'Governador', LINES.juro), line('ademar', 'Ademar Sudré', LINES.ademarEmpossado, 'saudacao'));
-    return 'complete';
+    if ((await flagOf(env.client, env.run.citizen_id, PROLOGUE_DONE_FLAG)) !== true) await setFlag(env, PROLOGUE_DONE_FLAG, true);
+    if ((await choiceOf(env.client, env.run.id, DECISION_PC.key)) !== null) return 'p7_saida';
+    await openDecision(env, DECISION_PC);
+    if (env.via === 'advance') {
+      env.ops.push(
+        line(undefined, 'Governador', LINES.juro),
+        line('ademar', 'Ademar Sudré', LINES.ademarEmpossado, 'saudacao'),
+        { op: 'wait', ms: SPEECH_PROMPT_AFTER_MS },
+      );
+    }
+    env.ops.push(promptOp(DECISION_PC));
+    return null;
+  },
+  async react(env, t) {
+    if (t.kind !== 'choice' || t.promptId !== DECISION_PC.key) return null;
+    return (await choose(env, DECISION_PC, t.option)) ? 'p7_saida' : null;
+  },
+};
+
+/** O Palácio Estadual (o gabinete do governador fica no prédio da prefeitura do seed). */
+async function palace(client: PoolClient): Promise<Place> {
+  const { rows } = await client.query<{ id: string; code: string | null; name: string; x: number; y: number; z: number; heading: number | null }>(
+    'SELECT id, code, name, x, y, z, heading FROM places WHERE id = $1',
+    [SEED_IDS.places.cityHall],
+  );
+  const r = rows[0];
+  if (!r) throw new Error('prólogo: Palácio Estadual (places.cityHall) ausente (seed)');
+  return { id: r.id, code: r.code ?? 'city_hall', name: 'Palácio Estadual', coords: { x: r.x, y: r.y, z: r.z }, heading: r.heading ?? 0 };
+}
+
+/** Sem embarque em 4 min reais, o relatório vem por telefone e o governador vai por conta própria. */
+export const P7_BOARD_MAX_S = 240;
+
+/** P7, saída: o Carlos encosta atrás da multidão para levar o governador ao gabinete. */
+const p7Saida: StepDef = {
+  id: 'p7_saida',
+  resume: 'p7_relatorio',
+  skip: 'p7_relatorio',
+  async enter(env) {
+    const posse = await place(env.client, PROLOGUE_PLACES.posse);
+    const to = await palace(env.client);
+    await cancelCarTasks(env);
+    env.ops.push({ op: 'clear', mode: 'when_hidden' }, line(undefined, 'Roberto', LINES.robertoGabinete));
+    if (!(await planCar(env, posse, curbOfPosse(posse), to, to.coords))) {
+      car(env).no_car = true;
+      return 'p7_relatorio';
+    }
+    env.ops.push({ op: 'objective', text: 'Vá até o carro', coords: curbOfPosse(posse), radius_m: 8 });
+    return null;
+  },
+  async react(env, t) {
+    if (t.kind !== 'tick') return null;
+    const d = car(env);
+    const st = await taskStatus(env, d.pickup_task_id);
+    if (st === 'completed') return 'p7_relatorio';
+    if (st === 'failed' || st === 'cancelled' || st === null || t.elapsedS >= P7_BOARD_MAX_S) {
+      await cancelCarTasks(env);
+      d.no_car = true;
+      return 'p7_relatorio';
+    }
+    return null;
+  },
+};
+
+/** Capítulo 1 começa ao entrar no gabinete (roteiro P7). */
+export const CHAPTER_FLAG = 'capitulo';
+
+async function reachOffice(env: StepEnv): Promise<Next> {
+  await setFlag(env, CHAPTER_FLAG, 1);
+  return 'complete';
+}
+
+/** P7: a Helena lê o relatório de transição (no carro, ou por telefone); a Denise manda abrir o /governo. */
+const p7Relatorio: StepDef = {
+  id: 'p7_relatorio',
+  resume: 'p7_relatorio',
+  async enter(env) {
+    const d = car(env);
+    if (env.via === 'skip' || env.via === 'resume') {
+      await cancelCarTasks(env);
+      d.no_car = true;
+    }
+    const to = await palace(env.client);
+    const report = await (env.services.transitionReport ?? basicTransitionReport)(env.client, env.at);
+    const helena = d.no_car ? 'Helena Prado (telefone)' : 'Helena Prado';
+    env.ops.push(
+      line(undefined, helena, LINES.helenaRelatorio),
+      ...report.map((text) => line(undefined, helena, text)),
+      line(undefined, d.no_car ? DENISE_PHONE : 'Denise Amorim', LINES.deniseGoverno),
+      { op: 'objective', text: 'Chegar ao Palácio Estadual', coords: to.coords, radius_m: 15 },
+    );
+  },
+  async react(env, t) {
+    const to = await palace(env.client);
+    if (t.kind === 'position') return dist2d(t.coords, to.coords) <= ARRIVE_RADIUS_M ? reachOffice(env) : null;
+    if (t.kind === 'tick' && (await taskStatus(env, car(env).drive_task_id)) === 'completed') return reachOffice(env);
+    return null;
   },
 };
 
 export const PROLOGUE_DEF: StoryDef = {
   story: PROLOGUE,
   first: p1Estacionamento.id,
-  steps: Object.fromEntries([p1Estacionamento, p1Carro, p2Porta, p2Embarcado, p3Comboio, p4Legion, p5Escadaria, p6Juramento, p6Jurado].map((s) => [s.id, s])),
+  steps: Object.fromEntries(
+    [p1Estacionamento, p1Carro, p2Porta, p2Embarcado, p3Comboio, p4Legion, p5Escadaria, p6Juramento, p6Jurado, p7Saida, p7Relatorio].map((s) => [s.id, s]),
+  ),
   async finish(env, status) {
     await cancelCarTasks(env);
     env.ops.push({ op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' }, { op: 'objective', text: null }, { op: 'fade', dir: 'in', ms: 500 });

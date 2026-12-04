@@ -71,6 +71,8 @@ export interface StoryServices {
   escort?: { afterPlan(client: PoolClient, plan: DelegatedPlan): Promise<void> };
   /** Conversa presencial (capacidade `talk`): o NPC materializado fala com legenda e boca. */
   talk: boolean;
+  /** Relatório de transição do P7 (linhas da Helena); sem ele, o básico (caixa e pesquisa). */
+  transitionReport?: (client: PoolClient, at: Date) => Promise<string[]>;
   /** Escala do relógio (virtual/real), para prazos das tarefas. */
   timeScale: number;
 }
