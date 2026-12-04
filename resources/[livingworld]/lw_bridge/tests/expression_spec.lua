@@ -948,6 +948,18 @@ describe('fala sincronizada: lógica pura', function()
         assert.is_nil(q:pop(0))
     end)
 
+    it('fila FIFO: o tempo das falas à frente não conta para o TTL; só o atraso sobre o início projetado', function()
+        local q = Expression.Lines.new(6, 30000)
+        q:push('longa', 0, 38000)
+        q:push('curta', 0, 2000) -- poderia começar em 38 s
+        assert.are.equal('longa', q:pop(0))
+        assert.are.equal('curta', q:pop(38000)) -- na hora projetada: toca
+        q:push('x', 100000, 2000)
+        q:push('y', 100000, 2000) -- projetada p/ 102000
+        q:pop(100000)
+        assert.is_nil(q:pop(140000)) -- 38 s depois do início projetado: pulada
+    end)
+
     it('fila FIFO: pula a fala parada além do TTL', function()
         local q = Expression.Lines.new(6, 30000)
         q:push('velha', 0)
@@ -1286,16 +1298,39 @@ describe('fala sincronizada: corpo sem sobreposição e casos de borda', functio
         assert.are.same({ 'L1', 'L2', 'L3', 'L4', 'L5', 'L6' }, texts)
     end)
 
-    it('talk.lua: fala parada na fila além do TTL é pulada', function()
+    it('talk.lua: resposta longa (~38 s) seguida de fala curta: a curta toca (o tempo da anterior não conta)', function()
         env = install({ async = true })
         dofile('client/talk.lua')
-        for i = 1, 6 do
-            env.handlers['lw_bridge:talk:say']({ ped_net_id = 1, parts = { { text = 'L' .. i, ms = 9000 } } })
+        local long = {}
+        for i = 1, 5 do long[i] = { text = 'parte ' .. i, ms = 7600 } end
+        env.handlers['lw_bridge:talk:say']({ ped_net_id = 1, parts = long })
+        env.handlers['lw_bridge:talk:say']({ ped_net_id = 1, parts = { { text = 'curta', ms = 2000 } } })
+        env.run(60000)
+        local caps = env.calls('Caption')
+        assert.are.equal(6, #caps)
+        assert.are.equal('curta', caps[6][2])
+    end)
+
+    it('talk.lua: diálogo de 4 falas de ~11 s em lote: todas tocam, em ordem', function()
+        env = install({ async = true })
+        dofile('client/talk.lua')
+        for i = 1, 4 do
+            env.handlers['lw_bridge:talk:say']({ ped_net_id = 1, parts = { { text = 'L' .. i .. 'a', ms = 5500 }, { text = 'L' .. i .. 'b', ms = 5500 } } })
         end
         env.run(80000)
         local texts = {}
         for _, c in ipairs(env.calls('Caption')) do texts[#texts + 1] = c[2] end
-        assert.are.same({ 'L1', 'L2', 'L3', 'L4' }, texts) -- L5 e L6 esperaram mais de 30 s
+        assert.are.same({ 'L1a', 'L1b', 'L2a', 'L2b', 'L3a', 'L3b', 'L4a', 'L4b' }, texts)
+    end)
+
+    it('gesto de abertura (hello) não repete no meio da mesma fala', function()
+        env = install({ async = true })
+        env.handlers['lw_bridge:expr:speak'](NPC, 14000, { tone = 'saudacao' })
+        env.run(15000)
+        local hello = 0
+        for _, c in ipairs(env.calls('Anim')) do if c[3] == 'gesture_hello' then hello = hello + 1 end end
+        assert.are.equal(1, hello)
+        assert.is_true(#env.calls('Anim') >= 3)
     end)
 
     it('talk.lua: sem ped (net id nulo), fora do alcance ou com a expressão desligada: só legenda', function()

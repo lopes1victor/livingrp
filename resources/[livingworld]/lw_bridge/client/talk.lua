@@ -81,6 +81,6 @@ end
 RegisterNetEvent('lw_bridge:talk:say', function(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
-    if not queue:push(data, GetGameTimer()) then return end -- fila cheia: a fala nova cai
+    if not queue:push(data, GetGameTimer(), Expression.parts_ms(data.parts) + Expression.LINE_GAP_MS) then return end -- fila cheia: a fala nova cai
     pump()
 end)

@@ -306,6 +306,7 @@ local function speak_line(ped, ms, opts)
         end
 
         local next_mouth, next_gesture, n = 0, 0, 0
+        local once = {} -- gestos de abertura já feitos nesta fala
         local gesture_dict, gesture_end, gesture_anims
         while alive() do
             local now = GetGameTimer()
@@ -335,9 +336,13 @@ local function speak_line(ped, ms, opts)
                         n = n + 1
                         -- Gesto da vez; se o dicionário não o tiver, o próximo da lista.
                         local order = {}
-                        for k = 0, #gesture_anims - 1 do order[#order + 1] = gesture_anims[(n - 1 + k) % #gesture_anims + 1] end
+                        for k = 0, #gesture_anims - 1 do
+                            local g = gesture_anims[(n - 1 + k) % #gesture_anims + 1]
+                            if not (Expression.GESTURE_ONCE[g] and once[g]) then order[#order + 1] = g end
+                        end
                         local anim, clip_ms = pick_anim(gesture_dict, order)
                         if anim then
+                            if Expression.GESTURE_ONCE[anim] then once[anim] = true end
                             TaskPlayAnim(ped, gesture_dict, anim, 4.0, -4.0, -1, Expression.FLAG_GESTURE, 0.0, false, false, false)
                             rec.dict, rec.anim = gesture_dict, anim
                             gesture_end = now + math.min(clip_ms, left)

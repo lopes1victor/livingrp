@@ -434,6 +434,9 @@ M.GESTURE_MIN_LEFT_MS = 900
 M.MOUTH_STEP_MIN_MS, M.MOUTH_STEP_MAX_MS = 600, 2500
 M.TALK_QUEUE_MAX = 6
 
+-- Gestos de abertura/despedida: uma vez só por fala (repetir no meio da frase fica estranho).
+M.GESTURE_ONCE = { gesture_hello = true, gesture_bye_soft = true }
+
 ---Clipes de boca falando: o primeiro cujo dicionário existir. FACIAL_IDLE: volta ao rosto parado no fim.
 M.TALK_FACIAL = {
     { dict = 'mp_facial', anim = 'mic_chatter' },
@@ -524,30 +527,35 @@ function M.talk_plan(opts)
     }
 end
 
--- Fala parada na fila há mais que isto já perdeu o contexto (o sinal do state bag expirou): descarta.
+-- Fala que começa mais que isto DEPOIS da hora em que poderia ter começado já perdeu o contexto: descarta.
+-- O tempo das falas à frente na fila não conta (uma resposta longa de 38 s não derruba a fala curta que vem atrás).
 M.TALK_STALE_MS = 30000
 
 ---Fila FIFO de falas (o cliente toca uma por vez; este é o único relógio do ritmo das falas).
 ---Cheia, descarta a MAIS NOVA (num diálogo, perder a linha 1 e tocar 2 a 4 lê pior). Com `ttl_ms`,
----`pop(now)` pula as falas paradas na fila há mais que isso.
+---`push(item, now, dur_ms)` projeta quando a fala poderia começar (depois do fim projetado das anteriores) e
+---`pop(now)` pula as que passaram desse início projetado em mais que `ttl_ms`.
 local Lines = {}
 Lines.__index = Lines
 
 function Lines.new(max, ttl_ms)
-    return setmetatable({ max = max or M.TALK_QUEUE_MAX, ttl = ttl_ms, items = {} }, Lines)
+    return setmetatable({ max = max or M.TALK_QUEUE_MAX, ttl = ttl_ms, items = {}, tail = 0 }, Lines)
 end
 
 ---@return boolean accepted false se a fila estava cheia (a fala nova é descartada)
-function Lines:push(item, now)
+function Lines:push(item, now, dur_ms)
     if #self.items >= self.max then return false end
-    self.items[#self.items + 1] = { item = item, at = now or 0 }
+    now = now or 0
+    local start = math.max(now, self.tail)
+    self.tail = start + (dur_ms or 0)
+    self.items[#self.items + 1] = { item = item, due = start }
     return true
 end
 
 function Lines:pop(now)
     while #self.items > 0 do
         local e = table.remove(self.items, 1)
-        if not (self.ttl and now and now - e.at > self.ttl) then return e.item end
+        if not (self.ttl and now and now - e.due > self.ttl) then return e.item end
     end
     return nil
 end
