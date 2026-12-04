@@ -2,11 +2,13 @@
 // número no diretório) e, depois de um fato do governo (projeto aprovado, lei, veto, decreto), manda SMS
 // ao governador pedindo declaração: um pedido por fato, o mais antigo primeiro, no máximo um por
 // intervalo, só com o governador online e com celular; nada de fato do seed ou velho; nada com a
-// flag desligada.
+// flag desligada. Roda no tick rápido, com deadline, e o pedido entra no histórico da conversa.
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { readRecentDialogue } from '../src/agent/ContextAssembler.js';
 import { VirtualClock } from '../src/clock/clock.js';
+import { TickRegistry } from '../src/clock/scheduler.js';
 import { enqueueCommand, type EnqueueInput } from '../src/commands/outbox.js';
 import { withTransaction, type Pool } from '../src/db.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
@@ -17,8 +19,11 @@ import {
   GovPress,
   govOptions,
   JOURNALIST,
+  PRESS_CHANNEL,
   PRESS_KEY_PREFIX,
+  PRESS_TICK,
   pressFacts,
+  PROACTIVE_DEADLINE_S,
   seedGovernment,
 } from '../src/domain/government/index.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
@@ -62,8 +67,8 @@ async function step(p: GovPress = press) {
 
 async function sent() {
   return (
-    await pool.query<{ idempotency_key: string; payload: { from_number: string; to_citizenid: string; to_number: string; text: string } }>(
-      `SELECT idempotency_key, payload FROM bridge_commands WHERE type = 'phone.send_message' AND starts_with(idempotency_key, $1) ORDER BY seq`,
+    await pool.query<{ idempotency_key: string; deadline: Date | null; payload: { from_number: string; to_citizenid: string; to_number: string; text: string } }>(
+      `SELECT idempotency_key, deadline, payload FROM bridge_commands WHERE type = 'phone.send_message' AND starts_with(idempotency_key, $1) ORDER BY seq`,
       [PRESS_KEY_PREFIX],
     )
   ).rows;
@@ -139,11 +144,21 @@ describe('imprensa (presença do governador, c)', () => {
     expect(s[0]!.payload.text).toBe(
       `Governador, aqui é Lívia Prado, do Diário de San Andreas. A Assembleia aprovou o PL ${b.number}, "${b.title}". O senhor vai sancionar ou vetar? Pode me dar uma declaração?`,
     );
+    // a ponte tem 5 minutos reais para pegar o SMS; depois ele expira
+    expect(s[0]!.deadline!.getTime()).toBe(realNow + PROACTIVE_DEADLINE_S * 1000);
     expect(await step()).toBeNull();
     later();
     // o mesmo fato não é perguntado de novo
     expect(await step()).toBeNull();
     expect(await sent()).toHaveLength(1);
+  });
+
+  it('o pedido entra no histórico da conversa da repórter com o governador (ela sabe o que perguntou)', async () => {
+    const text = (await sent())[0]!.payload.text;
+    const dialogue = await withTransaction(pool, async (c) => readRecentDialogue(c, JOURNALIST.id, governorId, await clock.peek(c)));
+    expect(dialogue).toEqual([expect.objectContaining({ from: 'npc', text })]);
+    const rows = (await pool.query<{ channel: string; npc: string }>(`SELECT channel, npc_citizen_id::text AS npc FROM npc_proactive_messages WHERE channel = $1`, [PRESS_CHANNEL])).rows;
+    expect(rows).toEqual([{ channel: PRESS_CHANNEL, npc: JOURNALIST.id }]);
   });
 
   it('sanção e decreto: um pedido por fato, o mais antigo primeiro', async () => {
@@ -201,5 +216,61 @@ describe('imprensa (presença do governador, c)', () => {
     const off = new GovPress({ cfg: { enabled: false, intervalS: 600 }, logger, now: () => new Date(realNow) });
     expect(await step(off)).toBeNull();
     expect(await step()).not.toBeNull();
+  });
+
+  it('projeto já sancionado ou vetado antes do pedido: nada de "vai sancionar ou vetar?", só o veto', async () => {
+    later();
+    // Os projetos em votação do seed acabaram: um novo, copiado do último.
+    await pool.query(
+      `INSERT INTO bills (number, author_ref, title, effects, status, voting_deadline_virtual, caused_by, created_virtual)
+       SELECT number + 100, author_ref, title || ' (2)', effects, 'voting', $1, 'test:pl', $2 FROM bills ORDER BY number DESC LIMIT 1`,
+      [new Date(PLAY_VT.getTime() + 24 * HOUR), new Date(PLAY_VT.getTime() - 3 * HOUR)],
+    );
+    const b = await pass(1);
+    const r = await withTransaction(pool, (c) =>
+      decideBill(c, { citizenId: governorId, billId: b.id, decision: 'veto', at: new Date(PLAY_VT.getTime() - HOUR / 8), causedBy: 'test:veto' }),
+    );
+    expect(r.ok).toBe(true);
+    const facts = await withTransaction(pool, (c) => pressFacts(c, new Date(PLAY_VT.getTime() - 48 * HOUR), 'o senhor'));
+    expect(facts.map((f) => f.key)).not.toContain(`bill:${b.id}:passed`);
+    expect(facts.map((f) => f.key)).toContain(`bill:${b.id}:vetoed`);
+    later();
+    expect(await step()).not.toBeNull();
+    const last = (await sent()).at(-1)!;
+    expect(last.idempotency_key.endsWith(`:bill:${b.id}:vetoed`)).toBe(true);
+    expect(last.payload.text).toContain('foi vetado. O que o senhor tem a dizer sobre o veto?');
+  });
+
+  it('roda no tick rápido, num savepoint', () => {
+    const ticks = new TickRegistry();
+    press.register(ticks);
+    expect(ticks.handlersFor('fast').map((h) => h.name)).toContain(PRESS_TICK);
+    expect(ticks.handlersFor('slow').map((h) => h.name)).not.toContain(PRESS_TICK);
+  });
+
+  it('número da repórter com outro cidadão: o boot avisa no log e a imprensa fica muda', async () => {
+    const other = (await pool.query<{ id: string }>(`SELECT id FROM citizens WHERE kind = 'npc' AND phone_number IS NULL AND id <> $1 LIMIT 1`, [JOURNALIST.id])).rows[0]!;
+    await pool.query('UPDATE citizens SET phone_number = NULL WHERE id = $1', [JOURNALIST.id]);
+    await pool.query('UPDATE citizens SET phone_number = $2 WHERE id = $1', [other.id, JOURNALIST.phone]);
+    try {
+      const warns: unknown[] = [];
+      expect(await ensureJournalist(pool, { warn: (o: unknown) => warns.push(o) } as never)).toBe(false);
+      expect(warns).toEqual([expect.objectContaining({ phone: JOURNALIST.phone })]);
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, caused_by) VALUES ($1, 'gov.action', '{}'::jsonb, now(), $2, 'bridge:gov')`,
+        [id, new Date(PLAY_VT.getTime() - HOUR / 16)],
+      );
+      await pool.query(
+        `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
+         SELECT '2027-W05', income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, $1 FROM fiscal_params ORDER BY id DESC LIMIT 1`,
+        [`decree:${id}`],
+      );
+      later();
+      expect(await step()).toBeNull();
+    } finally {
+      await pool.query('UPDATE citizens SET phone_number = NULL WHERE id = $1', [other.id]);
+      await pool.query('UPDATE citizens SET phone_number = $2 WHERE id = $1', [JOURNALIST.id, JOURNALIST.phone]);
+    }
   });
 });

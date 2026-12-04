@@ -292,7 +292,13 @@ export const configFields = z
       .default('true')
       .transform((v) => v === 'true' || v === '1'),
     LW_GOV_BRIEFING_INTERVAL_S: z.coerce.number().int().min(60).max(86_400).default(1200),
-    // (c) Imprensa: segundos reais mínimos entre dois pedidos de declaração da repórter ao governador.
+    // (c) Imprensa: a repórter pede declaração por SMS depois de projeto aprovado, lei, veto ou decreto.
+    // LIGADO por padrão; só vale com LW_GOV_ENABLED e LW_GOV_PRESENCE_ENABLED. Desligar não apaga a repórter.
+    LW_GOV_PRESS_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((v) => v === 'true' || v === '1'),
+    // Segundos reais mínimos entre dois pedidos de declaração da repórter ao governador.
     LW_GOV_PRESS_INTERVAL_S: z.coerce.number().int().min(60).max(86_400).default(600),
     LW_GOV_ESCORT_ENABLED: z
       .enum(['true', 'false', '1', '0'])

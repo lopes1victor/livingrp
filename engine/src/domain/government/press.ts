@@ -6,11 +6,12 @@ import type { WeeklySchedule } from '../citizens/schemas.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { SEED_IDS } from '../../seed/carlos.js';
 import { governorContact } from './briefing.js';
+import { isolated, lastProactiveAt, PROACTIVE_DEADLINE_S, recordProactive, sentSubjects } from './proactive.js';
 
 type Db = Pick<PoolClient, 'query'>;
 
 /**
- * Presença do governador, item (c): a imprensa (LW_GOV_PRESENCE_ENABLED).
+ * Presença do governador, item (c): a imprensa (LW_GOV_PRESS_ENABLED, com LW_GOV_PRESENCE_ENABLED).
  *
  * Depois de um fato do governo, uma repórter de política (NPC fixo, com número no diretório da ponte)
  * manda SMS ao governador pedindo uma declaração. Fatos, lidos do que já é gravado:
@@ -18,9 +19,11 @@ type Db = Pick<PoolClient, 'query'>;
  *  - projeto que virou lei (bill_events 'enacted');
  *  - projeto vetado (bill_events 'vetoed');
  *  - decreto orçamentário (fiscal_params com caused_by `decree:<evento>`; a hora virtual é a do evento).
- * Só fatos das últimas PRESS_WINDOW_H horas virtuais, o mais antigo primeiro, um pedido por fato
- * (idempotency_key `gov:press:<governador>:<fato>`) e no máximo um pedido a cada intervalS segundos
- * reais, com o governador jogador online e com celular (o mesmo contato da assessoria). A resposta
+ * Só fatos das últimas PRESS_WINDOW_H horas virtuais, o mais antigo primeiro, um pedido por fato e no
+ * máximo um pedido a cada intervalS segundos reais (canal 'gov_press' de npc_proactive_messages, que
+ * também põe a pergunta no histórico da conversa), com o governador jogador online e com celular (o
+ * mesmo contato da assessoria). O SMS expira se a ponte não o pegar em PROACTIVE_DEADLINE_S. Projeto
+ * aprovado só vira pergunta enquanto ainda espera sanção ou veto. A resposta
  * do governador cai no agente da repórter, como qualquer SMS. Nada de dado de outro jogador: só o
  * número e o título públicos do projeto.
  *
@@ -29,6 +32,8 @@ type Db = Pick<PoolClient, 'query'>;
  */
 
 export const PRESS_KEY_PREFIX = 'gov:press:';
+/** Canal em npc_proactive_messages (limite, um pedido por fato e histórico da conversa). */
+export const PRESS_CHANNEL = 'gov_press';
 export const PRESS_TICK = 'gov:press';
 export const PRESS_WINDOW_H = 48;
 export const DEFAULT_PRESS_INTERVAL_S = 600;
@@ -72,9 +77,12 @@ export interface PressFact {
   body: string;
 }
 
-/** Cria a repórter (idempotente). Devolve true se algo foi gravado. */
-export async function ensureJournalist(pool: Pool): Promise<boolean> {
-  return withTransaction(pool, async (client) => {
+/**
+ * Cria a repórter (idempotente). Devolve true se algo foi gravado. Se o número dela estiver com outro
+ * cidadão, ela nasce (ou continua) sem número, a imprensa fica muda e o log avisa a cada boot.
+ */
+export async function ensureJournalist(pool: Pool, logger?: Pick<Logger, 'warn'>): Promise<boolean> {
+  const out = await withTransaction(pool, async (client) => {
     const vt = await worldVirtualTime(client);
     const free = await client.query(`SELECT 1 FROM citizens WHERE phone_number = $1 AND id <> $2`, [JOURNALIST.phone, JOURNALIST.id]);
     const phone = (free.rowCount ?? 0) === 0 ? JOURNALIST.phone : null;
@@ -108,8 +116,13 @@ export async function ensureJournalist(pool: Pool): Promise<boolean> {
        ON CONFLICT (id) DO NOTHING`,
       [JOURNALIST.occupation_id, JOURNALIST.id, JOURNALIST.title, JSON.stringify(SCHEDULE), vt, PRESS_CAUSE],
     );
-    return inserted || (o.rowCount ?? 0) > 0;
+    const now = await client.query<{ phone: string | null }>('SELECT phone_number AS phone FROM citizens WHERE id = $1', [JOURNALIST.id]);
+    return { wrote: inserted || (o.rowCount ?? 0) > 0, phone: now.rows[0]?.phone ?? null };
   });
+  if (!out.phone) {
+    logger?.warn({ phone: JOURNALIST.phone, citizen_id: JOURNALIST.id }, 'governo: o número da repórter está com outro cidadão; a imprensa não manda SMS');
+  }
+  return out.wrote;
 }
 
 /** Fatos do governo desde `since` (hora virtual), do mais antigo ao mais novo. */
@@ -118,6 +131,8 @@ export async function pressFacts(client: Db, since: Date, honorific: string): Pr
     `SELECT e.bill_id, e.status, e.virtual_time AS at, b.number, b.title
        FROM bill_events e JOIN bills b ON b.id = e.bill_id
       WHERE e.status IN ('passed', 'enacted', 'vetoed') AND e.virtual_time >= $1 AND NOT starts_with(e.caused_by, 'seed:')
+        -- "Vai sancionar ou vetar?" só enquanto o projeto espera a decisão.
+        AND (e.status <> 'passed' OR b.status = 'passed')
       ORDER BY e.virtual_time, e.seq`,
     [since],
   );
@@ -133,7 +148,10 @@ export async function pressFacts(client: Db, since: Date, honorific: string): Pr
   });
   const decrees = await client.query<{ event_id: string; at: Date; week: string }>(
     `SELECT w.id::text AS event_id, w.virtual_time AS at, f.valid_from_week AS week
-       FROM fiscal_params f JOIN world_events w ON w.id::text = substr(f.caused_by, 8)
+       FROM fiscal_params f
+       JOIN world_events w
+         ON w.id = CASE WHEN f.caused_by ~ '^decree:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                        THEN substr(f.caused_by, 8)::uuid END
       WHERE starts_with(f.caused_by, 'decree:') AND w.virtual_time >= $1`,
     [since],
   );
@@ -167,44 +185,51 @@ export class GovPress {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:press'))`);
     const gov = await governorContact(client);
     if (!gov) return null;
-    const me = await client.query<{ phone: string | null; sex: 'f' | 'm' | null }>(
-      `SELECT j.phone_number AS phone, g.sex FROM citizens j, citizens g WHERE j.id = $1 AND j.status = 'alive' AND g.id = $2`,
-      [JOURNALIST.id, gov.citizen_id],
-    );
+    const me = await client.query<{ phone: string | null }>(`SELECT phone_number AS phone FROM citizens WHERE id = $1 AND status = 'alive'`, [JOURNALIST.id]);
     const from = me.rows[0]?.phone;
     if (!from) return null;
-    const prefix = `${PRESS_KEY_PREFIX}${gov.citizen_id}:`;
     const now = (this.deps.now ?? (() => new Date()))();
-    const recent = await client.query(
-      `SELECT 1 FROM bridge_commands WHERE type = 'phone.send_message' AND starts_with(idempotency_key, $1)
-          AND issued_at > $3::timestamptz - make_interval(secs => $2) LIMIT 1`,
-      [prefix, this.deps.cfg.intervalS, now],
-    );
-    if ((recent.rowCount ?? 0) > 0) return null;
-    const female = me.rows[0]!.sex === 'f';
+    const last = await lastProactiveAt(client, PRESS_CHANNEL, gov.citizen_id);
+    if (last && now.getTime() - last.getTime() < this.deps.cfg.intervalS * 1000) return null;
+    const female = gov.sex === 'f';
     const facts = await pressFacts(client, new Date(vt.getTime() - PRESS_WINDOW_H * 3_600_000), female ? 'a senhora' : 'o senhor');
     if (facts.length === 0) return null;
-    const asked = await client.query<{ k: string }>(`SELECT idempotency_key AS k FROM bridge_commands WHERE idempotency_key = ANY($1::text[])`, [
-      facts.map((f) => `${prefix}${f.key}`),
-    ]);
-    const done = new Set(asked.rows.map((r) => r.k));
-    const fact = facts.find((f) => !done.has(`${prefix}${f.key}`));
+    const done = await sentSubjects(client, PRESS_CHANNEL, gov.citizen_id, facts.map((f) => f.key));
+    const fact = facts.find((f) => !done.has(f.key));
     if (!fact) return null;
     const text = `${female ? 'Governadora' : 'Governador'}, aqui é ${JOURNALIST.first_name} ${JOURNALIST.last_name}, do ${JOURNALIST.outlet}. ${fact.body}`;
+    const key = `${PRESS_KEY_PREFIX}${gov.citizen_id}:${fact.key}`;
+    // Gravado junto com o comando: vira histórico da conversa (o agente da repórter sabe o que perguntou).
+    const fresh = await recordProactive(client, {
+      channel: PRESS_CHANNEL,
+      npcId: JOURNALIST.id,
+      toId: gov.citizen_id,
+      subject: fact.key,
+      text,
+      commandKey: key,
+      virtualTime: vt,
+      sentAt: now,
+      causedBy,
+    });
+    if (!fresh) return null;
     const cmd: EnqueueInput<'phone.send_message'> = {
       type: 'phone.send_message',
       payload: { from_number: from, to_citizenid: gov.citizenid, to_number: gov.phone, text },
       causedBy,
-      idempotencyKey: `${prefix}${fact.key}`,
+      idempotencyKey: key,
+      deadline: new Date(now.getTime() + PROACTIVE_DEADLINE_S * 1000),
     };
     enqueue(cmd as EnqueueInput);
     this.deps.logger.info({ fact: fact.key, caused_by: causedBy }, 'governo: imprensa pediu declaração ao governador');
     return cmd as EnqueueInput;
   }
 
+  /** Tick rápido (o intervalo é em segundos reais); num savepoint, para um erro não travar o tick. */
   register(ticks: TickRegistry): void {
-    ticks.register('slow', PRESS_TICK, async (ctx) => {
-      await this.step(ctx.client, ctx.virtualTime, ctx.causedBy, (c) => ctx.enqueueCommand(c));
+    ticks.register('fast', PRESS_TICK, async (ctx) => {
+      const cmds: EnqueueInput[] = [];
+      await isolated(ctx.client, 'gov_press', ctx.log, () => this.step(ctx.client, ctx.virtualTime, ctx.causedBy, (c) => cmds.push(c)));
+      for (const c of cmds) ctx.enqueueCommand(c);
     });
   }
 }

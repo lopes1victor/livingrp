@@ -260,9 +260,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     const phones = await ensureAdvisorPhones(pool);
     if (phones > 0) logger.info({ phones }, 'governo: assessoria ganhou números no diretório');
     new GovBriefing({ cfg: { enabled: true, intervalS: config.LW_GOV_BRIEFING_INTERVAL_S }, logger }).register(tickRegistry);
-    // Imprensa (c): a repórter pede declaração depois de projeto aprovado, lei, veto ou decreto.
-    if (await ensureJournalist(pool)) logger.info('governo: repórter de política criada');
-    new GovPress({ cfg: { enabled: true, intervalS: config.LW_GOV_PRESS_INTERVAL_S }, logger }).register(tickRegistry);
+    // Imprensa (c, LW_GOV_PRESS_ENABLED): a repórter pede declaração depois de projeto aprovado, lei,
+    // veto ou decreto.
+    if (config.LW_GOV_PRESS_ENABLED) {
+      if (await ensureJournalist(pool, logger)) logger.info('governo: repórter de política criada');
+      new GovPress({ cfg: { enabled: true, intervalS: config.LW_GOV_PRESS_INTERVAL_S }, logger }).register(tickRegistry);
+    }
   }
   // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
   // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade
