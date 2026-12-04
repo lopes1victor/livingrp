@@ -17,7 +17,7 @@ import {
   TAX_LABEL,
   trendOf,
   weekFacts,
-  type OfficeHolder,
+  type PanelOfficeHolder,
   type PollHistory,
   type WeekFacts,
 } from './dashboard.js';
@@ -245,7 +245,7 @@ async function budgetBlockOf(
   virtualTime: Date,
   cur: { row: FiscalRow; pending: boolean },
   weeks: readonly WeekFacts[],
-  holders: readonly OfficeHolder[],
+  holders: readonly PanelOfficeHolder[],
   poll: PollHistory | null,
 ): Promise<GovPanelBlock> {
   const f = cur.row;
