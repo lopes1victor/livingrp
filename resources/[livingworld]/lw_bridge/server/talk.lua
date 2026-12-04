@@ -2,8 +2,12 @@
 -- ou sem número no diretório; o jogador não precisa de celular), abre uma caixa de texto (/falar ou
 -- tecla); o texto entra no MESMO pipeline do
 -- agente que o SMS usa (phone.message.inbound com channel "presencial"). A resposta volta como o
--- comando npc.say: legenda nativa + fala ambiente do ped (client/talk.lua), com boca, rosto, olhar e gesto
--- pelo tom (server/expression.lua -> client/expression.lua). Sem áudio (TTS: backlog).
+-- comando npc.say: legenda nativa (client/talk.lua) com a boca e os gestos do ped pelo mesmo tempo da legenda,
+-- fala a fala, na fila do cliente; rosto, olhar e virada pelo tom (server/expression.lua -> state bag ->
+-- client/expression.lua). A fala ambiente em inglês é só uma dica opcional (convar lw_talk_ambient_speech,
+-- padrão 0). Sem áudio (TTS: backlog).
+-- Ritmo: o relógio é o da fila do cliente. Um diálogo de várias linhas é enviado de uma vez, em ordem (um
+-- talk:say por linha, sem SetTimeout no servidor); o cliente toca uma por vez com pausa entre elas.
 -- A lógica fica em modules/talk/*.lua; aqui só natives e net events.
 -- Convars: lw_talk_enabled (0), lw_talk_range_m (5.0), lw_talk_rate_ms (2000).
 local Speech = require 'modules.talk.speech'
@@ -36,20 +40,22 @@ function M.start(deps)
         local ped_net = deps.ped_net_of(say.npc_citizen_id)
         local entry = deps.directory:by_citizen(say.npc_citizen_id)
         local plan = Speech.plan(say, entry and entry.display_name or nil)
-        -- Boca, rosto, olhar e gesto pelo tom, durante a legenda inteira. Com o sinal no ar, a fala
-        -- ambiente sai pelo aplicador (no cliente do jogador alvo) e o client/talk.lua não repete.
+        -- Rosto, olhar e virada pelo tom (state bag); a boca e o gesto (e a dica ambiente opcional) saem da
+        -- fila de legendas do client/talk.lua (captioned), no tempo de cada legenda.
         local expressed = ped_net ~= nil and Express.express(ped_net, {
             tone = say.tone,
             speech = plan.speech,
             target_src = src,
             duration_ms = plan.total_ms + Expression.TAIL_MS,
             talking = true,
+            captioned = 'target',
         }) or false
         TriggerClientEvent('lw_bridge:talk:say', src, {
             ped_net_id = ped_net,
             name = entry and entry.display_name or nil,
             parts = plan.parts,
             speech = plan.speech,
+            tone = say.tone,
             expressed = expressed,
         })
         return 'ok', nil, { shown = true, spoke = ped_net ~= nil }

@@ -309,8 +309,8 @@ local function install(w)
         AddStateBagChangeHandler = function(key, _, fn) handlers[key] = fn end,
         exports = function(name, fn) exported[name] = fn end,
         RegisterCommand = function() end,
-        print = function() end,
-        DoesAnimDictExist = function() return true end,
+        print = function() w.printed = (w.printed or 0) + 1 end,
+        DoesAnimDictExist = function(d) return not (w.no_dict and w.no_dict[d]) end,
         RequestAnimDict = function(d) rec('RequestAnimDict', d); loaded[d] = true end,
         HasAnimDictLoaded = function(d) return loaded[d] == true end,
         RemoveAnimDict = function(d) rec('RemoveAnimDict', d); loaded[d] = nil end,
@@ -365,7 +365,7 @@ local function install(w)
         IsEntityAPed = function() return true end,
         IsPedAPlayer = function(e) return e == PLAYER_PED end,
         GetEntityCoords = function(e) return e == NPC and vec(w.dist or 3, 0, 0) or vec(0, 0, 0) end,
-        IsPedDeadOrDying = function() return false end,
+        IsPedDeadOrDying = function() return w.dead == true end,
         IsEntityAMissionEntity = function() return w.mission == true end,
         IsPedWalking = function() return w.walking == true end,
         IsPedRunning = function() return false end,
@@ -938,12 +938,46 @@ describe('fala sincronizada: lógica pura', function()
         end
     end)
 
-    it('fila FIFO: devolve na ordem e descarta a mais antiga acima do teto', function()
+    it('fila FIFO: devolve na ordem e, cheia, descarta a fala NOVA (não a linha 1 do diálogo)', function()
         local q = Expression.Lines.new(3)
-        for i = 1, 5 do q:push(i) end
+        local accepted = {}
+        for i = 1, 5 do accepted[i] = q:push(i, 0) end
+        assert.are.same({ true, true, true, false, false }, accepted)
         assert.are.equal(3, q:size())
-        assert.are.same({ 3, 4, 5 }, { q:pop(), q:pop(), q:pop() })
-        assert.is_nil(q:pop())
+        assert.are.same({ 1, 2, 3 }, { q:pop(0), q:pop(0), q:pop(0) })
+        assert.is_nil(q:pop(0))
+    end)
+
+    it('fila FIFO: pula a fala parada além do TTL', function()
+        local q = Expression.Lines.new(6, 30000)
+        q:push('velha', 0)
+        q:push('nova', 20000)
+        assert.are.equal('nova', q:pop(31000))
+        assert.is_nil(q:pop(31000))
+    end)
+
+    it('gestos seguem o tom: xingar começa pelo do tom e nunca usa pleased/aceno; guarda só os contidos', function()
+        local g = Expression.talk_gestures('xingar')
+        assert.are.equal(Expression.TONE_GESTURE.xingar[1], g[1])
+        for _, name in ipairs(g) do
+            assert.is_falsy(name == 'gesture_pleased' or name:find('nod_yes'))
+        end
+        assert.are.equal('gesture_hello', Expression.talk_gestures('saudacao')[1])
+        for _, name in ipairs(Expression.talk_gestures('saudacao', nil, 'guarda')) do
+            assert.is_falsy(name == 'gesture_hello' or name == 'gesture_pleased')
+        end
+        assert.is_true(#Expression.talk_gestures(nil) > 0) -- sem tom: neutro
+    end)
+
+    it('captioned: só target ou all entra no sinal', function()
+        assert.are.equal('all', assert(Expression.signal(1, { tone = 'neutro', captioned = 'all' })).captioned)
+        assert.is_nil(Expression.signal(1, { tone = 'neutro', captioned = 'sim' }))
+        assert.is_nil(assert(Expression.signal(1, { tone = 'neutro' })).captioned)
+    end)
+
+    it('rosto parado: o dicionário do sexo do ped vem primeiro', function()
+        assert.are.equal('facials@gen_male@base', Expression.facial_idle_candidates(true)[1].dict)
+        assert.are.equal('facials@gen_female@base', Expression.facial_idle_candidates(false)[1].dict)
     end)
 
     it('plano da fala: a pé tem gestos; no carro só o rosto; ambiente desligada por padrão', function()
@@ -1048,9 +1082,9 @@ describe('fala sincronizada: aplicador (speak_line)', function()
         assert.are.equal(#env.calls('RequestAnimDict'), #env.calls('RemoveAnimDict'))
     end)
 
-    it('fala do npc.say no alvo: a boca e o gesto saem do state bag (a fila de legendas manda); rosto e olhar ficam', function()
+    it('fala captioned no alvo: a boca e o gesto saem do state bag (a fila de legendas manda); rosto e olhar ficam', function()
         env = install({ async = true })
-        env.bag({ seq = 1, tone = 'saudacao', speech = { 'GENERIC_HI' }, target_src = ME_SRC, duration_ms = 4000, talking = true })
+        env.bag({ seq = 1, tone = 'saudacao', speech = { 'GENERIC_HI' }, target_src = ME_SRC, duration_ms = 4000, talking = true, captioned = 'target' })
         env.run(5000)
         assert.are.equal(0, #env.calls('Mouth'))
         assert.are.equal(0, #env.calls('Speech'))
@@ -1090,5 +1124,199 @@ describe('fala sincronizada: fila de falas (client/talk.lua)', function()
         assert.are.equal(2, #idles)
         assert.is_true(idles[1] >= 2000 and idles[1] <= 2200)
         assert.is_true(idles[2] - env.at(second_start) >= 5000 and idles[2] - env.at(second_start) <= 5200)
+    end)
+end)
+
+describe('fala sincronizada: corpo sem sobreposição e casos de borda', function()
+    local env
+    after_each(function() if env then env.restore() end end)
+
+    local function speak(ms, opts) env.handlers['lw_bridge:expr:speak'](NPC, ms, opts) end
+    local function flags()
+        local f = {}
+        for _, c in ipairs(env.calls('Anim')) do f[c[4]] = (f[c[4]] or 0) + 1 end
+        return f
+    end
+
+    it('alvo e dono, tom reclamar: nenhum braço cruzado (flag 49) junto dos gestos da fala (flag 48)', function()
+        env = install({ async = true })
+        env.bag({ seq = 1, tone = 'reclamar', target_src = ME_SRC, duration_ms = 6000, talking = true, captioned = 'target' })
+        speak(5400, { tone = 'reclamar' })
+        env.run(7000)
+        local f = flags()
+        assert.is_nil(f[Expression.FLAG_POSTURE])
+        assert.is_true((f[Expression.FLAG_GESTURE] or 0) >= 1)
+        assert.are.equal(#env.calls('Anim'), #env.calls('StopAnim'))
+        assert.are.equal(Expression.TONE_GESTURE.reclamar[1], env.calls('Anim')[1][3])
+    end)
+
+    it('aviso do segurança (guarda) de ponta a ponta: bag + talk:say, sem braço cruzado, gesto contido, legenda e boca', function()
+        env = install({ async = true })
+        dofile('client/talk.lua')
+        env.bag({ seq = 1, tone = 'neutro', mood = 'serio', context = 'guarda', target_src = ME_SRC, duration_ms = 5000, talking = true, captioned = 'target' })
+        env.handlers['lw_bridge:talk:say']({
+            ped_net_id = 1, tone = 'neutro', context = 'guarda', mood = 'serio',
+            parts = { { text = 'Segurança: Governador, não se afaste.', ms = 4000 } },
+        })
+        env.run(8000)
+        assert.are.equal(1, #env.calls('Caption'))
+        assert.is_true(#env.calls('Mouth') >= 2)
+        assert.is_nil(flags()[Expression.FLAG_POSTURE])
+        for _, c in ipairs(env.calls('Anim')) do assert.are.equal('gesture_hand_down', c[3]) end
+        assert.are.equal(#env.calls('Anim'), #env.calls('StopAnim'))
+    end)
+
+    it('captioned all: todo cliente deixa a boca para a fila (não só o alvo)', function()
+        env = install({ async = true, other_client = true })
+        env.bag({ seq = 1, tone = 'saudacao', duration_ms = 4000, talking = true, captioned = 'all' })
+        env.run(5000)
+        assert.are.equal(0, #env.calls('Mouth'))
+        assert.are.equal(0, #env.calls('Anim'))
+    end)
+
+    it('gesto do xingar: o do tom, nunca pleased', function()
+        env = install({ async = true })
+        speak(9000, { tone = 'xingar' })
+        env.run(10000)
+        assert.is_true(#env.calls('Anim') >= 2)
+        for _, c in ipairs(env.calls('Anim')) do assert.are_not.equal('gesture_pleased', c[3]) end
+        assert.are.equal('gesture_no_way', env.calls('Anim')[1][3])
+    end)
+
+    it('fala substituída no meio: dicionários e gestos equilibrados e o fim da antiga não fecha a boca da nova', function()
+        env = install({ async = true })
+        speak(5000)
+        env.run(1000)
+        speak(4000)
+        env.run(7000)
+        assert.are.equal(#env.calls('RequestAnimDict'), #env.calls('RemoveAnimDict'))
+        assert.are.equal(#env.calls('Anim'), #env.calls('StopAnim'))
+        local idle
+        for _, c in ipairs(env.calls('Mouth')) do if c[2] == 'mood_normal_1' then idle = (idle or 0) + 1 end end
+        assert.are.equal(1, idle)
+    end)
+
+    it('ped entra no carro no meio da fala: o gesto para e não volta', function()
+        env = install({ async = true })
+        speak(9000)
+        env.run(1000)
+        assert.is_true(#env.calls('Anim') >= 1)
+        env.world.in_car = true
+        env.run(300)
+        assert.are.equal(#env.calls('Anim'), #env.calls('StopAnim'))
+        local n = #env.calls('Anim')
+        env.run(9000)
+        assert.are.equal(n, #env.calls('Anim'))
+        assert.is_true(#env.calls('Mouth') >= 4) -- a boca segue
+    end)
+
+    it('perde a posse do ped no meio: o gesto para, a boca segue', function()
+        env = install({ async = true })
+        speak(9000)
+        env.run(1000)
+        env.world.owner = false
+        env.run(300)
+        assert.are.equal(#env.calls('Anim'), #env.calls('StopAnim'))
+        local n = #env.calls('Anim')
+        env.run(9000)
+        assert.are.equal(n, #env.calls('Anim'))
+    end)
+
+    it('ped morre no meio: para tudo, sem rosto parado forçado', function()
+        env = install({ async = true })
+        speak(9000)
+        env.run(1000)
+        env.world.dead = true
+        env.run(9000)
+        assert.are.equal(#env.calls('Anim'), #env.calls('StopAnim'))
+        assert.are.equal(#env.calls('RequestAnimDict'), #env.calls('RemoveAnimDict'))
+        for _, c in ipairs(env.calls('Mouth')) do assert.are_not.equal('mood_normal_1', c[2]) end
+    end)
+
+    it('onResourceStop com fala ativa: gesto parado e a boca não continua', function()
+        env = install({ async = true })
+        speak(9000)
+        env.run(1000)
+        env.handlers['onResourceStop']('lw_bridge')
+        local n = #env.calls('Mouth')
+        env.run(9000)
+        assert.are.equal(#env.calls('Anim'), #env.calls('StopAnim'))
+        assert.are.equal(n, #env.calls('Mouth'))
+        assert.are.equal(#env.calls('RequestAnimDict'), #env.calls('RemoveAnimDict'))
+        env.handlers['onResourceStop']('outro_recurso') -- recurso alheio: ignorado
+    end)
+
+    it('clipe de boca: sem mp_facial usa o segundo candidato (facials@gen_male@variations / speaking)', function()
+        env = install({ async = true, no_dict = { mp_facial = true } })
+        speak(3000)
+        env.run(4000)
+        assert.are.equal('speaking', env.calls('Mouth')[1][2])
+        assert.are.equal('facials@gen_male@variations', env.calls('Mouth')[1][3])
+    end)
+
+    it('rosto parado: sem o primeiro dicionário usa o próximo; sem nenhum, avisa uma vez e não quebra', function()
+        env = install({ async = true, no_dict = { ['facials@gen_male@base'] = true } })
+        speak(3000)
+        env.run(4000)
+        local last = env.calls('Mouth')[#env.calls('Mouth')]
+        assert.are.same({ 'Mouth', 'mood_normal_1', 'facials@gen_male@variations' }, last)
+        env.restore()
+        env = install({ async = true, no_dict = {
+            ['facials@gen_male@base'] = true, ['facials@gen_male@variations'] = true, ['facials@gen_female@base'] = true,
+        } })
+        speak(3000)
+        env.run(4000)
+        speak(3000)
+        env.run(4000)
+        assert.are.equal(1, env.world.printed)
+        for _, c in ipairs(env.calls('Mouth')) do assert.are_not.equal('mood_normal_1', c[2]) end
+        assert.are.equal(#env.calls('RequestAnimDict'), #env.calls('RemoveAnimDict'))
+    end)
+
+    it('talk.lua: 8 falas de uma vez, a fila cheia descarta as NOVAS (toca 1 a 6, na ordem)', function()
+        env = install({ async = true })
+        dofile('client/talk.lua')
+        for i = 1, 8 do
+            env.handlers['lw_bridge:talk:say']({ ped_net_id = 1, parts = { { text = 'L' .. i, ms = 2000 } } })
+        end
+        env.run(40000)
+        local texts = {}
+        for _, c in ipairs(env.calls('Caption')) do texts[#texts + 1] = c[2] end
+        -- as 8 chegam antes de a fila rodar: cabem 6, L7 e L8 caem
+        assert.are.same({ 'L1', 'L2', 'L3', 'L4', 'L5', 'L6' }, texts)
+    end)
+
+    it('talk.lua: fala parada na fila além do TTL é pulada', function()
+        env = install({ async = true })
+        dofile('client/talk.lua')
+        for i = 1, 6 do
+            env.handlers['lw_bridge:talk:say']({ ped_net_id = 1, parts = { { text = 'L' .. i, ms = 9000 } } })
+        end
+        env.run(80000)
+        local texts = {}
+        for _, c in ipairs(env.calls('Caption')) do texts[#texts + 1] = c[2] end
+        assert.are.same({ 'L1', 'L2', 'L3', 'L4' }, texts) -- L5 e L6 esperaram mais de 30 s
+    end)
+
+    it('talk.lua: sem ped (net id nulo), fora do alcance ou com a expressão desligada: só legenda', function()
+        local function run_case(w, data)
+            env = install(w)
+            dofile('client/talk.lua')
+            env.handlers['lw_bridge:talk:say'](data)
+            env.run(5000)
+            local caps, mouths = #env.calls('Caption'), #env.calls('Mouth')
+            env.restore()
+            return caps, mouths
+        end
+        local parts = { { text = 'oi', ms = 2000 } }
+        local caps, mouths = run_case({ async = true }, { parts = parts })
+        assert.are.same({ 1, 0 }, { caps, mouths })
+        caps, mouths = run_case({ async = true, dist = 100 }, { ped_net_id = 1, parts = parts })
+        assert.are.same({ 1, 0 }, { caps, mouths })
+        caps, mouths = run_case({ async = true, convars = { lw_expression_enabled = 0 } }, { ped_net_id = 1, parts = parts })
+        assert.are.same({ 1, 0 }, { caps, mouths })
+        caps, mouths = run_case({ async = true, dist = 55 }, { ped_net_id = 1, parts = parts }) -- 60 m, como o state bag
+        assert.are.same({ 1, 1 }, { caps, mouths >= 1 and 1 or 0 })
+        env = nil
     end)
 end)

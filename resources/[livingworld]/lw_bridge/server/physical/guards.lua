@@ -77,10 +77,11 @@ function M.warn(C, entry, s)
     local net = ped_net(entry)
     local expressed = net ~= nil and M.express(net, {
         tone = 'neutro', mood = 'serio', context = 'guarda', speech = plan.speech,
-        target_src = s.gov_src, duration_ms = plan.total_ms + Expression.TAIL_MS, talking = true,
+        target_src = s.gov_src, duration_ms = plan.total_ms + Expression.TAIL_MS, talking = true, captioned = 'target',
     }) or false
     TriggerClientEvent('lw_bridge:talk:say', s.gov_src, {
-        ped_net_id = net, name = name, parts = plan.parts, speech = plan.speech, expressed = expressed == true,
+        ped_net_id = net, name = name, parts = plan.parts, speech = plan.speech, tone = 'neutro', context = 'guarda',
+        mood = 'serio', expressed = expressed == true,
     })
 end
 

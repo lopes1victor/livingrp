@@ -2,8 +2,12 @@
 -- do GTA: boca, rosto, olhar, virada, gesto e postura.
 --  * State bag `lw:expr` (server/expression.lua grava; o servidor desfaz o que um cliente dono escrever):
 --    cada cliente perto do ped aplica o sinal validado.
---    Rosto e boca aparecem para todos; a fala ambiente toca só no cliente do jogador alvo (como antes);
---    olhar, virada, gesto e postura só no dono da entidade (tarefa de ped é do dono).
+--    Rosto e boca aparecem para todos; olhar, virada, gesto e postura só no dono da entidade (tarefa de
+--    ped é do dono). Sinal com `captioned` (fala do npc.say): a boca, o gesto e a fala ambiente opcional
+--    NÃO saem do sinal, e sim do evento local lw_bridge:expr:speak que o client/talk.lua dispara a cada
+--    legenda (speak_line), pelo tempo exato dela; o braço cruzado também fica de fora (o corpo é da fala).
+--  * evento local lw_bridge:expr:speak (ped, ms, { speech?, tone?, mood?, context? }) e lw_bridge:expr:stop (ped).
+--    (stop ainda sem chamador: API para o diálogo de rua interromper uma fala.)
 --  * export react(ped, kind, target): reação curta num ped (ambiente do GTA ou do mundo), com cooldown.
 --    Um ped ambiente é tomado por alguns segundos e devolvido ao jogo (ClearPedTasks, SetPedKeepTask false).
 -- Nunca atrapalha a direção nem a tarefa a pé da ponte: no carro só boca, rosto e olhar (TaskLookAtEntity
@@ -233,6 +237,7 @@ end
 -- [ped] = { gen, dict?, anim? }: a fala em curso e o gesto que ela está tocando. Uma fala nova (ou o
 -- stop) encerra a anterior na hora; o laço da anterior só limpa o que ainda é dela.
 local speaking = {}
+local warned_idle = false
 
 local function stop_gesture(rec, ped)
     if rec.anim and DoesEntityExist(ped) then StopAnimTask(ped, rec.dict, rec.anim, 2.0) end
@@ -252,14 +257,13 @@ local function speak_line(ped, ms, opts)
     if not enabled() or type(ped) ~= 'number' or not DoesEntityExist(ped) or not IsEntityAPed(ped) then return end
     opts = type(opts) == 'table' and opts or {}
     stop_speaking(ped)
-    generation = generation + 1
-    local gen = generation
-    local rec = { gen = gen }
+    local rec = {}
     speaking[ped] = rec
     local plan = Expression.talk_plan({
         ms = ms,
         in_vehicle = IsPedInAnyVehicle(ped, false),
         ambient = GetConvarInt('lw_talk_ambient_speech', 0) == 1,
+        tone = opts.tone, mood = opts.mood, context = opts.context,
     })
     if plan.ms <= 0 then
         speaking[ped] = nil
@@ -287,8 +291,19 @@ local function speak_line(ped, ms, opts)
                 break
             end
         end
-        local idle = alive() and acquire_dict(Expression.FACIAL_IDLE.dict) and Expression.FACIAL_IDLE or nil
-        if idle then loaded[#loaded + 1] = idle.dict end
+        -- Rosto parado do fim: primeiro candidato (do sexo do ped) cujo dicionário existir.
+        local idle
+        for _, c in ipairs(Expression.facial_idle_candidates(IsPedMale(ped))) do
+            if alive() and acquire_dict(c.dict) then
+                loaded[#loaded + 1] = c.dict
+                idle = c
+                break
+            end
+        end
+        if mouth and not idle and not warned_idle then
+            warned_idle = true
+            print('lw_bridge: nenhum clipe de rosto parado existe; a boca para só quando o último clipe acabar')
+        end
 
         local next_mouth, next_gesture, n = 0, 0, 0
         local gesture_dict, gesture_end, gesture_anims
@@ -318,7 +333,10 @@ local function speak_line(ped, ms, opts)
                     end
                     if gesture_dict then
                         n = n + 1
-                        local anim, clip_ms = pick_anim(gesture_dict, { gesture_anims[(n - 1) % #gesture_anims + 1] })
+                        -- Gesto da vez; se o dicionário não o tiver, o próximo da lista.
+                        local order = {}
+                        for k = 0, #gesture_anims - 1 do order[#order + 1] = gesture_anims[(n - 1 + k) % #gesture_anims + 1] end
+                        local anim, clip_ms = pick_anim(gesture_dict, order)
                         if anim then
                             TaskPlayAnim(ped, gesture_dict, anim, 4.0, -4.0, -1, Expression.FLAG_GESTURE, 0.0, false, false, false)
                             rec.dict, rec.anim = gesture_dict, anim
@@ -388,8 +406,13 @@ AddStateBagChangeHandler(Expression.BAG, nil, function(bag, _key, value)
         local is_target = sig.target_src ~= nil and sig.target_src == GetPlayerServerId(PlayerId())
         -- Fala do npc.say no cliente do jogador alvo: a boca, o gesto e a dica vocal seguem a fila das
         -- legendas (speak_line, disparada por client/talk.lua); aqui ficam rosto, olhar e virada.
-        if sig.talking and not sig.kind and is_target then
+        if sig.captioned and not sig.kind and (sig.captioned == 'all' or is_target) then
             plan.mouth, plan.gesture, plan.speech = false, nil, nil
+            -- Braço cruzado (flag 49) brigaria com os gestos da fala (flag 48): fica só o jeito de andar.
+            if plan.posture then
+                plan.posture = plan.posture.walk
+                    and { walk = plan.posture.walk, walk_hold_ms = plan.posture.walk_hold_ms } or nil
+            end
         end
         pcall(play, ped, plan, { target = target, speak = is_target, body = can_drive_body(ped) })
     end)

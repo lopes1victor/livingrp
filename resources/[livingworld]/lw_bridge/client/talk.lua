@@ -10,7 +10,8 @@
 
 local Expression = require 'modules.talk.expression'
 
-local SPEECH_RANGE_M = 40.0
+-- Igual ao alcance do state bag (client/expression.lua): o ped que recebe o rosto também recebe a boca.
+local SPEECH_RANGE_M = 60.0
 
 RegisterCommand('falar', function()
     TriggerServerEvent('lw_bridge:talk:open')
@@ -37,7 +38,9 @@ end
 -- pausa curta entre elas; sem isso, duas respostas seguidas alternariam as partes na mesma legenda.
 -- A boca e o corpo do ped falam exatamente pelo tempo da legenda da fala (client/expression.lua,
 -- speak_line); a fala ambiente em inglês é só uma dica vocal opcional (convar lw_talk_ambient_speech).
-local queue = Expression.Lines.new(Expression.TALK_QUEUE_MAX)
+-- Este é o único relógio do ritmo das falas (o servidor manda tudo de uma vez, sem SetTimeout por linha).
+-- Cheia, descarta a fala nova; parada na fila além de TALK_STALE_MS, é pulada.
+local queue = Expression.Lines.new(Expression.TALK_QUEUE_MAX, Expression.TALK_STALE_MS)
 local running = false
 
 local function play(data)
@@ -49,7 +52,9 @@ local function play(data)
         end
     end
     -- Começa junto com a primeira parte da legenda e dura a soma das partes.
-    if ped then TriggerEvent('lw_bridge:expr:speak', ped, Expression.parts_ms(data.parts), { speech = data.speech }) end
+    if ped then TriggerEvent('lw_bridge:expr:speak', ped, Expression.parts_ms(data.parts), {
+            speech = data.speech, tone = data.tone, mood = data.mood, context = data.context,
+        }) end
     for _, part in ipairs(data.parts) do
         if type(part) == 'table' and type(part.text) == 'string' then
             local ms = math.tointeger(part.ms) or 3000
@@ -64,7 +69,9 @@ local function pump()
     running = true
     CreateThread(function()
         while queue:size() > 0 do
-            pcall(play, queue:pop())
+            local data = queue:pop(GetGameTimer())
+            if not data then break end
+            pcall(play, data)
             Wait(Expression.LINE_GAP_MS)
         end
         running = false
@@ -74,6 +81,6 @@ end
 RegisterNetEvent('lw_bridge:talk:say', function(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
-    queue:push(data)
+    if not queue:push(data, GetGameTimer()) then return end -- fila cheia: a fala nova cai
     pump()
 end)
