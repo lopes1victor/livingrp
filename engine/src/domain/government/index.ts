@@ -27,3 +27,5 @@ export * from './fame.js';
 export * from './press.js';
 export * from './principal.js';
 export * from './dashboard.js';
+// principal.ts (presença, main) e dashboard.ts (Gabinete v2) exportam OfficeHolder: o do índice é o do principal.
+export type { OfficeHolder } from './principal.js';

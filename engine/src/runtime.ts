@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
+import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -338,16 +338,34 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     openBillsMax: config.LW_GOV_OPEN_BILLS_MAX,
     worldSeed: config.LW_GOV_WORLD_SEED,
     commitmentDeadlineH: relations.commitmentDefaultDeadlineH,
-    fiscalCrisis: config.LW_GOV_ENABLED && config.LW_GOV_FISCAL_CRISIS,
+    // Mão única: com a crise já semeada, o mundo segue em modo crise mesmo com a flag desligada (a
+    // linha de fiscal_params da crise continua valendo; desligar só o fechamento deixaria o custeio da
+    // crise sem cheque especial, juros nem nota). Abaixo, alerta no boot.
+    fiscalCrisis: config.LW_GOV_ENABLED && (config.LW_GOV_FISCAL_CRISIS || (await crisisSeeded(pool))),
   });
   // Estado quebrado (roteiro v1, §10.1): semeia uma vez o estado inicial da crise (idempotente).
   if (config.LW_GOV_FISCAL_CRISIS && !config.LW_GOV_ENABLED) {
     logger.warn('governo: LW_GOV_FISCAL_CRISIS exige LW_GOV_ENABLED; crise fiscal desligada');
   }
-  if (govOpts.fiscalCrisis) {
+  if (govOpts.fiscalCrisis && !config.LW_GOV_FISCAL_CRISIS) {
+    await pool.query(`INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.fiscal_crisis_sticky', 'warning', 'boot:gov', '{}'::jsonb)`);
+    logger.warn({ alert: 'gov.fiscal_crisis_sticky' }, 'governo: crise fiscal já semeada; LW_GOV_FISCAL_CRISIS=false não a desliga (o tesouro segue em modo crise)');
+  } else if (govOpts.fiscalCrisis) {
     const crisis = await seedFiscalCrisis(pool, govOpts);
     if (crisis.skipped) logger.warn({ alert: 'gov.fiscal_crisis_unseeded' }, 'governo: crise fiscal sem o governo semeado (npm run seed -- --gov)');
-    else if (!crisis.already) logger.info({ first_week: crisis.first_week, revenue_ref_cents: crisis.revenue_ref_cents }, 'governo: estado inicial da crise fiscal semeado');
+    else if (!crisis.already) {
+      logger.warn(
+        {
+          alert: 'gov.fiscal_crisis_seeded',
+          first_week: crisis.first_week,
+          revenue_ref_cents: crisis.revenue_ref_cents,
+          previous_balance_cents: crisis.previous_balance_cents,
+          opening_cents: crisis.opening_cents,
+          shadowed_fiscal_params: crisis.shadowed_fiscal_params,
+        },
+        'governo: estado inicial da crise fiscal semeado (caixa levado ao do roteiro; leis fiscais futuras cobertas pela da crise)',
+      );
+    }
   }
   // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
   // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.

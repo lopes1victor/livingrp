@@ -333,7 +333,8 @@ export const configFields = z
     // Estado quebrado (roteiro v1, §2 e §10.1 itens 1 a 3). DESLIGADO por padrão; exige LW_GOV_ENABLED.
     // No boot, semeia uma vez o estado inicial (caixa negativo, dívida, atrasados, nota B- negativa) e,
     // a partir da semana seguinte, o tesouro fecha com juros, contas a pagar, atrasos e revisão da nota.
-    // O painel ganha "Contas do estado", "Dívida e nota" e a emissão de títulos (debt.issue).
+    // O painel ganha "Contas do estado", "Dívida e nota" e a emissão de títulos (debt.issue). Mão única:
+    // com a crise semeada, false não a desliga (alerta gov.fiscal_crisis_sticky no boot).
     LW_GOV_FISCAL_CRISIS: z
       .enum(['true', 'false', '1', '0'])
       .default('false')

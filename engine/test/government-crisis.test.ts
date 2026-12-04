@@ -1,15 +1,25 @@
 // Estado quebrado, base econômica (roteiro v1 §2 e §10.1 itens 1 a 3; flag LW_GOV_FISCAL_CRISIS):
-// seed idempotente do estado inicial, fechamento com juros e contas a pagar, atraso de folha com
-// penalidade na aprovação, revisão da nota, emissão de títulos pelo painel e a E6 da crise.
+// seed idempotente do estado inicial, fechamento com juros e contas a pagar (folha mensal), atraso de
+// folha com penalidade na aprovação (pesada pelos servidores), revisão da nota pela pior leitura
+// (déficit, juros, estoque, liquidez), emissão de títulos pelo painel com teto por nota, o Gabinete v2
+// (data.blocks no esquema do contrato) e a E6 da crise. As trajetórias longas estão em
+// government-crisis-trajectory.test.ts.
 import { randomUUID } from 'node:crypto';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { govPanelSchema, type GovPanel } from '../src/bridge/contract.js';
 import { withTransaction, type Pool } from '../src/db.js';
 import { closeCohortWeek, computeEconomyCheck, economyOptions } from '../src/domain/economy/index.js';
-import { weekByPeriod } from '../src/domain/economy/weeks.js';
+import { weekByPeriod, weekInstant } from '../src/domain/economy/weeks.js';
 import {
   applyBps,
+  approvalPenalty,
+  crisisSeeded,
+  isPaydayWeek,
+  issueCapCents,
+  issueMaxDollars,
+  paydayWeekFrom,
+  type HealthInputs,
   bindPlayerGovernor,
   CRISIS_SCALE,
   closeTreasuryWeek,
@@ -110,20 +120,62 @@ afterAll(async () => {
 });
 
 describe('contas da crise (inteiras)', () => {
-  it('saúde fiscal do estado inicial: 1 + 4 + 7 + 10 = 22, nota-alvo B-; a revisão anda um degrau', () => {
-    const r = 9_300_000_00;
-    const parts = healthParts(
-      { cash_cents: -scaled(r, CRISIS_SCALE.cash), debt_cents: scaled(r, CRISIS_SCALE.debt), arrears_cents: scaled(r, CRISIS_SCALE.suppliers + CRISIS_SCALE.payroll), revenue_cents: r },
-      'B-',
-    );
-    expect(parts).toEqual({ cash: 1, debt: 4, arrears: 7, grade: 10, total: 22 });
-    expect(targetGrade(parts.cash + parts.debt + parts.arrears)).toBe('B-');
+  const r = 9_300_000_00;
+  const debt = scaled(r, CRISIS_SCALE.debt);
+  const seed: HealthInputs = {
+    cash_cents: -scaled(r, CRISIS_SCALE.cash),
+    debt_cents: debt,
+    arrears_cents: scaled(r, CRISIS_SCALE.suppliers + CRISIS_SCALE.payroll),
+    revenue_cents: r,
+    interest_cents: applyBps(debt, 45),
+    spending_cents: scaled(r, CRISIS_SCALE.spending),
+    payroll_late_days: 9,
+    supplier_late_days: 15,
+  };
+
+  it('saúde fiscal do estado inicial: 1 + 3 + 1 + 5 + 4 + 8 = 22; a nota-alvo é C, pelo déficit de 78%', () => {
+    expect(healthParts(seed, 'B-')).toEqual({ cash: 1, arrears: 3, deficit: 1, interest: 5, debt: 4, grade: 8, total: 22 });
+    expect(targetGrade(seed)).toEqual({ deficit: 'C', interest: 'B-', debt: 'B-', liquidity: 'B', target: 'C' });
     expect(reviewGrade('B-', 'D')).toEqual({ grade: 'C', outlook: 'negative' });
     expect(reviewGrade('B-', 'C')).toEqual({ grade: 'C', outlook: 'stable' });
     expect(reviewGrade('B-', 'A')).toEqual({ grade: 'B', outlook: 'positive' });
     expect(reviewGrade('B-', 'B-')).toEqual({ grade: 'B-', outlook: 'stable' });
     expect(marketRateBps({ grade: 'B-', outlook: 'negative' })).toBe(GRADE_RATE_BPS['B-'] + NEGATIVE_OUTLOOK_BPS);
     expect(marketRateBps({ grade: 'B-', outlook: 'negative' })).toBe(60);
+  });
+
+  it('roteiro: K15-B segura o déficit em B-, K20-A (superávit) em B+, K15-C ($ 200 mi a 0,6%) leva juros, estoque e déficit a C', () => {
+    // K15-B: corta $ 1,7 mi por semana, déficit $ 5,6 mi (60% da receita).
+    expect(targetGrade({ ...seed, spending_cents: seed.spending_cents - scaled(r, 17) }).deficit).toBe('B-');
+    // K20-A: superávit de $ 1 mi por semana.
+    expect(targetGrade({ ...seed, spending_cents: r - seed.interest_cents - scaled(r, 10) }).deficit).toBe('B+');
+    const extra = scaled(r, 2000);
+    const k15c: HealthInputs = { ...seed, debt_cents: debt + extra, interest_cents: seed.interest_cents + applyBps(extra, 60) };
+    expect(targetGrade(k15c)).toMatchObject({ deficit: 'C', interest: 'C', debt: 'C', target: 'C' });
+    // Com os $ 200 mi no caixa e os atrasados pagos, a liquidez fica cheia, mas a solvência zera:
+    // na D que vem depois, a saúde fica abaixo dos 22 do início.
+    const paid: HealthInputs = { ...k15c, cash_cents: seed.cash_cents + extra - seed.arrears_cents, arrears_cents: 0, payroll_late_days: 0, supplier_late_days: 0 };
+    expect(healthParts(paid, 'C')).toMatchObject({ cash: 10, arrears: 10, deficit: 0, interest: 0, debt: 0 });
+    expect(healthParts(paid, 'D').total).toBeLessThan(22);
+    // Estoque acima de 90 semanas de receita (≈ $ 840 mi no roteiro) é D.
+    expect(targetGrade({ ...seed, debt_cents: scaled(r, 8500) }).debt).toBe('D');
+  });
+
+  it('liquidez: fornecedor com mais de 30 dias é C (K14-A); folha com 45 dias, D', () => {
+    expect(targetGrade({ ...seed, supplier_late_days: 31 }).liquidity).toBe('C');
+    expect(targetGrade({ ...seed, payroll_late_days: 45 }).liquidity).toBe('D');
+    expect(targetGrade({ ...seed, arrears_cents: 0, payroll_late_days: 0, supplier_late_days: 0 }).liquidity).toBe('A');
+  });
+
+  it('folha mensal: vence no fechamento da semana do dia 5; teto de emissão pela nota', () => {
+    expect(isPaydayWeek(weekByPeriod('2027-W05'))).toBe(true); // 1 a 7 de fevereiro
+    expect(isPaydayWeek(weekByPeriod('2027-W04'))).toBe(false);
+    expect(paydayWeekFrom(weekByPeriod('2027-W06')).period).toBe('2027-W09'); // 1 a 7 de março
+    expect(isPaydayWeek(weekByPeriod('2026-W53'))).toBe(false); // 28/12 a 3/1
+    expect(isPaydayWeek(weekByPeriod('2027-W01'))).toBe(true); // 4 a 10 de janeiro
+    expect(issueCapCents('B-', r)).toBe(22 * r);
+    expect(issueCapCents('C', r)).toBe(8 * r);
+    expect(issueCapCents('D', r)).toBe(0);
   });
 });
 
@@ -140,7 +192,18 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
   it('seed idempotente: caixa, dívida, atrasados e nota B- negativa, em proporção à receita do modelo', async () => {
     const before = await balance();
     await setClock(CRISIS_VT);
+    // Decreto aprovado antes do seed, valendo de P(5): a linha da crise passa a cobri-lo (alerta).
+    const pending = (
+      await pool.query<{ id: string }>(
+        `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
+         SELECT $1, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, 'decree:antes_da_crise' FROM fiscal_params ORDER BY id DESC LIMIT 1
+         RETURNING id`,
+        [P(5)],
+      )
+    ).rows[0]!;
+    expect(await crisisSeeded(pool)).toBe(false);
     const first = await seedFiscalCrisis(pool, GOV);
+    expect(await crisisSeeded(pool)).toBe(true);
     expect(first).toMatchObject({ already: false, first_week: P(3) });
     revenueRef = first.revenue_ref_cents!;
     expect(revenueRef).toBeGreaterThan(0);
@@ -156,6 +219,16 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
     const cash = scaled(revenueRef, CRISIS_SCALE.cash);
     expect(await balance()).toBe(-cash);
     expect(first.opening_cents).toBe(before + cash);
+    expect(first).toMatchObject({ previous_balance_cents: before, shadowed_fiscal_params: 1 });
+    const alert = (await pool.query(`SELECT detail FROM system_alerts WHERE kind = 'gov.fiscal_crisis_seeded'`)).rows;
+    expect(alert).toHaveLength(1);
+    expect(alert[0].detail).toMatchObject({
+      first_week: P(3),
+      previous_balance_cents: before,
+      opening_cents: before + cash,
+      shadowed_fiscal_params: [{ id: Number(pending.id), valid_from_week: P(5), caused_by: 'decree:antes_da_crise' }],
+    });
+    expect((await fiscalParamsFor(pool, P(5)))!.caused_by).toBe('seed:gov:crisis');
     // Linha fiscal da crise: 14% / 12% e custeio 13,8/9,3, valendo da semana seguinte ao seed.
     const fiscal = (await fiscalParamsFor(pool, P(3)))!;
     expect(fiscal).toMatchObject({ income_tax_bps: 1400, consumption_tax_bps: 1200, spending_weekly_cents: scaled(revenueRef, CRISIS_SCALE.spending), caused_by: 'seed:gov:crisis' });
@@ -195,6 +268,21 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
     expect(rowsOf(fiscal)).toContain('Taxa de títulos novos: 0,60% por semana');
     expect(fiscal.options.some((o) => o.action === 'debt.issue')).toBe(true);
     expect(fiscal.options.some((o) => o.action === 'budget.decree')).toBe(true);
+    expect(rowsOf(fiscal)).toContain('Nota que os números pedem hoje: C (déficit)');
+    // Gabinete v2: o data passa no esquema do contrato (act confere) e ninguém gravou data inválido.
+    for (const p of [summary, fiscal]) {
+      const blocks = p.data!.blocks;
+      const titles = blocks.map((b) => b.title);
+      expect(new Set(titles).size).toBe(titles.length);
+      const crisis = blocks.find((b) => b.kind === 'kpis' && b.title === 'Crise fiscal');
+      expect(crisis).toBeDefined();
+      const items = Object.fromEntries((crisis as { items: Array<{ key: string; good?: string; value?: number }> }).items.map((i) => [i.key, i]));
+      expect(items.cash!.good).toBe('up');
+      expect(items.fiscal_health).toMatchObject({ good: 'up', value: 22 });
+      expect(items.arrears!.good).toBe('down');
+      expect(items.debt!.good).toBeUndefined();
+    }
+    expect(await count(`SELECT count(*) AS n FROM system_alerts WHERE kind = 'gov.panel_data_invalid'`)).toBe(0);
   });
 
   it('semana antes da primeira da crise fecha normal; a primeira paga juros, folha antes de fornecedor, no limite', async () => {
@@ -229,38 +317,37 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
     const comp = (await pool.query(`SELECT area, sum(amount_cents)::bigint AS s FROM gov_payables WHERE week = $1 GROUP BY area`, [P(3)])).rows;
     const spend = spendOf(fiscal);
     expect(Object.fromEntries(comp.map((r) => [r.area, Number(r.s)]))).toEqual(spend);
-    const payrollOf = (await pool.query(`SELECT area, amount_cents FROM gov_payables WHERE week = $1 AND kind = 'payroll'`, [P(3)])).rows;
+    const payrollOf = (await pool.query(`SELECT area, amount_cents, due_virtual FROM gov_payables WHERE week = $1 AND kind = 'payroll'`, [P(3)])).rows;
     expect(payrollOf.every((r) => Number(r.amount_cents) === applyBps(spend[r.area as 'health'], 6000))).toBe(true);
+    // Folha de P(3) (25 a 31 de janeiro) vence no dia de pagamento: o fechamento de P(4) (semana do dia 5).
+    expect(payrollOf.every((r) => r.due_virtual.getTime() === weekInstant(weekByPeriod(P(4))).getTime())).toBe(true);
+    expect(s.open_payroll_cents).toBeGreaterThan(0);
+    expect(s.payroll_overdue_cents).toBe(0);
     // Limite do cheque especial nunca furado; a fila não pula: aberta uma folha, nenhum fornecedor foi pago.
     const marker = (await pool.query(`SELECT overdraft_limit_cents FROM gov_fiscal_crisis`)).rows[0];
     expect(s.balance).toBe(await balance());
     expect(s.balance).toBeGreaterThanOrEqual(-Number(marker.overdraft_limit_cents));
     const paid = (await pool.query(`SELECT id, kind, amount_cents FROM gov_payables WHERE paid_week = $1 ORDER BY id`, [P(3)])).rows;
     expect(paid.map((r) => Number(r.id))).toEqual([...s.paid].sort((a, b) => a - b));
-    const open = (await pool.query(`SELECT kind FROM gov_payables WHERE paid_virtual IS NULL`)).rows;
+    // A fila paga o que venceu: com folha vencida aberta, nenhum fornecedor foi pago.
+    const open = (await pool.query(`SELECT kind FROM gov_payables WHERE paid_virtual IS NULL AND due_virtual <= $1`, [weekInstant(weekByPeriod(P(3)))])).rows;
     if (open.some((r) => r.kind === 'payroll')) expect(paid.every((r) => r.kind === 'payroll')).toBe(true);
-    // As folhas do seed (9 dias antes do seed) saem pagas com mais de 3 semanas de atraso: -3 na pesquisa.
+    // As folhas do seed (9 dias antes do seed) saem pagas no primeiro fechamento: o atraso total
+    // passa de 2 semanas, mas o do governo do jogador (desde o início de P(3)) é de 6 dias: sem
+    // penalidade herdada, nenhuma pesquisa nova.
     expect(s.payroll_paid_late_days).toBe(Math.floor((weekByPeriod(P(3)).end.getTime() - 1 - (CRISIS_VT.getTime() - 9 * DAY)) / DAY));
-    expect(s.penalties.find((p) => p.kind === 'payroll_late')!.days).toBeGreaterThanOrEqual(21);
-    const polls = (
-      await pool.query(
-        `SELECT n.region_code, n.income_band, n.approval AS now, o.approval AS before FROM opinion_snapshots n
-           JOIN opinion_snapshots o ON o.region_code = n.region_code AND o.income_band = n.income_band AND o.week = $2
-          WHERE n.week = $1`,
-        [P(3), P(0)],
-      )
-    ).rows;
-    expect(polls).toHaveLength(9);
-    expect(polls.every((r) => r.now === Math.max(-100, r.before - 3))).toBe(true);
-    expect(s.penalty_effect).toEqual({ approval_points: -3, snapshots: 9 });
-    // Revisão da nota: venceu (seed + 12 dias ≤ fim de P(3)); um degrau no máximo, alvo das partes.
-    expect(s.review).toBeDefined();
+    expect(s.payroll_penalty_days).toBe(6);
+    expect(s.penalties.find((p) => p.kind === 'payroll_late')!.days).toBe(6);
+    expect(s.penalty_effect).toBeUndefined();
+    expect(await count(`SELECT count(*) AS n FROM opinion_snapshots WHERE week = $1`, [P(3)])).toBe(0);
+    // Revisão da nota: venceu (seed + 12 dias ≤ fim de P(3)); pelo déficit (custeio + juros > receita
+    // em 78%), o alvo é C, e a nota desce um degrau: B- negativa → C (roteiro, dia 12).
+    expect(s.review).toMatchObject({ review_no: 1, grade: 'C', outlook: 'stable', target: 'C' });
     const review = (await pool.query(`SELECT review_no, grade, outlook, inputs, next_review_virtual FROM gov_credit_ratings WHERE review_no = 1`)).rows[0];
-    const parts = healthParts(
-      { cash_cents: review.inputs.cash_cents, debt_cents: review.inputs.debt_cents, arrears_cents: review.inputs.arrears_cents, revenue_cents: review.inputs.revenue_cents },
-      'B-',
-    );
-    expect(review).toMatchObject({ review_no: 1, ...reviewGrade('B-', targetGrade(parts.cash + parts.debt + parts.arrears)) });
+    const inputs = review.inputs as HealthInputs;
+    expect(review).toMatchObject({ review_no: 1, ...reviewGrade('B-', targetGrade(inputs).target) });
+    expect(review.inputs.reads).toEqual(targetGrade(inputs));
+    expect(inputs.interest_cents).toBe(applyBps(debt, 45));
     expect(review.inputs.cash_cents).toBe(s.balance);
     expect(review.next_review_virtual).toEqual(new Date(CRISIS_VT.getTime() + 26 * DAY));
     expect(await count(`SELECT count(*) AS n FROM gov_crisis_weeks WHERE week = $1`, [P(3)])).toBe(1);
@@ -280,7 +367,12 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
   it('emissão de títulos: taxa da nota, dinheiro no fechamento da semana, juros na seguinte; teto e E6', async () => {
     await setClock(new Date(at(4).getTime() + 3_600_000));
     const rating = (await pool.query(`SELECT grade, outlook FROM gov_credit_ratings ORDER BY id DESC LIMIT 1`)).rows[0];
-    const max = Math.floor(revenueRef / 10);
+    expect(rating.grade).toBe('C');
+    // Nota C: até a próxima revisão cabem 8 semanas da receita atual.
+    const state = (await crisisState(pool, at(4)))!;
+    expect(state.issue_cap_cents).toBe(8 * state.revenue_cents);
+    const max = issueMaxDollars(state);
+    expect(max).toBe(Math.floor(state.issue_cap_cents / 100));
     const tooMuch = await act('debt.issue', { amount: max + 1 });
     expect(tooMuch.notice?.code).toBe('out_of_range');
     // Meia semana de receita: alivia, mas não tira o estado da crise.
@@ -290,16 +382,23 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
     const bond = (await pool.query(`SELECT id, series, principal_cents, rate_bps_week, issued_week FROM gov_bonds WHERE series <> 'seed'`)).rows;
     expect(bond).toHaveLength(1);
     expect(bond[0]).toMatchObject({ principal_cents: String(amount * 100), rate_bps_week: marketRateBps(rating), issued_week: P(4) });
-    // A soma da semana respeita o teto.
+    // A soma desde a revisão respeita o teto.
     const second = await act('debt.issue', { amount: max - amount + 1 });
     expect(second.notice?.code).toBe('out_of_range');
 
     const w4 = (await close(GOV))!;
+    // P(4) fechou com o relógio ainda em P(4): a emissão seguinte entra na semana aberta, P(5).
+    const late = await act('debt.issue', { amount: 1 });
+    expect(late.notice?.code).toBe('ok');
+    const lateBond = (await pool.query(`SELECT series, issued_week FROM gov_bonds WHERE principal_cents = 100`)).rows;
+    expect(lateBond).toEqual([expect.objectContaining({ issued_week: P(5) })]);
     expect(w4.week).toBe(P(4));
     expect(w4.crisis!.bonds_cash).toBe(amount * 100);
     expect((await keyLines(`gov:bond:${P(4)}:%`)).rows).toEqual([{ key: `gov:bond:${P(4)}:${bond[0].series}`, amount: String(amount * 100) }]);
     expect(w4.crisis!.interest).toBe(applyBps(scaled(revenueRef, CRISIS_SCALE.debt), 45));
     const w5 = (await close(GOV))!;
+    expect(w5.crisis!.bonds_cash).toBe(100);
+    expect((await keyLines(`gov:bond:${P(5)}:%`)).rows).toEqual([{ key: `gov:bond:${P(5)}:${lateBond[0].series}`, amount: '100' }]);
     expect(w5.crisis!.interest).toBe(applyBps(scaled(revenueRef, CRISIS_SCALE.debt), 45) + applyBps(amount * 100, bond[0].rate_bps_week));
     // Segunda revisão: 14 dias depois da primeira (fim de P(5) ≥ seed + 26 dias).
     expect(w5.crisis!.review?.review_no).toBe(2);
@@ -314,21 +413,82 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
     const w6 = (await close(GOV))!;
     expect(w6.week).toBe(P(6));
     const state = (await crisisState(pool, weekByPeriod(P(6)).end))!;
+    const end = weekByPeriod(P(6)).end;
     const open = (await pool.query(`SELECT kind, amount_cents, due_virtual FROM gov_payables WHERE paid_virtual IS NULL`)).rows;
     expect(state.payroll_open_cents).toBe(open.filter((r) => r.kind === 'payroll').reduce((s, r) => s + Number(r.amount_cents), 0));
+    expect(state.payroll_overdue_cents).toBe(open.filter((r) => r.kind === 'payroll' && r.due_virtual < end).reduce((s, r) => s + Number(r.amount_cents), 0));
     expect(state.supplier_open_cents).toBe(open.filter((r) => r.kind === 'supplier').reduce((s, r) => s + Number(r.amount_cents), 0));
-    // Fornecedores do seed seguem abertos (a folha vem antes) e já passam de um mês de atraso.
-    expect(state.supplier_max_days).toBeGreaterThanOrEqual(30);
+    // O déficit não tem quem pague. A folha vem primeiro na fila: a do mês venceu no dia 5 (fechamento
+    // de P(4)) e saiu paga no fechamento seguinte, 7 dias depois (abaixo dos 8 da penalidade); quem
+    // acumula são os fornecedores, semana a semana.
+    const p5 = (await pool.query(`SELECT detail FROM gov_crisis_weeks WHERE week = $1`, [P(5)])).rows[0].detail;
+    expect(p5.payroll_paid_late_days).toBe(7);
+    expect(p5.penalty_effect).toBeUndefined();
+    const supplierWeek = Object.values(spendOf((await fiscalParamsFor(pool, P(6)))!)).reduce((t, v) => t + v - applyBps(v, 6000), 0);
+    expect(state.supplier_open_cents).toBeGreaterThanOrEqual(2 * supplierWeek);
+    expect(state.supplier_max_days).toBeGreaterThanOrEqual(14);
     expect(state.health).toBeLessThan(22);
-    // Penalidade da semana registrada no fechamento (a folha paga ou aberta com atraso).
     const detail = (await pool.query(`SELECT detail FROM gov_crisis_weeks WHERE week = $1`, [P(6)])).rows[0].detail;
     expect(detail.penalties.some((p: { kind: string }) => p.kind === 'supplier_late')).toBe(true);
+    expect(detail.reads).toMatchObject({ deficit: 'C', target: 'C' });
     const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(6)));
     expect(e6.ok).toBe(true);
     // O painel mostra a semana da crise com o que foi pago (contas + juros), não gov:spend = 0.
     const fiscal = await act('panel.view', { view: 'fiscal' });
     const paidOut = w6.crisis!.paid_cents + w6.crisis!.interest;
     expect(rowsOf(fiscal).some((r) => r.startsWith(`${P(6)}: `) && r.includes(`/ $ ${String(Math.trunc(paidOut / 100)).replace(/\B(?=(\d{3})+(?!\d))/g, '.')} /`))).toBe(true);
+    // E no Gabinete v2: a despesa e o resultado da semana são os da crise (não gov:spend = 0).
+    const kpis = fiscal.data!.blocks.find((b) => b.kind === 'kpis' && b.title === 'Contas do estado') as { items: Array<{ key: string; value?: number; trend?: Array<{ x: string; v: number }> }> };
+    const spendKpi = kpis.items.find((i) => i.key === 'spend')!;
+    expect(spendKpi.value).toBe(paidOut);
+    expect(spendKpi.trend!.at(-1)).toEqual({ x: P(6).slice(5), v: paidOut });
+    expect(kpis.items.find((i) => i.key === 'result')!.value).toBe(w6.crisis!.revenue - paidOut);
+    const series = fiscal.data!.blocks.find((b) => b.kind === 'series' && b.title === 'Receita e despesa por semana') as { lines: Array<{ key: string; points: Array<{ x: string; v: number }> }> };
+    expect(series.lines.find((l) => l.key === 'spend')!.points.at(-1)).toEqual({ x: P(6).slice(5), v: paidOut });
+  });
+
+  it('penalidade de folha atrasada: pesada pelos servidores (renda média inteira, baixa metade, alta nada)', async () => {
+    const c = await pool.connect();
+    try {
+      await c.query('BEGIN');
+      const effect = await approvalPenalty(c, { week: P(10), vt: weekByPeriod(P(10)).end, penalties: [{ kind: 'payroll_late', days: 22, amount_cents: 100 }] });
+      expect(effect).toEqual({ approval_points: -3, by_band: { low: 1, mid: 3, high: 0 }, snapshots: 9 });
+      const polls = (
+        await c.query(
+          `SELECT n.income_band, n.approval AS now, n.inputs, o.approval AS before FROM opinion_snapshots n
+             JOIN LATERAL (SELECT approval FROM opinion_snapshots o WHERE o.region_code = n.region_code AND o.income_band = n.income_band AND o.week < $1
+                            ORDER BY o.week DESC LIMIT 1) o ON true
+            WHERE n.week = $1`,
+          [P(10)],
+        )
+      ).rows;
+      expect(polls).toHaveLength(9);
+      const drop = { low: 1, mid: 3, high: 0 } as Record<string, number>;
+      expect(polls.every((r) => r.now === Math.max(-100, r.before - drop[r.income_band]!) && r.inputs.crisis_penalty === drop[r.income_band])).toBe(true);
+      // Atraso de 7 dias (ou menos) não mexe na pesquisa.
+      expect(await approvalPenalty(c, { week: P(11), vt: weekByPeriod(P(11)).end, penalties: [{ kind: 'payroll_late', days: 7, amount_cents: 100 }] })).toBeUndefined();
+    } finally {
+      await c.query('ROLLBACK');
+      c.release();
+    }
+  });
+
+  it('penalidade não passa por cima de pesquisa já gravada na semana: alerta, nada gravado', async () => {
+    const c = await pool.connect();
+    try {
+      await c.query('BEGIN');
+      await c.query(
+        `INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
+         SELECT region_code, income_band, $1, approval, inputs, rules_version, 'tick:poll:test' FROM opinion_snapshots WHERE week = $2`,
+        [P(9), P(0)],
+      );
+      const effect = await approvalPenalty(c, { week: P(9), vt: weekByPeriod(P(9)).end, penalties: [{ kind: 'payroll_late', days: 15, amount_cents: 100 }] });
+      expect(effect).toEqual({ approval_points: -2, by_band: { low: 1, mid: 2, high: 0 }, snapshots: 0, skipped_existing: 9 });
+      expect((await c.query(`SELECT detail FROM system_alerts WHERE kind = 'gov.crisis_penalty_not_applied'`)).rows[0].detail).toMatchObject({ week: P(9), points: 2 });
+    } finally {
+      await c.query('ROLLBACK');
+      c.release();
+    }
   });
 
   it('E6 acusa família da crise fora do modo crise e pagamento sem conta paga', async () => {

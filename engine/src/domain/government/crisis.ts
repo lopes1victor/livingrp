@@ -1,8 +1,8 @@
 import type { PoolClient } from '../../db.js';
-import { nextWeek, weekOf, type Week } from '../economy/weeks.js';
+import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from '../economy/weeks.js';
 import { getBalance, issueFromWorld, sinkToWorld } from '../ledger/index.js';
 import { worldVirtualTime } from '../population/index.js';
-import { applyBps, floor100, mulDiv } from './math.js';
+import { applyBps, floor100, mulDiv, tdiv } from './math.js';
 import { AREAS, MUNICIPALITIES, type Area, type GovOptions } from './options.js';
 import { cohortBases, currentCells, treasuryAccountId } from './seed.js';
 import { withTransaction, type Pool } from '../../db.js';
@@ -12,14 +12,20 @@ import { treasuryBalance } from './panel.js';
  * Estado quebrado, base econômica (roteiro v1, §2 e §10.1 itens 1 a 3; flag LW_GOV_FISCAL_CRISIS).
  *
  *  1. Caixa e folha: o tesouro aceita saldo negativo até o limite do cheque especial. O custeio de
- *     cada área vira contas a pagar (folha e fornecedores) com vencimento no fechamento da semana;
- *     o tesouro paga na ordem folha → fornecedores, da mais antiga para a mais nova, enquanto cabe no
- *     limite. A que não cabe fica aberta: atraso em dias, no ledger só quando paga (gov:pay:).
+ *     cada área vira contas a pagar por semana de competência: fornecedores vencem no fechamento da
+ *     semana; a folha é mensal, vence no dia de pagamento (o fechamento da semana que contém o dia 5
+ *     do mês). O tesouro paga o que já venceu, na ordem folha → fornecedores, da mais antiga para a
+ *     mais nova, enquanto cabe no limite. A que não cabe fica aberta: atraso em dias, no ledger só
+ *     quando paga (gov:pay:).
  *  2. Dívida e juros: estoque de títulos (gov_bonds), juros semanais pela taxa gravada na emissão,
  *     pagos sempre no fechamento (serviço da dívida, gov:interest:); título novo entra no caixa no
- *     fechamento da semana em que foi emitido (gov:bond:), com a taxa de mercado da nota.
+ *     fechamento da semana em que foi emitido (gov:bond:), com a taxa de mercado da nota. A soma
+ *     emitida entre duas revisões tem teto pela nota (ISSUE_CAP_WEEKS); com D, mercado fechado.
  *  3. Nota de crédito (A a D) com perspectiva, revista a cada 14 dias virtuais; muda a taxa dos
- *     títulos novos. Índice de saúde fiscal 0 a 100 (caixa, dívida/receita, atrasados e nota).
+ *     títulos novos. A nota-alvo é a PIOR de quatro leituras: déficit sobre a receita, juros sobre a
+ *     receita, estoque da dívida em semanas de receita e liquidez (atrasados e dias de atraso).
+ *     Dinheiro de título paga atrasados, mas sobe juros, déficit e estoque: emitir não melhora a nota.
+ *     Índice de saúde fiscal 0 a 100 (caixa, atrasados, déficit, juros, estoque e nota).
  *
  * Tudo em centavos inteiros. Os valores do roteiro estão em milhões de dólares sobre uma receita de
  * $ 9,3 mi por semana; o motor mantém AS PROPORÇÕES sobre a receita semanal do modelo (as coortes
@@ -34,7 +40,19 @@ export type Outlook = 'positive' | 'stable' | 'negative';
 /** Taxa semanal de título novo por nota (bps por semana); perspectiva negativa soma 15 (0,15 pp). */
 export const GRADE_RATE_BPS: Record<Grade, number> = { A: 20, 'B+': 30, B: 38, 'B-': 45, C: 60, D: 90 };
 export const NEGATIVE_OUTLOOK_BPS = 15;
-const GRADE_PART: Record<Grade, number> = { A: 25, 'B+': 20, B: 15, 'B-': 10, C: 5, D: 0 };
+const GRADE_PART: Record<Grade, number> = { A: 20, 'B+': 16, B: 12, 'B-': 8, C: 4, D: 0 };
+/**
+ * Teto da soma emitida desde a última revisão da nota, em semanas da receita atual. Na B- cabe uma
+ * emissão do tamanho do K15-C do roteiro ($ 200 mi sobre $ 9,3 mi por semana); com D, nada.
+ */
+export const ISSUE_CAP_WEEKS: Record<Grade, number> = { A: 30, 'B+': 26, B: 24, 'B-': 22, C: 8, D: 0 };
+/** Dia do mês do pagamento da folha: vence no fechamento da semana que contém esse dia. */
+export const PAYDAY_DOM = 5;
+/**
+ * Peso da penalidade de folha atrasada por faixa de renda da pesquisa (bps): os servidores de saúde e
+ * segurança estão na renda média e, em parte, na baixa; a renda alta quase não tem servidor.
+ */
+export const SERVANT_WEIGHT_BPS: Record<'low' | 'mid' | 'high', number> = { low: 5000, mid: 10000, high: 0 };
 
 /** Roteiro §2: imposto de renda 14%, consumo 12%; custeio por área (saúde 3,9; segurança 3,6; educação 3,4; infra 2,9). */
 export const CRISIS_INCOME_TAX_BPS = 1400;
@@ -52,8 +70,12 @@ export const SEED_PAYROLL_LATE_DAYS = 9;
 export const SEED_SUPPLIER_LATE_DAYS = 15;
 export const REVIEW_FIRST_DAYS = 12;
 export const REVIEW_EVERY_DAYS = 14;
-/** Atraso de folha (dias) a partir do qual a aprovação cai (gancho mínimo de penalidade). */
-export const PAYROLL_PENALTY_DAYS = 7;
+/**
+ * Atraso de folha (dias) a partir do qual a aprovação cai (gancho mínimo de penalidade). Conta só o
+ * atraso do governo do jogador: a partir do início da primeira semana da crise (o atraso herdado
+ * do seed já está na pesquisa). Pagar a folha herdada no primeiro fechamento não custa aprovação.
+ */
+export const PAYROLL_PENALTY_DAYS = 8;
 
 const DAY = 86_400_000;
 type Db = Pick<PoolClient, 'query'>;
@@ -102,11 +124,13 @@ export interface Rating {
   fiscal_health: number;
   week: string;
   next_review_virtual: Date;
+  /** Instante da revisão (do seed, na nota inicial). */
+  virtual_time: Date;
 }
 
 export async function currentRating(client: Db): Promise<Rating | null> {
   const { rows } = await client.query<Rating>(
-    'SELECT review_no, grade, outlook, fiscal_health, week, next_review_virtual FROM gov_credit_ratings ORDER BY id DESC LIMIT 1',
+    'SELECT review_no, grade, outlook, fiscal_health, week, next_review_virtual, virtual_time FROM gov_credit_ratings ORDER BY id DESC LIMIT 1',
   );
   return rows[0] ?? null;
 }
@@ -150,32 +174,123 @@ export const daysLate = (due: Date, at: Date) => Math.max(0, Math.floor((at.getT
 export interface HealthInputs {
   cash_cents: number;
   debt_cents: number;
+  /** Contas vencidas e não pagas (folha e fornecedores); a folha que ainda não venceu não entra. */
   arrears_cents: number;
   revenue_cents: number;
+  /** Juros por semana do estoque (taxa gravada em cada título). */
+  interest_cents: number;
+  /** Custeio por semana (a lei vigente). */
+  spending_cents: number;
+  /** Maior atraso (dias) entre as contas vencidas e abertas. */
+  payroll_late_days: number;
+  supplier_late_days: number;
+}
+
+/** Leituras em bps da receita semanal: déficit (custeio + juros - receita), juros, estoque e atrasados. */
+export interface FiscalRatios {
+  deficit_bps: number;
+  interest_bps: number;
+  /** Estoque da dívida em semanas de receita × 10000 (66,7 semanas = 666.666). */
+  debt_bps: number;
+  arrears_bps: number;
+  cash_neg_bps: number;
+}
+
+export function fiscalRatios(h: HealthInputs): FiscalRatios {
+  const r = Math.max(1, h.revenue_cents);
+  return {
+    deficit_bps: tdiv(BigInt(h.spending_cents + h.interest_cents - h.revenue_cents) * 10_000n, r),
+    interest_bps: mulDiv(h.interest_cents, 10_000, r),
+    debt_bps: mulDiv(h.debt_cents, 10_000, r),
+    arrears_bps: mulDiv(h.arrears_cents, 10_000, r),
+    cash_neg_bps: mulDiv(Math.max(0, -h.cash_cents), 10_000, r),
+  };
+}
+
+/** `max` pontos com x ≤ lo, zero com x ≥ hi, linear (truncado) entre os dois. */
+function falling(x: number, lo: number, hi: number, max: number): number {
+  if (x <= lo) return max;
+  if (x >= hi) return 0;
+  return max - mulDiv(x - lo, max, hi - lo);
+}
+
+export interface HealthParts {
+  cash: number;
+  arrears: number;
+  deficit: number;
+  interest: number;
+  debt: number;
+  grade: number;
+  total: number;
 }
 
 /**
- * Índice de saúde fiscal (0 a 100): quatro partes de 0 a 25. Caixa (zero com o negativo de duas
- * semanas de receita), dívida (zero com 156 semanas de receita, três anos), atrasados (zero com 1,9
- * semana de receita) e a nota. No estado inicial: 1 + 4 + 7 + 10 = 22.
+ * Índice de saúde fiscal (0 a 100), em seis partes:
+ *  - caixa (0 a 10): 10 com saldo ≥ 0, zero com o negativo de 2 semanas de receita;
+ *  - atrasados (0 a 10): zero com 2 semanas de receita vencidas;
+ *  - déficit (0 a 25): 25 sem déficit, zero com déficit de 80% da receita;
+ *  - juros (0 a 20): 20 até 10% da receita, zero com 36%;
+ *  - estoque (0 a 15): 15 até 26 semanas de receita (meio ano), zero com 80;
+ *  - nota (0 a 20): A 20, B+ 16, B 12, B- 8, C 4, D 0.
+ * Liquidez vale no máximo 20: o dinheiro de um título paga atrasados e enche o caixa, mas o déficit,
+ * os juros e o estoque pioram, e a nota cai. No estado inicial do roteiro: 1 + 3 + 1 + 5 + 4 + 8 = 22.
  */
-export function healthParts(h: HealthInputs, grade: Grade): { cash: number; debt: number; arrears: number; grade: number; total: number } {
-  const r = Math.max(1, h.revenue_cents);
-  const cash = h.cash_cents < 0 ? 25 - Math.min(25, mulDiv(-h.cash_cents, 25, 2 * r)) : 25;
-  const debt = 25 - Math.min(25, mulDiv(h.debt_cents, 50, 156 * r));
-  const arrears = 25 - Math.min(25, mulDiv(h.arrears_cents, 250, 19 * r));
-  const g = GRADE_PART[grade];
-  return { cash, debt, arrears, grade: g, total: cash + debt + arrears + g };
+export function healthParts(h: HealthInputs, grade: Grade): HealthParts {
+  const q = fiscalRatios(h);
+  const p = {
+    cash: falling(q.cash_neg_bps, 0, 20_000, 10),
+    arrears: falling(q.arrears_bps, 0, 20_000, 10),
+    deficit: falling(q.deficit_bps, 0, 8_000, 25),
+    interest: falling(q.interest_bps, 1_000, 3_600, 20),
+    debt: falling(q.debt_bps, 260_000, 800_000, 15),
+    grade: GRADE_PART[grade],
+  };
+  return { ...p, total: p.cash + p.arrears + p.deficit + p.interest + p.debt + p.grade };
 }
 
-/** Nota-alvo pela base (caixa + dívida + atrasados, 0 a 75). */
-export function targetGrade(base: number): Grade {
-  if (base >= 60) return 'A';
-  if (base >= 45) return 'B+';
-  if (base >= 30) return 'B';
-  if (base >= 8) return 'B-';
-  if (base >= 3) return 'C';
-  return 'D';
+/** Nota pelo primeiro limite (A, B+, B, B-, C) que a leitura não passa; acima do último, D. */
+const gradeBy = (x: number, limits: readonly [number, number, number, number, number]): Grade => {
+  const i = limits.findIndex((l) => x <= l);
+  return GRADES[i < 0 ? 5 : i]!;
+};
+/** Déficit sobre a receita: superávit de 15% dá A; até 65% (o roteiro segura B- com o ajuste do K15) ainda B-; acima de 100%, D. */
+export const DEFICIT_LIMITS_BPS = [-1_500, 0, 2_500, 6_500, 10_000] as const;
+/** Juros sobre a receita: o estado inicial (30%) é B-; acima de 50%, D. */
+export const INTEREST_LIMITS_BPS = [1_000, 1_800, 2_500, 3_500, 5_000] as const;
+/** Estoque em semanas de receita (× 10000): o inicial (66,7) é B-; acima de 90 (≈ $ 840 mi no roteiro), D. */
+export const DEBT_LIMITS_BPS = [260_000, 400_000, 550_000, 700_000, 900_000] as const;
+
+export interface TargetReads {
+  deficit: Grade;
+  interest: Grade;
+  debt: Grade;
+  liquidity: Grade;
+  target: Grade;
+}
+
+/**
+ * Nota-alvo: a PIOR das quatro leituras. Liquidez: D com folha 45 dias atrasada ou 6 semanas de
+ * receita vencidas; C com folha mais de 14 dias atrasada, fornecedor mais de 30 dias (K14-A) ou 2
+ * semanas de receita vencidas; B com qualquer atrasado; A sem atrasado.
+ */
+export function targetGrade(h: HealthInputs): TargetReads {
+  const q = fiscalRatios(h);
+  const liquidity: Grade =
+    h.payroll_late_days >= 45 || q.arrears_bps >= 60_000
+      ? 'D'
+      : h.payroll_late_days > 14 || h.supplier_late_days > 30 || q.arrears_bps > 20_000
+        ? 'C'
+        : h.arrears_cents > 0
+          ? 'B'
+          : 'A';
+  const reads = {
+    deficit: gradeBy(q.deficit_bps, DEFICIT_LIMITS_BPS),
+    interest: gradeBy(q.interest_bps, INTEREST_LIMITS_BPS),
+    debt: gradeBy(q.debt_bps, DEBT_LIMITS_BPS),
+    liquidity,
+  };
+  const worst = Math.max(...Object.values(reads).map((g) => GRADES.indexOf(g)));
+  return { ...reads, target: GRADES[worst]! };
 }
 
 /** Revisão: a nota anda no máximo um degrau em direção ao alvo; a perspectiva aponta o que falta. */
@@ -189,6 +304,9 @@ export function reviewGrade(current: Grade, target: Grade): { grade: Grade; outl
 
 export const marketRateBps = (r: Pick<Rating, 'grade' | 'outlook'>) => GRADE_RATE_BPS[r.grade] + (r.outlook === 'negative' ? NEGATIVE_OUTLOOK_BPS : 0);
 
+/** Teto da soma emitida entre duas revisões (centavos, múltiplo de 100): semanas de receita pela nota. */
+export const issueCapCents = (grade: Grade, revenueCents: number) => floor100(Math.max(0, revenueCents) * ISSUE_CAP_WEEKS[grade]);
+
 export interface CrisisState {
   marker: CrisisMarker;
   rating: Rating | null;
@@ -196,13 +314,41 @@ export interface CrisisState {
   debt_cents: number;
   interest_week_cents: number;
   avg_rate_bps: number;
+  spending_cents: number;
+  /** Custeio + juros - receita, por semana (positivo = déficit). */
+  deficit_cents: number;
+  /** Folha aberta (vencida ou não) e a parte já vencida. */
   payroll_open_cents: number;
+  payroll_overdue_cents: number;
   supplier_open_cents: number;
   supplier_overdue_cents: number;
   payroll_max_days: number;
   supplier_max_days: number;
   revenue_cents: number;
   health: number;
+  parts: HealthParts;
+  reads: TargetReads;
+  /** Soma emitida desde a última revisão e o teto da nota atual (0 com D). */
+  issued_since_review_cents: number;
+  issue_cap_cents: number;
+}
+
+/** Custeio semanal da lei vigente na semana `week`. */
+async function spendingFor(client: Db, week: string): Promise<number> {
+  const { rows } = await client.query<{ s: string }>(
+    'SELECT spending_weekly_cents AS s FROM fiscal_params WHERE valid_from_week <= $1 ORDER BY id DESC LIMIT 1',
+    [week],
+  );
+  return Number(rows[0]?.s ?? 0);
+}
+
+/** Soma emitida (fora o estoque do seed) desde a revisão em vigor. */
+async function issuedSince(client: Db, rating: Rating): Promise<number> {
+  const { rows } = await client.query<{ s: string }>(
+    `SELECT coalesce(sum(principal_cents), 0) AS s FROM gov_bonds WHERE series <> 'seed' AND issued_virtual >= $1`,
+    [rating.virtual_time],
+  );
+  return Number(rows[0]!.s);
 }
 
 /** Retrato da crise agora (só SELECT; o painel usa). Null sem o marcador. */
@@ -217,23 +363,38 @@ export async function crisisState(client: Db, at: Date): Promise<CrisisState | n
   const weighted = bonds.reduce((s, b) => s + BigInt(b.principal_cents) * BigInt(b.rate_bps_week), 0n);
   const open = await openPayables(client);
   let payroll = 0;
+  let payrollDue = 0;
   let supplier = 0;
   let overdue = 0;
   let pDays = 0;
   let sDays = 0;
   for (const p of open) {
+    const due = p.due_virtual.getTime() <= at.getTime();
     const d = daysLate(p.due_virtual, at);
     if (p.kind === 'payroll') {
       payroll += p.amount_cents;
+      if (due) payrollDue += p.amount_cents;
       pDays = Math.max(pDays, d);
     } else {
       supplier += p.amount_cents;
-      if (p.due_virtual.getTime() < at.getTime()) overdue += p.amount_cents;
+      if (due) overdue += p.amount_cents;
       sDays = Math.max(sDays, d);
     }
   }
   const revenue = await lastRevenue(client, marker);
-  const health = healthParts({ cash_cents: cash, debt_cents: debt, arrears_cents: payroll + supplier, revenue_cents: revenue }, rating?.grade ?? 'B-').total;
+  const now = weekOf(at).period;
+  const spending = await spendingFor(client, now > marker.first_week ? now : marker.first_week);
+  const inputs: HealthInputs = {
+    cash_cents: cash,
+    debt_cents: debt,
+    arrears_cents: payrollDue + overdue,
+    revenue_cents: revenue,
+    interest_cents: interest,
+    spending_cents: spending,
+    payroll_late_days: pDays,
+    supplier_late_days: sDays,
+  };
+  const parts = healthParts(inputs, rating?.grade ?? 'B-');
   return {
     marker,
     rating,
@@ -241,13 +402,20 @@ export async function crisisState(client: Db, at: Date): Promise<CrisisState | n
     debt_cents: debt,
     interest_week_cents: interest,
     avg_rate_bps: debt > 0 ? Number(weighted / BigInt(debt)) : 0,
+    spending_cents: spending,
+    deficit_cents: spending + interest - revenue,
     payroll_open_cents: payroll,
+    payroll_overdue_cents: payrollDue,
     supplier_open_cents: supplier,
     supplier_overdue_cents: overdue,
     payroll_max_days: pDays,
     supplier_max_days: sDays,
     revenue_cents: revenue,
-    health,
+    health: parts.total,
+    parts,
+    reads: targetGrade(inputs),
+    issued_since_review_cents: rating ? await issuedSince(client, rating) : 0,
+    issue_cap_cents: rating ? issueCapCents(rating.grade, revenue) : 0,
   };
 }
 
@@ -270,6 +438,14 @@ export interface CrisisSeedReport {
   first_week?: string;
   revenue_ref_cents?: number;
   opening_cents?: number;
+  /** Saldo do tesouro antes do seed e as linhas de fiscal_params que a crise passa a cobrir. */
+  previous_balance_cents?: number;
+  shadowed_fiscal_params?: number;
+}
+
+/** Há crise semeada (o marcador existe)? Uma leitura só, para o boot. */
+export async function crisisSeeded(client: Db): Promise<boolean> {
+  return (await client.query('SELECT 1 FROM gov_fiscal_crisis LIMIT 1')).rows.length > 0;
 }
 
 /** Receita semanal do modelo com as alíquotas da crise: as coortes atuais, como o gasto_seed. */
@@ -302,7 +478,10 @@ function splitByShares(total: number, shares: Array<[Area, number]>): Array<[Are
  *  - o caixa inicial: `gov:opening:<primeira semana>:cash` leva o saldo a -caixa do roteiro;
  *  - o título do estoque inicial (série `seed`, 0,45% por semana), sem lançamento (dívida antiga);
  *  - os atrasados: folha de saúde e segurança com 9 dias e fornecedores das quatro áreas com 15;
- *  - a nota inicial B- com perspectiva negativa e saúde fiscal 22; revisão em 12 dias.
+ *  - a nota inicial B- com perspectiva negativa e saúde fiscal 22; revisão em 12 dias;
+ *  - o alerta `gov.fiscal_crisis_seeded`: o saldo anterior do tesouro, o `opening` lançado e as
+ *    linhas de fiscal_params que a linha da crise passa a cobrir (lei ou decreto aprovado antes do
+ *    seed e valendo da primeira semana da crise em diante deixa de valer: a crise é a lei nova).
  */
 export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<CrisisSeedReport> {
   return withTransaction(pool, async (client) => {
@@ -324,6 +503,12 @@ export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<Crisi
     const payroll = scaled(revenue, CRISIS_SCALE.payroll);
     const overdraft = scaled(revenue, CRISIS_SCALE.overdraft);
 
+    const shadowed = (
+      await client.query<{ id: string; valid_from_week: string; caused_by: string }>(
+        'SELECT id, valid_from_week, caused_by FROM fiscal_params WHERE valid_from_week >= $1 ORDER BY id',
+        [firstWeek],
+      )
+    ).rows.map((r) => ({ id: Number(r.id), valid_from_week: r.valid_from_week, caused_by: r.caused_by }));
     await client.query(
       `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
        VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
@@ -368,12 +553,33 @@ export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<Crisi
       );
     }
 
-    const health = healthParts({ cash_cents: -cashTarget, debt_cents: debt, arrears_cents: payroll + suppliers, revenue_cents: revenue }, 'B-');
+    const inputs: HealthInputs = {
+      cash_cents: -cashTarget,
+      debt_cents: debt,
+      arrears_cents: payroll + suppliers,
+      revenue_cents: revenue,
+      interest_cents: applyBps(debt, SEED_BOND_RATE_BPS),
+      spending_cents: spending,
+      payroll_late_days: SEED_PAYROLL_LATE_DAYS,
+      supplier_late_days: SEED_SUPPLIER_LATE_DAYS,
+    };
+    const health = healthParts(inputs, 'B-');
     await client.query(
       `INSERT INTO gov_credit_ratings (review_no, grade, outlook, fiscal_health, week, next_review_virtual, inputs, virtual_time, caused_by)
        VALUES (0, 'B-', 'negative', $1, $2, $3, $4::jsonb, $5, $6)`,
-      [health.total, seedWeek.period, new Date(vt.getTime() + REVIEW_FIRST_DAYS * DAY), JSON.stringify({ parts: health, seed: true }), vt, CRISIS_CAUSE],
+      [
+        health.total,
+        seedWeek.period,
+        new Date(vt.getTime() + REVIEW_FIRST_DAYS * DAY),
+        JSON.stringify({ ...inputs, parts: health, reads: targetGrade(inputs), seed: true }),
+        vt,
+        CRISIS_CAUSE,
+      ],
     );
+    await client.query(`INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.fiscal_crisis_seeded', 'warning', $1, $2::jsonb)`, [
+      CRISIS_CAUSE,
+      JSON.stringify({ first_week: firstWeek, previous_balance_cents: balance, opening_cents: opening, cash_cents: -cashTarget, shadowed_fiscal_params: shadowed }),
+    ]);
 
     await client.query(
       `INSERT INTO gov_fiscal_crisis (first_week, revenue_ref_cents, overdraft_limit_cents, payroll_share_bps, opening_cents, detail, virtual_time, caused_by)
@@ -389,7 +595,14 @@ export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<Crisi
         CRISIS_CAUSE,
       ],
     );
-    return { already: false, first_week: firstWeek, revenue_ref_cents: revenue, opening_cents: opening };
+    return {
+      already: false,
+      first_week: firstWeek,
+      revenue_ref_cents: revenue,
+      opening_cents: opening,
+      previous_balance_cents: balance,
+      shadowed_fiscal_params: shadowed.length,
+    };
   });
 }
 
@@ -399,6 +612,10 @@ export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<Crisi
 
 export interface CrisisPenalty {
   kind: 'payroll_late' | 'supplier_late';
+  /**
+   * Folha: o atraso do governo do jogador (contado do início da primeira semana da crise, ver
+   * PAYROLL_PENALTY_DAYS). Fornecedor: o atraso total.
+   */
   days: number;
   amount_cents: number;
 }
@@ -407,26 +624,40 @@ export interface CrisisPenalty {
 export type CrisisPenaltyHook = (client: PoolClient, ctx: { week: string; vt: Date; penalties: CrisisPenalty[] }) => Promise<Record<string, unknown> | void>;
 
 /**
- * Efeito mínimo na aprovação: com folha atrasada 7 dias ou mais (aberta, ou paga atrasada nesta
- * semana), a pesquisa da semana (se ainda não existe) repete a última de cada região e faixa menos
- * 1 ponto por semana de atraso (no máximo 3).
+ * Efeito mínimo na aprovação, "entre servidores" (roteiro §10.1 item 1): com a folha atrasada 8 dias
+ * ou mais pelo governo do jogador (aberta, ou paga atrasada nesta semana), a pesquisa da semana
+ * repete a última de cada região e faixa menos 1 ponto por semana de atraso (no máximo 3), pesado
+ * pela presença de servidores na faixa (SERVANT_WEIGHT_BPS: média inteira, baixa metade, alta nada).
+ *
+ * Hoje o fechamento da crise é o único escritor semanal de `opinion_snapshots`. Se a semana já tiver
+ * pesquisa (uma pesquisa semanal de verdade que rodou antes), a penalidade NÃO é aplicada em silêncio
+ * por cima: nada é gravado e fica o alerta `gov.crisis_penalty_not_applied` (a pesquisa semanal,
+ * quando existir, deve somar o termo da crise: crisis_penalty_points por faixa).
  */
 export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalties }) => {
   const payroll = penalties.find((p) => p.kind === 'payroll_late');
   if (!payroll || payroll.days < PAYROLL_PENALTY_DAYS) return;
   const points = Math.min(3, Math.floor(payroll.days / 7));
+  const byBand = Object.fromEntries(Object.entries(SERVANT_WEIGHT_BPS).map(([b, w]) => [b, Math.floor((points * w) / 10_000)]));
+  const existing = Number((await client.query<{ n: string }>('SELECT count(*) AS n FROM opinion_snapshots WHERE week = $1', [week])).rows[0]!.n);
+  if (existing > 0) {
+    await client.query(`INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.crisis_penalty_not_applied', 'warning', $1, $2::jsonb)`, [
+      `tick:gov:${week}`,
+      JSON.stringify({ week, points, by_band: byBand, existing }),
+    ]);
+    return { approval_points: -points, by_band: byBand, snapshots: 0, skipped_existing: existing };
+  }
   const r = await client.query(
     `INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
      SELECT DISTINCT ON (region_code, income_band) region_code, income_band, $1,
-            greatest(-100, least(100, approval - $2)),
-            jsonb_build_object('from_week', week, 'crisis_payroll_days_late', $3::int, 'crisis_penalty', $2::int),
+            greatest(-100, least(100, approval - ($2::jsonb->>income_band)::int)),
+            jsonb_build_object('from_week', week, 'crisis_payroll_days_late', $3::int, 'crisis_penalty', ($2::jsonb->>income_band)::int),
             rules_version, $4
        FROM opinion_snapshots WHERE week < $1
-      ORDER BY region_code, income_band, week DESC
-     ON CONFLICT (region_code, income_band, week) DO NOTHING`,
-    [week, points, payroll.days, `tick:gov:${week}`],
+      ORDER BY region_code, income_band, week DESC`,
+    [week, JSON.stringify(byBand), payroll.days, `tick:gov:${week}`],
   );
-  return { approval_points: -points, snapshots: r.rowCount ?? 0 };
+  return { approval_points: -points, by_band: byBand, snapshots: r.rowCount ?? 0 };
 };
 
 export interface CrisisWeekSummary {
@@ -435,7 +666,9 @@ export interface CrisisWeekSummary {
   bonds_cash: number;
   paid: number[];
   paid_cents: number;
+  /** Folha aberta no fechamento (vencida ou ainda antes do dia de pagamento) e a parte vencida. */
   open_payroll_cents: number;
+  payroll_overdue_cents: number;
   open_supplier_cents: number;
   /** Maior atraso (dias) das contas que ficaram abertas no fechamento. */
   payroll_max_days: number;
@@ -443,11 +676,31 @@ export interface CrisisWeekSummary {
   /** Maior atraso (dias) das contas pagas neste fechamento (pagas depois do vencimento). */
   payroll_paid_late_days: number;
   supplier_paid_late_days: number;
+  /** Atraso de folha do governo do jogador (desde o início da primeira semana da crise). */
+  payroll_penalty_days: number;
   balance: number;
   health: number;
+  health_parts?: HealthParts;
+  reads?: TargetReads;
   penalties: CrisisPenalty[];
   penalty_effect?: Record<string, unknown>;
   review?: { review_no: number; grade: Grade; outlook: Outlook; target: Grade };
+}
+
+/** A semana contém o dia de pagamento (PAYDAY_DOM) de algum mês. */
+export function isPaydayWeek(w: Week): boolean {
+  const last = new Date(w.end.getTime() - 1);
+  return [w.start, last].some((d) => {
+    const p = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), PAYDAY_DOM);
+    return p >= w.start.getTime() && p < w.end.getTime();
+  });
+}
+
+/** Primeira semana de pagamento a partir de `w` (inclusive). */
+export function paydayWeekFrom(w: Week): Week {
+  let x = w;
+  while (!isPaydayWeek(x)) x = nextWeek(x);
+  return x;
 }
 
 export async function closeCrisisWeek(
@@ -463,15 +716,19 @@ export async function closeCrisisWeek(
     paid: [],
     paid_cents: 0,
     open_payroll_cents: 0,
+    payroll_overdue_cents: 0,
     open_supplier_cents: 0,
     payroll_max_days: 0,
     supplier_max_days: 0,
     payroll_paid_late_days: 0,
     supplier_paid_late_days: 0,
+    payroll_penalty_days: 0,
     balance: 0,
     health: 0,
     penalties: [],
   };
+  const crisisStart = weekByPeriod(marker.first_week).start;
+  const penaltyDays = (due: Date) => daysLate(due.getTime() > crisisStart.getTime() ? due : crisisStart, vt);
   const bonds = await bondsUpTo(client, w.period);
   // 2. Juros dos títulos anteriores à semana (sempre pagos: serviço da dívida).
   for (const b of bonds) {
@@ -501,23 +758,26 @@ export async function closeCrisisWeek(
       amount_cents: b.principal_cents,
     });
   }
-  // 4. Custeio da semana vira contas a pagar, vencendo agora: folha e fornecedores por área.
+  // 4. Custeio da semana vira contas a pagar por área: fornecedores vencem agora; a folha, no dia
+  //    de pagamento do mês (o fechamento da semana que contém o dia PAYDAY_DOM).
+  const payday = weekInstant(paydayWeekFrom(w));
   for (const a of AREAS) {
     const spend = ctx.spend[a];
     if (spend <= 0) continue;
     const payroll = applyBps(spend, marker.payroll_share_bps);
-    for (const [kind, amount] of [['payroll', payroll], ['supplier', spend - payroll]] as const) {
+    for (const [kind, amount, due] of [['payroll', payroll, payday], ['supplier', spend - payroll, vt]] as const) {
       if (amount <= 0) continue;
       await client.query(
         `INSERT INTO gov_payables (kind, area, week, amount_cents, due_virtual, caused_by) VALUES ($1, $2, $3, $4, $5, $6)`,
-        [kind, a, w.period, amount, vt, cause],
+        [kind, a, w.period, amount, due, cause],
       );
     }
   }
-  // 5. Pagamentos: folha antes de fornecedor, a mais antiga primeiro; para na primeira que não cabe
-  //    no limite do cheque especial (a fila não pula ninguém).
+  // 5. Pagamentos do que já venceu: folha antes de fornecedor, a mais antiga primeiro; para na
+  //    primeira que não cabe no limite do cheque especial (a fila não pula ninguém).
   let balance = Number((await getBalance(client, { account_id: treasury })).balance_cents);
   for (const p of await openPayables(client)) {
+    if (p.due_virtual.getTime() > vt.getTime()) continue;
     if (balance - p.amount_cents < -marker.overdraft_limit_cents) break;
     await sinkToWorld(client, {
       idempotency_key: `gov:pay:${w.period}:${p.id}`,
@@ -530,16 +790,23 @@ export async function closeCrisisWeek(
     await client.query(`UPDATE gov_payables SET paid_virtual = $2, paid_week = $3 WHERE id = $1`, [p.id, vt, w.period]);
     balance -= p.amount_cents;
     const late = daysLate(p.due_virtual, vt);
-    if (p.kind === 'payroll') s.payroll_paid_late_days = Math.max(s.payroll_paid_late_days, late);
-    else s.supplier_paid_late_days = Math.max(s.supplier_paid_late_days, late);
+    if (p.kind === 'payroll') {
+      s.payroll_paid_late_days = Math.max(s.payroll_paid_late_days, late);
+      s.payroll_penalty_days = Math.max(s.payroll_penalty_days, penaltyDays(p.due_virtual));
+    } else s.supplier_paid_late_days = Math.max(s.supplier_paid_late_days, late);
     s.paid.push(p.id);
     s.paid_cents += p.amount_cents;
   }
   s.balance = balance;
   for (const p of await openPayables(client)) {
+    const overdue = p.due_virtual.getTime() <= vt.getTime();
     const d = daysLate(p.due_virtual, vt);
     if (p.kind === 'payroll') {
       s.open_payroll_cents += p.amount_cents;
+      if (overdue) {
+        s.payroll_overdue_cents += p.amount_cents;
+        s.payroll_penalty_days = Math.max(s.payroll_penalty_days, penaltyDays(p.due_virtual));
+      }
       s.payroll_max_days = Math.max(s.payroll_max_days, d);
     } else {
       s.open_supplier_cents += p.amount_cents;
@@ -547,27 +814,29 @@ export async function closeCrisisWeek(
     }
   }
   // 7. Penalidades (gancho): o maior atraso da semana, de conta aberta ou paga atrasada agora.
-  const payrollDays = Math.max(s.payroll_max_days, s.payroll_paid_late_days);
   const supplierDays = Math.max(s.supplier_max_days, s.supplier_paid_late_days);
-  if (payrollDays > 0) s.penalties.push({ kind: 'payroll_late', days: payrollDays, amount_cents: s.open_payroll_cents });
+  if (s.payroll_penalty_days > 0) s.penalties.push({ kind: 'payroll_late', days: s.payroll_penalty_days, amount_cents: s.payroll_overdue_cents });
   if (supplierDays > 0) s.penalties.push({ kind: 'supplier_late', days: supplierDays, amount_cents: s.open_supplier_cents });
   if (s.penalties.length > 0) {
     const effect = await hook(client, { week: w.period, vt, penalties: s.penalties });
     if (effect) s.penalty_effect = effect;
   }
-  // 8. Saúde fiscal e revisão da nota (quando vencida).
-  const debt = bonds.reduce((t, b) => t + b.principal_cents, 0);
+  // 8. Saúde fiscal e revisão da nota (quando vencida). Juros e estoque com os títulos da semana.
   const inputs: HealthInputs = {
     cash_cents: balance,
-    debt_cents: debt,
-    arrears_cents: s.open_payroll_cents + s.open_supplier_cents,
+    debt_cents: bonds.reduce((t, b) => t + b.principal_cents, 0),
+    arrears_cents: s.payroll_overdue_cents + s.open_supplier_cents,
     revenue_cents: s.revenue > 0 ? s.revenue : marker.revenue_ref_cents,
+    interest_cents: bonds.reduce((t, b) => t + applyBps(b.principal_cents, b.rate_bps_week), 0),
+    spending_cents: AREAS.reduce((t, a) => t + ctx.spend[a], 0),
+    payroll_late_days: s.payroll_max_days,
+    supplier_late_days: s.supplier_max_days,
   };
+  const reads = targetGrade(inputs);
+  s.reads = reads;
   let rating = await currentRating(client);
   if (rating && rating.next_review_virtual.getTime() <= vt.getTime()) {
-    const parts = healthParts(inputs, rating.grade);
-    const target = targetGrade(parts.cash + parts.debt + parts.arrears);
-    const next = reviewGrade(rating.grade, target);
+    const next = reviewGrade(rating.grade, reads.target);
     const health = healthParts(inputs, next.grade);
     const review_no = rating.review_no + 1;
     await client.query(
@@ -580,15 +849,16 @@ export async function closeCrisisWeek(
         health.total,
         w.period,
         new Date(rating.next_review_virtual.getTime() + REVIEW_EVERY_DAYS * DAY),
-        JSON.stringify({ ...inputs, parts: health, target, previous: rating.grade }),
+        JSON.stringify({ ...inputs, parts: health, reads, target: reads.target, previous: rating.grade }),
         vt,
         cause,
       ],
     );
-    s.review = { review_no, grade: next.grade, outlook: next.outlook, target };
+    s.review = { review_no, grade: next.grade, outlook: next.outlook, target: reads.target };
     rating = await currentRating(client);
   }
-  s.health = healthParts(inputs, rating?.grade ?? 'B-').total;
+  s.health_parts = healthParts(inputs, rating?.grade ?? 'B-');
+  s.health = s.health_parts.total;
   await client.query(`INSERT INTO gov_crisis_weeks (week, detail, closed_virtual, caused_by) VALUES ($1, $2::jsonb, $3, $4)`, [
     w.period,
     JSON.stringify(s),
@@ -602,4 +872,15 @@ export async function closeCrisisWeek(
 export function issueWeekFor(vt: Date, marker: CrisisMarker): string {
   const w = weekOf(vt).period;
   return w < marker.first_week ? marker.first_week : w;
+}
+
+/**
+ * A semana aberta em que a emissão entra: `issueWeekFor`, ou a seguinte se o tesouro já fechou essa
+ * semana (a virada da semana virtual acontece antes do fechamento rodar). Chamar com o lock
+ * `gov:treasury` (o do fechamento): assim nenhum fechamento lê gov_bonds no meio da emissão.
+ */
+export async function openIssueWeek(client: Db, vt: Date, marker: CrisisMarker): Promise<string> {
+  let w = weekByPeriod(issueWeekFor(vt, marker));
+  while ((await client.query('SELECT 1 FROM gov_treasury_weeks WHERE week = $1', [w.period])).rows.length > 0) w = nextWeek(w);
+  return w.period;
 }
