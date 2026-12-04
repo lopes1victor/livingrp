@@ -16,7 +16,8 @@ const AGENT = 'domain/agent/';
 
 const ALLOWED_EXTERNAL = new Set(['zod', 'node:crypto', 'node:path', 'node:url']);
 /** Arquivos que podem importar o SDK diretamente. */
-const isLlmFile = (rel: string) => rel.startsWith(`${AGENT}parser/llm/`) || rel === `${AGENT}parser/factory.ts`;
+const isLlmFile = (rel: string) =>
+  rel.startsWith(`${AGENT}parser/llm/`) || rel.startsWith(`${AGENT}reply/llm/`) || rel === `${AGENT}parser/factory.ts`;
 
 const BANNED_SYNTAX: ReadonlyArray<readonly [string, RegExp]> = [
   ['import() não literal', /\bimport\s*\(\s*(?!['"][^'"]*['"]\s*\))/],

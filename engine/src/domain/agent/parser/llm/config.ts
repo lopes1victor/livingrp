@@ -118,3 +118,11 @@ export function loadLlmEnv(env: NodeJS.ProcessEnv): LlmEnvResult {
     },
   };
 }
+
+/**
+ * LW_LLM_REPLY_ENABLED (ADR 0004 §6): liga o LlmReplyComposer. Só vale com o LLM ligado e válido
+ * (LW_LLM_ENABLED, LW_LLM_MODEL e teto global efetivo): usa o mesmo cliente, modelo e orçamento.
+ */
+export function isReplyLlmEnabled(env: NodeJS.ProcessEnv): boolean {
+  return bool.parse(env.LW_LLM_REPLY_ENABLED) && loadLlmEnv(env).enabled;
+}

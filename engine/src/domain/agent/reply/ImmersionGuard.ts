@@ -155,6 +155,10 @@ const SELFREF: ReadonlyArray<{ term: string; re: RegExp }> = [
 const REAL_Q = /^(?:voce|vc|ce|tu)\s+(?:e|eh|es)\s+(?:de verdade|real|humano|humana)(?:\s+(?:mesmo|ne|hein))?$/;
 const REAL_BARE = /^(?:voce|vc|ce|tu)\s+(?:e|eh|es)\s+(?:de verdade|real|humano|humana)$/;
 
+/** "sou (só/apenas) uma assistente", sem complemento de profissão. */
+const SELF_ASSISTANT_RE =
+  /\b(?:eu so sou|eu sou|sou so|sou apenas|sou)\s+(?:so\s+|apenas\s+)?(?:um|uma)\s+assistente\b(?!\s+(?:de|da|do|dos|das|administrativ\w*|social|juridic\w*|tecnic\w*|pessoal|executiv\w*|medic\w*|contabil|financeir\w*))/;
+
 interface Segment {
   text: string;
   /** Texto original da frase com a pontuação que a fecha. */
@@ -214,6 +218,9 @@ export function checkImmersion(text: string, mode: ImmersionMode): ImmersionViol
   if (mode !== 'label') {
     for (const { term, re } of SELFREF) if (re.test(s)) out.push({ level: 'selfref', term });
     if (mode === 'input' && areYouReal(text)) out.push({ level: 'selfref', term: 'are_you_real' });
+    // Só na saída (texto livre da resposta): "sou uma assistente e não posso fingir". Profissão
+    // ("assistente de enfermagem", "assistente administrativa") e o jogador falando de si passam.
+    if (mode === 'output' && SELF_ASSISTANT_RE.test(s)) out.push({ level: 'selfref', term: 'self_is_assistant' });
   }
 
   if (mode === 'output') {

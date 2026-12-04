@@ -647,6 +647,7 @@ export interface ReplyComposer {
   4. Tamanho ≤ 280, sem URLs, sem marcação.
   Se qualquer checagem falhar, usa o template, grava a métrica `reply_guard_rejections` e não faz nova chamada ao LLM.
 - A resposta só é composta **depois** do commit da decisão, e o comando `phone.send_message` é emitido pelo motor (§4.5). O texto nunca altera estado.
+- **Implementado (`LlmReplyComposer`):** `engine/src/domain/agent/reply/llm/`, ligado por `LW_LLM_REPLY_ENABLED` (padrão `false`); contexto lido em `engine/src/agent/ReplyContext.ts` e texto gravado em `agent_decisions.reply_target.composed` (o reprocesso não chama o LLM de novo). Sem migração.
 - Andamento da tarefa (ex.: "cheguei, tô no carro preto na frente") são mensagens do `TaskEngine`, geradas pelos mesmos composers a partir do estado real da tarefa (`arrived`), nunca por previsão.
 
 ## 7. Máquina de estados das tarefas (C3, F2-05/F2-11)

@@ -190,19 +190,34 @@ export class AgentTurnWorker {
   }
 
   private async pump(): Promise<void> {
-    // 1) Respostas que ficaram para trás (reinício entre a decisão e a resposta).
-    const replies = await this.deps.pool.query<{ id: string }>(
-      'SELECT id FROM agent_decisions WHERE replied_at IS NULL AND reply_target IS NOT NULL ORDER BY created_at, id LIMIT $1',
-      [this.batch],
+    // 1) Respostas que ficaram para trás (reinício entre a decisão e a resposta). Cada uma roda na
+    //    raia do NPC (número de origem da resposta = número do NPC): nunca ao mesmo tempo que o
+    //    turno dele (que pode estar compondo essa mesma resposta pelo LLM) e sem segurar esta
+    //    varredura enquanto o LLM responde. Respostas com composição reivindicada e válida ficam de
+    //    fora (outra raia ou instância está compondo).
+    const replies = await this.deps.pool.query<{ id: string; lane: string }>(
+      `SELECT id, reply_target->>'from_number' AS lane FROM agent_decisions
+        WHERE replied_at IS NULL AND reply_target IS NOT NULL
+          AND NOT (reply_target ? 'composing_at'
+                   AND (reply_target->>'composing_at')::timestamptz >= now() - make_interval(secs => $2))
+        ORDER BY created_at, id LIMIT $1`,
+      [this.batch, this.deps.agent.composeClaimS],
     );
+    const replyLanes = new Map<string, string[]>();
     for (const r of replies.rows) {
+      const list = replyLanes.get(r.lane) ?? [];
+      list.push(r.id);
+      replyLanes.set(r.lane, list);
+    }
+    for (const [lane, ids] of replyLanes) {
       if (this.stopped) return;
-      try {
-        await this.deps.agent.deliverReply(r.id);
-      } catch (err) {
-        this.deps.logger.warn({ err, decision_id: r.id, caused_by: `decision:${r.id}` }, 'agente: resposta pendente falhou; tentando depois');
-        this.retryLater(this.backoffMs);
-      }
+      if (this.lanes.has(lane)) continue; // o turno do NPC está rodando; ao terminar, nova varredura
+      if (this.lanes.size >= this.opts.concurrency) break;
+      const run = this.runReplies(ids).finally(() => {
+        this.lanes.delete(lane);
+        this.kick();
+      });
+      this.lanes.set(lane, run);
     }
 
     // 2) Mensagens sem turno, agrupadas por NPC na ordem de ingestão.
@@ -233,6 +248,20 @@ export class AgentTurnWorker {
         this.kick();
       });
       this.lanes.set(lane, run);
+    }
+  }
+
+  /** Respostas pendentes de um NPC, em ordem; erro deixa para a próxima varredura. */
+  private async runReplies(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      if (this.stopped) return;
+      try {
+        await this.deps.agent.deliverReply(id);
+      } catch (err) {
+        this.deps.logger.warn({ err, decision_id: id, caused_by: `decision:${id}` }, 'agente: resposta pendente falhou; tentando depois');
+        this.retryLater(this.backoffMs);
+        return;
+      }
     }
   }
 

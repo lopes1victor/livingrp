@@ -24,18 +24,26 @@ export const DIALOGUE_WINDOW_MINUTES = 120;
 /**
  * Últimas trocas DESTE NPC com ESTE solicitante (o que o próprio NPC leu e respondeu): texto da
  * mensagem de entrada e da resposta enfileirada de cada decisão, da mais antiga para a mais nova.
+ * Leitura única do histórico do par: o parser (contexto do turno) e o LlmReplyComposer (resposta
+ * de uma decisão já gravada, que passa `excludeDecisionId` para não ler a própria mensagem).
  */
-export async function readRecentDialogue(client: PoolClient, npcId: string, requesterId: string, nowVirtual: string): Promise<DialogueTurn[]> {
+export async function readRecentDialogue(
+  client: PoolClient,
+  npcId: string,
+  requesterId: string,
+  nowVirtual: string | Date,
+  opts: { excludeDecisionId?: string } = {},
+): Promise<DialogueTurn[]> {
   const { rows } = await client.query<{ at: Date; inbound: string | null; reply: string | null }>(
     `SELECT d.virtual_time AS at, e.payload->>'text' AS inbound, c.payload->>'text' AS reply
        FROM agent_decisions d
        JOIN world_events e ON e.id = d.inbound_event_id
        LEFT JOIN bridge_commands c ON c.idempotency_key = 'decision:' || d.id::text || ':reply'
-      WHERE d.citizen_id = $1 AND d.requester_citizen_id = $2
+      WHERE d.citizen_id = $1 AND d.requester_citizen_id = $2 AND ($6::uuid IS NULL OR d.id <> $6::uuid)
         AND d.virtual_time > $4::timestamptz - make_interval(mins => $5) AND d.virtual_time <= $4::timestamptz
       ORDER BY d.virtual_time DESC, d.created_at DESC, d.id DESC
       LIMIT $3`,
-    [npcId, requesterId, DIALOGUE_TURNS, nowVirtual, DIALOGUE_WINDOW_MINUTES],
+    [npcId, requesterId, DIALOGUE_TURNS, nowVirtual, DIALOGUE_WINDOW_MINUTES, opts.excludeDecisionId ?? null],
   );
   const turns: DialogueTurn[] = [];
   for (const r of rows.reverse()) {
