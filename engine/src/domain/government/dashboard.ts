@@ -3,7 +3,20 @@ import type { PoolClient } from '../../db.js';
 import { tdiv } from './math.js';
 import { AREAS, MUNICIPALITIES, POLL_BANDS, type Area, type GovOptions } from './options.js';
 import { cohortTaxOf } from './treasury.js';
-import { baseScore, baseTerm, latestFiscal, partyTerm, voteOf, type BillEffect, type FiscalState, type PartyPrefs, type VotePosition } from './vote.js';
+import {
+  bandSizes,
+  baseScore,
+  baseTermOf,
+  latestFiscal,
+  partyTerm,
+  populationNow,
+  seedOpinionSnapshot,
+  voteOf,
+  type BillEffect,
+  type FiscalState,
+  type PartyPrefs,
+  type VotePosition,
+} from './vote.js';
 
 /**
  * Gabinete v2: leituras do painel em forma estruturada (o campo opcional `data` do `gov.panel`).
@@ -105,13 +118,23 @@ export async function weekFacts(client: Db, accountId: string | null, n: number)
         if ((AREAS as readonly string[]).includes(f.part)) w.spend_by_area[f.part as Area] -= amount;
       }
     }
-    const bal = await client.query<{ week: string; balance: string }>(
-      `SELECT w.week, (SELECT coalesce(sum(e.amount_cents), 0) FROM ledger_entries e JOIN ledger_transactions t ON t.id = e.transaction_id
-                        WHERE e.account_id = $1 AND t.virtual_time <= w.closed_virtual) AS balance
-         FROM gov_treasury_weeks w WHERE w.week = ANY($2::text[])`,
+    // Saldo no fim de cada semana numa passada só: o movimento entre um fechamento e o anterior (a
+    // primeira semana leva todo o histórico até ela) e, aqui, o total corrente.
+    const moves = await client.query<{ week: string; delta: string }>(
+      `WITH w AS (SELECT week, closed_virtual, lag(closed_virtual) OVER (ORDER BY closed_virtual, week) AS prev
+                   FROM gov_treasury_weeks WHERE week = ANY($2::text[]))
+       SELECT w.week, coalesce(sum(m.amount_cents), 0) AS delta
+         FROM w LEFT JOIN (SELECT e.amount_cents, t.virtual_time FROM ledger_entries e JOIN ledger_transactions t ON t.id = e.transaction_id
+                            WHERE e.account_id = $1) m
+                ON m.virtual_time <= w.closed_virtual AND (w.prev IS NULL OR m.virtual_time > w.prev)
+        GROUP BY w.week, w.closed_virtual ORDER BY w.closed_virtual, w.week`,
       [accountId, list],
     );
-    for (const b of bal.rows) out.get(b.week)!.balance_end = Number(b.balance);
+    let running = 0;
+    for (const m of moves.rows) {
+      running += Number(m.delta);
+      out.get(m.week)!.balance_end = running;
+    }
   }
   const bases = await client.query<{
     region_code: string;
@@ -367,6 +390,8 @@ export async function authorOf(client: Db, ref: string, parties: readonly PartyR
 export interface Forecast {
   basis: string;
   parties: { key: string; name: string; seats: number; line: 'favor' | 'contra' | 'neutra'; yes: number; no: number; abstain: number }[];
+  /** Previsão por deputado (nome público, partido, voto previsto). */
+  deputies: { name: string; party?: string; party_key?: string; vote: VotePosition }[];
   yes: number;
   no: number;
   abstain: number;
@@ -381,17 +406,19 @@ export const FORECAST_BASIS = 'Só termos públicos: orientação do partido e e
 export async function forecastOf(client: Db, effects: readonly BillEffect[], parties: readonly PartyRow[], o: GovOptions, ref?: FiscalState): Promise<Forecast | null> {
   const base = ref ?? (await latestFiscal(client).catch(() => null));
   if (!base) return null;
-  const deputies = await client.query<{ party_code: string | null; region_code: string }>(
-    `SELECT m.party_code, o.region_code FROM mandates m JOIN offices o ON o.code = m.office_code
+  const deputies = await client.query<{ party_code: string | null; region_code: string; name: string | null }>(
+    `SELECT m.party_code, o.region_code, ${fullName} AS name FROM mandates m JOIN offices o ON o.code = m.office_code
+       LEFT JOIN citizens c ON c.id = m.holder_citizen_id
       WHERE m.status = 'active' AND o.kind = 'deputy' ORDER BY m.office_code`,
   );
+  // População e referência do seed são as mesmas para toda região: lidas uma vez.
   const O = new Map<string, number>();
-  for (const r of new Set(deputies.rows.map((d) => d.region_code))) {
-    try {
-      O.set(r, await baseTerm(client, [r], base, effects));
-    } catch {
-      return null;
-    }
+  try {
+    const pop = await populationNow(client);
+    const snap = await seedOpinionSnapshot(client);
+    for (const r of new Set(deputies.rows.map((d) => d.region_code))) O.set(r, baseTermOf(await bandSizes(client, [r]), base, effects, pop, snap).O);
+  } catch {
+    return null;
   }
   const out: Forecast = {
     basis: FORECAST_BASIS,
@@ -399,6 +426,7 @@ export async function forecastOf(client: Db, effects: readonly BillEffect[], par
       const P = partyTerm(effects, base, p);
       return { key: p.code, name: p.name, seats: p.seats, line: P > 0 ? 'favor' : P < 0 ? 'contra' : 'neutra', yes: 0, no: 0, abstain: 0 };
     }),
+    deputies: [],
     yes: 0,
     no: 0,
     abstain: 0,
@@ -410,6 +438,7 @@ export async function forecastOf(client: Db, effects: readonly BillEffect[], par
     const row = out.parties.find((x) => x.key === d.party_code);
     if (row) row[vote] += 1;
     out[vote] += 1;
+    out.deputies.push({ name: clip(d.name || 'Deputado', 80), ...(p ? { party: clip(p.name, 40), party_key: p.code } : {}), vote });
   }
   return out;
 }
@@ -418,7 +447,7 @@ export async function forecastOf(client: Db, effects: readonly BillEffect[], par
 // Acontecimentos (projetos, decretos, nomeações)
 // --------------------------------------------------------------------------------------------
 
-const BILL_EVENT_TEXT: Record<string, [string, 'ok' | 'bad' | 'info']> = {
+export const BILL_EVENT_TEXT: Record<string, [string, 'ok' | 'bad' | 'info']> = {
   voting: ['entrou em votação', 'info'],
   passed: ['aprovado pela assembleia', 'ok'],
   rejected: ['rejeitado pela assembleia', 'bad'],

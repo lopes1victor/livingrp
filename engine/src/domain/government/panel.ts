@@ -1,4 +1,4 @@
-import type { GovPanel, GovPanelBlock, GovPanelData } from '../../bridge/contract.js';
+import type { GovPanel, GovPanelBlock, GovPanelData, GovPanelHead } from '../../bridge/contract.js';
 import type { PoolClient } from '../../db.js';
 import { nextWeek, weekOf } from '../economy/weeks.js';
 import {
@@ -10,12 +10,15 @@ import {
   feedItems,
   labourNow,
   officeHolders,
+  partiesWithSeats,
   pollHistory,
   regionLabel,
   shortWeek,
   TAX_LABEL,
   trendOf,
   weekFacts,
+  type OfficeHolder,
+  type PollHistory,
   type WeekFacts,
 } from './dashboard.js';
 import { tdiv } from './math.js';
@@ -49,6 +52,8 @@ export interface PanelViewContext {
   decreeShiftBps: number;
   /** Opções do governo (faixa das alíquotas, pesos do voto para a previsão). */
   law: GovOptions;
+  /** Mandato do governador que pediu o painel (marca os projetos dele); null para quem não governa. */
+  governorMandateId?: string | null;
 }
 
 export interface GovView {
@@ -97,28 +102,6 @@ export async function treasuryBalance(client: Db): Promise<{ accountId: string |
     [STATE_JURISDICTION],
   );
   return rows[0] ? { accountId: rows[0].id, balance: Number(rows[0].balance) } : { accountId: null, balance: 0 };
-}
-
-export interface TreasuryWeekRow {
-  week: string;
-  revenue: number;
-  spend: number;
-}
-
-/** Receita e despesa das últimas `n` semanas fechadas pelo gov_treasury (chave com a semana). */
-export async function treasuryHistory(client: Db, accountId: string | null, n: number): Promise<TreasuryWeekRow[]> {
-  if (!accountId) return [];
-  const { rows } = await client.query<{ week: string; revenue: string; spend: string }>(
-    `SELECT w.week,
-            coalesce((SELECT sum(e.amount_cents) FROM ledger_transactions t JOIN ledger_entries e ON e.transaction_id = t.id
-                       WHERE e.account_id = $1 AND starts_with(t.idempotency_key, 'gov:cohort_tax:' || w.week || ':')), 0) AS revenue,
-            coalesce((SELECT -sum(e.amount_cents) FROM ledger_transactions t JOIN ledger_entries e ON e.transaction_id = t.id
-                       WHERE e.account_id = $1 AND starts_with(t.idempotency_key, 'gov:spend:' || w.week || ':')), 0) AS spend
-       FROM (SELECT week FROM gov_treasury_weeks ORDER BY week DESC LIMIT $2) w
-      ORDER BY w.week DESC`,
-    [accountId, n],
-  );
-  return rows.map((r) => ({ week: r.week, revenue: Number(r.revenue), spend: Number(r.spend) }));
 }
 
 /**
@@ -195,6 +178,117 @@ export async function readPoll(client: Db): Promise<PollRead> {
 const fmtInt = (n: number) => `${n < 0 ? '-' : ''}${group(String(Math.abs(n)))}`;
 const DAY = 86_400_000;
 
+/**
+ * Barra do topo de toda visão (Gabinete v2): saldo, receita e resultado da última semana fechada
+ * (com a anterior), aprovação da última pesquisa, eleição, governador e a maior bancada fora do
+ * partido dele (cadeiras: não existe aprovação por partido no mundo). Quem não governa recebe só o
+ * que é público (eleição, governador, bancadas, prazos da lei).
+ */
+export async function headOf(
+  client: Db,
+  virtualTime: Date,
+  inOffice: boolean,
+  law: Pick<GovOptions, 'votingDays' | 'sanctionDays'>,
+  decreeShiftBps: number,
+): Promise<GovPanelHead> {
+  const head: GovPanelHead = { week: weekOf(virtualTime).period, vote_days: law.votingDays, sanction_days: law.sanctionDays };
+  const term = await client.query<{ ends: Date | null }>(
+    `SELECT ends_virtual AS ends FROM mandates WHERE office_code = 'state.governor' AND status IN ('active', 'pending') ORDER BY id LIMIT 1`,
+  );
+  const ends = term.rows[0]?.ends;
+  if (ends) {
+    head.election = fmtDate(new Date(ends));
+    head.days_to_election = Math.max(0, Math.ceil((new Date(ends).getTime() - virtualTime.getTime()) / DAY));
+  }
+  const holders = await officeHolders(client);
+  const parties = await partiesWithSeats(client);
+  const gov = holders.find((h) => h.office_code === 'state.governor');
+  const govParty = gov?.party_code ? parties.find((p) => p.code === gov.party_code) : undefined;
+  if (gov?.name) head.governor = { name: clip(gov.name, 80), ...(govParty ? { party: clip(govParty.name, 40), party_key: govParty.code } : {}) };
+  const total = parties.reduce((s, p) => s + p.seats, 0);
+  const opp = parties.filter((p) => p.code !== gov?.party_code && p.seats > 0).sort((a, b) => b.seats - a.seats)[0];
+  if (opp && total > 0) head.opposition = { name: clip(opp.name, 40), key: opp.code, seats: opp.seats, total };
+  if (!inOffice) return head;
+  head.decree_shift_bps = decreeShiftBps;
+  const treasury = await treasuryBalance(client);
+  const weeks = await weekFacts(client, treasury.accountId, 2);
+  head.balance_cents = treasury.balance;
+  const last = weeks[weeks.length - 1];
+  const prev = weeks.length >= 2 ? weeks[0] : undefined;
+  if (last) {
+    head.revenue_cents = last.revenue;
+    head.result_cents = last.revenue - last.spend;
+    if (last.balance_end !== null && prev?.balance_end !== null && prev?.balance_end !== undefined) head.balance_prev_cents = prev.balance_end;
+  }
+  if (prev) {
+    head.revenue_prev_cents = prev.revenue;
+    head.result_prev_cents = prev.revenue - prev.spend;
+  }
+  const poll = await pollHistory(client, 1);
+  const w = poll.weeks[poll.weeks.length - 1];
+  if (w && poll.overall[w] !== undefined) {
+    head.approval = poll.overall[w]!;
+    head.approval_week = w;
+  }
+  return head;
+}
+
+/**
+ * Orçamento por área (Orçamento e Receita): lei em vigor, gasto da última semana fechada, titular de
+ * cada pasta, a fatia da última LEI (base do limite do decreto), o gasto da área por semana e o peso
+ * do gasto da área na última pesquisa; e se a semana seguinte já tem decreto (um por semana).
+ */
+async function budgetBlockOf(
+  client: Db,
+  virtualTime: Date,
+  cur: { row: FiscalRow; pending: boolean },
+  weeks: readonly WeekFacts[],
+  holders: readonly OfficeHolder[],
+  poll: PollHistory | null,
+): Promise<GovPanelBlock> {
+  const f = cur.row;
+  const perArea = spendOf(f);
+  const last = weeks[weeks.length - 1];
+  const latest = await latestFiscal(client).catch(() => null);
+  const lawRow = await lastLawFiscal(client);
+  const target = nextWeek(weekOf(virtualTime)).period;
+  const used = (await client.query(`SELECT 1 FROM fiscal_params WHERE valid_from_week = $1 AND starts_with(caused_by, 'decree:') LIMIT 1`, [target])).rows.length > 0;
+  const secretary = (a: Area) => holders.find((h) => h.office_code === `state.secretary.${a}`)?.name ?? undefined;
+  const changes =
+    latest && !cur.pending && latest.id !== f.id
+      ? clip(
+          `A partir de ${latest.valid_from_week}: total ${fmtMoney(latest.spending_weekly_cents)}; ${AREAS.map((a) => `${AREA_LABEL[a]} ${fmtBps(latest.shares_bps[a])}`).join(', ')}`,
+          120,
+        )
+      : undefined;
+  return {
+    kind: 'budget',
+    title: 'Orçamento por área',
+    cur_label: cur.pending ? `Lei (vale de ${f.valid_from_week})` : 'Lei vigente, por semana',
+    ...(last ? { prev_label: `Gasto em ${last.week}`, prev_total_cents: last.spend } : {}),
+    total_cents: f.spending_weekly_cents,
+    items: AREAS.map((a) => {
+      const who = secretary(a);
+      const trend = trendOf(weeks, (w) => w.spend_by_area[a]);
+      const driver = poll?.drivers[a];
+      return {
+        key: a,
+        label: AREA_LABEL[a],
+        share_bps: f.shares_bps[a],
+        cents: perArea[a],
+        ...(last ? { prev_cents: last.spend_by_area[a] } : {}),
+        ...(who ? { holder: clip(who, 80) } : {}),
+        ...(lawRow ? { law_bps: lawRow.shares_bps[a] } : {}),
+        ...(trend.length ? { trend } : {}),
+        ...(driver !== undefined ? { driver } : {}),
+      };
+    }),
+    decree_target: target,
+    decree_used: used,
+    ...(changes ? { note: changes } : {}),
+  };
+}
+
 /** Opção de projeto para mudar uma alíquota (Receita e Projetos), com a alíquota atual como padrão. */
 export function taxBillOption(tax: 'income' | 'consumption', currentBps: number | undefined, o: Pick<GovOptions, 'taxMinBps' | 'taxMaxBps'>): PanelOption {
   const label = tax === 'income' ? 'imposto de renda' : 'imposto de consumo';
@@ -240,6 +334,11 @@ export function spendingBillOptions(f: { spending_weekly_cents: number; shares_b
   ];
 }
 
+/** Média truncada das últimas 4 semanas com dado (precisa de 4). */
+const avg4 = (weeks: readonly WeekFacts[], f: (w: WeekFacts) => number | null | undefined): { avg4_cents?: number } => {
+  const vals = weeks.map(f).filter((v): v is number => typeof v === 'number').slice(-4);
+  return vals.length === 4 ? { avg4_cents: tdiv(vals.reduce((s, v) => s + v, 0), 4) } : {};
+};
 const kpiTrend = (weeks: readonly WeekFacts[], f: (w: WeekFacts) => number | null | undefined) => {
   const t = trendOf(weeks, f);
   return t.length ? { trend: t } : {};
@@ -400,6 +499,9 @@ const revenue: GovView = {
             capped: tax === 'income' ? t.income_capped : t.consumption_capped,
           }
         : {}),
+      ...avg4(weeks, (w) => w.tax?.[tax]),
+      min_bps: law.taxMinBps,
+      max_bps: law.taxMaxBps,
       trend: trendOf(weeks, (w) => w.tax?.[tax]),
     }));
     const rates: PanelSection = {
@@ -465,6 +567,14 @@ const revenue: GovView = {
       ...(t && lastTax
         ? [{ kind: 'facts' as const, title: `Receita por região (${lastTax.week})`, items: Object.entries(t.by_region).slice(0, 8).map(([r, v]) => ({ label: regionLabel(r), value: fmtMoney(v) })) }]
         : []),
+      await budgetBlockOf(client, virtualTime, cur, weeks, await officeHolders(client), await pollHistory(client, 1)),
+      {
+        kind: 'series',
+        title: 'Resultado por semana (receita menos despesa)',
+        unit: 'cents',
+        style: 'bars',
+        lines: [{ key: 'result', label: 'Resultado', points: trendOf(weeks, (w) => w.revenue - w.spend) }],
+      },
     ];
     const options: PanelOption[] = inOffice ? TAXES.map((tax) => taxBillOption(tax, rateOf(latest ?? cur.row, tax), law)) : [];
     return { sections, options, data: { view: 'revenue', blocks } };
@@ -477,13 +587,14 @@ const fiscal: GovView = {
   async build({ client, virtualTime, inOffice, decreeShiftBps }) {
     const cur = await currentFiscal(client, virtualTime);
     const treasury = await treasuryBalance(client);
-    const history = await treasuryHistory(client, treasury.accountId, 8);
     if (!cur) return { sections: [{ title: 'Orçamento', rows: [{ label: 'Parâmetros fiscais', value: 'ainda não definidos' }] }] };
     const f = cur.row;
     const perArea = spendOf(f);
     const latest = await latestFiscal(client).catch(() => null);
     const weeks = await weekFacts(client, treasury.accountId, 12);
     const last = weeks[weeks.length - 1];
+    // O texto usa as mesmas semanas (as 8 mais novas primeiro), sem reler o ledger.
+    const history = treasury.accountId ? weeks.slice(-8).reverse() : [];
     const holders = await officeHolders(client);
     const rates: PanelSection = {
       title: cur.pending ? `Alíquotas (valem a partir de ${f.valid_from_week})` : 'Alíquotas',
@@ -526,14 +637,7 @@ const fiscal: GovView = {
       });
       options.push(...spendingBillOptions(latest ?? f));
     }
-    const secretary = (a: Area) => holders.find((h) => h.office_code === `state.secretary.${a}`)?.name ?? undefined;
-    const changes =
-      latest && !cur.pending && latest.id !== f.id
-        ? clip(
-            `A partir de ${latest.valid_from_week}: total ${fmtMoney(latest.spending_weekly_cents)}; ${AREAS.map((a) => `${AREA_LABEL[a]} ${fmtBps(latest.shares_bps[a])}`).join(', ')}`,
-            120,
-          )
-        : undefined;
+    const poll = await pollHistory(client, 1);
     const blocks: GovPanelBlock[] = [
       {
         kind: 'kpis',
@@ -545,25 +649,7 @@ const fiscal: GovView = {
           { key: 'balance', label: 'Saldo do tesouro', unit: 'cents', good: 'up', value: treasury.balance, ...kpiTrend(weeks, (w) => w.balance_end), ...prevOf(weeks, (w) => w.balance_end), note: 'negativo = dívida pública' },
         ],
       },
-      {
-        kind: 'budget',
-        title: 'Orçamento por área',
-        cur_label: cur.pending ? `Lei (vale de ${f.valid_from_week})` : 'Lei vigente, por semana',
-        ...(last ? { prev_label: `Gasto em ${last.week}`, prev_total_cents: last.spend } : {}),
-        total_cents: f.spending_weekly_cents,
-        items: AREAS.map((a) => {
-          const who = secretary(a);
-          return {
-            key: a,
-            label: AREA_LABEL[a],
-            share_bps: f.shares_bps[a],
-            cents: perArea[a],
-            ...(last ? { prev_cents: last.spend_by_area[a] } : {}),
-            ...(who ? { holder: clip(who, 80) } : {}),
-          };
-        }),
-        ...(changes ? { note: changes } : {}),
-      },
+      await budgetBlockOf(client, virtualTime, cur, weeks, holders, poll),
       {
         kind: 'series',
         title: 'Receita e despesa por semana',

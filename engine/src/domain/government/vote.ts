@@ -281,7 +281,7 @@ export function baseTermOf(
   return { O: clamp(tdiv(tdiv(num, den), 10), -1000, 1000) + 0, delta };
 }
 
-async function populationNow(client: Pick<PoolClient, 'query'>): Promise<number> {
+export async function populationNow(client: Pick<PoolClient, 'query'>): Promise<number> {
   const { rows } = await client.query<{ n: number }>(
     `SELECT ((SELECT coalesce(sum(size), 0) FROM population_cohorts)
            + (SELECT count(*) FROM citizens WHERE kind = 'npc' AND population_tier = 'individual' AND status IN ('alive', 'missing')))::int AS n`,

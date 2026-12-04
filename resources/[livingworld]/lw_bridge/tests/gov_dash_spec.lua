@@ -169,6 +169,43 @@ describe('gov dash: modelo da tela', function()
         for _, it in ipairs(block(vm, 'bills').items) do assert.are.same({}, it.actions) end
     end)
 
+    it('barra do topo: head repassado como veio; leitura só com o público', function()
+        local vm = View.build(P.fiscal)
+        assert.are.same(P.fiscal.data.head, vm.dash.head)
+        assert.are.equal(500, vm.dash.head.decree_shift_bps)
+        local ro = View.build(P.bills_readonly)
+        assert.is_nil(ro.dash.head.balance_cents)
+        assert.is_nil(ro.dash.head.approval)
+        assert.are.equal('04/01/2027', ro.dash.head.election)
+    end)
+
+    it('ações levam o tipo da proposta (kind/tax) para o texto da confirmação', function()
+        local vm = View.build(P.revenue)
+        local kinds = {}
+        for _, a in ipairs(vm.actions) do kinds[#kinds + 1] = (a.kind or '-') .. ':' .. (a.tax or '-') end
+        assert.are.same({ 'set_tax_rate:income', 'set_tax_rate:consumption' }, kinds)
+        local f = View.build(P.fiscal)
+        assert.is_nil(f.actions[1].kind) -- decreto: sem kind
+        assert.are.equal('set_spending_total', f.actions[2].kind)
+    end)
+
+    it('Projetos: tema, resumo, objetivo, proposta e linha do tempo passam intactos; "meus" só do governador', function()
+        local vm = View.build(P.bills)
+        local by = {}
+        for _, it in ipairs(block(vm, 'bills').items) do by[it.number] = it end
+        assert.are.equal('Imposto de renda', by[7].theme)
+        assert.are.equal('Imposto de renda: 10,00% → 9,00%', by[7].summary)
+        assert.are.equal(900, by[7].proposal.value)
+        assert.are.equal(1000, by[7].proposal.from)
+        assert.is_true(by[7].mine)
+        assert.are.equal(15, #by[7].forecast.deputies)
+        assert.are.equal('Proposto', by[7].events[1].text)
+        assert.are.equal('enacted', by[3].status)
+        assert.are.same({}, by[3].actions)
+        local ro = View.build(P.bills_readonly)
+        for _, it in ipairs(block(ro, 'bills').items) do assert.is_nil(it.mine) end
+    end)
+
     it('o clique continua só por índice + serial (o data não muda o caminho de volta)', function()
         local screen = View.Screen.new()
         screen:request()

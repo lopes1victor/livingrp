@@ -291,10 +291,31 @@ const dBill = z.object({
   vote_by: panelLine(16),
   sanction_by: panelLine(16).optional(),
   gov_position: z.number().int().min(-1).max(1).optional(),
+  /** Tema (o que a lei mexe): "Imposto de renda", "Gasto total", "Orçamento por área". */
+  theme: panelLine(40).optional(),
+  category: z.enum(['tax', 'spending', 'budget']).optional(),
+  /** Uma linha com o que muda ("10,00% → 8,00%"); "de" = lei vigente agora (só em projeto aberto). */
+  summary: panelLine(120).optional(),
+  /** Objetivo em pt-BR simples, gerado do tipo e dos parâmetros do projeto (nada inventado). */
+  objective: z.array(panelLine(120)).max(4).optional(),
+  /** Valor principal da proposta (alíquota ou gasto), com o de hoje e a faixa da lei quando houver. */
+  proposal: z
+    .object({ label: panelLine(40), unit: z.enum(['cents', 'bps']), value: dInt, from: dInt.optional(), min: dInt.optional(), max: dInt.optional() })
+    .optional(),
+  areas: z.array(panelLine(40)).max(6).optional(),
+  /** Efeitos esperados: só o que sai dos parâmetros e das bases reais da última semana fechada. */
+  expected: z.array(panelLine(120)).max(4).optional(),
+  /** Data em que a assembleia votou (projeto já votado). */
+  voted: panelLine(16).optional(),
+  /** Projeto do governador que está vendo o painel. */
+  mine: z.boolean().optional(),
+  events: z.array(z.object({ date: panelLine(16), text: panelLine(120), tone: z.enum(['ok', 'bad', 'info']) })).max(8).optional(),
   forecast: z
     .object({
       basis: panelLine(120),
       parties: z.array(z.object({ key: dKey, name: panelLine(40), seats: dInt, line: z.enum(['favor', 'contra', 'neutra']), ...dTally })).max(8),
+      /** Previsão por deputado (mesmos termos públicos). */
+      deputies: z.array(z.object({ name: panelLine(80), ...dParty, vote: z.enum(['yes', 'no', 'abstain']) })).max(40).optional(),
       ...dTally,
     })
     .optional(),
@@ -330,6 +351,11 @@ export const govPanelBlockSchema = z.discriminatedUnion('kind', [
           revenue_cents: dInt.optional(),
           share_bps: dInt.optional(),
           capped: z.boolean().optional(),
+          /** Média das últimas 4 semanas fechadas (tdiv). */
+          avg4_cents: dInt.optional(),
+          /** Faixa da lei para a alíquota. */
+          min_bps: dInt.optional(),
+          max_bps: dInt.optional(),
           trend: dTrend.optional(),
         }),
       )
@@ -344,11 +370,29 @@ export const govPanelBlockSchema = z.discriminatedUnion('kind', [
     total_cents: dInt,
     prev_total_cents: dInt.optional(),
     items: z
-      .array(z.object({ key: dKey, label: panelLine(40), share_bps: dInt, cents: dInt, prev_cents: dInt.optional(), holder: panelLine(80).optional() }))
+      .array(
+        z.object({
+          key: dKey,
+          label: panelLine(40),
+          share_bps: dInt,
+          cents: dInt,
+          prev_cents: dInt.optional(),
+          holder: panelLine(80).optional(),
+          /** Fatia da última LEI (sem decreto): o decreto mede o limite a partir dela. */
+          law_bps: dInt.optional(),
+          /** Gasto da área por semana fechada. */
+          trend: dTrend.optional(),
+          /** Peso do gasto da área na última pesquisa (milésimos de ponto). */
+          driver: dInt.optional(),
+        }),
+      )
       .max(8),
+    /** Semana em que um decreto feito agora passa a valer, e se ela já tem decreto (um por semana). */
+    decree_target: panelLine(16).optional(),
+    decree_used: z.boolean().optional(),
     note: panelLine(120).optional(),
   }),
-  z.object({ kind: z.literal('bills'), title: panelLine(80), items: z.array(dBill).max(8) }),
+  z.object({ kind: z.literal('bills'), title: panelLine(80), items: z.array(dBill).max(12) }),
   z.object({
     kind: z.literal('approval'),
     title: panelLine(80),
@@ -396,7 +440,30 @@ export const govPanelBlockSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('facts'), title: panelLine(80), items: z.array(z.object({ label: panelLine(40), value: panelLine(80) })).max(8) }),
 ]);
 export type GovPanelBlock = z.infer<typeof govPanelBlockSchema>;
-export const govPanelDataSchema = z.object({ view: dKey, blocks: z.array(govPanelBlockSchema).max(12) });
+/** Barra do topo (toda visão): tesouro, aprovação, eleição e as bancadas. Campo ausente = sem dado. */
+export const govPanelHeadSchema = z.object({
+  week: panelLine(16).optional(),
+  balance_cents: dInt.optional(),
+  balance_prev_cents: dInt.optional(),
+  revenue_cents: dInt.optional(),
+  revenue_prev_cents: dInt.optional(),
+  result_cents: dInt.optional(),
+  result_prev_cents: dInt.optional(),
+  approval: dInt.optional(),
+  approval_week: panelLine(16).optional(),
+  election: panelLine(16).optional(),
+  days_to_election: dInt.optional(),
+  governor: z.object({ name: panelLine(80), ...dParty }).optional(),
+  /** Maior bancada fora do partido do governador (cadeiras; não há aprovação por partido). */
+  opposition: z.object({ name: panelLine(40), key: dKey, seats: dInt, total: dInt }).optional(),
+  /** Prazos da lei (dias de jogo) para os textos de confirmação. */
+  vote_days: dInt.optional(),
+  sanction_days: dInt.optional(),
+  /** Limite do decreto por área (bps), para o controle de fatias. */
+  decree_shift_bps: dInt.optional(),
+});
+export type GovPanelHead = z.infer<typeof govPanelHeadSchema>;
+export const govPanelDataSchema = z.object({ view: dKey, head: govPanelHeadSchema.optional(), blocks: z.array(govPanelBlockSchema).max(12) });
 export type GovPanelData = z.infer<typeof govPanelDataSchema>;
 
 export const govPanelSchema = z.object({
@@ -427,7 +494,7 @@ export const govPanelSchema = z.object({
   /** Gabinete v2 (opcional): os números da visão em forma estruturada; ver govPanelDataSchema. */
   data: govPanelDataSchema.optional(),
 });
-export type GovPanel =z.infer<typeof govPanelSchema>;
+export type GovPanel = z.infer<typeof govPanelSchema>;
 
 // Limites de formato da ponte (resources/[livingworld]/lw_bridge/modules/physical/payload.lua).
 const npcModel = z.string().regex(/^[A-Za-z0-9_]{1,32}$/, 'modelo: 1-32 de [A-Za-z0-9_]');
