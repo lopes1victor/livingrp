@@ -101,6 +101,26 @@ describe('parse_say e plano', function()
         assert.are.equal('npc_citizen_id_invalid', bad({ npc_citizen_id = 'nao-uuid' }))
         assert.are.equal('payload_invalid', select(2, Speech.parse_say(nil)))
     end)
+
+    it('speaker_name (nome do NPC no motor) é opcional; inválido é descartado sem recusar a fala', function()
+        local function with(name)
+            local p = {}
+            for k, v in pairs(ok) do p[k] = v end
+            p.speaker_name = name
+            return assert(Speech.parse_say(p))
+        end
+        assert.is_nil(assert(Speech.parse_say(ok)).speaker_name)
+        assert.are.equal('Carlos', with('Carlos').speaker_name)
+        assert.are.equal('Carlos', with('  Carlos ').speaker_name)
+        assert.is_nil(with('Car' .. string.char(10) .. 'los').speaker_name)
+        assert.is_nil(with(('x'):rep(65)).speaker_name)
+        assert.is_nil(with(42).speaker_name)
+        assert.is_nil(with('   ').speaker_name)
+        -- códigos do GTA saem do nome, e ele entra na legenda como o do diretório
+        local say = with('~r~Carlos~s~')
+        assert.are.equal('Carlos', say.speaker_name)
+        assert.are.equal('Carlos: Já tô indo, chefe.', Speech.plan(say, say.speaker_name).parts[1].text)
+    end)
 end)
 
 describe('conversa presencial: jogador -> NPC', function()
@@ -129,6 +149,50 @@ describe('conversa presencial: jogador -> NPC', function()
         assert.is_nil(u.entry)
         -- id que não é UUID (não é NPC do motor) nunca é alvo
         assert.is_nil(Talk.pick_target(me, { { citizen_id = 'ped-ambiente', coords = { x = 1.0, y = 0.0, z = 30.0 } } }, entry_of, 5.0))
+    end)
+
+    it('prioridade: o NPC no mesmo carro do jogador, depois o que está na frente dele, e só então o mais perto', function()
+        local guard = '33333333-3333-4333-8333-333333333333'
+        local driver = '44444444-4444-4444-8444-444444444444'
+        local npcs = {
+            -- o segurança ao lado, colado no jogador
+            { citizen_id = guard, coords = { x = 0.8, y = 0.0, z = 30.0 }, vehicle = 0 },
+            -- o motorista no banco da frente do carro em que o jogador está (um pouco mais longe)
+            { citizen_id = driver, coords = { x = 0.0, y = 1.5, z = 30.0 }, vehicle = 77 },
+        }
+        -- a pé, olhando para o leste: o segurança (na frente e mais perto)
+        assert.are.equal(guard, Talk.pick_target(me, npcs, entry_of, 5.0, { vehicle = 0, facing = { x = 1, y = 0 } }).citizen_id)
+        -- dentro do carro 77: o motorista, mesmo com o segurança mais perto e na frente da câmera
+        assert.are.equal(driver, Talk.pick_target(me, npcs, entry_of, 5.0, { vehicle = 77, facing = { x = 1, y = 0 } }).citizen_id)
+        -- a pé, olhando para o norte: o motorista (na frente), não o segurança ao lado
+        assert.are.equal(driver, Talk.pick_target(me, npcs, entry_of, 5.0, { vehicle = 0, facing = { x = 0, y = 1 } }).citizen_id)
+        -- olhando para o sul (ninguém na frente): o mais perto
+        assert.are.equal(guard, Talk.pick_target(me, npcs, entry_of, 5.0, { vehicle = 0, facing = { x = 0, y = -1 } }).citizen_id)
+        -- sem opções: o mais perto, como antes
+        assert.are.equal(guard, Talk.pick_target(me, npcs, entry_of, 5.0).citizen_id)
+        -- carro do jogador não vale fora do alcance
+        local far = { { citizen_id = driver, coords = { x = 0.0, y = 9.0, z = 30.0 }, vehicle = 77 } }
+        assert.is_nil(Talk.pick_target(me, far, entry_of, 5.0, { vehicle = 77 }))
+        -- dois na frente: o mais perto deles
+        local two = {
+            { citizen_id = driver, coords = { x = 3.0, y = 0.2, z = 30.0 } },
+            { citizen_id = guard, coords = { x = 2.0, y = -0.2, z = 30.0 } },
+            { citizen_id = NPC, coords = { x = -1.0, y = 0.0, z = 30.0 } },
+        }
+        assert.are.equal(guard, Talk.pick_target(me, two, entry_of, 5.0, { facing = { x = 1, y = 0 } }).citizen_id)
+    end)
+
+    it('facing: só vetores numéricos e não nulos, normalizados (a câmera vem do cliente)', function()
+        assert.are.same({ x = 1, y = 0 }, Talk.facing({ x = 5, y = 0 }))
+        local f = Talk.facing({ x = 3, y = 4 })
+        assert.are.near(0.6, f.x, 1e-9)
+        assert.are.near(0.8, f.y, 1e-9)
+        assert.is_nil(Talk.facing(nil))
+        assert.is_nil(Talk.facing('norte'))
+        assert.is_nil(Talk.facing({ x = 0, y = 0 }))
+        assert.is_nil(Talk.facing({ x = 0 / 0, y = 1 }))
+        assert.is_nil(Talk.facing({ x = math.huge, y = 1 }))
+        assert.is_nil(Talk.facing({ x = 'a', y = 1 }))
     end)
 
     it('NPC fora do alcance não é alvo', function()
