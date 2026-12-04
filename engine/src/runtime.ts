@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
+import { GovDriverStandby, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -115,9 +115,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   registerReplayableHandlers(eventRegistry, { gov: { enabled: config.LW_GOV_ENABLED, playerCitizenId: config.LW_GOV_PLAYER_CITIZENID } });
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
-  const activityCfg = loadActivityConfig(process.env);
+  // Task F: com a prontidão ligada, a rotina deixa o motorista no ponto de espera no expediente.
+  const standbyHold = config.LW_GOV_ENABLED && config.LW_GOV_DRIVER_STANDBY_ENABLED;
+  const activityCfg = { ...loadActivityConfig(process.env), standbyHold };
   // Mesma presença das camadas (LW_NPC_PRESENCE_TIMEOUT_MIN, LW_MATERIALIZE_RADIUS_M), com aviso.
-  if (!activityCfg.enabled) registerRoutine(tickRegistry, { guards: createPgRoutineGuards(activityCfg.presence) });
+  if (!activityCfg.enabled) registerRoutine(tickRegistry, { guards: createPgRoutineGuards(activityCfg.presence), standbyHold });
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
   // População híbrida (ADR 0006): fluxos demográficos (F3-03), promoções, rebaixamentos e
@@ -222,6 +224,16 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
+  // Motorista do governador de prontidão (Task F, LW_GOV_DRIVER_STANDBY_ENABLED, ligado por padrão): ponto
+  // de espera perto do governador e busca com ETA real de no máximo LW_GOV_DRIVER_MAX_ETA_S.
+  let standby: GovDriverStandby | undefined;
+  if (config.LW_GOV_ENABLED && config.LW_GOV_DRIVER_STANDBY_ENABLED) {
+    standby = new GovDriverStandby({
+      cfg: { enabled: true, maxEtaS: config.LW_GOV_DRIVER_MAX_ETA_S, timeScale: config.LW_TIME_SCALE, positionTtlS: config.LW_PLAYER_POSITION_TTL_S },
+      logger,
+    });
+    standby.register({ ticks: tickRegistry, tasks: taskEngine });
+  }
   // Escolta do governador (F5-18, etapa 2): o chefe da segurança delega a corrida ao motorista e a
   // comitiva segue no tick rápido. Só com LW_GOV_ENABLED e LW_GOV_ESCORT_ENABLED (desligada por
   // padrão); sem a capacidade `escort` na ponte (LW_BRIDGE_CAPABILITIES), o motorista vai sem carros de escolta.
@@ -344,6 +356,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     ...(config.LW_GOV_ENABLED ? { politics: new GovernmentPolitics(relations, govOpts) } : {}),
     ...(provocation ? { provocation } : {}),
     ...(escort ? { delegation: escort } : {}),
+    ...(standby ? { standby } : {}),
     config: {
       turnTimeoutMs: turnTimeout.ms,
       inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,

@@ -88,6 +88,8 @@ export type ActivityWeights = Record<keyof typeof DEFAULT_WEIGHTS, number>;
 
 export interface ActivityConfig {
   enabled: boolean;
+  /** Task F: a rotina deixa o motorista de prontidão no ponto de espera no expediente (runtime liga). */
+  standbyHold?: boolean;
   bEnabled: boolean;
   bUseLlm: boolean;
   cMax: number;

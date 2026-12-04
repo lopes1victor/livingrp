@@ -24,6 +24,17 @@ export interface RoutineTarget {
  *   início do 'commute' e não se mexe no almoço sem lugar fixo;
  * - agenda sem nenhum lugar → null (fica onde está).
  */
+/**
+ * Causa da posição do staff do governador no ponto de espera (Task F, domain/government/standby.ts):
+ * no horário de trabalho a rotina não mexe nele (nem encerra o trajeto até o ponto); fora dele, volta
+ * a mandar.
+ */
+export const STANDBY_CAUSE = 'gov_standby';
+
+export function isStandbyCause(causedBy: string | null | undefined): boolean {
+  return typeof causedBy === 'string' && causedBy.startsWith(`${STANDBY_CAUSE}:`);
+}
+
 export function routineTargetAt(schedule: WeeklySchedule, at: Date): RoutineTarget | null {
   const cur = activityAt(schedule, at);
   if (cur?.place_id) return { place_id: cur.place_id, entry: cur, current: true };
