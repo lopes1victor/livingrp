@@ -295,7 +295,10 @@ No motor: o mesmo de 3.p, com `talk` em `LW_BRIDGE_CAPABILITIES` e a resposta po
 2. **Opinião:** com aprovação alta na região, quem reconhece fala com simpatia; neutra, sem opinião formada; baixa, com desconfiança ou cobrança, sem ofensa.
 3. **Sempre a mesma pessoa:** fale de novo com quem não reconheceu: continua sem reconhecer; quem reconheceu continua reconhecendo.
 4. **Por SMS:** mande mensagem para um NPC que reconheceu cara a cara: pelo número, ele não sabe quem é.
-5. **Com mandato ou vínculo:** deputados, vice, secretários, família e funcionários falam como antes (cada um pelo próprio caminho).
+5. **Deputados:** `/falar` (ou SMS) com um deputado: ele sempre sabe que é o governador, pela política; do partido do governador, apoia; senão, a opinião da coorte.
+6. **Quem escreveu antes:** responda um SMS que um NPC mandou por iniciativa própria (a repórter, item c): ele sabe com quem fala, com fala neutra.
+7. **Com vínculo:** vice, secretários, equipe, família e funcionários falam como antes (cada um pelo próprio caminho).
+8. **Parser:** com IA, o contexto do parser traz o vínculo (`requester.relationship`) de quem reconheceu.
 
 ## 4. Limpeza
 

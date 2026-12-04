@@ -1,6 +1,7 @@
 // Presença do governador, item (b): cara a cara, o cidadão comum reconhece o governador pela fama (a
 // regra do reconhecimento na rua, por NPC e governador, sempre a mesma resposta) e responde com a
-// opinião da coorte dele sobre o governo. Só no presencial, só sem vínculo, nunca quem tem mandato,
+// opinião da coorte dele sobre o governo (fama só no presencial). Deputados conhecem pelo cargo e quem
+// escreveu ao governador sabe com quem fala, também por SMS. Só sem vínculo, nunca quem o serve,
 // e nada com a flag desligada (sem a porta publicRole no agente).
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
@@ -14,6 +15,9 @@ import { CommandOutbox } from '../src/commands/outbox.js';
 import { withTransaction, type Pool } from '../src/db.js';
 import type { ReplyCandidate, ReplyComposeInput, ReplyTextComposer } from '../src/domain/agent/index.js';
 import { renderReplyPrompt } from '../src/domain/agent/reply/llm/prompt.js';
+import { createIntentParser } from '../src/domain/agent/parser/factory.js';
+import type { IntentParser } from '../src/domain/agent/parser/IntentParser.js';
+import type { AgentContext } from '../src/domain/agent/index.js';
 import {
   approvalOfCitizen,
   bindPlayerGovernor,
@@ -21,8 +25,10 @@ import {
   govOptions,
   knowsGovernor,
   opinionOf,
+  publicRelationship,
   publicRoleOf,
   seedGovernment,
+  servedPrincipal,
 } from '../src/domain/government/index.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
 import { ingestEvents } from '../src/events/ingest.js';
@@ -61,6 +67,17 @@ const composer: ReplyTextComposer = {
   },
 };
 
+/** Parser de regras que guarda o contexto que recebeu (o mesmo que o LLM veria). */
+const contexts: AgentContext[] = [];
+const rules = createIntentParser({ env: { LW_LLM_ENABLED: 'false' }, gov: true });
+const spyParser: IntentParser = {
+  name: 'rules',
+  parse: async (input) => {
+    contexts.push(input.context);
+    return rules.parse(input);
+  },
+};
+
 /** Pesquisa nova (semana posterior) com a mesma aprovação em todas as células. */
 async function poll(approval: number): Promise<void> {
   week++;
@@ -95,6 +112,7 @@ async function npcThat(knows: boolean, approval: number): Promise<{ id: string; 
 
 async function say(npc: { id: string; phone: string }, text: string, channel: 'presencial' | 'sms'): Promise<ReplyComposeInput | undefined> {
   composed.length = 0;
+  contexts.length = 0;
   const payload =
     channel === 'presencial'
       ? { from_citizenid: GOVERNOR, to_citizen_id: npc.id, text, has_embed: false, channel }
@@ -123,7 +141,7 @@ beforeAll(async () => {
   const engine = new TaskEngine({ clock, logger });
   events = new EventHandlerRegistry();
   engine.register({ events, outbox, ticks: new TickRegistry() });
-  const agent = new AgentService({ pool, clock, engine, logger, replyComposer: composer, publicRole: publicRoleOf, config: { talkEnabled: true } });
+  const agent = new AgentService({ pool, clock, engine, logger, replyComposer: composer, publicRole: publicRoleOf, parser: spyParser, rulesParser: rules, config: { talkEnabled: true } });
   worker = new AgentTurnWorker({ pool, agent, logger }, { pollMs: 60_000, concurrency: 2 });
   worker.register(events);
 
@@ -169,24 +187,64 @@ describe('regra da fama (pura)', () => {
 });
 
 describe('quem reconhece (banco)', () => {
-  it('aprovação da coorte do NPC; reconhece com opinião; quem tem mandato e quem não é governador ficam de fora', async () => {
+  it('aprovação da coorte do NPC; reconhece com opinião; quem não é governador e quem o serve ficam de fora', async () => {
     await poll(60);
     const fan = await npcThat(true, 60);
     const other = await npcThat(false, 60);
     await withTransaction(pool, async (c) => {
       expect(await approvalOfCitizen(c, fan.id, PLAY_VT)).toBe(60);
-      expect(await publicRoleOf(c, { npcId: fan.id, requesterId: governorId, at: PLAY_VT })).toEqual({ title: 'governador', opinion: 'apoia' });
+      expect(await publicRoleOf(c, { npcId: fan.id, requesterId: governorId, at: PLAY_VT })).toEqual({ title: 'governador', opinion: 'apoia', via: 'fama' });
+      // pelo número, ninguém reconhece o rosto
+      expect(await publicRoleOf(c, { npcId: fan.id, requesterId: governorId, at: PLAY_VT, channel: 'sms' })).toBeNull();
       expect(await publicRoleOf(c, { npcId: other.id, requesterId: governorId, at: PLAY_VT })).toBeNull();
       // quem fala não é o governador
       expect(await publicRoleOf(c, { npcId: fan.id, requesterId: SEED_IDS.citizens.carlos, at: PLAY_VT })).toBeNull();
-      // deputado: conhece pelo cargo, não pela fama
+      // vice e secretários servem o governador: reconhecem pelo principal (PR 103), não aqui
+      const vice = (
+        await c.query<{ id: string }>(`SELECT holder_citizen_id AS id FROM mandates WHERE office_code = 'state.vice_governor' AND status = 'active' LIMIT 1`)
+      ).rows[0]!;
+      expect(await servedPrincipal(c, vice.id, governorId)).not.toBeNull();
+      expect(await publicRoleOf(c, { npcId: vice.id, requesterId: governorId, at: PLAY_VT })).toBeNull();
+    });
+  });
+
+  it('deputado conhece o governador pelo cargo, também por SMS; do partido dele, apoia', async () => {
+    await poll(-70);
+    await withTransaction(pool, async (c) => {
       const dep = (
-        await c.query<{ id: string }>(
-          `SELECT m.holder_citizen_id AS id FROM mandates m JOIN offices o ON o.code = m.office_code WHERE o.kind = 'deputy' AND m.status = 'active' LIMIT 1`,
+        await c.query<{ id: string; party: string | null }>(
+          `SELECT m.holder_citizen_id AS id, m.party_code AS party FROM mandates m JOIN offices o ON o.code = m.office_code
+            WHERE o.kind = 'deputy' AND m.status = 'active' ORDER BY m.holder_citizen_id LIMIT 1`,
         )
       ).rows[0]!;
-      expect(await publicRoleOf(c, { npcId: dep.id, requesterId: governorId, at: PLAY_VT })).toBeNull();
+      expect(await publicRoleOf(c, { npcId: dep.id, requesterId: governorId, at: PLAY_VT })).toEqual({ title: 'governador', opinion: 'critica', via: 'cargo' });
+      expect(await publicRoleOf(c, { npcId: dep.id, requesterId: governorId, at: PLAY_VT, channel: 'sms' })).toMatchObject({ via: 'cargo' });
+      // mesmo partido do governador: apoia (na transação; desfeito no fim do teste)
+      await c.query('SAVEPOINT partido');
+      await c.query(`UPDATE mandates SET party_code = $1 WHERE office_code = 'state.governor' AND status = 'active' AND holder_citizen_id = $2`, [dep.party, governorId]);
+      expect(await publicRoleOf(c, { npcId: dep.id, requesterId: governorId, at: PLAY_VT })).toEqual({ title: 'governador', opinion: 'apoia', via: 'cargo' });
+      await c.query('ROLLBACK TO SAVEPOINT partido');
     });
+  });
+
+  it('quem escreveu ao governador antes sabe com quem fala, também por SMS (opinião neutra)', async () => {
+    await poll(60);
+    const npc = await npcThat(false, 60);
+    await withTransaction(pool, async (c) => {
+      expect(await publicRoleOf(c, { npcId: npc.id, requesterId: governorId, at: PLAY_VT, channel: 'sms' })).toBeNull();
+      await c.query(
+        `INSERT INTO npc_proactive_messages (channel, npc_citizen_id, to_citizen_id, subject_key, text, command_key, virtual_time, sent_at, caused_by)
+         VALUES ('gov_press', $1, $2, 'teste', 'Governador, aqui é Rita.', $3, $4, now(), 'tick:teste')`,
+        [npc.id, governorId, `teste:${npc.id}`, PLAY_VT],
+      );
+      expect(await publicRoleOf(c, { npcId: npc.id, requesterId: governorId, at: PLAY_VT, channel: 'sms' })).toEqual({ title: 'governador', opinion: 'neutra', via: 'contato' });
+    });
+  });
+
+  it('vínculo para o parser: diz como a pessoa sabe e que não trabalha para ele', () => {
+    expect(publicRelationship({ title: 'governador', via: 'fama' })).toBe('governador do estado (a pessoa reconhece o rosto; não trabalha para ele e não é próxima)');
+    expect(publicRelationship({ title: 'governadora', via: 'cargo' })).toContain('conhece da política');
+    expect(publicRelationship({ title: 'governadora', via: 'cargo' })).toContain('não trabalha para ela');
   });
 });
 
@@ -196,7 +254,9 @@ describe('conversa cara a cara com o governador', () => {
     const npc = await npcThat(true, 60);
     const input = (await say(npc, 'oi, tudo bem?', 'presencial'))!;
     expect(input.channel).toBe('presencial');
-    expect(input.speaker).toMatchObject({ relation: 'stranger', public_role: { title: 'governador', opinion: 'apoia' } });
+    expect(input.speaker).toMatchObject({ relation: 'stranger', public_role: { title: 'governador', opinion: 'apoia', via: 'fama' } });
+    // o parser também sabe quem fala
+    expect(contexts.at(-1)!.requester.relationship).toContain('governador do estado (a pessoa reconhece o rosto');
     const prompt = renderReplyPrompt(input).user;
     expect(prompt).toContain('"quem": "o governador do estado: a pessoa reconhece o rosto, mas não é próxima"');
     expect(prompt).toContain('"como_chama_o_contato": "governador"');
@@ -208,7 +268,7 @@ describe('conversa cara a cara com o governador', () => {
     await poll(-70);
     const npc = await npcThat(true, -70);
     const first = (await say(npc, 'oi, tudo bem?', 'presencial'))!;
-    expect(first.speaker.public_role).toEqual({ title: 'governador', opinion: 'critica' });
+    expect(first.speaker.public_role).toEqual({ title: 'governador', opinion: 'critica', via: 'fama' });
     expect(renderReplyPrompt(first).user).toContain('desaprova o governo');
     const again = (await say(npc, 'bom dia', 'presencial'))!;
     expect(again.speaker).toMatchObject({ relation: 'known', public_role: { opinion: 'critica' } });
@@ -222,8 +282,23 @@ describe('conversa cara a cara com o governador', () => {
     expect(a.speaker.relation).toBe('stranger');
     expect(a.speaker.public_role).toBeUndefined();
     expect(renderReplyPrompt(a).user).toContain('desconhecido');
+    expect(contexts.at(-1)!.requester.relationship).toBeUndefined();
     const fan = await npcThat(true, 60);
     const b = (await say(fan, 'oi, tudo bem?', 'sms'))!;
     expect(b.speaker.public_role).toBeUndefined();
+    expect(contexts.at(-1)!.requester.relationship).toBeUndefined();
+  });
+
+  it('deputado cara a cara: a resposta diz que conhece da política', async () => {
+    const dep = (
+      await pool.query<{ id: string }>(
+        `SELECT m.holder_citizen_id AS id FROM mandates m JOIN offices o ON o.code = m.office_code
+          WHERE o.kind = 'deputy' AND m.status = 'active' ORDER BY m.holder_citizen_id LIMIT 1`,
+      )
+    ).rows[0]!;
+    const input = (await say({ id: dep.id, phone: '' }, 'bom dia, deputado', 'presencial'))!;
+    expect(input.speaker.public_role).toMatchObject({ via: 'cargo' });
+    expect(renderReplyPrompt(input).user).toContain('a pessoa conhece da política (tem mandato)');
+    expect(contexts.at(-1)!.requester.relationship).toContain('conhece da política');
   });
 });
