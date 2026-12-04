@@ -236,6 +236,14 @@ export async function collectMetrics(
       `SELECT (SELECT max(id) FROM social_acts) AS acts, (SELECT max(seq) FROM relationship_entries) AS entries`,
     ),
   ]);
+  // Governo (ADR 0011 §9): só a contagem global das ações de mudança do painel por resultado, sem
+  // pessoa nem tipo de ação. A tabela PODE crescer: as recusas de quem não governa também são
+  // auditadas (até 5 por 10 s por jogador). Por isso a contagem é só da janela `window_s`, pelo
+  // índice gov_actions_created_idx, e não uma varredura da tabela inteira a cada scrape.
+  const govActions = await q<{ result: string; n: string }>(
+    `SELECT result, count(*) AS n FROM gov_actions WHERE ${win} GROUP BY 1 ORDER BY 1`,
+    [w],
+  );
 
   // Economia dos NPCs e tesouro (ADR 0008 §9, ADR 0011; F4-01): última semana fechada e conferências.
   const economy = await collectEconomyMetrics(pool);
@@ -357,6 +365,13 @@ export async function collectMetrics(
       relationship_entries_total_approx: num(totals[0]?.entries),
     },
     economy,
+    government: {
+      window_s: w,
+      gov_actions_total: {
+        ok: num(govActions.find((r) => r.result === 'ok')?.n),
+        rejected: num(govActions.find((r) => r.result === 'rejected')?.n),
+      },
+    },
     aggression: {
       window_s: w,
       agr_evaluations_total: Object.fromEntries(agrEvals.map((r) => [r.result, num(r.n)])),
