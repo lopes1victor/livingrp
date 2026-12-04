@@ -161,27 +161,21 @@ end
 
 local radio_off = {} -- net id do veículo -> true (já forçado a OFF por este cliente)
 
--- Segurança a pé (capacidade guards, Task E): peds que este cliente pôs no grupo do próprio jogador.
-local grouped = {} -- handle do ped -> true
+-- Segurança a pé (capacidade guards, Task E): grupo do jogador e relationship group LW_GUARDS
+-- (modules/physical/guard.lua, Guard.Group, com as natives reais).
+local guard_group = Guard.Group.new(_G)
 
 local function ungroup(ped)
-    if not grouped[ped] then return end
-    grouped[ped] = nil
-    if DoesEntityExist(ped) then RemovePedFromGroup(ped) end
+    guard_group:leave(ped, GetPedGroupIndex(cache.ped))
 end
 
 ---Segurança ao lado do governador: no grupo do jogador quando o governador é este jogador (formação
 ---em volta dele); senão, segue a entidade dele com deslocamento (lado pelo carro da escolta).
 local function bodyguard(ped, target, side)
+    guard_group:protect(ped) -- LW_GUARDS: respeito a jogadores e à polícia
     local plan = Guard.follow_plan(target == cache.ped, side)
     if plan.mode == 'group' then
-        local group = GetPedGroupIndex(cache.ped)
-        SetPedAsGroupMember(ped, group)
-        SetPedNeverLeavesGroup(ped, true)
-        SetPedCanTeleportToGroupLeader(ped, group, false)
-        SetGroupFormation(group, 1)            -- em volta do líder
-        SetGroupSeparationRange(group, 100.0)  -- só a ponte tira do grupo
-        grouped[ped] = true
+        guard_group:join(ped, GetPedGroupIndex(cache.ped))
     else
         ungroup(ped)
         TaskFollowToOffsetOfEntity(ped, target, plan.x, plan.y, 0.0, 2.0, -1, 1.0, true)
@@ -332,15 +326,15 @@ CreateThread(function()
         end
         -- governador (este jogador) entrando num veículo: os seguranças saem do grupo na hora, senão
         -- entrariam no carro dele antes de a ponte mandar cada um voltar ao próprio carro
-        if next(grouped) ~= nil and Guard.should_ungroup(IsPedInAnyVehicle(cache.ped, false), GetVehiclePedIsTryingToEnter(cache.ped) ~= 0) then
-            for ped in pairs(grouped) do
+        if guard_group:any() and Guard.should_ungroup(IsPedInAnyVehicle(cache.ped, false), GetVehiclePedIsTryingToEnter(cache.ped) ~= 0) then
+            for ped in pairs(guard_group.peds) do
                 ungroup(ped)
                 if DoesEntityExist(ped) and NetworkGetEntityOwner(ped) == PlayerId() then TaskStandStill(ped, 2000) end
             end
         end
-        for ped in pairs(grouped) do
-            if not DoesEntityExist(ped) then grouped[ped] = nil end
-        end
+        -- segurança que sumiu ou saiu do grupo deste jogador (posse migrou e o novo dono tirou):
+        -- esquece e, sem nenhum, restaura a formação
+        guard_group:sweep(GetPedGroupIndex(cache.ped))
         for net in pairs(tracked) do
             local ped = entity_from_net(net)
             if ped == 0 or not DoesEntityExist(ped) then

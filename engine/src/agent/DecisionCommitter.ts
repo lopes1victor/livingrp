@@ -228,15 +228,15 @@ export function delegatedSnapshot(exec: NpcSnapshot, addressed: NpcSnapshot): Np
   };
 }
 
-/**
- * O principal (governador em exercício) tem vínculo com a equipe que o serve (R01/R02) e é chamado
- * pelo rótulo do cargo (ex.: 'governador'), não por 'chefe'.
- */
 /** Contexto do template a partir do que foi gravado com a decisão (mesmo texto na entrega). */
 function replyCtxOf(decisionId: string, t: Pick<ReplyTarget, 'requester_label' | 'npc_name' | 'voice'>) {
   return { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name, ...(t.voice ? { voice: t.voice } : {}) };
 }
 
+/**
+ * O principal (governador em exercício) tem vínculo com a equipe que o serve (R01/R02) e é chamado
+ * pelo rótulo do cargo (ex.: 'governador'), não por 'chefe'.
+ */
 function withPrincipal<R extends { has_active_contract: boolean; label: string }>(req: R, d: TurnDelegate | null): R {
   return d?.principal ? { ...req, has_active_contract: true, label: d.principalLabel ?? req.label } : req;
 }

@@ -248,6 +248,7 @@ Motor: `LW_GOV_ENABLED=true`, `LW_GOV_ESCORT_ENABLED=true`, `LW_GOV_GUARDS_ENABL
 6. **Se afastar:** corra para mais de 30 m dos seguranças: aparece a legenda "Diego Moura: Governador, não se afaste." e a boca dele mexe. Repete no máximo a cada 20 s. Mais de 80 m: ele desiste e volta ao carro.
 7. **Embarcar:** entre no carro do Carlos. Os seguranças não tentam entrar no seu carro: cada um volta ao próprio e a escolta segue o comboio de novo.
 8. **Conversa presencial:** a pé ao lado de um segurança, `/falar` "tá tudo tranquilo?": a resposta vem em legenda, no jeito dele.
+9. **Polícia por perto:** com a patrulha ligada (`LW_POLICE_PATROL_ENABLED`), ande a pé com os seguranças perto de uma viatura: ninguém fica hostil (seguranças no relationship group `LW_GUARDS`, com respeito a jogadores e à polícia). Depois de embarcar, a formação do seu grupo volta ao normal.
 
 ### 3.z Reconhecimento do governador na rua (recognition)
 

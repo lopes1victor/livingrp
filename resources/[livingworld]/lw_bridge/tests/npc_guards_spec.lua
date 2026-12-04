@@ -161,6 +161,112 @@ describe('segurança a pé: máquina (pura)', function()
     end)
 end)
 
+describe('Guard.Group: grupo do jogador e relationship group no cliente (natives falsas)', function()
+    local LEADER_GROUP = 7
+    local function fake()
+        local N = { calls = {}, exists = {}, in_group = {}, members = 0, rel_created = false }
+        local function log(name, ...) N.calls[#N.calls + 1] = { name, ... } end
+        function N.AddRelationshipGroup(name)
+            log('AddRelationshipGroup', name)
+            if N.rel_created then return false, 0 end -- já existe (restart do recurso)
+            N.rel_created = true
+            return true, 0x1234
+        end
+        function N.GetHashKey(s) return 'h:' .. s end
+        function N.SetRelationshipBetweenGroups(r, a, b) log('rel', r, a, b) end
+        function N.SetPedRelationshipGroupHash(ped, h) log('ped_rel', ped, h) end
+        function N.GetGroupSize(_) return 0, N.members end
+        function N.SetGroupFormation(g, f) log('formation', g, f) end
+        function N.ResetGroupFormationDefaultSpacing(g) log('reset_spacing', g) end
+        function N.SetPedAsGroupMember(ped, _) N.in_group[ped] = true; N.members = N.members + 1 end
+        function N.SetPedNeverLeavesGroup() end
+        function N.SetPedCanTeleportToGroupLeader() end
+        function N.DoesEntityExist(ped) return N.exists[ped] ~= false end
+        function N.IsPedInGroup(ped) return N.in_group[ped] == true end
+        function N.IsPedGroupMember(ped, _) return N.in_group[ped] == true end
+        function N.RemovePedFromGroup(ped) log('remove', ped); N.in_group[ped] = nil; N.members = N.members - 1 end
+        return N
+    end
+    local function named(N, name)
+        local out = {}
+        for _, c in ipairs(N.calls) do if c[1] == name then out[#out + 1] = c end end
+        return out
+    end
+
+    it('LW_GUARDS: respeito a PLAYER e COP nos dois sentidos, criado uma vez; o hash vale também depois de restart', function()
+        local N = fake()
+        local g = Guard.Group.new(N)
+        g:protect(10)
+        g:protect(11)
+        assert.are.same({
+            { 'rel', 1, 0x1234, 'h:PLAYER' }, { 'rel', 1, 'h:PLAYER', 0x1234 },
+            { 'rel', 1, 0x1234, 'h:COP' }, { 'rel', 2, 'h:COP', 0x1234 },
+        }, named(N, 'rel'))
+        assert.are.same({ { 'ped_rel', 10, 0x1234 }, { 'ped_rel', 11, 0x1234 } }, named(N, 'ped_rel'))
+        assert.are.equal(1, #named(N, 'AddRelationshipGroup'))
+        -- outro cliente (ou restart): o grupo já existe, o hash vem do nome
+        local again = Guard.Group.new(N)
+        again:protect(12)
+        assert.are.same({ 'ped_rel', 12, 'h:LW_GUARDS' }, named(N, 'ped_rel')[3])
+        for _, r in ipairs(Guard.RELATIONSHIPS) do
+            assert.is_true(r.guards_to <= 2 and r.to_guards <= 2) -- nunca neutro ou hostil
+        end
+    end)
+
+    it('formação: muda só com o grupo vazio e volta ao padrão quando o último segurança sai', function()
+        local N = fake()
+        local g = Guard.Group.new(N)
+        g:join(10, LEADER_GROUP)
+        g:join(11, LEADER_GROUP)
+        assert.are.same({ { 'formation', LEADER_GROUP, Guard.GROUP_FORMATION } }, named(N, 'formation'))
+        g:leave(10, LEADER_GROUP)
+        assert.are.equal(1, #named(N, 'formation')) -- ainda há um segurança
+        g:leave(11, LEADER_GROUP)
+        assert.are.same({ 'formation', LEADER_GROUP, Guard.GROUP_DEFAULT_FORMATION }, named(N, 'formation')[2])
+        assert.are.same({ { 'reset_spacing', LEADER_GROUP } }, named(N, 'reset_spacing'))
+        assert.are.same({ { 'remove', 10 }, { 'remove', 11 } }, named(N, 'remove'))
+        -- sair de novo não restaura de novo
+        g:leave(11, LEADER_GROUP)
+        assert.are.equal(2, #named(N, 'formation'))
+    end)
+
+    it('grupo com outro membro (de outro recurso): a formação não é tocada nem restaurada', function()
+        local N = fake()
+        N.members = 1
+        local g = Guard.Group.new(N)
+        g:join(10, LEADER_GROUP)
+        g:leave(10, LEADER_GROUP)
+        assert.are.same({}, named(N, 'formation'))
+        assert.are.same({}, named(N, 'reset_spacing'))
+    end)
+
+    it('posse migrou: o dono novo tira do grupo sem lista local; o líder percebe na varredura e restaura', function()
+        local N = fake()
+        local leader = Guard.Group.new(N)
+        leader:join(10, LEADER_GROUP)
+        local new_owner = Guard.Group.new(N) -- outro cliente, lista vazia
+        new_owner:leave(10, 99)
+        assert.are.same({ { 'remove', 10 } }, named(N, 'remove'))
+        assert.is_true(leader:any())
+        leader:sweep(LEADER_GROUP)
+        assert.is_false(leader:any())
+        assert.are.same({ 'formation', LEADER_GROUP, Guard.GROUP_DEFAULT_FORMATION }, named(N, 'formation')[2])
+        -- ped que não está em grupo: nada a remover
+        new_owner:leave(20, 99)
+        assert.are.equal(1, #named(N, 'remove'))
+    end)
+
+    it('segurança apagado: a varredura esquece e restaura', function()
+        local N = fake()
+        local g = Guard.Group.new(N)
+        g:join(10, LEADER_GROUP)
+        N.exists[10] = false
+        g:sweep(LEADER_GROUP)
+        assert.is_false(g:any())
+        assert.are.equal(1, #named(N, 'reset_spacing'))
+    end)
+end)
+
 describe('npc.escort_follow: protect_citizenid', function()
     local base = { citizen_id = ME, task_id = TASK, leader_citizen_id = LEADER, follow_citizen_id = LEADER }
     local function with(v)

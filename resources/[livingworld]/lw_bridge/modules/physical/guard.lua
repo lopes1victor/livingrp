@@ -31,6 +31,21 @@ M.ALERT_SAME_MS = 30000     -- a mesma pessoa só de novo depois disto
 M.ALERT_MAX_KEYS = 16
 M.FOLLOW_OFFSET = { x = 1.5, y = -1.2 } -- metros: ao lado e um pouco atrás do governador
 
+-- Relationship group dos seguranças (local a cada cliente, criado pelo dono do ped): nada de
+-- hostilidade com jogadores nem com a polícia (a patrulha). Valores do GTA: 1 = Respect, 2 = Like.
+M.RELATIONSHIP_GROUP = 'LW_GUARDS'
+M.RELATIONSHIPS = {
+    { group = 'PLAYER', guards_to = 1, to_guards = 1 },
+    { group = 'COP', guards_to = 1, to_guards = 2 },
+}
+
+-- Grupo do jogador (op bodyguard com o governador como dono): formação em volta do líder enquanto
+-- houver segurança; quando o último sai, a formação volta ao padrão do jogo (0) e ao espaçamento padrão.
+-- SetGroupSeparationRange não é usado: não há leitura do valor anterior nem padrão documentado para
+-- restaurar, e SetPedNeverLeavesGroup já impede que o segurança saia do grupo pela distância.
+M.GROUP_FORMATION = 1          -- em volta do líder
+M.GROUP_DEFAULT_FORMATION = 0  -- padrão do jogo
+
 ---@param now integer
 ---@param resume_on_foot? boolean o comando anterior (escolta renovada) deixou o segurança a pé
 function M.new(now, resume_on_foot)
@@ -154,6 +169,86 @@ function M.follow_plan(governor_is_local, side)
         x = sign * M.FOLLOW_OFFSET.x,
         y = M.FOLLOW_OFFSET.y,
     }
+end
+
+---------------------------------------------------------------------------
+-- Grupo do jogador e relationship group no cliente. As natives vêm injetadas (o cliente passa _G;
+-- os testes, falsas). Quem decide se o ped fica no grupo é a intenção 'lw:drive' (state bag do ped):
+-- só o op bodyguard com o governador como dono do ped. Qualquer dono, inclusive um novo depois de a
+-- posse migrar, tira o ped do grupo olhando o próprio ped (IsPedInGroup), sem depender de lista
+-- local; a lista `peds` serve só ao líder (o governador), para saber quando restaurar a formação.
+local Group = {}
+Group.__index = Group
+M.Group = Group
+
+function Group.new(natives)
+    return setmetatable({ N = natives, peds = {}, formation_set = false, rel = nil }, Group)
+end
+
+---Hash do relationship group LW_GUARDS (criado uma vez por cliente; resiste a restart do recurso).
+function Group:relationship()
+    if self.rel then return self.rel end
+    local N = self.N
+    local _, hash = N.AddRelationshipGroup(M.RELATIONSHIP_GROUP)
+    if not hash or hash == 0 then hash = N.GetHashKey(M.RELATIONSHIP_GROUP) end
+    for _, r in ipairs(M.RELATIONSHIPS) do
+        local other = N.GetHashKey(r.group)
+        N.SetRelationshipBetweenGroups(r.guards_to, hash, other)
+        N.SetRelationshipBetweenGroups(r.to_guards, other, hash)
+    end
+    self.rel = hash
+    return hash
+end
+
+---Segurança no relationship group LW_GUARDS (nos dois modos do bodyguard).
+function Group:protect(ped)
+    self.N.SetPedRelationshipGroupHash(ped, self:relationship())
+end
+
+---Põe o segurança no grupo do líder (este jogador). A formação só muda se o grupo estava vazio
+---(ninguém mais a usa); SetGroupSeparationRange não é usado (ver GROUP_*).
+function Group:join(ped, leader_group)
+    local N = self.N
+    if not self.formation_set then
+        local _, members = N.GetGroupSize(leader_group)
+        if (tonumber(members) or 0) == 0 then
+            N.SetGroupFormation(leader_group, M.GROUP_FORMATION)
+            self.formation_set = true
+        end
+    end
+    N.SetPedAsGroupMember(ped, leader_group)
+    N.SetPedNeverLeavesGroup(ped, true) -- só a ponte tira do grupo
+    N.SetPedCanTeleportToGroupLeader(ped, leader_group, false)
+    self.peds[ped] = true
+end
+
+---Formação de volta ao padrão do jogo quando o último segurança deste cliente saiu.
+function Group:restore(leader_group)
+    if not self.formation_set or next(self.peds) ~= nil then return end
+    self.formation_set = false
+    self.N.SetGroupFormation(leader_group, M.GROUP_DEFAULT_FORMATION)
+    self.N.ResetGroupFormationDefaultSpacing(leader_group)
+end
+
+---Tira do grupo (qualquer dono: olha o próprio ped, não a lista).
+function Group:leave(ped, leader_group)
+    local N = self.N
+    self.peds[ped] = nil
+    if N.DoesEntityExist(ped) and N.IsPedInGroup(ped) then N.RemovePedFromGroup(ped) end
+    self:restore(leader_group)
+end
+
+---Líder: esquece quem sumiu ou saiu do grupo (a posse migrou e o novo dono tirou) e restaura.
+function Group:sweep(leader_group)
+    local N = self.N
+    for ped in pairs(self.peds) do
+        if not N.DoesEntityExist(ped) or not N.IsPedGroupMember(ped, leader_group) then self.peds[ped] = nil end
+    end
+    self:restore(leader_group)
+end
+
+function Group:any()
+    return next(self.peds) ~= nil
 end
 
 ---O cliente tira o segurança do grupo assim que o governador entra (ou tenta entrar) num veículo:

@@ -9,7 +9,7 @@ import type { Xyz } from '../citizens/index.js';
 import { stableUuid } from '../population/random.js';
 import { securityBudget } from './security-budget.js';
 import { GOVERNOR_OFFICE, GUARD_PED_MODEL } from './staff.js';
-import { isGuardTemperament, type ReplyVoice } from '../agent/reply/voice.js';
+import { isGuardTemperament, principalLabelFor, type ReplyVoice } from '../agent/reply/voice.js';
 
 type Db = Pool | PoolClient;
 
@@ -201,13 +201,22 @@ export class GovEscort implements TurnDelegation {
       [office, input.requesterId],
     );
     const isPrincipal = (principal.rowCount ?? 0) > 0;
-    const principalLabel = PRINCIPAL_LABEL[office] ?? 'chefe';
-    if (!this.deps.guards) return { executorId, principal: isPrincipal, principalLabel };
+    const baseLabel = PRINCIPAL_LABEL[office] ?? 'chefe';
+    if (!this.deps.guards) return { executorId, principal: isPrincipal, principalLabel: baseLabel };
+    // Task E: concordância pelo sexo do cadastro de quem ocupa o cargo agora (governador/governadora).
+    const holder = await client.query<{ sex: 'f' | 'm' | null }>(
+      `SELECT c.sex FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id
+        WHERE m.office_code = $1 AND m.status = 'active' ORDER BY m.holder_citizen_id LIMIT 1`,
+      [office],
+    );
+    const sex = holder.rows[0]?.sex ?? undefined;
+    const principalLabel = principalLabelFor(baseLabel, sex);
     const voice: ReplyVoice = {
       role: me.role,
       ...(isGuardTemperament(me.temperament) ? { temperament: me.temperament } : {}),
       principal: isPrincipal,
       principal_label: principalLabel,
+      ...(sex ? { principal_sex: sex } : {}),
     };
     return { executorId, principal: isPrincipal, principalLabel, voice, ...(me.role === 'seguranca' ? { duty: 'guard' as const } : {}) };
   }
@@ -812,7 +821,6 @@ export class EscortOccupants implements PhysicalAmbient {
   }
 }
 
-/** Portão do boot: com a escolta ligada e a ponte sem a capacidade `escort`, um alerta por boot. */
 /**
  * Boot com LW_GOV_GUARDS_ENABLED (Task E): sem `guards` na ponte, os seguranças conversam e reconhecem o
  * governador, mas não descem do carro; grava o alerta gov.guards_unsupported.
@@ -826,6 +834,7 @@ export async function ensureGuardsSupport(client: Db, capabilities: readonly str
   return false;
 }
 
+/** Portão do boot: com a escolta ligada e a ponte sem a capacidade `escort`, um alerta por boot. */
 export async function ensureEscortSupport(client: Db, capabilities: readonly string[], bootId: string): Promise<boolean> {
   if (capabilities.includes(ESCORT_CAPABILITY)) return true;
   await client.query(

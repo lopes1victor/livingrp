@@ -116,7 +116,7 @@ export async function readReplyContext(
     ...(t.speech_style ? { speech_style: t.speech_style } : {}),
     family: family.map(({ relation, name }) => ({ relation, name })),
     // Task E: a equipe de segurança fala pelo cartão da função (gravado na decisão).
-    ...(args.voice ? { duty: dutyCard(args.voice) } : {}),
+    ...(args.voice ? { duty: dutyCard(args.voice, npc.sex) } : {}),
   };
 
   // Quem escreveu, do jeito que o NPC sabe: família da casa, patrão, alguém com quem já falou ou
