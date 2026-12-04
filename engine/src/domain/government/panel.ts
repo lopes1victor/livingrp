@@ -192,8 +192,9 @@ export async function headOf(
   decreeShiftBps: number,
 ): Promise<GovPanelHead> {
   const head: GovPanelHead = { week: weekOf(virtualTime).period, vote_days: law.votingDays, sanction_days: law.sanctionDays };
+  // Só o mandato em exercício diz quando é a próxima eleição; sem ele (cargo vago), a data fica fora.
   const term = await client.query<{ ends: Date | null }>(
-    `SELECT ends_virtual AS ends FROM mandates WHERE office_code = 'state.governor' AND status IN ('active', 'pending') ORDER BY id LIMIT 1`,
+    `SELECT ends_virtual AS ends FROM mandates WHERE office_code = 'state.governor' AND status = 'active' ORDER BY id DESC LIMIT 1`,
   );
   const ends = term.rows[0]?.ends;
   if (ends) {
@@ -206,13 +207,14 @@ export async function headOf(
   const govParty = gov?.party_code ? parties.find((p) => p.code === gov.party_code) : undefined;
   if (gov?.name) head.governor = { name: clip(gov.name, 80), ...(govParty ? { party: clip(govParty.name, 40), party_key: govParty.code } : {}) };
   const total = parties.reduce((s, p) => s + p.seats, 0);
-  const opp = parties.filter((p) => p.code !== gov?.party_code && p.seats > 0).sort((a, b) => b.seats - a.seats)[0];
+  // Oposição só existe com governador de partido: sem ele, "maior bancada" não é oposição de ninguém.
+  const opp = gov?.party_code ? parties.filter((p) => p.code !== gov.party_code && p.seats > 0).sort((a, b) => b.seats - a.seats)[0] : undefined;
   if (opp && total > 0) head.opposition = { name: clip(opp.name, 40), key: opp.code, seats: opp.seats, total };
   if (!inOffice) return head;
   head.decree_shift_bps = decreeShiftBps;
   const treasury = await treasuryBalance(client);
   const weeks = await weekFacts(client, treasury.accountId, 2);
-  head.balance_cents = treasury.balance;
+  if (treasury.accountId) head.balance_cents = treasury.balance;
   const last = weeks[weeks.length - 1];
   const prev = weeks.length >= 2 ? weeks[0] : undefined;
   if (last) {

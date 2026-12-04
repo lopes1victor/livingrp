@@ -2163,16 +2163,16 @@ M.bills_readonly = {
                             'Redistribui o gasto semanal entre as áreas, sem mudar o total.',
                             'Vale na semana seguinte à sanção, se a Assembleia aprovar e o governador sancionar.',
                         },
-                        expected = {
-                            'Segurança: -$ 2.310 por semana (30,00% → 25,00%).',
-                            'Saúde: +$ 2.310 por semana (25,00% → 30,00%).',
-                        },
                         events = {
                             { date = '01/12/2026', text = 'Proposto', tone = 'info' },
                             { date = '01/12/2026', text = 'Entrou em votação', tone = 'info' },
                             { date = '03/12/2026', text = 'Aprovado pela assembleia', tone = 'ok' },
                         },
                         voted = '03/12/2026',
+                        expected = {
+                            'Segurança: -$ 2.310 por semana (30,00% → 25,00%).',
+                            'Saúde: +$ 2.310 por semana (25,00% → 30,00%).',
+                        },
                     },
                     {
                         number = 7,
@@ -2250,7 +2250,6 @@ M.bills_readonly = {
                             'Reduz a alíquota do imposto de renda de 10,00% para 9,00%.',
                             'Vale na semana seguinte à sanção, se a Assembleia aprovar e o governador sancionar.',
                         },
-                        expected = { 'Arrecadação estimada: $ 22.185 por semana (-$ 2.465 vs 2026-W49).' },
                         events = {
                             { date = '05/12/2026', text = 'Proposto', tone = 'info' },
                             { date = '05/12/2026', text = 'Entrou em votação', tone = 'info' },
@@ -2335,14 +2334,14 @@ M.bills_readonly = {
                             'Redistribui o gasto semanal entre as áreas, sem mudar o total.',
                             'Vale na semana seguinte à sanção, se a Assembleia aprovar e o governador sancionar.',
                         },
+                        events = {
+                            { date = '06/12/2026', text = 'Proposto', tone = 'info' },
+                            { date = '06/12/2026', text = 'Entrou em votação', tone = 'info' },
+                        },
                         expected = {
                             'Segurança: +$ 2.310 por semana (30,00% → 35,00%).',
                             'Saúde: -$ 1.386 por semana (25,00% → 22,00%).',
                             'Infraestrutura: -$ 924 por semana (20,00% → 18,00%).',
-                        },
-                        events = {
-                            { date = '06/12/2026', text = 'Proposto', tone = 'info' },
-                            { date = '06/12/2026', text = 'Entrou em votação', tone = 'info' },
                         },
                     },
                     {

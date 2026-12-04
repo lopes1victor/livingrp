@@ -612,6 +612,12 @@
       .sort(function (a, b) { return a - b; }).map(function (k) { return x[k]; });
   }
   function isNum(n) { return typeof n === 'number' && isFinite(n); }
+  /** Busca em mapa fixo só por chave própria (dado como 'constructor' não pega o Object.prototype). */
+  function own(map, key) { return typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined; }
+  // Classes só de conjuntos fixos: valor vindo do motor nunca vira nome de classe direto.
+  var TONE_CLASS = { ok: 'ok', bad: 'bad', info: 'info', warn: 'warn' };
+  var CAT_CLASS = { tax: 'tax', spending: 'spending', budget: 'budget' };
+  function toneClass(t) { return own(TONE_CLASS, t) || ''; }
   /** Centavos -> "$ 1.234" (dólares truncados, como o texto do motor). */
   function fmtUsd(c) {
     var d = Math.trunc(c / 100);
@@ -648,7 +654,7 @@
   var PARTY = { renova: '#c9a75d', popular: '#d8615a', mercado: '#6c9bd2' };
   var SERIES_COLORS = ['#4fb286', '#c9a75d', '#6c9bd2', '#b07cc6', '#d8615a', '#8d97a5'];
   var AREA_COLORS = { security: '#6c9bd2', health: '#4fb286', education: '#c9a75d', infrastructure: '#b07cc6' };
-  function partyColor(key, i) { return PARTY[key] || PARTY_COLORS[(i || 0) % PARTY_COLORS.length]; }
+  function partyColor(key, i) { return own(PARTY, key) || PARTY_COLORS[(i || 0) % PARTY_COLORS.length]; }
   function initials(name) {
     var p = String(name || '?').replace(/^Bancada\s+/, '').split(/\s+/).filter(function (w) { return w.length > 2 || /^[A-Z]/.test(w); });
     return ((p[0] || '?').charAt(0) + (p.length > 1 ? p[p.length - 1].charAt(0) : '')).toUpperCase();
@@ -854,7 +860,7 @@
   /** Ícone de categoria do projeto (sem foto): %, $ ou pizza. */
   function catIcon(cat) {
     var g = cat === 'tax' ? '%' : cat === 'spending' ? '$' : cat === 'budget' ? '◔' : '§';
-    return h('span', { class: 'gov-cat ' + (cat || ''), text: g });
+    return h('span', { class: 'gov-cat ' + (own(CAT_CLASS, cat) || ''), text: g });
   }
 
   function yna(r, cls) {
@@ -869,7 +875,7 @@
     return h('div', { class: 'gov-pvotes' }, arr(parties).map(function (p, i) {
       return h('div', { class: 'gov-pvote' }, [
         h('span', { class: 'gov-pvote-name' }, [partyDot(p.key, i), p.name + (isNum(p.seats) ? ' (' + p.seats + ')' : '')]),
-        withLine && p.line ? h('span', { class: 'gov-chip ' + (p.line === 'favor' ? 'ok' : p.line === 'contra' ? 'bad' : ''), text: LINE_LABEL[p.line] || p.line }) : h('span'),
+        withLine && p.line ? h('span', { class: 'gov-chip ' + (p.line === 'favor' ? 'ok' : p.line === 'contra' ? 'bad' : ''), text: own(LINE_LABEL, p.line) || p.line }) : h('span'),
         yna(p, 'thin'),
         h('span', { class: 'gov-pvote-num', text: p.yes + ' · ' + p.no + ' · ' + p.abstain }),
       ]);
@@ -886,7 +892,7 @@
     return h('div', { class: 'gov-votes' }, arr(list).map(function (v) {
       return h('div', { class: 'gov-row' }, [
         h('span', {}, [partyDot(v.party_key), v.name]),
-        h('span', { class: 'gov-chip ' + (v.vote === 'yes' ? 'ok' : v.vote === 'no' ? 'bad' : ''), text: VOTE_LABEL[v.vote] || v.vote }),
+        h('span', { class: 'gov-chip ' + (v.vote === 'yes' ? 'ok' : v.vote === 'no' ? 'bad' : ''), text: own(VOTE_LABEL, v.vote) || v.vote }),
       ]);
     }));
   }
@@ -1006,7 +1012,7 @@
       ]),
       p.party ? h('div', { class: 'gov-meta' }, [partyDot(p.party_key, i), p.party + (p.region ? ' · ' + p.region : '')]) : p.region ? h('div', { class: 'gov-meta', text: p.region }) : null,
       p.portfolio || isNum(p.budget_cents) ? h('div', { class: 'gov-chips' }, [
-        p.portfolio ? h('span', { class: 'gov-chip', text: 'Pasta: ' + (PORTFOLIO_LABEL[p.portfolio] || p.portfolio) }) : null,
+        p.portfolio ? h('span', { class: 'gov-chip', text: 'Pasta: ' + (own(PORTFOLIO_LABEL, p.portfolio) || p.portfolio) }) : null,
         isNum(p.budget_cents) ? h('span', { class: 'gov-chip', text: fmtUsd(p.budget_cents) + '/semana' }) : null,
       ]) : null,
       p.note ? h('div', { class: 'gov-meta', text: p.note }) : null,
@@ -1026,7 +1032,7 @@
   function feedBlock(b) {
     var items = arr(b.items);
     return card(b.title, [items.length ? h('div', { class: 'gov-log' }, items.map(function (it) {
-      return h('div', { class: 'gov-log-item' }, [h('time', { text: it.date }), h('span', { class: 'gov-dot ' + (it.tone || '') }), h('span', { text: it.text })]);
+      return h('div', { class: 'gov-log-item' }, [h('time', { text: it.date }), h('span', { class: 'gov-dot ' + toneClass(it.tone) }), h('span', { text: it.text })]);
     })) : empty('Nada registrado ainda.')]);
   }
   function factsBlock(b) {
@@ -1155,7 +1161,7 @@
     if (a.action === 'bill.propose' && a.kind === 'set_tax_rate') {
       var taxes = blockOf(vm, 'taxes'), it = taxes && arr(taxes.items).filter(function (x) { return x.key === a.tax; })[0];
       var nb = n('rate_bps'), from = it ? (isNum(it.next_rate_bps) ? it.next_rate_bps : it.rate_bps) : null;
-      what.push('O ' + (TAX_NAME[a.tax] || 'imposto') + (from !== null ? ' passa de ' + fmtBps(from) : ' vai') + ' para ' + (nb !== null ? fmtBps(nb) : '?') + ' se a Assembleia aprovar.');
+      what.push('O ' + (own(TAX_NAME, a.tax) || 'imposto') + (from !== null ? ' passa de ' + fmtBps(from) : ' vai') + ' para ' + (nb !== null ? fmtBps(nb) : '?') + ' se a Assembleia aprovar.');
       if (it && isNum(it.base_cents) && nb !== null && isNum(it.revenue_cents)) {
         var est = ofBps(it.base_cents, nb);
         what.push('Arrecadação estimada: ' + fmtUsd(est) + ' por semana (' + fmtDelta(est - it.revenue_cents, 'cents') + ' sobre ' + (taxes.week || 'a última semana') + '). Estimativa com a base da última semana fechada.');
@@ -1305,7 +1311,7 @@
   function budgetSide(vm, b) {
     if (!b) return null;
     var items = arr(b.items);
-    var colors = items.map(function (it, i) { return AREA_COLORS[it.key] || SERIES_COLORS[i % SERIES_COLORS.length]; });
+    var colors = items.map(function (it, i) { return own(AREA_COLORS, it.key) || SERIES_COLORS[i % SERIES_COLORS.length]; });
     return card('Orçamento por área', [
       h('div', { class: 'gov-donut-wrap' }, [donut(items.map(function (it, i) { return { bps: it.share_bps, color: colors[i], label: it.label }; }), fmtUsd(b.total_cents), 'por semana')]),
       h('div', { class: 'gov-compare' }, [
@@ -1355,16 +1361,21 @@
     var a = isNum(b.decree) ? actionByIndex(b.decree) : null;
     if (a) ctx.handled[a.index] = true;
     var hd = headOf(vm), shift = isNum(hd.decree_shift_bps) ? hd.decree_shift_bps : null;
-    var items = arr(b.items), edits = state.decreeEdits, sum = 0, changed = false;
+    var items = arr(b.items), edits = state.decreeEdits, sum = 0, changed = false, moved = [], vals = {};
     var blocked = !a ? 'Só o governador em exercício decreta.' : b.decree_used ? 'Já existe um decreto para ' + (b.decree_target || 'a próxima semana') + ' (um por semana).' : null;
     var rows = items.map(function (it, i) {
-      var color = AREA_COLORS[it.key] || SERIES_COLORS[i % SERIES_COLORS.length];
+      var color = own(AREA_COLORS, it.key) || SERIES_COLORS[i % SERIES_COLORS.length];
       var base = isNum(it.law_bps) ? it.law_bps : it.share_bps;
       var lo = shift !== null ? Math.max(0, base - shift) : 0, hi = shift !== null ? Math.min(10000, base + shift) : 10000;
-      var val = isNum(edits[it.key]) ? edits[it.key] : it.share_bps;
+      // Ponto de partida dentro da mesma faixa que o motor confere (|fatia − lei| ≤ limite): com lei
+      // nova pendente, a fatia em vigor pode estar fora dela e o decreto seria recusado.
+      var start = clamp(it.share_bps, lo, hi);
+      if (start !== it.share_bps) moved.push(it.label);
+      var val = isNum(edits[it.key]) ? clamp(edits[it.key], lo, hi) : start;
+      vals[it.key] = val;
       sum += val;
       if (val !== it.share_bps) changed = true;
-      function set(v) { v = clamp(v, lo, hi); if (v === it.share_bps) delete edits[it.key]; else edits[it.key] = v; render(); }
+      function set(v) { v = clamp(v, lo, hi); if (v === start) delete edits[it.key]; else edits[it.key] = v; render(); }
       var segs = [];
       for (var k = 1; k <= 10; k++) {
         (function (k) {
@@ -1404,12 +1415,13 @@
         h('div', {}, [h('span', { class: 'gov-meta', text: 'Total semanal ' }), h('b', { text: fmtUsd(b.total_cents) })]),
       ]),
       blocked ? h('div', { class: 'gov-note', text: blocked }) : null,
+      !blocked && moved.length ? h('div', { class: 'gov-note', text: 'Fora da faixa do decreto (a última lei mudou as fatias): ' + moved.join(', ') + '. O editor já partiu do valor mais próximo dentro da faixa; ajuste as outras áreas para somar 100,00%.' }) : null,
       h('div', { class: 'gov-form-foot' }, [
-        h('button', { class: 'gov-btn gov-btn-ghost', disabled: !changed, onclick: function () { state.decreeEdits = {}; render(); } }, ['Cancelar']),
+        h('button', { class: 'gov-btn gov-btn-ghost', disabled: !Object.keys(edits).length, onclick: function () { state.decreeEdits = {}; render(); } }, ['Cancelar']),
         h('span', { 'data-tip': ok ? '' : blocked || (diff !== 0 ? 'As fatias precisam somar 100,00%.' : 'Mude ao menos uma área.') }, [
           h('button', { class: 'gov-btn gov-btn-primary', disabled: !ok, onclick: function () {
             var form = formOf(a);
-            items.forEach(function (it) { form[it.key] = String(isNum(edits[it.key]) ? edits[it.key] : it.share_bps); });
+            items.forEach(function (it) { form[it.key] = String(vals[it.key]); });
             confirmAction(a, form, { onSent: function () { state.decreeEdits = {}; } });
           } }, ['Confirmar decreto']),
         ]),
@@ -1419,7 +1431,7 @@
 
   function budgetLawTable(b, ctx) {
     var items = arr(b.items);
-    var colors = items.map(function (it, i) { return AREA_COLORS[it.key] || SERIES_COLORS[i % SERIES_COLORS.length]; });
+    var colors = items.map(function (it, i) { return own(AREA_COLORS, it.key) || SERIES_COLORS[i % SERIES_COLORS.length]; });
     var hasPrev = items.some(function (it) { return isNum(it.prev_cents); });
     var head = h('div', { class: 'gov-tr gov-th' }, ['Área', 'Secretário(a)', 'Fatia', b.cur_label || 'Lei', hasPrev ? (b.prev_label || 'Semana anterior') : '', hasPrev ? 'Diferença' : ''].map(function (t) { return h('span', { text: t }); }));
     var rows = items.map(function (it, i) {
@@ -1455,7 +1467,7 @@
     items.forEach(function (x, k) { if (x.key === key) i = k; });
     var it = items[i];
     if (!it) { state.ui.fiscal = null; return h('span'); }
-    var color = AREA_COLORS[it.key] || SERIES_COLORS[i % SERIES_COLORS.length];
+    var color = own(AREA_COLORS, it.key) || SERIES_COLORS[i % SERIES_COLORS.length];
     var trend = arr(it.trend), lastV = trend.length ? trend[trend.length - 1] : null, back4 = trend.length >= 5 ? trend[trend.length - 5] : trend.length > 1 ? trend[0] : null;
     var stats = [
       ['Orçamento semanal', fmtUsd(it.cents) + ' (' + (b.cur_label || 'lei') + ')', isNum(it.prev_cents) ? fmtUsd(it.prev_cents) + ' (' + (b.prev_label || 'antes') + ')' : '—'],
@@ -1542,8 +1554,9 @@
     { key: 'rejected', label: 'Rejeitados', test: function (b) { return b.status === 'rejected' || b.status === 'vetoed'; } },
     { key: 'mine', label: 'Meus', test: function (b) { return b.mine === true; } },
   ];
+  function rankOf(st) { var r = own(STATUS_RANK, st); return isNum(r) ? r : 9; }
   function statusIcon(st) { return st === 'enacted' || st === 'passed' ? '✓' : st === 'rejected' || st === 'vetoed' ? '✕' : '◷'; }
-  function statusChip(it) { return h('span', { class: 'gov-chip ' + (BILL_TONE[it.status] || '') }, [h('span', { class: 'gov-chip-ic', text: statusIcon(it.status) }), it.status_label || it.status]); }
+  function statusChip(it) { return h('span', { class: 'gov-chip ' + (own(BILL_TONE, it.status) || '') }, [h('span', { class: 'gov-chip-ic', text: statusIcon(it.status) }), it.status_label || it.status]); }
   function shortDate(d) { return d ? d.replace(/\/\d{4}$/, '') : ''; }
 
   function billRow(it) {
@@ -1568,7 +1581,7 @@
 
   function billsList(vm, b) {
     var items = arr(b.items).slice().sort(function (x, y) {
-      return (STATUS_RANK[x.status] || 9) - (STATUS_RANK[y.status] || 9) || y.number - x.number;
+      return rankOf(x.status) - rankOf(y.status) || y.number - x.number;
     });
     var f = state.ui.billFilter || 'all';
     var filters = FILTERS.filter(function (x) { return x.key !== 'mine' || items.some(function (i) { return i.mine; }); });
@@ -1650,7 +1663,7 @@
     if (ev.length) {
       body.appendChild(h('div', { style: 'margin-top:14px' }, [
         h('div', { class: 'gov-sublabel', text: 'Linha do tempo' }),
-        h('div', { class: 'gov-timeline' }, ev.map(function (e) { return h('div', { class: 'gov-tl-item ' + (e.tone || '') }, [h('i'), h('time', { text: e.date }), h('span', { text: e.text })]); }).concat(
+        h('div', { class: 'gov-timeline' }, ev.map(function (e) { return h('div', { class: 'gov-tl-item ' + toneClass(e.tone) }, [h('i'), h('time', { text: e.date }), h('span', { text: e.text })]); }).concat(
           it.status === 'voting' ? [h('div', { class: 'gov-tl-item next' }, [h('i'), h('time', { text: it.vote_by }), h('span', { text: 'Prazo da votação' })])] :
           it.status === 'passed' && it.sanction_by ? [h('div', { class: 'gov-tl-item next' }, [h('i'), h('time', { text: it.sanction_by }), h('span', { text: 'Prazo para sancionar ou vetar' })])] : [])),
       ]));

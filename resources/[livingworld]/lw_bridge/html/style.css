@@ -477,3 +477,8 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
   .gov-sumgrid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     grid-template-areas: "chart chart" "appr agenda" "appr quick" "feed act"; }
 }
+
+/* Foco visível nos botões sem estilo nativo (all: unset tira o contorno). */
+.gov-quick-btn:focus-visible, .gov-bill-row:focus-visible, .gov-dec-name:focus-visible, .gov-seg-cell:focus-visible,
+.gov-step:focus-visible, .gov-itabs button:focus-visible, .gov-filters button:focus-visible, .gov-tab:focus-visible,
+.gov-kinds button:focus-visible, .gov-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

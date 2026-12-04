@@ -14,7 +14,8 @@ import { DEFAULT_GOV_VIEWS, VIEW_ORDER, headOf, lastLawFiscal, type GovView, typ
  * - **Quem age** é o `citizenid` do evento, que o servidor da ponte resolveu pelo `source` (§5.1).
  *   Governador em exercício = titular do mandato `state.governor` com status `active`; afastado
  *   (`on_leave`), derrotado ou outro personagem do Qbox não é.
- * - **Leitura** (`panel.view`) não grava nada e não conta no limite de taxa (§5.3).
+ * - **Leitura** (`panel.view`) não grava ação e não conta no limite de taxa (§5.3); a única escrita
+ *   possível é o alerta `gov.panel_data_invalid` (bug do motor), no máximo um por visão por hora.
  * - **Ação de mudança** grava uma linha em `gov_actions` (o id do evento é a chave: o mesmo id não
  *   executa duas vezes e devolve o mesmo painel), com `result` ok ou rejected. Recusa não grava
  *   efeito de jogo: só a linha de auditoria, que também alimenta o limite de taxa e a métrica.
@@ -250,11 +251,16 @@ export async function buildPanel(
   const checked = data ? govPanelDataSchema.safeParse(data) : null;
   if (checked && !checked.success) {
     // Fora do contrato: o painel segue só com o texto, mas fica registrado (bug do motor, não do jogador).
+    // Um alerta por visão por hora enquanto ninguém reconhecer: leituras repetidas não inundam a tabela.
     await ctx.client.query(
-      `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.panel_data_invalid', 'warning', $1, $2::jsonb)`,
+      `INSERT INTO system_alerts (kind, severity, caused_by, detail)
+       SELECT 'gov.panel_data_invalid', 'warning', $1, $2::jsonb
+        WHERE NOT EXISTS (SELECT 1 FROM system_alerts WHERE kind = 'gov.panel_data_invalid' AND acknowledged_at IS NULL
+                             AND detail->>'view' = $3 AND created_at > now() - interval '1 hour')`,
       [
         ctx.causedBy ?? `gov_panel:${def.title}`,
         JSON.stringify({ view: data!.view, issues: checked.error.issues.slice(0, 5).map((i) => ({ path: i.path.join('.'), message: i.message })) }),
+        String(data!.view),
       ],
     );
   }
@@ -265,7 +271,8 @@ export async function buildPanel(
     options: [...(built.options ?? []).slice(0, Math.max(0, 20 - nav.length)), ...nav].slice(0, 20),
     ...(notice ? { notice } : {}),
     // Gabinete v2: o campo estruturado é opcional; se sair do contrato, o painel segue só com o texto.
-    ...(data && checked?.success ? { data } : {}),
+    // Vai o resultado do parse, não o objeto montado: campo fora do esquema nunca chega ao jogador.
+    ...(checked?.success ? { data: checked.data } : {}),
   };
 }
 
