@@ -150,6 +150,21 @@ export const NO_AMBIENT: PhysicalAmbient = {
   release: async () => {},
 };
 
+/**
+ * Junta várias extensões num teto só (ex.: carros de escolta e viaturas da patrulha). `release`
+ * vai a todas: cada uma ignora o cidadão que não é dela.
+ */
+export function combineAmbients(list: readonly PhysicalAmbient[]): PhysicalAmbient {
+  if (list.length === 0) return NO_AMBIENT;
+  if (list.length === 1) return list[0]!;
+  return {
+    occupants: async (client, region) => (await Promise.all(list.map((a) => a.occupants(client, region)))).flat(),
+    release: async (client, citizenId, causedBy) => {
+      for (const a of list) await a.release(client, citizenId, causedBy);
+    },
+  };
+}
+
 export interface TaskOccupant {
   citizen_id: string;
   task_id: string;

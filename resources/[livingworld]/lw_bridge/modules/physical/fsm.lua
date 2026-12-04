@@ -24,6 +24,8 @@ local S = {
     WAITING = 'waiting',       -- parado, destrancado, esperando o jogador entrar
     CARRYING = 'carrying',     -- dirigindo com passenger_citizenid a bordo
     ESCORTING = 'escorting',   -- seguindo outro carro em comboio (npc.escort_follow, extensão escort)
+    PATROLLING = 'patrolling', -- viatura rodando a rota da patrulha (npc.patrol, extensão patrol)
+    STOPPING = 'stopping',     -- abordagem: indo até o alvo, descendo, a pé (npc.stop_target, extensão patrol)
     DESPAWNING = 'despawning', -- esperando ficar escondida para apagar
     FAILED = 'failed',         -- entidade viva mas inutilizada: só dematerialize
 }
@@ -31,12 +33,18 @@ M.S = S
 
 local HAS_ENTITY = {
     stopped = true, driving = true, parking = true, waiting = true, carrying = true, escorting = true,
+    patrolling = true, stopping = true,
     despawning = true, failed = true,
 }
 -- Estados em que a entidade está viva e utilizável (aceita novos comandos de direção/espera).
-local USABLE = { stopped = true, driving = true, parking = true, waiting = true, carrying = true, escorting = true }
--- Estados com tarefa de direção ativa (a escolta também: para no fim, na morte e no prazo).
-local MOVING = { driving = true, parking = true, carrying = true, escorting = true }
+local USABLE = {
+    stopped = true, driving = true, parking = true, waiting = true, carrying = true, escorting = true,
+    patrolling = true, stopping = true,
+}
+-- Estados com tarefa de direção ativa (escolta, patrulha e abordagem também: param na morte e no prazo).
+local MOVING = {
+    driving = true, parking = true, carrying = true, escorting = true, patrolling = true, stopping = true,
+}
 
 ---O estado tem entidade (possivelmente) no mundo?
 function M.has_entity(state)
@@ -78,6 +86,15 @@ local COMMANDS = {
     ['npc.escort_follow'] = function(state)
         if not USABLE[state] then return not_usable(state) end
         return accept(S.ESCORTING)
+    end,
+    -- extensão patrol (polícia física): o orquestrador confere veículo próprio e, na abordagem, o alvo
+    ['npc.patrol'] = function(state)
+        if not USABLE[state] then return not_usable(state) end
+        return accept(S.PATROLLING)
+    end,
+    ['npc.stop_target'] = function(state)
+        if not USABLE[state] then return not_usable(state) end
+        return accept(S.STOPPING)
     end,
     ['npc.dematerialize'] = function(state)
         if state == S.IDLE or state == S.SPAWNING then
@@ -148,6 +165,12 @@ local EVENTS = {
     escort_ended = function(state)
         if state ~= S.ESCORTING then return { next = state } end
         return { next = S.STOPPED, stop = true }
+    end,
+    -- fim da patrulha (prazo da volta) ou da abordagem (desfecho): parado, sem emitir. Com o
+    -- policial a pé (detail 'on_foot') não há carro para frear.
+    police_done = function(state, detail)
+        if state ~= S.PATROLLING and state ~= S.STOPPING then return { next = state } end
+        return { next = S.STOPPED, stop = detail ~= 'on_foot' }
     end,
     deleted = function(_, detail)
         return { next = S.IDLE, emit = 'dematerialized', detail = detail }

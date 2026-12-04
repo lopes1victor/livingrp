@@ -11,6 +11,7 @@ import { EconomyWorker } from './domain/economy/index.js';
 import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy/from-config.js';
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
+import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
 import { ensureEscortSupport, ensureGovPanelSupport, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
@@ -42,7 +43,7 @@ import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
-import { PhysicalDensity, regionOfFor } from './tasks/density.js';
+import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
 export interface Engine {
@@ -198,14 +199,18 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Paleto Bay tem teto próprio só depois do seed do governo (a região existe em `regions`).
   const regionOf = regionOfFor(new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code)));
   const escortOn = config.LW_GOV_ENABLED && config.LW_GOV_ESCORT_ENABLED;
+  const patrolOn = config.LW_POLICE_PATROL_ENABLED;
   const taskEngine = new TaskEngine(
     {
       clock,
       logger,
-      // Com a escolta ligada, os carros de escolta ocupam vaga no teto da região (F5-18, M5 do #90).
+      // Com a escolta ou a patrulha ligada, os carros de escolta e as viaturas ocupam vaga no teto da região.
       density: new PhysicalDensity(
         { maxPerRegion: config.LW_PHYS_MAX_PER_REGION, fullAlertMin: config.LW_PHYS_FULL_ALERT_MIN, regionOf },
-        escortOn ? new EscortOccupants(regionOf) : undefined,
+        combineAmbients([
+          ...(escortOn ? [new EscortOccupants(regionOf)] : []),
+          ...(patrolOn ? [new PatrolOccupants(regionOf)] : []),
+        ]),
       ),
     },
     {
@@ -229,6 +234,26 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     }
   } else if (config.LW_GOV_ESCORT_ENABLED) {
     logger.warn('escolta: LW_GOV_ESCORT_ENABLED exige LW_GOV_ENABLED; escolta desligada');
+  }
+  // Polícia física, Leva 1 (LW_POLICE_PATROL_ENABLED, desligada por padrão): viaturas que patrulham
+  // perto do jogador e abordam por ordem do admin. Sem a capacidade `patrol` na ponte, nada é emitido e o
+  // boot grava police.patrol_unsupported.
+  if (patrolOn) {
+    if (await ensurePatrolSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) {
+      await ensurePatrolRules(pool, {
+        centsPerCar: config.LW_POLICE_PATROL_CENTS_PER_CAR,
+        minCars: config.LW_POLICE_PATROL_MIN_CARS,
+        maxCars: config.LW_POLICE_PATROL_MAX_CARS,
+        radiusM: config.LW_POLICE_PATROL_RADIUS_M,
+      });
+      new PolicePatrol({ clock, logger, playerFreshS: config.LW_POLICE_PATROL_PLAYER_FRESH_S, density: taskEngine.density }).register({
+        ticks: tickRegistry,
+        outbox,
+        tasks: taskEngine,
+      });
+    } else {
+      logger.warn({ alert: 'police.patrol_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'patrulha: ponte sem a capacidade patrol, viaturas desligadas');
+    }
   }
   // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
   // trava de C → linha de camada (src/activity/store.ts), a mesma do gatilho de posição.

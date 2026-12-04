@@ -11,7 +11,8 @@ import { loadJusticeRules } from '../domain/justice/rules.js';
 // eleição fictícia, mandatos, fiscal_params). A equipe do governador (F5-18: chefe da segurança,
 // seguranças com as SUVs da escolta, o Carlos como motorista e a regra da escolta) só entra com o
 // governo E LW_GOV_ESCORT_ENABLED=true: com a escolta desligada, o mundo é o mesmo do main.
-// Idempotente; exige `npm run migrate` antes.
+// Com LW_POLICE_PATROL_ENABLED=true ou `-- --police`, os 4 PMs da patrulha com viatura (polícia
+// física, Leva 1). Idempotente; exige `npm run migrate` antes.
 const seedConfig = configFields.pick({
   LW_DATABASE_URL: true,
   LW_LOG_LEVEL: true,
@@ -27,6 +28,11 @@ const seedConfig = configFields.pick({
   LW_GOV_ESCORT_THRESHOLD_A_CENTS: true,
   LW_GOV_ESCORT_THRESHOLD_B_CENTS: true,
   LW_GOV_ESCORT_FOLLOW_DISTANCE_M: true,
+  LW_POLICE_PATROL_ENABLED: true,
+  LW_POLICE_PATROL_CENTS_PER_CAR: true,
+  LW_POLICE_PATROL_MIN_CARS: true,
+  LW_POLICE_PATROL_MAX_CARS: true,
+  LW_POLICE_PATROL_RADIUS_M: true,
 });
 
 async function main(): Promise<void> {
@@ -37,9 +43,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   const args = process.argv.slice(2);
-  const unknown = args.filter((a) => a !== '--gov');
+  const unknown = args.filter((a) => a !== '--gov' && a !== '--police');
   if (unknown.length > 0) {
-    console.error(`uso: npm run seed [-- --gov]  (argumento desconhecido: ${unknown.join(' ')})`);
+    console.error(`uso: npm run seed [-- --gov] [--police]  (argumento desconhecido: ${unknown.join(' ')})`);
     process.exit(1);
   }
   // Governo (ADR 0011 §10, emenda de 03/12/2026): só com LW_GOV_ENABLED=true ou com `--gov`. Sem
@@ -70,6 +76,17 @@ async function main(): Promise<void> {
                 thresholdACents: c.LW_GOV_ESCORT_THRESHOLD_A_CENTS,
                 thresholdBCents: c.LW_GOV_ESCORT_THRESHOLD_B_CENTS,
                 followDistanceM: c.LW_GOV_ESCORT_FOLLOW_DISTANCE_M,
+              },
+            }
+          : {}),
+        // Patrulha (polícia física, Leva 1): só com LW_POLICE_PATROL_ENABLED ou `--police`.
+        ...(c.LW_POLICE_PATROL_ENABLED || args.includes('--police')
+          ? {
+              police: {
+                centsPerCar: c.LW_POLICE_PATROL_CENTS_PER_CAR,
+                minCars: c.LW_POLICE_PATROL_MIN_CARS,
+                maxCars: c.LW_POLICE_PATROL_MAX_CARS,
+                radiusM: c.LW_POLICE_PATROL_RADIUS_M,
               },
             }
           : {}),

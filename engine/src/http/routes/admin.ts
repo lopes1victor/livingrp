@@ -74,7 +74,8 @@ export type AdminAction =
   | 'citizen.search'
   | 'money_request.reveal'
   | 'population.adjustment'
-  | 'population.demotion';
+  | 'population.demotion'
+  | 'police.stop';
 
 /** Grava a ação em admin_actions (só inserção). `db` pode ser o client da transação da própria ação. */
 export async function recordAction(

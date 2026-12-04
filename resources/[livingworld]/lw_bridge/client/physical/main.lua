@@ -141,6 +141,7 @@ local function apply(ped, st)
         SetVehicleEngineOn(veh, true, true, false)
         hazard(veh, false)
         TaskVehicleDriveToCoordLongrange(ped, veh, st.x + 0.0, st.y + 0.0, st.z + 0.0, st.speed + 0.0, st.flags, st.stop_range + 0.0)
+        if st.siren ~= nil then SetVehicleSiren(veh, st.siren == true) end -- viatura (extensão patrol); outros carros não mandam
     elseif st.op == 'park' then
         -- encostar no acostamento: trecho curto e devagar até o ponto (stopRange 3 m)
         SetVehicleEngineOn(veh, true, true, false)
@@ -152,6 +153,7 @@ local function apply(ped, st)
         SetVehicleEngineOn(veh, true, true, false)
         hazard(veh, false)
         TaskVehicleDriveWander(ped, veh, st.speed + 0.0, st.flags)
+        if st.siren ~= nil then SetVehicleSiren(veh, st.siren == true) end -- dispensa da viatura (extensão patrol)
     elseif st.op == 'escort' then
         -- comboio (extensão escort): segue o carro alvo atrás (mode -1) a st.distance metros
         local target = entity_from_net(st.target)
@@ -163,6 +165,27 @@ local function apply(ped, st)
     elseif st.op == 'stop' then
         TaskVehicleTempAction(ped, veh, 27, 10000) -- frear até parar
         hazard(veh, true)                          -- pisca-alerta
+    -- Abordagem a pé (extensão patrol): descer, ir até o alvo (entidade se estiver no escopo, senão o ponto),
+    -- virar para ele; e voltar ao volante para patrulhar de novo.
+    elseif st.op == 'exit' then
+        TaskLeaveVehicle(ped, veh, 0)
+    elseif st.op == 'walk_to' then
+        local target = entity_from_net(st.target)
+        local dist = (tonumber(st.distance) or 3.0) + 0.0
+        if target ~= 0 and DoesEntityExist(target) then
+            TaskGoToEntity(ped, target, -1, dist, 1.0, 1073741824, 0)
+        else
+            TaskFollowNavMeshToCoord(ped, st.x + 0.0, st.y + 0.0, st.z + 0.0, 1.0, -1, dist, 0, 0.0)
+        end
+    elseif st.op == 'face' then
+        local target = entity_from_net(st.target)
+        if target ~= 0 and DoesEntityExist(target) then
+            TaskTurnPedToFaceEntity(ped, target, -1)
+        else
+            TaskTurnPedToFaceCoord(ped, st.x + 0.0, st.y + 0.0, st.z + 0.0, -1)
+        end
+    elseif st.op == 'enter' then
+        TaskEnterVehicle(ped, veh, 20000, -1, 1.0, 1, 0)
     end
     -- 'hold': só o perfil do ped (recém-materializado, parado)
 end

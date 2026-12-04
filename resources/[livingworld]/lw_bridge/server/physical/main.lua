@@ -1,5 +1,6 @@
 -- Orquestrador físico do NPC (ADR 0002; F2-08 + F2-09). Direção, estacionar, espera e a escada
--- de stuck ficam em server/physical/drive.lua; a escolta em comboio (extensão escort) em server/physical/escort.lua.
+-- de stuck ficam em server/physical/drive.lua; a escolta em comboio (extensão escort) em
+-- server/physical/escort.lua; a patrulha e a abordagem da polícia (extensão patrol) em server/physical/police.lua.
 -- Comandos npc.* são ASSÍNCRONOS: o handler aceita, roda numa thread própria e reporta o
 -- resultado no fim; o progresso vai por eventos npc.entity.state.
 -- A ponte só executa e reporta: decidir abortar, trocar de carro etc. é do motor.
@@ -16,6 +17,8 @@ local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
 local Escort = require 'server.physical.escort'
+local Police = require 'server.physical.police'
+local PolicePayload = require 'modules.physical.police'
 
 local M = {}
 
@@ -321,6 +324,10 @@ local function run_wait(entry, job, p) return Drive.run_wait(C, entry, job, p, s
 -- npc.escort_follow (extensão escort; server/physical/escort.lua)
 ---------------------------------------------------------------------------
 local function run_escort(entry, job, p) return Escort.run_escort(C, entry, job, p) end
+-- npc.patrol / npc.stop_target (extensão patrol; server/physical/police.lua)
+---------------------------------------------------------------------------
+local function run_patrol(entry, job, p) return Police.run_patrol(C, entry, job, p) end
+local function run_stop(entry, job, p) return Police.run_stop(C, entry, job, p) end
 
 ---------------------------------------------------------------------------
 -- npc.dematerialize (when_hidden | now) e despawn interno (safety_ttl)
@@ -406,14 +413,21 @@ local function run_dematerialize(entry, job, p)
         if not moved_away and entry.has_vehicle and not entry.broken and not has_passenger(entry) then
             moved_away = true
             entry.safe_stopped = nil
+            -- Policial a pé (abordagem, extensão patrol): volta ao volante antes de sair dirigindo.
+            -- Sem conseguir em 20 s, fica onde está e a saída segue pelo critério de distância.
+            if entry.on_foot and Police.reenter(C, entry, job) == nil then return end
+            if stale(job) then return end
+            -- Viatura com sirene ligada (abordagem): desliga ao sair.
+            local siren = nil
+            if entry.siren_on then siren, entry.siren_on = false, nil end
             local st = Style.resolve('normal')
             if p.away_hint then
                 set_drive(entry, { op = 'longrange', x = p.away_hint.x, y = p.away_hint.y, z = p.away_hint.z,
                     speed = st.speed, flags = st.flags, stop_range = 10.0,
-                    ability = st.ability, aggressiveness = st.aggressiveness })
+                    ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
             else
                 set_drive(entry, { op = 'wander', speed = st.speed, flags = st.flags,
-                    ability = st.ability, aggressiveness = st.aggressiveness })
+                    ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
             end
         end
         Wait(1000)
@@ -440,6 +454,8 @@ local RUNNERS = {
     ['npc.wait_for_player'] = { validate = Payload.wait_for_player, run = run_wait },
     ['npc.dematerialize'] = { validate = Payload.dematerialize, run = run_dematerialize },
     ['npc.escort_follow'] = { validate = Payload.escort_follow, run = run_escort },
+    ['npc.patrol'] = { validate = PolicePayload.patrol_payload, run = run_patrol },
+    ['npc.stop_target'] = { validate = PolicePayload.stop_payload, run = run_stop },
 }
 
 local function count_physical()
@@ -466,11 +482,21 @@ local function make_handler(cmd_type)
             and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
         end
+        if (cmd_type == 'npc.patrol' or cmd_type == 'npc.stop_target') and not entry.has_vehicle then
+            return 'rejected', 'no_vehicle'
+        end
         -- Escolta: o líder precisa estar no mundo com carro (senão não há o que seguir).
         if cmd_type == 'npc.escort_follow' then
             local leader = entries[p.leader_citizen_id]
             if not leader or not Fsm.has_entity(leader.state) or not leader.has_vehicle then
                 return 'rejected', 'leader_not_materialized'
+            end
+        end
+        -- Abordagem de um cidadão: ele precisa estar no mundo (senão não há quem abordar).
+        if cmd_type == 'npc.stop_target' and p.target_citizen_id then
+            local t = entries[p.target_citizen_id]
+            if not t or not Fsm.has_entity(t.state) or not Spawn.exists(t.ped) then
+                return 'rejected', 'target_not_materialized'
             end
         end
         -- Jogador dentro do carro (bug 18: "cancela"/"para aqui" a bordo): nunca apaga com ele dentro,
@@ -529,14 +555,16 @@ local function sample(entry, now)
         veh_exists = veh_exists,
         ped_health = ped_exists and GetEntityHealth(entry.ped) or nil,
         engine_health = veh_exists and GetVehicleEngineHealth(entry.veh) or nil,
-        ped_in_driver = (ped_exists and veh_exists) and (GetPedInVehicleSeat(entry.veh, -1) == entry.ped) or nil,
+        -- a pé na abordagem (extensão patrol) não é "saiu do carro": sem a checagem do banco do motorista
+        ped_in_driver = (ped_exists and veh_exists and not entry.on_foot) and (GetPedInVehicleSeat(entry.veh, -1) == entry.ped) or nil,
         active = entry.job ~= nil and not entry.job.done and not entry.job.internal,
     }
     local main = veh_exists and entry.veh or (ped_exists and entry.ped or nil)
     if main then
         s.owner = NetworkGetEntityOwner(main)
         s.speed = GetEntitySpeed(main)
-        if (entry.state == Fsm.S.DRIVING or entry.state == Fsm.S.CARRYING) and entry.drive_dest then
+        if (entry.state == Fsm.S.DRIVING or entry.state == Fsm.S.CARRYING or entry.state == Fsm.S.PATROLLING
+            or entry.state == Fsm.S.STOPPING) and entry.drive_dest then
             local c = GetEntityCoords(main)
             s.dist_to_dest = geo.dist({ x = c.x, y = c.y, z = c.z }, entry.drive_dest)
         end

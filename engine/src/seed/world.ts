@@ -11,6 +11,7 @@ import {
 } from '../domain/government/index.js';
 import { generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
 import { seedJusticeFacilities } from '../domain/justice/facilities.js';
+import { seedPolicePatrol, type PatrolRuleInput } from '../domain/police/index.js';
 import { seedCarlos } from './carlos.js';
 import { seedSlicePlaces } from './slice-places.js';
 
@@ -38,6 +39,8 @@ export interface SeedWorldOptions {
    * então o mundo deles é o do main (sem os 3 NPCs, os 2 carros e o número do chefe).
    */
   govStaff?: EscortRulesInput;
+  /** Patrulha (polícia física, Leva 1): com ela, 4 PMs com viatura em Mission Row e a regra de viaturas. */
+  police?: PatrolRuleInput;
 }
 
 type Log = Pick<Logger, 'info'>;
@@ -48,6 +51,9 @@ export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = s
   logger.info(await seedSlicePlaces(pool), 'lugares do slice e apelidos semeados');
   if (o.justiceTriggerRadiusM !== undefined) {
     logger.info(await seedJusticeFacilities(pool, { triggerRadiusM: o.justiceTriggerRadiusM }), 'instalações da custódia semeadas');
+  }
+  if (o.police) {
+    logger.info(await seedPolicePatrol(pool, o.police), 'policiais da patrulha semeados');
   }
   // População do MVP (ADR 0006): 1.000 no estado = individualizados vivos + coortes. Idempotente.
   logger.info(await seedPopulationMvp(pool), 'coortes e residências do MVP semeadas');

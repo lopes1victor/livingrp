@@ -284,6 +284,21 @@ export const configFields = z
     LW_GOV_ESCORT_THRESHOLD_A_CENTS: z.coerce.number().int().min(0).max(1_000_000_000_000).default(200_000),
     LW_GOV_ESCORT_THRESHOLD_B_CENTS: z.coerce.number().int().min(0).max(1_000_000_000_000).default(800_000),
     LW_GOV_ESCORT_FOLLOW_DISTANCE_M: z.coerce.number().int().min(5).max(40).default(12),
+    // Polícia física, Leva 1 (patrulha e abordagem; extensão `patrol`). DESLIGADA por padrão: com ela,
+    // N viaturas (pela verba de segurança da semana) patrulham perto de cada jogador online e o
+    // admin pode mandar uma abordar um alvo. Exige `patrol` em LW_BRIDGE_CAPABILITIES (sem ela, alerta no boot).
+    LW_POLICE_PATROL_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Regra das viaturas (gravada em police_patrol_rules): floor(verba de segurança da semana /
+    // custo de referência por viatura), presa entre o mínimo e o máximo; raio da rota em volta do jogador.
+    LW_POLICE_PATROL_CENTS_PER_CAR: z.coerce.number().int().min(1).max(1_000_000_000_000).default(300_000),
+    LW_POLICE_PATROL_MIN_CARS: z.coerce.number().int().min(0).max(6).default(1),
+    LW_POLICE_PATROL_MAX_CARS: z.coerce.number().int().min(0).max(6).default(2),
+    LW_POLICE_PATROL_RADIUS_M: z.coerce.number().int().min(80).max(400).default(250),
+    // Idade máxima (s reais) do último player.position para o jogador contar como online.
+    LW_POLICE_PATROL_PLAYER_FRESH_S: z.coerce.number().int().min(10).max(3600).default(90),
     // Versão do contrato da ponte instalada (docs/CONTRACT.md). O motor só emite comandos de uma
     // versão que a ponte entende: o painel do governo (gov.panel) exige 0.5 (ADR 0011 §5.1).
     LW_BRIDGE_CONTRACT_VERSION: z
@@ -292,8 +307,8 @@ export const configFields = z
       .default('0.2'),
     // Extensões ADITIVAS da ponte, por nome (não são versões do contrato: a numeração v0.x segue só os
     // marcos do contrato). `rush` = a ponte entende driving_style "rush" (docs/CONTRACT.md, extensões).
-    // `escort` = npc.escort_follow (escolta do governador). Vazio = nenhuma; ponte antiga recusaria o
-    // estilo com invalid_driving_style.
+    // `escort` = npc.escort_follow (escolta do governador); `patrol` = npc.patrol e npc.stop_target
+    // (polícia física). Vazio = nenhuma; ponte antiga recusaria o estilo com invalid_driving_style.
     LW_BRIDGE_CAPABILITIES: z
       .string()
       .default('')

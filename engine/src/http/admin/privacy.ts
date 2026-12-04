@@ -55,6 +55,9 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   // escolta do governador (extensão escort do contrato)
   'leader_gone', 'escort_lost', 'leader_not_materialized', 'invalid_leader_citizen_id', 'invalid_follow_citizen_id',
   'invalid_distance_m',
+  // polícia física, Leva 1 (extensão patrol: npc.patrol, npc.stop_target)
+  'target_not_materialized', 'target_fled', 'lost_sight', 'stopped', 'invalid_waypoints', 'invalid_target',
+  'invalid_stop_distance_m', 'invalid_flee_distance_m', 'invalid_lose_sight_s', 'invalid_siren', 'reenter_failed',
 ]);
 
 /** Sufixos `:<sub>` conhecidos (spawn_error:vehicle, recover:3:skipped) além de dígitos. */
@@ -133,6 +136,12 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   // O conteúdo do painel (números do governo, contatos) fica no jogo, não no admin.
   'gov.panel': { show: ['citizenid', 'reply_to', 'title'], hide: ['sections', 'options', 'notice'] },
   'npc.escort_follow': { show: ['citizen_id', 'task_id', 'leader_citizen_id', 'follow_citizen_id', 'distance_m', 'timeout_s'], hide: [] },
+  'npc.patrol': { show: ['citizen_id', 'task_id', 'waypoints', 'driving_style', 'timeout_s'], hide: [] },
+  'npc.stop_target': {
+    show: ['citizen_id', 'task_id', 'target_citizen_id', 'target_citizenid', 'coords', 'stop_distance_m', 'siren', 'flee_distance_m',
+      'lose_sight_s', 'timeout_s'],
+    hide: [],
+  },
 };
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */
@@ -147,6 +156,8 @@ export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
   'money.pay_player': { show: ['paid', 'uncertain'], hide: [] },
   'gov.panel': { show: ['shown'], hide: [] },
   'npc.escort_follow': { show: ['coords', 'heading', 'distance_m'], hide: [] },
+  'npc.patrol': { show: ['coords', 'heading', 'laps'], hide: [] },
+  'npc.stop_target': { show: ['outcome', 'coords', 'heading', 'distance_m'], hide: [] },
 };
 
 /** Envelope do resultado gravado (StoredResult). `detail` aparece só se for código conhecido. */
@@ -164,6 +175,9 @@ export const TASK_PARAM_FIELDS: FieldPolicy = {
     'current_cmd',
     'retrying',
     'vehicle_condition',
+    'unit_id',
+    'stop_id',
+    'outcome',
   ],
   // requester_label é o nome do personagem; contact traz o telefone.
   hide: ['requester_label', 'contact'],
