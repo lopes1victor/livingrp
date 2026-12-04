@@ -35,6 +35,7 @@ describe('polícia (extensão patrol): contrato', function()
 
     it('policial e viatura estão na lista padrão da ponte', function()
         local cfg = PhysConfig.load(function(_, d) return d end, function(_, d) return d end)
+        assert.is_true(cfg.ped_models['csb_cop']) -- fora da lista do qbx_entitiesblacklist
         assert.is_true(cfg.ped_models['s_m_y_cop_01'])
         assert.is_true(cfg.vehicle_models['police'])
     end)

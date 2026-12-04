@@ -43,7 +43,12 @@ import { officerFreeSql, officerReassignedSql } from './availability.js';
 
 /** Capacidade da ponte (LW_BRIDGE_CAPABILITIES) que traz npc.patrol e npc.stop_target. */
 export const PATROL_CAPABILITY = 'patrol';
-export const PATROL_PED_MODEL = 's_m_y_cop_01';
+/**
+ * Policial da viatura: csb_cop (LSPD). O s_m_y_cop_01 e os demais s_*_cop/sheriff/ranger estão na lista do
+ * qbx_entitiesblacklist (qbx_smallresources), que apaga o ped logo depois de criado: o npc.materialize da
+ * patrulha falhava quase sempre (teste ao vivo de 04/12). Precisa estar em lw_npc_ped_models da ponte.
+ */
+export const PATROL_PED_MODEL = 'csb_cop';
 export const PATROL_VEHICLE_MODEL = 'police';
 export const PATROL_CAUSE = 'seed:police:patrol';
 /** Prazo de cada npc.patrol (s): ao fim, a ponte responde ok e o tick manda outra volta. */

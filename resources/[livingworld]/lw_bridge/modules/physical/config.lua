@@ -7,7 +7,10 @@ M.DEFAULT_PED_MODELS = table.concat({
     'a_m_y_downtown_01', 'a_m_m_eastsa_01', 'a_m_m_genfat_01', 'a_f_y_business_01',
     'a_f_m_business_02', 's_m_m_gentransport',
     's_m_m_highsec_01', -- segurança do governador (escolta, F5-18)
-    's_m_y_cop_01', -- policial da patrulha (extensão patrol)
+    -- policial da patrulha (extensão patrol): csb_cop. O s_m_y_cop_01 (e os outros policiais/xerifes
+    -- s_*) estão na lista do qbx_entitiesblacklist (qbx_smallresources), que apaga o ped logo depois de
+    -- criado; fica aqui só por compatibilidade com o motor antigo.
+    'csb_cop', 's_m_y_cop_01',
 }, ',')
 
 -- O tipo do veículo vem do modelo (qbx_core GetVehiclesByHash); modelo fora da tabela do qbx é

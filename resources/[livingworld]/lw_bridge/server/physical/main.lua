@@ -13,6 +13,7 @@ local Health = require 'modules.physical.health'
 local Style = require 'modules.physical.style'
 local Registry = require 'modules.physical.registry'
 local Journal = require 'modules.command_journal'
+local ErrText = require 'modules.errtext'
 local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
@@ -535,7 +536,16 @@ local function make_handler(cmd_type)
             local ok, e = pcall(spec.run, entry, job, p)
             if not ok then
                 log('error', ('%s %s falhou: %s'):format(cmd_type, cmd.id, tostring(e)))
-                finish(entry, job, 'failed', 'bridge_internal_error')
+                -- Materialização que quebrou no meio: não deixa entidade nem entrada zumbi em SPAWNING
+                -- (contaria na capacidade e a entidade ficaria no mundo sem dono no registro).
+                if not job.done and entry.job == job and entry.state == Fsm.S.SPAWNING then
+                    pcall(Spawn.delete, entry.ped, entry.veh)
+                    entry.ped, entry.veh, entry.has_vehicle = nil, nil, nil
+                    entry.state = Fsm.S.IDLE
+                    drop_entry(entry)
+                end
+                -- detail fica o código estável; o texto (curto, saneado) vai em data.error para o motor
+                finish(entry, job, 'failed', 'bridge_internal_error', { error = ErrText.sanitize(e) })
             end
         end)
         return nil -- resultado vem por complete()
@@ -692,6 +702,8 @@ C = {
     get_source = function(cid) return deps.get_source(cid) end,
     entry_of = function(cid) return entries[cid] end,
     log = function(level, msg) log(level, msg) end,
+    players_in_bucket = function(bucket) return players_in_bucket(bucket) end,
+    -- C.cfg é preenchido em M.start (config física: raios de spawn, timeout da sonda)
 }
 
 ---------------------------------------------------------------------------
@@ -750,6 +762,7 @@ function M.start(d)
     end
 
     C.position_interval_ms = d.position_interval_ms
+    C.cfg = cfg
     CreateThread(monitor)
 
     -- IsPedDeadOrDying só existe no cliente: o dono avisa; só vale vindo do dono atual do ped.
