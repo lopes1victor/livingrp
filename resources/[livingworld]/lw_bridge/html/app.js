@@ -1766,11 +1766,93 @@
     root.appendChild(out);
   }
 
+  /** Abre outra visão (mesmo caminho das abas do menu); sub é a sub-página da Fazenda. */
+  function goView(vm, key, sub) {
+    var t = (vm.tabs || []).filter(function (x) { return x.key === key; })[0];
+    if (!t) return;
+    if (t.active) { if (key === 'fiscal') { state.ui.fiscal = sub || null; render(); } return; }
+    state.nextUi = key === 'fiscal' ? { fiscal: sub || null } : null;
+    post('action', { serial: vm.serial, index: t.index }).then(function (res) { if (res && res.ok === false) toast(res.error || 'Não foi possível abrir.'); else setPending(true); });
+  }
+
+  var QUICK = [
+    { key: 'revenue', label: 'Ajustar impostos', hint: 'Alíquotas e estimativa de receita' },
+    { key: 'fiscal', label: 'Remanejar orçamento', hint: 'Decreto por área' },
+    { key: 'bills', label: 'Projetos de lei', hint: 'Votações, sanção e veto' },
+    { key: 'fiscal', sub: 'treasury', label: 'Tesouro', hint: 'Saldo e semanas fechadas' },
+    { key: 'poll', label: 'Pesquisa', hint: 'Aprovação por região e renda' },
+    { key: 'people', label: 'Gabinete', hint: 'Secretários e contatos' },
+  ];
+  function quickCard(vm) {
+    var have = {};
+    (vm.tabs || []).forEach(function (t) { have[t.key] = true; });
+    var items = QUICK.filter(function (q) { return have[q.key]; });
+    if (!items.length) return null;
+    return card('Atalhos', [h('div', { class: 'gov-quick' }, items.map(function (q) {
+      return h('button', { class: 'gov-quick-btn', onclick: function () { goView(vm, q.key, q.sub); } }, [
+        h('span', { class: 'gov-strong', text: q.label }), h('span', { class: 'gov-meta', text: q.hint }),
+      ]);
+    }))]);
+  }
+
+  /** Agenda: só datas que o motor mandou (eleição, prazos da lei, semana fiscal). */
+  function agendaCard(vm, facts) {
+    var hd = headOf(vm), rows = [];
+    arr(facts && facts.items).forEach(function (f) {
+      if (/eleição/i.test(f.label)) return; // a eleição já vai em destaque
+      rows.push({ label: f.label, display: f.value });
+    });
+    if (isNum(hd.vote_days)) rows.push({ label: 'Prazo de votação na Assembleia', display: hd.vote_days + (hd.vote_days === 1 ? ' dia' : ' dias') });
+    if (isNum(hd.sanction_days)) rows.push({ label: 'Prazo para sancionar ou vetar', display: hd.sanction_days + (hd.sanction_days === 1 ? ' dia' : ' dias') });
+    if (!hd.election && !rows.length) return null;
+    return card('Agenda do mandato', [
+      hd.election ? h('div', { class: 'gov-countdown' }, [
+        h('div', { class: 'gov-countdown-num', text: isNum(hd.days_to_election) ? String(hd.days_to_election) : '—' }),
+        h('div', {}, [h('div', { class: 'gov-strong', text: isNum(hd.days_to_election) ? (hd.days_to_election === 1 ? 'dia até a eleição' : 'dias até a eleição') : 'Próxima eleição' }), h('div', { class: 'gov-meta', text: 'Eleição em ' + hd.election })]),
+      ]) : null,
+      rows.length ? rowsTable(rows) : null,
+    ]);
+  }
+
+  /**
+   * Resumo denso: indicadores numa faixa; aprovação na coluna da esquerda (duas linhas); gráfico,
+   * agenda e atalhos à direita; acontecimentos e a atividade da sessão embaixo. Bloco que não
+   * tem lugar aqui (motor mais novo) vai no fim, para nada se perder.
+   */
+  function renderSummary2(vm, root, ctx) {
+    var blocks = arr(vm.dash.blocks).filter(function (b) { return b && typeof b === 'object'; });
+    var used = [];
+    function take(kind, title) {
+      var b = blocks.filter(function (x) { return x.kind === kind && used.indexOf(x) < 0 && (!title || x.title === title); })[0] || null;
+      if (b) used.push(b);
+      return b;
+    }
+    var kpis = take('kpis'), appr = take('approval'), chart = take('series'), feed = take('feed'), facts = take('facts');
+    if (kpis) {
+      var el = kpisBlock(kpis), n = arr(kpis.items).length;
+      // Linhas cheias: 8 indicadores = 8 colunas na tela larga ou 4 + 4 na menor.
+      el.querySelector('.gov-kpis').classList.add(n % 4 === 0 ? 'fill-4' : n % 3 === 0 ? 'fill-3' : 'fill-auto');
+      root.appendChild(el);
+    }
+    var grid = h('div', { class: 'gov-sumgrid' });
+    function put(el, area) { if (el) { el.classList.add('gov-area-' + area); grid.appendChild(el); } }
+    put(appr ? approvalBlockV2(appr, false) : null, 'appr');
+    put(chart ? seriesBlock(chart, { h: 210 }) : null, 'chart');
+    put(agendaCard(vm, facts), 'agenda');
+    put(quickCard(vm), 'quick');
+    put(feed ? feedBlock(feed) : null, 'feed');
+    put(activityCard(), 'act');
+    root.appendChild(grid);
+    var rest = blocks.filter(function (b) { return used.indexOf(b) < 0; }).map(function (b) { return dashBlock(b, ctx); }).filter(Boolean);
+    if (rest.length) root.appendChild(h('div', { class: 'gov-grid cols-2', style: 'align-items:start;margin-top:16px' }, rest));
+  }
+
   function renderDash(vm, root) {
     var ctx = { view: vm.dash.view || vm.view, handled: {} };
     if (ctx.view === 'revenue') renderRevenue(vm, root, ctx);
     else if (ctx.view === 'fiscal') renderFiscal2(vm, root, ctx);
     else if (ctx.view === 'bills') renderBills2(vm, root, ctx);
+    else if (ctx.view === 'summary') renderSummary2(vm, root, ctx);
     else renderGenericDash(vm, root, ctx);
     return ctx.handled;
   }

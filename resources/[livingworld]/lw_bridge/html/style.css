@@ -33,7 +33,7 @@ button, input, select { font-family: inherit; }
 }
 
 .gov-window {
-  width: min(1320px, 92vw); height: min(800px, 88vh);
+  width: min(1560px, 92vw); height: min(920px, 88vh);
   display: grid; grid-template-columns: 250px 1fr;
   background: var(--bg); border: 1px solid var(--line); border-radius: 14px;
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
@@ -456,4 +456,24 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
   .gov-fazenda { grid-template-columns: 1fr; }
   .gov-bill-row { grid-template-columns: minmax(0, 2fr) 1fr 1fr 0.8fr; }
   .gov-bill-row > :nth-child(5) { display: none; }
+}
+
+/* Resumo denso (Gabinete v2): grade de áreas fixas, cartões esticam até o fim da linha. */
+.gov-kpis.fill-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.gov-kpis.fill-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.gov-sumgrid { display: grid; gap: 16px; margin-top: 16px; align-items: stretch;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-areas: "appr chart chart" "appr agenda quick" "feed feed act"; }
+.gov-sumgrid > .gov-card { margin: 0; }
+.gov-area-appr { grid-area: appr; } .gov-area-chart { grid-area: chart; } .gov-area-agenda { grid-area: agenda; }
+.gov-area-quick { grid-area: quick; } .gov-area-feed { grid-area: feed; } .gov-area-act { grid-area: act; }
+.gov-countdown { display: flex; align-items: center; gap: 14px; padding-bottom: 12px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
+.gov-countdown-num { font-size: 40px; font-weight: 700; color: var(--accent); line-height: 1; min-width: 56px; }
+.gov-quick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.gov-quick-btn { all: unset; cursor: pointer; display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); min-width: 0; }
+.gov-quick-btn:hover { border-color: var(--accent); }
+.gov-quick-btn .gov-meta { font-size: 12px; }
+@media (max-width: 1100px) {
+  .gov-sumgrid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "chart chart" "appr agenda" "appr quick" "feed act"; }
 }
