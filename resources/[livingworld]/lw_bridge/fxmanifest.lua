@@ -26,6 +26,8 @@ client_scripts {
     'client/physical/main.lua',
     -- Painel do governador (/governo; ADR 0011 §5): menu do ox_lib a partir do gov.panel.
     'client/gov.lua',
+    -- Expressividade do NPC (boca, rosto, olhar, gesto; state bag lw:expr e export react).
+    'client/expression.lua',
     -- Conversa presencial (/falar; capacidade talk): caixa de texto + legenda e fala ambiente do NPC.
     'client/talk.lua',
     -- Relógio do jogo = hora virtual do motor (opt-in: lw_sync_game_clock 1).
@@ -35,4 +37,5 @@ client_scripts {
 -- Módulos puros que o cliente carrega pelo require do ox_lib.
 files {
     'modules/gov/menu.lua',
+    'modules/talk/expression.lua',
 }

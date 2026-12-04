@@ -1,0 +1,299 @@
+-- lw_bridge (cliente): expressividade do NPC. Executa o plano de modules/talk/expression.lua com natives
+-- do GTA: boca, rosto, olhar, virada, gesto e postura.
+--  * State bag `lw:expr` (só o servidor grava; server/expression.lua): cada cliente perto do ped aplica.
+--    Rosto e boca aparecem para todos; a fala ambiente toca só no cliente do jogador alvo (como antes);
+--    olhar, virada, gesto e postura só no dono da entidade (tarefa de ped é do dono).
+--  * export react(ped, kind, target): reação curta num ped (ambiente do GTA ou do mundo), com cooldown.
+--    Um ped ambiente é tomado por alguns segundos e devolvido ao jogo (ClearPedTasks, SetPedKeepTask false).
+-- Nunca atrapalha a direção: no carro só boca, rosto e olhar (TaskLookAtEntity é tarefa secundária), e
+-- ped do mundo (entidade de missão, como os da ponte) nunca leva ClearPedTasks.
+-- Convars (replicadas, `setr`): lw_expression_enabled (1), lw_expression_debug (0: comando /lw_expr).
+
+local Expression = require 'modules.talk.expression'
+
+local RANGE_M = 60.0
+local LOAD_TIMEOUT_MS = 1000
+local CONTROL_TIMEOUT_MS = 500
+local STEP_MS = 100
+local MOUTH_STEP_MS = 1400
+local STILL_SPEED = 0.6
+local TURN_MS = 1200
+
+local refs = Expression.Refs.new()
+local cooldown = Expression.Cooldown.new(Expression.REACT_COOLDOWN_MS, Expression.REACT_MAX_ACTIVE)
+local active = {} -- [ped] = geração da expressão em curso (a mais nova vence)
+local generation = 0
+
+local function enabled()
+    return GetConvarInt('lw_expression_enabled', 1) == 1
+end
+
+-- ---------------------------------------------------------------------------
+-- Recursos de animação (contagem de uso: carrega no primeiro, libera no último)
+-- ---------------------------------------------------------------------------
+local function wait_loaded(check)
+    local t0 = GetGameTimer()
+    while not check() do
+        if GetGameTimer() - t0 > LOAD_TIMEOUT_MS then return false end
+        Wait(0)
+    end
+    return true
+end
+
+local function acquire_dict(dict)
+    if not DoesAnimDictExist(dict) then return false end
+    if refs:acquire(dict) then RequestAnimDict(dict) end
+    if wait_loaded(function() return HasAnimDictLoaded(dict) end) then return true end
+    if refs:release(dict) then RemoveAnimDict(dict) end
+    return false
+end
+
+local function release_dict(dict)
+    if refs:release(dict) then RemoveAnimDict(dict) end
+end
+
+local function acquire_clipset(set)
+    if refs:acquire('clip:' .. set) then RequestClipSet(set) end
+    if wait_loaded(function() return HasClipSetLoaded(set) end) then return true end
+    if refs:release('clip:' .. set) then RemoveClipSet(set) end
+    return false
+end
+
+local function release_clipset(set)
+    if refs:release('clip:' .. set) then RemoveClipSet(set) end
+end
+
+---Primeira animação da cadeia que existe no dicionário (já carregado). Devolve nome e duração (ms).
+local function pick_anim(dict, anims)
+    for _, anim in ipairs(anims) do
+        local d = GetAnimDuration(dict, anim)
+        if d and d > 0 then return anim, math.floor(d * 1000) end
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Camadas
+-- ---------------------------------------------------------------------------
+local function speak(ped, speech)
+    for _, name in ipairs(speech.chain) do
+        PlayPedAmbientSpeechNative(ped, name, speech.param)
+        Wait(200)
+        if IsAmbientSpeechPlaying(ped) then return true end
+    end
+    return false
+end
+
+local function is_still(ped)
+    return not IsPedInAnyVehicle(ped, false) and GetEntitySpeed(ped) < STILL_SPEED and not IsPedRagdoll(ped)
+        and not IsPedInMeleeCombat(ped) and not IsPedFleeing(ped)
+end
+
+local function can_drive_body(ped)
+    if not NetworkGetEntityIsNetworked(ped) then return true end
+    return NetworkGetEntityOwner(ped) == PlayerId()
+end
+
+---Executa o plano no ped. opts: { target?: entidade, speak?: bool, body?: bool, ambient?: bool }.
+---Devolve a geração (para a reação saber quando terminou).
+local function play(ped, plan, opts)
+    generation = generation + 1
+    local gen = generation
+    active[ped] = gen
+    local function mine() return active[ped] == gen and DoesEntityExist(ped) end
+
+    local t0 = GetGameTimer()
+    local body = opts.body == true
+    local target = opts.target
+    local loaded = {}
+    local gesture_anim, gesture_dict, gesture_end
+    local arms_dict, arms_anim, arms_on = nil, nil, false
+    local walk_set
+
+    if plan.face then SetFacialIdleAnimOverride(ped, plan.face, 0) end
+    if opts.speak and plan.speech then CreateThread(function() pcall(speak, ped, plan.speech) end) end
+    local mouth = plan.mouth and acquire_dict(Expression.MOUTH.dict)
+    if mouth then loaded[#loaded + 1] = Expression.MOUTH.dict end
+
+    if body and target and DoesEntityExist(target) then
+        if plan.look then TaskLookAtEntity(ped, target, plan.look.ms, 2048, 3) end
+        if plan.turn and is_still(ped) then
+            TaskTurnPedToFaceEntity(ped, target, TURN_MS)
+            Wait(TURN_MS // 2)
+        end
+    end
+
+    if body and plan.gesture and not IsPedInAnyVehicle(ped, false) then
+        local dict = Expression.gesture_dict(IsPedMale(ped))
+        if acquire_dict(dict) then
+            loaded[#loaded + 1] = dict
+            local anim, ms = pick_anim(dict, plan.gesture.anims)
+            if anim then
+                TaskPlayAnim(ped, dict, anim, 4.0, -4.0, -1, plan.gesture.flag, 0.0, false, false, false)
+                gesture_anim, gesture_dict, gesture_end = anim, dict, GetGameTimer() + ms
+            end
+        end
+    end
+
+    local posture = body and plan.posture or nil
+    if posture and posture.walk and IsPedMale(ped) and acquire_clipset(posture.walk.male) then
+        walk_set = posture.walk.male
+        SetPedMovementClipset(ped, walk_set, 0.25)
+    end
+
+    local next_mouth = 0
+    while mine() do
+        local now = GetGameTimer()
+        if now - t0 >= plan.duration_ms then break end
+        if mouth and now >= next_mouth then
+            PlayFacialAnim(ped, Expression.MOUTH.anim, Expression.MOUTH.dict)
+            next_mouth = now + MOUTH_STEP_MS
+        end
+        -- Braços cruzados depois do gesto (ou logo, sem gesto), só a pé e parado.
+        if posture and posture.arms and not arms_on and (not gesture_end or now >= gesture_end)
+            and is_still(ped) then
+            arms_on = true
+            for _, a in ipairs(posture.arms) do
+                if acquire_dict(a.dict) then
+                    if GetAnimDuration(a.dict, a.anim) > 0 then
+                        loaded[#loaded + 1] = a.dict
+                        TaskPlayAnim(ped, a.dict, a.anim, 2.0, -2.0, -1, posture.arms_flag, 0.0, false, false, false)
+                        arms_dict, arms_anim = a.dict, a.anim
+                        break
+                    end
+                    release_dict(a.dict)
+                end
+            end
+        end
+        Wait(STEP_MS)
+    end
+
+    -- Desfaz só o que é desta expressão: uma mais nova no mesmo ped já assumiu as camadas.
+    if mine() then
+        ClearFacialIdleAnimOverride(ped)
+        if gesture_anim then StopAnimTask(ped, gesture_dict, gesture_anim, 2.0) end
+        if arms_anim then StopAnimTask(ped, arms_dict, arms_anim, 2.0) end
+        if body then TaskClearLookAt(ped) end
+    end
+    for _, d in ipairs(loaded) do release_dict(d) end
+    if walk_set then
+        -- O jeito de andar segura mais um pouco e volta ao padrão do ped (se ninguém trocou de novo).
+        local hold = posture.walk_hold_ms or 0
+        SetTimeout(hold, function()
+            if DoesEntityExist(ped) and (active[ped] == nil or active[ped] == gen) then ResetPedMovementClipset(ped, 0.25) end
+            release_clipset(walk_set)
+        end)
+    end
+    if active[ped] == gen then active[ped] = nil end
+    return gen
+end
+
+-- ---------------------------------------------------------------------------
+-- State bag do servidor
+-- ---------------------------------------------------------------------------
+local function entity_from_bag(bag)
+    local t0 = GetGameTimer()
+    local ent = GetEntityFromStateBagName(bag)
+    while ent == 0 and GetGameTimer() - t0 < 1000 do
+        Wait(50)
+        ent = GetEntityFromStateBagName(bag)
+    end
+    return ent
+end
+
+AddStateBagChangeHandler(Expression.BAG, nil, function(bag, _key, value)
+    if value == nil or not enabled() then return end
+    local sig = Expression.parse_signal(value)
+    if not sig then return end
+    CreateThread(function()
+        local ped = entity_from_bag(bag)
+        if ped == 0 or not DoesEntityExist(ped) or not IsEntityAPed(ped) or IsPedAPlayer(ped) then return end
+        local me = PlayerPedId()
+        if #(GetEntityCoords(ped) - GetEntityCoords(me)) > RANGE_M then return end
+        local target
+        if sig.target_src then
+            local player = GetPlayerFromServerId(sig.target_src)
+            if player ~= -1 then target = GetPlayerPed(player) end
+        end
+        local plan = Expression.plan_for_signal(sig, IsPedInAnyVehicle(ped, false))
+        local is_target = sig.target_src ~= nil and sig.target_src == GetPlayerServerId(PlayerId())
+        pcall(play, ped, plan, { target = target, speak = is_target, body = can_drive_body(ped) })
+    end)
+end)
+
+-- ---------------------------------------------------------------------------
+-- API: reação curta (greet, stare, scowl, insult, guard_alert)
+-- ---------------------------------------------------------------------------
+local function take_control(ped)
+    if not NetworkGetEntityIsNetworked(ped) then return true end
+    if NetworkGetEntityOwner(ped) == PlayerId() then return true end
+    NetworkRequestControlOfEntity(ped)
+    local t0 = GetGameTimer()
+    while not NetworkHasControlOfEntity(ped) do
+        if GetGameTimer() - t0 > CONTROL_TIMEOUT_MS then return false end
+        Wait(0)
+        NetworkRequestControlOfEntity(ped)
+    end
+    return true
+end
+
+---Reação de um ped a um alvo. Devolve true, ou false e o motivo.
+---@param ped integer
+---@param kind string greet | stare | scowl | insult | guard_alert
+---@param target? integer entidade alvo (padrão: o ped do jogador)
+---@param opts? { mood?: string, context?: string, duration_ms?: number }
+local function react(ped, kind, target, opts)
+    if not enabled() then return false, 'disabled' end
+    if type(ped) ~= 'number' or ped == 0 or not DoesEntityExist(ped) or not IsEntityAPed(ped) then return false, 'invalid_ped' end
+    if IsPedAPlayer(ped) or IsPedDeadOrDying(ped, true) then return false, 'invalid_ped' end
+    if kind == 'listen' or not Expression.is_kind(kind) then return false, 'invalid_kind' end
+    opts = type(opts) == 'table' and opts or {}
+    target = (type(target) == 'number' and target ~= 0 and DoesEntityExist(target)) and target or PlayerPedId()
+    local ok, why = cooldown:start(ped, GetGameTimer())
+    if not ok then return false, why end
+
+    CreateThread(function()
+        local in_car = IsPedInAnyVehicle(ped, false)
+        local plan = Expression.react_plan(kind, in_car and 'carro' or opts.context, opts)
+        -- Ped do mundo (entidade de missão: os da ponte, de outro recurso): nunca tomado nem limpo.
+        local ambient = not IsEntityAMissionEntity(ped) and not in_car
+        local body = ambient and take_control(ped) or can_drive_body(ped)
+        local was_walking = ambient and (IsPedWalking(ped) or IsPedRunning(ped))
+        if body and ambient then
+            SetBlockingOfNonTemporaryEvents(ped, true)
+            SetPedKeepTask(ped, true)
+            ClearPedTasks(ped)
+        end
+        pcall(play, ped, plan --[[@as table]], { target = target, speak = true, body = body })
+        if body and ambient and DoesEntityExist(ped) then
+            -- Devolve ao jogo: sem tarefa presa, eventos de volta e, se andava, volta a passear. Se outra
+            -- expressão assumiu o ped no meio, as tarefas ficam com ela (só a trava sai).
+            if active[ped] == nil then ClearPedTasks(ped) end
+            SetPedKeepTask(ped, false)
+            SetBlockingOfNonTemporaryEvents(ped, false)
+            if was_walking and active[ped] == nil then TaskWanderStandard(ped, 10.0, 10) end
+        end
+        cooldown:finish(ped)
+        cooldown:prune(GetGameTimer())
+    end)
+    return true
+end
+
+exports('react', react)
+
+-- Depuração (setr lw_expression_debug 1): /lw_expr <tipo> faz o ped mais próximo (8 m) reagir a você.
+RegisterCommand('lw_expr', function(_src, args)
+    if GetConvarInt('lw_expression_debug', 0) ~= 1 then return end
+    local me = PlayerPedId()
+    local pos = GetEntityCoords(me)
+    local best, best_d
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        if ped ~= me and not IsPedAPlayer(ped) then
+            local d = #(GetEntityCoords(ped) - pos)
+            if d < 8.0 and (not best_d or d < best_d) then best, best_d = ped, d end
+        end
+    end
+    if not best then return print('lw_expr: nenhum ped a menos de 8 m') end
+    local ok, why = react(best, args[1] or 'greet', me)
+    print(('lw_expr: %s %s'):format(args[1] or 'greet', ok and 'ok' or tostring(why)))
+end, false)

@@ -189,6 +189,8 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
 
 ## Pendências registradas
 
+- **Expressividade do NPC (feat/expressividade-npc), a conferir em jogo:** os nomes de gestos (`gestures@m|f@standing@casual`), rostos (`mood_*_1`), braços cruzados e jeitos de andar são cadeias de preferência: o aplicador usa o primeiro que existir e pula o resto em silêncio. O primeiro teste ao vivo deve dizer quais caem no fallback. Jeito de andar só no masculino (sem clipset feminino garantido). Base do reconhecimento na rua e dos seguranças (`exports.lw_bridge:react` e `server/expression.lua`).
+
 - **Consequências da morte de NPC (F3-03, revisão do #45; documento §6.2):** hoje a morte só muda o status e o livro demográfico, encerra os contratos (`death`) e cancela as cobranças ainda não entregues. Ficam pendentes:
   - **Herança:** contas, saldo e veículo do falecido.
   - ~~**Vaga de emprego** e **saída do domicílio**~~: feitos na parte 1 (migração 0024: `job_vacancies`, `business_successions`, `household_members.left_reason`). Falta preencher a vaga (hoje fica `open`) e resolver a sucessão (`pending`) junto com a herança.

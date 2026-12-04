@@ -1,10 +1,13 @@
 -- Conversa presencial (capacidade talk): o jogador, a até lw_talk_range_m de um NPC materializado que
 -- tem número (contato), abre uma caixa de texto (/falar ou tecla); o texto entra no MESMO pipeline do
 -- agente que o SMS usa (phone.message.inbound com channel "presencial"). A resposta volta como o
--- comando npc.say: legenda nativa + fala ambiente do ped (client/talk.lua). Sem áudio (TTS: backlog).
+-- comando npc.say: legenda nativa + fala ambiente do ped (client/talk.lua), com boca, rosto, olhar e gesto
+-- pelo tom (server/expression.lua -> client/expression.lua). Sem áudio (TTS: backlog).
 -- A lógica fica em modules/talk/*.lua; aqui só natives e net events.
 -- Convars: lw_talk_enabled (0), lw_talk_range_m (5.0), lw_talk_rate_ms (2000).
 local Speech = require 'modules.talk.speech'
+local Expression = require 'modules.talk.expression'
+local Express = require 'server.expression'
 local Talk = require 'modules.talk.service'
 local Throttle = require 'modules.throttle'
 local Qbox = require 'server.qbox'
@@ -32,11 +35,21 @@ function M.start(deps)
         local ped_net = deps.ped_net_of(say.npc_citizen_id)
         local entry = deps.directory:by_citizen(say.npc_citizen_id)
         local plan = Speech.plan(say, entry and entry.display_name or nil)
+        -- Boca, rosto, olhar e gesto pelo tom, durante a legenda inteira. Com o sinal no ar, a fala
+        -- ambiente sai pelo aplicador (no cliente do jogador alvo) e o client/talk.lua não repete.
+        local expressed = ped_net ~= nil and Express.express(ped_net, {
+            tone = say.tone,
+            speech = plan.speech,
+            target_src = src,
+            duration_ms = plan.total_ms + Expression.TAIL_MS,
+            talking = true,
+        }) or false
         TriggerClientEvent('lw_bridge:talk:say', src, {
             ped_net_id = ped_net,
             name = entry and entry.display_name or nil,
             parts = plan.parts,
             speech = plan.speech,
+            expressed = expressed,
         })
         return 'ok', nil, { shown = true, spoke = ped_net ~= nil }
     end)
@@ -75,6 +88,9 @@ function M.start(deps)
             return
         end
         local token = sessions:open(src, target.citizen_id, GetGameTimer())
+        -- Enquanto o jogador digita, o NPC olha para ele (e vira, se estiver a pé e parado).
+        local ped_net = deps.ped_net_of(target.citizen_id)
+        if ped_net then Express.express(ped_net, { kind = 'listen', target_src = src }) end
         TriggerClientEvent('lw_bridge:talk:prompt', src, token, target.entry.display_name)
     end)
 
