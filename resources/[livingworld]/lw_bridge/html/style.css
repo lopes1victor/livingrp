@@ -466,7 +466,11 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
 .gov-sumgrid > .span-2 { grid-column: span 2; } .gov-sumgrid > .span-3 { grid-column: span 3; } .gov-sumgrid > .span-all { grid-column: 1 / -1; }
 /* Linha com altura do vizinho: a lista distribui as linhas em vez de deixar um vão no fim do cartão. */
 .gov-sumgrid > .gov-card > :last-child { flex: 1 1 auto; }
-.gov-sumgrid .gov-log, .gov-sumgrid .gov-rows { display: flex; flex-direction: column; justify-content: space-evenly; }
+.gov-sumgrid .gov-log, .gov-sumgrid .gov-rows { display: flex; flex-direction: column; }
+.gov-sumgrid .gov-log { justify-content: flex-start; }
+.gov-sumgrid .gov-rows { justify-content: space-evenly; }
+/* Pessoas: cada cartão na própria altura (Governador e Vice não têm pasta nem telefone). */
+.gov-people-grid { align-items: start; }
 .gov-countdown { display: flex; align-items: center; gap: 14px; padding-bottom: 12px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .gov-countdown-num { font-size: 40px; font-weight: 700; color: var(--accent); line-height: 1; min-width: 56px; }
 .gov-quick { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
@@ -486,9 +490,15 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
 /* Resumo: faixa compacta dos indicadores sem série; orientação das bancadas; assembleia larga. */
 .gov-kstrip { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
 .gov-kstrip-item { flex: 1 1 180px; display: flex; align-items: baseline; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; min-width: 0; }
+.gov-kstrip-item .gov-kpi-label, .gov-kstrip-item b { white-space: nowrap; flex: 0 0 auto; }
 .gov-kstrip-item b { font-size: 18px; font-weight: 650; }
 .gov-kstrip-item b.neg { color: var(--bad); }
 .gov-kstrip-item .gov-meta { font-size: 12px; margin-left: auto; text-align: right; }
+/* Janela estreita (1366): a nota desce para baixo do número em vez de quebrar em várias linhas ao lado. */
+@media (max-width: 1700px) {
+  .gov-kstrip-item { flex-wrap: wrap; row-gap: 2px; }
+  .gov-kstrip-item .gov-meta { flex: 1 0 100%; margin-left: 0; text-align: left; }
+}
 .gov-ldots { display: flex; gap: 5px; margin-bottom: 3px; }
 .gov-ldots i { width: 10px; height: 10px; border-radius: 50%; background: var(--faint); }
 .gov-ldots i.ok { background: var(--ok); } .gov-ldots i.bad { background: var(--bad); }

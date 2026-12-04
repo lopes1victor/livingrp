@@ -1026,7 +1026,7 @@
     var items = arr(b.items);
     return h('div', { class: 'gov-stack' }, [
       h('div', { class: 'gov-dash-title', text: b.title + ' (' + items.length + ')' }),
-      items.length ? h('div', { class: 'gov-grid cols-auto' }, items.map(personCard)) : empty('Ninguém no cargo.'),
+      items.length ? h('div', { class: 'gov-grid cols-auto gov-people-grid' }, items.map(personCard)) : empty('Ninguém no cargo.'),
     ]);
   }
   function feedBlock(b) {
@@ -1785,7 +1785,10 @@
       if (!b || typeof b !== 'object') return;
       var el = dashBlock(b, ctx);
       if (!el) return;
-      if (narrowKinds[b.kind]) {
+      if (b.kind === 'seats' && ctx.view === 'people') {
+        // Pessoas: a Assembleia ocupa a linha toda, como em Projetos (hemiciclo ao lado da lista).
+        pair = null; out.appendChild(seatsBlockV2(b, true));
+      } else if (narrowKinds[b.kind]) {
         if (!pair) { pair = h('div', { class: 'gov-grid cols-2', style: 'align-items:start' }); out.appendChild(pair); }
         pair.appendChild(el);
         if (pair.children.length === 2) pair = null;
