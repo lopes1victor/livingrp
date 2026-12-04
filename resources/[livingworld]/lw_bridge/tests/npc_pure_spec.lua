@@ -77,9 +77,9 @@ describe('spawnpick (ponto escondido)', function()
 
     it('limita a quantidade de candidatos aceitos do cliente', function()
         local many = {}
-        for i = 1, 40 do many[i] = cand() end
+        for i = 1, 70 do many[i] = cand() end
         local picks, why = SpawnPick.pick(many, ctx)
-        assert.are.equal(30, #picks)
+        assert.are.equal(60, #picks)
         assert.are.equal(1, why.excesso)
     end)
 

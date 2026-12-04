@@ -3,7 +3,7 @@
 -- Recebe do orquestrador (server/physical/main.lua) um contexto C com os ajudantes:
 --   C.set_drive, C.apply_event, C.finish, C.stale, C.emit_state, C.deadline_passed,
 --   C.player_coords, C.client_call, C.nobody_near, C.visible_to_someone, C.get_source,
---   C.position_interval_ms, C.log
+--   C.position_interval_ms, C.log, C.cfg, C.players_in_bucket
 -- A ponte só executa e reporta; o motor decide o que fazer com cada resultado.
 local Style = require 'modules.physical.style'
 local Park = require 'modules.physical.park'
@@ -12,6 +12,8 @@ local Fsm = require 'modules.physical.fsm'
 local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
 local Arrival = require 'modules.physical.arrival'
+local Drift = require 'modules.physical.drift'
+local SpawnPick = require 'modules.physical.spawnpick'
 
 local M = {}
 
@@ -31,10 +33,11 @@ local function owner_src(entry)
 end
 
 ---Publica a tarefa de direção (e guarda para reaplicar na escada de stuck).
-local function publish(C, entry, dest, st, arrive_radius_m)
+local function publish(C, entry, dest, st, arrive_radius_m, avoid_highways)
     entry.drive_intent = {
         op = 'longrange', x = dest.x, y = dest.y, z = dest.z,
-        speed = st.speed, flags = st.flags, stop_range = Style.stop_range(arrive_radius_m, st.name),
+        speed = st.speed, flags = avoid_highways and Style.avoid_highways(st.flags) or st.flags,
+        stop_range = Style.stop_range(arrive_radius_m, st.name),
         ability = st.ability, aggressiveness = st.aggressiveness,
     }
     C.set_drive(entry, entry.drive_intent)
@@ -92,9 +95,104 @@ local function snap_to_road(C, entry, dest)
     return dest
 end
 
+---Move carro (ou ped) para `to` e confirma em 2 s (SetEntityCoords é context RPC: só roda com dono).
+local function teleport(entry, to, heading)
+    local main = entry.veh or entry.ped
+    if not Spawn.exists(main) then return false end
+    SetEntityCoords(main, to.x, to.y, to.z + 0.5, false, false, false, false)
+    SetEntityHeading(main, heading or 0.0)
+    local t0 = GetGameTimer()
+    while GetGameTimer() - t0 < 2000 do
+        Wait(200)
+        if not Spawn.exists(main) then return false end
+        local c = GetEntityCoords(main)
+        if geo.dist2d({ x = c.x, y = c.y }, to) < 5.0 then return true end
+    end
+    return false
+end
+
+---Busca do jogador que se afasta dele (bug do Carlos, 04/12): sem ninguém vendo o carro, sonda nós
+---escondidos entre o carro e o jogador (mesmas regras do npc.materialize: fora da visão, sem rodovia,
+---sem rota longa) e põe o carro no melhor, mais perto do jogador. Devolve { from, to, distance_m } ou nil.
+---O carro fica FREADO durante a sonda (op 'stop'; quem chama republica a direção, com ou sem
+---reposicionamento) e a posição de onde ele sai é conferida de novo logo antes do teleporte: a sonda e
+---as checagens de visão levam segundos, e um carro andando podia entrar na vista de alguém nesse meio.
+local function reposition_locked(C, entry, job, src)
+    local cfg = C.cfg
+    local snap = Spawn.snapshot(entry.ped, entry.veh)
+    local me = C.player_coords(src)
+    if not cfg or not snap or not me then return nil end
+    -- ninguém perto nem vendo o carro onde ele está (nunca some à vista)
+    if not C.nobody_near(entry, snap.coords) or C.visible_to_someone(entry, snap.coords) then return nil end
+    if C.stale(job) then return nil end
+    if entry.health then entry.health:stop_drive() end
+    C.set_drive(entry, { op = 'stop' })
+    local anchor = SpawnPick.push_anchor(snap.coords, me, cfg.min_spawn_m + 10.0, cfg.min_spawn_m + 80.0)
+    local raw = C.client_call('lw_bridge:physical:probe', src, cfg.probe_timeout_ms, { anchor = anchor, n = 30 })
+    if C.stale(job) or type(raw) ~= 'table' then return nil end
+    me = C.player_coords(src) or me
+    local others, positions = {}, {}
+    for _, pl in ipairs(C.players_in_bucket(entry.bucket or 0)) do
+        positions[#positions + 1] = pl.coords
+        if pl.src ~= src then others[#others + 1] = pl.coords end
+    end
+    local picks = SpawnPick.pick(raw, {
+        player = me, anchor = anchor, others = others,
+        min_spawn_m = cfg.min_spawn_m, max_spawn_m = cfg.max_spawn_m, max_snap_m = cfg.max_snap_m,
+    })
+    local cur = geo.dist(snap.coords, me)
+    local checked = 0
+    for _, pick in ipairs(picks) do
+        if pick.dist_player_m < cur - 50.0 and SpawnPick.still_hidden(pick.coords, positions, cfg.min_spawn_m) then
+            checked = checked + 1
+            if checked > 3 then break end
+            if not C.visible_to_someone(entry, pick.coords) then
+                if C.stale(job) then return nil end
+                -- origem conferida de novo, com a posição de agora (o carro pode ter andado até frear)
+                local now_snap = Spawn.snapshot(entry.ped, entry.veh)
+                if not now_snap or not C.nobody_near(entry, now_snap.coords)
+                    or C.visible_to_someone(entry, now_snap.coords) then
+                    return nil
+                end
+                if C.stale(job) then return nil end
+                if not teleport(entry, pick.coords, pick.heading) then return nil end
+                return { from = round3(now_snap.coords), to = round3(pick.coords),
+                    distance_m = geo.round(geo.dist(now_snap.coords, pick.coords), 1) }
+            end
+        end
+    end
+    return nil
+end
+
+---Reposicionamento com exclusão mútua com a escada de stuck (entry.recovering): os dois teleportam.
+function M.reposition(C, entry, job, src)
+    if entry.recovering then return nil end
+    entry.recovering = true
+    local ok, r = pcall(reposition_locked, C, entry, job, src)
+    entry.recovering = false
+    if not ok then error(r, 0) end
+    return r
+end
+
 ---------------------------------------------------------------------------
 -- npc.drive_to
 ---------------------------------------------------------------------------
+---Busca do jogador: vai até ele na rua (target_citizenid) SEM ninguém a bordo. Corrida com passageiro
+---(e o rush dela) mantém a rota de sempre, inclusive pela via expressa.
+---@param p table payload normalizado do npc.drive_to
+---@return boolean
+function M.is_pickup(p)
+    return p.target_citizenid ~= nil and p.passenger_citizenid == nil
+end
+
+---Flags da tarefa longrange do drive_to (busca: evita rodovias).
+---@param p table
+---@return integer
+function M.drive_flags(p)
+    local st = Style.resolve(p.driving_style)
+    return M.is_pickup(p) and Style.avoid_highways(st.flags) or st.flags
+end
+
 function M.run_drive(C, entry, job, p)
     local st = Style.resolve(p.driving_style)
     local dest = p.destination
@@ -112,7 +210,11 @@ function M.run_drive(C, entry, job, p)
 
     entry.recovery = entry.recovery or Recovery.new()
     entry.recovery:reset_drive() -- novo comando: escada, sondas e saltos do zero
-    publish(C, entry, dest, st, p.arrive_radius_m)
+    -- busca do jogador (alvo na rua, sem passageiro): a rota evita a via expressa e o carro que se
+    -- afasta do jogador é reposicionado sem testemunha antes de sair do escopo (bug do Carlos, 04/12)
+    local pickup = M.is_pickup(p)
+    local drift = pickup and Drift.new() or nil
+    publish(C, entry, dest, st, p.arrive_radius_m, pickup)
     entry.health:start_drive(GetGameTimer(), st.stuck_window_ms)
     entry.stuck_window_ms = st.stuck_window_ms
     entry.drive_dest = dest
@@ -138,10 +240,31 @@ function M.run_drive(C, entry, job, p)
                 dest = snap_to_road(C, entry, c)
                 if C.stale(job) then return end
                 entry.drive_dest = dest
-                publish(C, entry, dest, st, p.arrive_radius_m)
+                publish(C, entry, dest, st, p.arrive_radius_m, pickup)
             end
         end
         local snap = Spawn.snapshot(entry.ped, entry.veh)
+        if drift and snap and not entry.recovering and entry.target_src then
+            local pc = C.player_coords(entry.target_src)
+            if pc and drift:observe(now, geo.dist2d(snap.coords, pc)) == 'drifting' then
+                local moved = M.reposition(C, entry, job, entry.target_src)
+                if C.stale(job) then return end
+                snap = Spawn.snapshot(entry.ped, entry.veh) or snap
+                drift:repositioned(geo.dist2d(snap.coords, C.player_coords(entry.target_src) or pc))
+                if moved then
+                    C.log('info', ('%s: afastava-se do jogador; reposicionado sem testemunha (%.0f m)')
+                        :format(entry.citizen_id, moved.distance_m))
+                    entry.recovery:reset_ladder()
+                else
+                    C.log('info', ('%s: afastava-se do jogador; sem ponto escondido para reposicionar'):format(entry.citizen_id))
+                end
+                -- o reposicionamento freia o carro durante a sonda: volta a dirigir nos dois casos
+                if Fsm.is_moving(entry.state) then
+                    publish(C, entry, dest, st, p.arrive_radius_m, pickup)
+                    if entry.health then entry.health:start_drive(GetGameTimer(), st.stuck_window_ms) end
+                end
+            end
+        end
         if snap and not entry.recovering then
             local remaining = geo.dist(snap.coords, dest)
             if remaining <= p.arrive_radius_m then
@@ -249,19 +372,8 @@ local function try_jump(C, entry)
     if not to then return nil end
     -- ninguém perto nem vendo o ponto de chegada
     if not C.nobody_near(entry, to) or C.visible_to_someone(entry, to) then return nil end
-    -- SetEntityCoords é context RPC: só roda com dono -> confirmar em 2 s
-    local main = entry.veh or entry.ped
-    SetEntityCoords(main, to.x, to.y, to.z + 0.5, false, false, false, false)
-    SetEntityHeading(main, to.heading)
-    local t0 = GetGameTimer()
-    while GetGameTimer() - t0 < 2000 do
-        Wait(200)
-        local c = GetEntityCoords(main)
-        if geo.dist2d({ x = c.x, y = c.y }, to) < 5.0 then
-            return { from = round3(snap.coords), to = round3(to), distance_m = geo.round(geo.dist(snap.coords, to), 1) }
-        end
-    end
-    return nil
+    if not teleport(entry, to, to.heading) then return nil end
+    return { from = round3(snap.coords), to = round3(to), distance_m = geo.round(geo.dist(snap.coords, to), 1) }
 end
 
 ---Veredito `stuck` do monitor: sobe um degrau da escada.

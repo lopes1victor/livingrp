@@ -39,6 +39,7 @@ ui_page 'html/index.html'
 -- Módulos puros que o cliente carrega pelo require do ox_lib, e os arquivos da NUI.
 files {
     'modules/gov/menu.lua',
+    'modules/physical/roadnode.lua', -- flags de nó de estrada (client/physical/main.lua)
     'modules/gov/view.lua',
     'html/index.html',
     'html/style.css',

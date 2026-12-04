@@ -768,7 +768,7 @@ describe('revisão: saídas sem laço, teto real, reescala, recusa de configura�
     await outbox.report((await current(u!.id)).id, { status: 'rejected', detail: 'vehicle_type_unknown' });
     expect((await unit(u!.id)).status).toBe('gone');
     const a = await pool.query(`SELECT detail FROM system_alerts WHERE kind = 'police.patrol_spawn_failed'`);
-    expect(a.rows).toEqual([{ detail: { unit_id: u!.id, detail: 'vehicle_type_unknown', ped_model: 's_m_y_cop_01', vehicle_model: 'police' } }]);
+    expect(a.rows).toEqual([{ detail: { unit_id: u!.id, detail: 'vehicle_type_unknown', ped_model: 'csb_cop', vehicle_model: 'police' } }]);
     await pool.query(`UPDATE police_patrol_units SET updated_at = now() - interval '5 minutes' WHERE id = $1`, [u!.id]);
     await tick();
     expect(await liveUnits()).toEqual([]);
