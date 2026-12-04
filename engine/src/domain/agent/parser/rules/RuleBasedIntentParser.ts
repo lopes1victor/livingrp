@@ -61,8 +61,9 @@ const CANCEL_RE = /\b(?:cancela|cancele|cancelar|cancelou|deixa para la|nao prec
 // com segurança e o NPC espera o passageiro descer. Só frases de parada explícitas ("para aqui").
 const STOP_RE = /\b(?:pode parar|(?:para|pare|parar) (?:aqui|ai|ali|ja|agora|o carro)|encosta(?:r)?|encoste|chega de andar)\b/;
 // Frases que parecem parada mas não são ("não precisa parar", "pode parar no posto antes?", "pare de me
-// mandar mensagem"): negação, "parar de" e "parar em/no/na <lugar>" nunca cancelam a corrida.
-const NOT_STOP_RE = /\bnao\b|\b(?:pare|parar|para) (?:de|no|na|nos|nas|em|antes|depois|pra|para|ate|um|uma)\b|\bpode parar (?:no|na|nos|nas|em|antes|depois|de|pra|para|ate|um|uma)\b/;
+// mandar mensagem"): negação ANCORADA no verbo ("não para", "não precisa parar"; "para aqui, não aguento mais"
+// continua sendo parada), "parar de" e "parar em/no/na <lugar>" nunca cancelam a corrida.
+const NOT_STOP_RE = /\bnao (?:(?:precisa|preciso|quero|vou|pode|tem que|e preciso) )?(?:que )?(?:pare|parar|para|encosta|encostar|encoste)\b|\b(?:pare|parar|para) (?:de|no|na|nos|nas|em|antes|depois|pra|para|ate|um|uma)\b|\bpode parar (?:no|na|nos|nas|em|antes|depois|de|pra|para|ate|um|uma)\b/;
 const isStop = (c: string): boolean => !NOT_STOP_RE.test(c) && STOP_RE.test(c);
 const QUIT_EMPLOYER_RE =
   /\b(?:(?:voce )?esta demitido|voce foi demitido|vou te demitir|te demito|nao preciso mais (?:de voce|dos seus servicos))\b/;

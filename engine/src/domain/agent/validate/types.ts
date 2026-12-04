@@ -156,8 +156,6 @@ export interface ValidatorConfig {
   rushMaxPerDay: number;
   /** Minutos para o NPC dormindo acordar e sair, quando o patrão pede (bug 2). */
   wakeUpMinutes: number;
-  /** Sobreaviso 24 h do motorista para o patrão (bug 2): o pedido dele ignora o R03 (padrão ligado). */
-  employerOnCall: boolean;
 }
 
 export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
@@ -177,7 +175,6 @@ export const DEFAULT_VALIDATOR_CONFIG: ValidatorConfig = {
   rushEnabled: false,
   rushMaxPerDay: 3,
   wakeUpMinutes: 10,
-  employerOnCall: true,
 };
 
 export type Outcome = 'accept' | 'decline' | 'negotiate' | 'clarify' | 'reply_only';
@@ -269,7 +266,7 @@ export interface ReplyFacts {
   deflect?: boolean;
   /** R04 por sono: o template diz que está dormindo (bug 2). */
   unavailable?: 'sleeping';
-  /** Aceite de um pedido do patrão com o NPC dormindo: a resposta abre com "tava dormindo". */
+  /** Pedido do patrão com o NPC dormindo (aceite ou negociação de hora extra): a resposta abre com "tava dormindo". */
   woke_up?: boolean;
 }
 

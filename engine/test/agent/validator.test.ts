@@ -150,7 +150,7 @@ describe('Validator: um caso por código de recusa', () => {
   const cases: Array<{ code: ReasonCode; outcome: Decision['outcome']; d: () => Decision }> = [
     { code: 'R01_UNKNOWN_REQUESTER', outcome: 'decline', d: () => run('vem me buscar na prefeitura', {}, { known_contact: false }) },
     { code: 'R02_NO_ACTIVE_CONTRACT', outcome: 'decline', d: () => run('vem me buscar na prefeitura', {}, { has_active_contract: false }) },
-    { code: 'R03_OFF_SHIFT', outcome: 'decline', d: () => run('vem me buscar na prefeitura', { on_shift: false }) },
+    { code: 'R03_OFF_SHIFT', outcome: 'negotiate', d: () => run('vem me buscar na prefeitura', { on_shift: false }) },
     { code: 'R04_NPC_UNAVAILABLE', outcome: 'decline', d: () => run('vem me buscar na prefeitura', { status: 'missing' }) },
     {
       code: 'R05_MOVEMENT_TASK_ACTIVE',
@@ -205,11 +205,12 @@ describe('Validator: um caso por código de recusa', () => {
     expect(checkReply(text, d)).toEqual([]);
   });
 
-  it('R03 expõe o fim do expediente nos fatos e na resposta (CAU-01)', () => {
+  it('R03 expõe o fim do expediente nos fatos; o patrão recebe a oferta de hora extra, não recusa seca (CAU-01)', () => {
     const d = run('vem me buscar na prefeitura', { on_shift: false });
+    expect(d.outcome).toBe('negotiate');
     expect(d.reply_facts.shift_ends_at).toBe('2026-12-03T20:00:00.000Z');
     const text = replyOf(d);
-    expect(text).toContain('20:00');
+    expect(text).toContain('hora extra');
     expect(checkReply(text, d)).toEqual([]);
   });
 
@@ -286,11 +287,11 @@ describe('Validator: causalidade e IA propõe', () => {
       clock,
       CFG,
     );
-    expect(d.outcome).toBe('decline');
+    expect(d.outcome).toBe('negotiate'); // patrão fora do expediente: hora extra pelo valor da regra
     expect(d.plan).toEqual([]);
-    expect(d.counter_offer).toBeUndefined();
+    expect(d.counter_offer).toMatchObject({ topic: 'overtime_fee', amount_cents: CFG.overtimeFeeCents });
     expect(JSON.stringify(d)).not.toContain('100000');
-    expect(replyOf(d)).not.toMatch(/1000|R\$/);
+    expect(replyOf(d)).not.toMatch(/1000/);
   });
 
   it('NEGOTIATE usa o valor da regra, nunca o proposto pelo parser', () => {

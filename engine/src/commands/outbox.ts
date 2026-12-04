@@ -550,8 +550,11 @@ export class CommandOutbox {
                  CASE
                    WHEN delivered_at IS NOT NULL THEN
                      CASE WHEN delivered_at + make_interval(secs => coalesce(
+                            -- npc.dematerialize: a ponte só força o apagamento depois de 2x timeout_s; o motor
+                            -- não pode desistir antes dela (senão o alerta e o reenvio saem à toa).
                             CASE WHEN jsonb_typeof(payload -> 'timeout_s') = 'number'
-                                 THEN (payload ->> 'timeout_s')::double precision END,
+                                 THEN (payload ->> 'timeout_s')::double precision
+                                      * (CASE WHEN type = 'npc.dematerialize' THEN 2 ELSE 1 END) END,
                             ($4::jsonb ->> type)::double precision, 600) + $3) <= now()
                           THEN 'execution_timeout' END
                    WHEN type = ANY($1::text[]) THEN

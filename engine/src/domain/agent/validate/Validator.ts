@@ -300,7 +300,7 @@ class TurnValidator {
     // ADR 0013 §3.2: pergunta meta ('você é um NPC?') = SMALL_TALK que o template deflete.
     if (outcome === 'reply_only' && this.a.intents.length === 1 && this.a.intents.every(isMeta)) f.deflect = true;
     if (this.verdicts.some((v) => v.unavailable)) f.unavailable = 'sleeping';
-    if (outcome === 'accept' && this.verdicts.some((v) => v.woke)) f.woke_up = true;
+    if ((outcome === 'accept' || outcome === 'negotiate') && this.verdicts.some((v) => v.woke)) f.woke_up = true;
     if (this.verdicts.some((v) => v.reason === 'R03_OFF_SHIFT') && this.a.snap.shift_ends_at) {
       f.shift_ends_at = this.a.snap.shift_ends_at;
     }
@@ -565,15 +565,17 @@ class TurnValidator {
     const wantsRush = cfg.rushEnabled && (it.urgency === 'high' || it.urgency === 'emergency');
     const rush = wantsRush && (req.rush_requests_today ?? 0) < cfg.rushMaxPerDay;
     const rushV: Pick<Verdict, 'rush'> = wantsRush ? { rush: rush ? 'granted' : 'refused' } : {};
-    // 5) R03 expediente. O motorista pessoal fica de sobreaviso 24 h para o patrão (o empregador do
-    // contrato): fora do expediente ou dormindo, o pedido dele passa pelo R03 (sem recusa nem hora
-    // extra); o custo é a irritação de ser acordado (DecisionCommitter). Os demais seguem o R03.
-    const onCall = cfg.employerOnCall && req.has_active_contract;
-    if (!snap.on_shift && !onCall && !this.a.approved?.overtime) {
-      if ((it.urgency === 'high' || it.urgency === 'emergency') && cfg.allowOvertimeNegotiation) {
+    // 5) R03 expediente. O patrão (empregador do contrato) nunca recebe recusa seca fora do expediente:
+    // vai para a negociação de hora extra (overtime_fee), acordado ou dormindo (dormindo, o NPC acorda,
+    // abre com "tava dormindo" e o ETA soma o tempo de acordar). Quem não é o patrão só negocia com
+    // urgência e a flag allowOvertimeNegotiation; senão R03 recusa.
+    if (!snap.on_shift && !this.a.approved?.overtime) {
+      const urgent = it.urgency === 'high' || it.urgency === 'emergency';
+      if (req.has_active_contract || (urgent && cfg.allowOvertimeNegotiation)) {
         return {
           outcome: 'negotiate',
           reason: 'R03_OFF_SHIFT',
+          ...(woke ? { woke: true } : {}),
           counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents },
           offer: this.newOffer('overtime_fee', { amount_cents: cfg.overtimeFeeCents, unit: 'request' }, this.replayable()),
         };

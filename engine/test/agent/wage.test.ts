@@ -368,8 +368,8 @@ describe('OFR-05: confirmação junto com outro pedido no mesmo turno', () => {
   it('emprego: o contrato fecha mesmo se a busca for recusada (fora do expediente), e a resposta diz por quê', async () => {
     const offer = await jobOffer();
     const { d } = withLocations('sim, vem me buscar', here, { on_shift: false }, [offer]);
-    expect(d).toMatchObject({ outcome: 'accept', plan: [], job_action: { kind: 'accept_job' }, followup: { outcome: 'decline', reasons: ['R03_OFF_SHIFT'] } });
-    expect(reply(d)).toMatch(/por dia\. Hoje não dá/);
+    expect(d).toMatchObject({ outcome: 'accept', plan: [], job_action: { kind: 'accept_job' }, followup: { outcome: 'negotiate', reasons: ['R03_OFF_SHIFT'] } });
+    expect(reply(d)).toMatch(/por dia/);
   });
 
   it('hora extra viva: confirmação + outro pedido pede uma coisa de cada vez e não resolve nada', async () => {

@@ -424,6 +424,18 @@ describe('entrega, teto de execução e reconciliação (deadline = prazo para c
     expect((await graceful.pending(BigInt(after))).map((c) => c.id)).toEqual([cmd.id]);
   });
 
+  it('npc.dematerialize: o teto de execução é 2x o timeout_s do payload (a ponte só força o apagamento depois disso)', async () => {
+    const out = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
+    const after = await maxSeq();
+    const cmd = await out.enqueue({ ...dematerialize(), payload: { ...dematerialize().payload, timeout_s: 1 } });
+    await out.pending(BigInt(after));
+    // Passou de 1x (1 s) mas não de 2x (2 s): o motor ainda espera a ponte.
+    await new Promise((r) => setTimeout(r, 1400));
+    expect(await out.expireOverdue()).not.toContain(cmd.id);
+    await new Promise((r) => setTimeout(r, 800));
+    expect(await out.expireOverdue()).toContain(cmd.id);
+  });
+
   it('entregue e sem resultado além do teto → failed/execution_timeout incerto; resultado tardio reconcilia', async () => {
     const seen: CommandResultContext[] = [];
     const strict = new CommandOutbox({
