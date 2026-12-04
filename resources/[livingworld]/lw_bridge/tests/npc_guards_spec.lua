@@ -465,6 +465,8 @@ describe('segurança a pé: laço do servidor', function()
         assert.is_nil(calls.finish)
         assert.is_true(me.on_foot)
         assert.are.same({ 'escort', 'exit', 'bodyguard' }, ops(calls.drives))
+        assert.are.equal(1, calls.drives[3].side)
+        assert.are.equal(502, calls.drives[3].door_veh) -- carro do líder (ent 2 + 500 no fake)
     end)
 
     it('2º carro: lado 2; sem protect_citizenid o segurança nunca desce', function()
@@ -481,6 +483,7 @@ describe('segurança a pé: laço do servidor', function()
             leader_citizen_id = LEADER, follow_citizen_id = FRONT, protect_citizenid = GOV })))
         assert.are.equal('bodyguard', calls.drives[3].op)
         assert.are.equal(2, calls.drives[3].side)
+        assert.is_nil(calls.drives[3].door_veh) -- só o 1º carro abre a porta
 
         clock.now = 0
         state.in_veh[1001], state.driver[1] = 1, 1001

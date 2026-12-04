@@ -13,6 +13,7 @@ local DEST_NODES = 8      -- nós mais próximos examinados para o destino (pula
 
 local RoadNode = require 'modules.physical.roadnode'
 local Guard = require 'modules.physical.guard'
+local Door = require 'modules.physical.door'
 
 ---Flags do nó de estrada mais próximo do ponto (GET_VEHICLE_NODE_PROPERTIES; nil = não carregado).
 local function node_flags(pos)
@@ -182,6 +183,101 @@ local function bodyguard(ped, target, side)
     end
 end
 
+---------------------------------------------------------------------------
+-- Segurança abre a porta do carro oficial (capacidade guards; modules/physical/door.lua). Local ao
+-- dono do segurança: o servidor só informa o carro (door_veh no bodyguard). Nunca bloqueia o embarque:
+-- qualquer falha solta o segurança de volta ao bodyguard, sem teleporte.
+---------------------------------------------------------------------------
+local DOOR_DICT, DOOR_ANIM = 'anim@mp_player_intmenu@key_fob@', 'fob_click'
+local door_cer = {}      -- net do segurança -> { m, veh, door, stand }
+local door_last_end = {} -- net do segurança -> GetGameTimer do fim da última cerimônia
+
+local function door_end(net, ped)
+    local c = door_cer[net]
+    if not c then return end
+    if c.m:needs_close() and DoesEntityExist(c.veh) then SetVehicleDoorShut(c.veh, c.door.index, false) end
+    door_cer[net] = nil
+    door_last_end[net] = GetGameTimer()
+    applied[net] = nil -- reaplica a intenção vigente (bodyguard, ou o enter do servidor)
+end
+
+local function door_start(net, ped, veh, gov)
+    local vc = GetEntityCoords(veh)
+    local door = Door.choose({ x = vc.x, y = vc.y }, GetEntityHeading(veh), GetEntityCoords(gov))
+    local bone = GetEntityBoneIndexByName(veh, door.bone)
+    local m = Door.new(GetGameTimer(), bone ~= -1)
+    local stand
+    if bone ~= -1 then
+        local dp = GetWorldPositionOfEntityBone(veh, bone)
+        stand = Door.stand_point({ x = dp.x, y = dp.y, z = dp.z }, { x = vc.x, y = vc.y })
+        ungroup(ped) -- membro do grupo seguiria o governador em vez de ir à porta
+        RequestAnimDict(DOOR_DICT)
+    end
+    door_cer[net] = { m = m, veh = veh, door = door, stand = stand }
+end
+
+local function door_act(net, ped, c, a)
+    local k = a[1]
+    if k == 'go' then
+        TaskFollowNavMeshToCoord(ped, c.stand.x + 0.0, c.stand.y + 0.0, c.stand.z + 0.0, 1.0, -1, 0.5, 0, 0.0)
+    elseif k == 'face' then
+        TaskTurnPedToFaceEntity(ped, c.veh, 1000)
+    elseif k == 'open' then
+        if HasAnimDictLoaded(DOOR_DICT) then TaskPlayAnim(ped, DOOR_DICT, DOOR_ANIM, 4.0, -4.0, 800, 48, 0.0, false, false, false) end
+        SetVehicleDoorOpen(c.veh, c.door.index, false, false)
+    elseif k == 'close' then
+        SetVehicleDoorShut(c.veh, c.door.index, false)
+    elseif k == 'release' then
+        door_end(net, ped)
+    end
+end
+
+CreateThread(function()
+    while true do
+        Wait(next(door_cer) and 250 or 500)
+        local now = GetGameTimer()
+        for net in pairs(tracked) do
+            local ped = entity_from_net(net)
+            local mine = ped ~= 0 and DoesEntityExist(ped) and NetworkGetEntityOwner(ped) == PlayerId()
+            local c = door_cer[net]
+            if c and not mine then
+                door_end(net, ped)
+            elseif c then
+                local st = Entity(ped).state['lw:drive']
+                local gov = type(st) == 'table' and entity_from_net(st.target) or 0
+                local gov_ok = gov ~= 0 and DoesEntityExist(gov)
+                local veh_ok = DoesEntityExist(c.veh)
+                local s = { now = now, gov_present = gov_ok, veh_ok = veh_ok, guard_alive = not IsPedDeadOrDying(ped, true), gov_in_veh = false }
+                if gov_ok and veh_ok then
+                    local vc = GetEntityCoords(c.veh)
+                    s.gov_dist_veh = #(GetEntityCoords(gov) - vc)
+                    s.gov_in_veh = GetVehiclePedIsIn(gov, false) == c.veh
+                    if c.stand then
+                        s.guard_dist_stand = #(GetEntityCoords(ped) - vector3(c.stand.x, c.stand.y, c.stand.z))
+                    end
+                end
+                for _, a in ipairs(c.m:step(s)) do
+                    if door_cer[net] then door_act(net, ped, c, a) end
+                end
+            elseif mine then
+                local st = Entity(ped).state['lw:drive']
+                local veh = type(st) == 'table' and st.op == 'bodyguard' and entity_from_net(st.door_veh) or 0
+                local gov = veh ~= 0 and entity_from_net(st.target) or 0
+                if veh ~= 0 and gov ~= 0 and DoesEntityExist(veh) and DoesEntityExist(gov)
+                    and GetVehiclePedIsIn(gov, false) == 0 and GetVehiclePedIsIn(ped, false) == 0 then
+                    local vc = GetEntityCoords(veh)
+                    local ok = Door.should_start({
+                        now = now, gov_on_foot = true,
+                        gov_dist_veh = #(GetEntityCoords(gov) - vc), veh_speed = GetEntitySpeed(veh),
+                        guard_dist_veh = #(GetEntityCoords(ped) - vc), last_end = door_last_end[net],
+                    })
+                    if ok then door_start(net, ped, veh, gov) end
+                end
+            end
+        end
+    end
+end)
+
 ---Aplica a intenção. Devolve false quando ainda não dá (alvo da escolta fora do escopo deste
 ---cliente): a mesma rev é tentada de novo no próximo ciclo.
 local function apply(ped, st)
@@ -342,7 +438,9 @@ CreateThread(function()
                 reported_dead[net], last_route[net] = nil, nil
             elseif NetworkGetEntityOwner(ped) == PlayerId() then
                 local st = Entity(ped).state['lw:drive']
-                if type(st) == 'table' and applied[net] ~= st.rev then
+                -- ordem nova do servidor (ex.: enter, o governador embarcou) vale mais que a cerimônia da porta
+                if door_cer[net] and type(st) == 'table' and st.op ~= 'bodyguard' then door_end(net, ped) end
+                if type(st) == 'table' and applied[net] ~= st.rev and not door_cer[net] then
                     applied[net] = st.rev
                     if apply(ped, st) == false then applied[net] = nil end
                 end
