@@ -143,9 +143,9 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
-    // Economia dos NPCs (ADR 0008 §10). DESLIGADA por padrão até a calibração de preços, salários
-    // e renda mínima (decisão de produto no #58): sem ela, os domicílios sem renda são despejados
-    // em poucas semanas. Valores ilustrativos; tabela de preços em JSON parcial.
+    // Economia dos NPCs (ADR 0008 §10). DESLIGADA por padrão; a calibração do F4-01 (preços,
+    // renda mínima, consumo discricionário e faixa da E5; docs/economia-calibracao.md) a deixa
+    // pronta para ligar. Tabela de preços em JSON parcial sobre os padrões de prices.ts.
     LW_ECON_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')
@@ -162,10 +162,12 @@ export const configFields = z
         }
       }),
     LW_ECON_WAGE_CAP_PER_WORKER_WEEK: z.coerce.number().int().min(0).max(100_000_000).default(250_000),
-    // Faixa da emissão líquida por pessoa e semana (centavos), "mín,máx".
+    // Faixa da emissão líquida por pessoa e semana (centavos), "mín,máx". Calibração F4-01: a
+    // simulação de 8 semanas dá +US$ 75–85 sem o governo e +US$ 120–160 com ele (faixa observada em várias
+    // execuções, 128–159; o seed não é determinístico).
     LW_ECON_NET_ISSUE_BAND: z
       .string()
-      .default('-20000,20000')
+      .default('-10000,20000')
       .transform((value, ctx) => {
         const parts = value.split(',').map((x) => Number(x.trim()));
         if (parts.length !== 2 || parts.some((x) => !Number.isFinite(x)) || parts[0]! > parts[1]!) {
@@ -179,6 +181,9 @@ export const configFields = z
     LW_ECON_HARDSHIP_WEEKS: z.coerce.number().int().min(1).max(52).default(6),
     LW_ECON_ROUTE_FACTOR: z.coerce.number().min(1).max(5).default(1.3),
     LW_ECON_MAX_WEEKS_PER_RUN: z.coerce.number().int().min(1).max(520).default(8),
+    // Intervalo (ms reais) entre as passadas da economia e do tesouro. Cada passada só fecha semanas
+    // virtuais que já terminaram; baixar só faz a semana aparecer mais cedo depois de terminar.
+    LW_ECON_PASS_INTERVAL_MS: z.coerce.number().int().min(100).max(3_600_000).default(10_000),
     // Domicílio com slice_protagonist: fecha a semana, mas sem despejo, perdão de dívida,
     // indicador de aperto nem memórias (ADR 0008 §6.3).
     LW_ECON_PROTECT_SLICE: z

@@ -48,9 +48,17 @@ const cause = (n: number) => `tick:econ:${P(n)}`;
 
 /**
  * Nos cenários, o teto do dote por faixa de renda (§3.4) fica alto para não mascarar o que cada
- * teste confere; o teto em si é conferido no teste "dote limitado pela faixa de renda".
+ * teste confere; o teto em si é conferido no teste "dote limitado pela faixa de renda". A renda
+ * mínima e o consumo discricionário (calibração F4-01) ficam desligados aqui, e o aluguel é o da
+ * tabela ilustrativa anterior à calibração: os cenários conferem dívida, despejo e proteção com renda
+ * zero e valores fixos; a calibração tem testes próprios (CAL-01..04, no fim).
  */
-const BIG_CAPS = resolveEconomyPrices({ endowmentCap: { none: 10_000_000, low: 10_000_000, mid: 10_000_000, high: 10_000_000 } });
+const NO_FLOOR = {
+  minIncome: { los_santos: 0, sandy_shores: 0, paleto_bay: 0 },
+  discretionaryBps: 0,
+  rent: { los_santos: [25_000, 32_000, 40_000, 50_000], sandy_shores: [15_000, 19_000, 24_000, 30_000] } as Record<string, [number, number, number, number]>,
+};
+const BIG_CAPS = resolveEconomyPrices({ endowmentCap: { none: 10_000_000, low: 10_000_000, mid: 10_000_000, high: 10_000_000 }, ...NO_FLOOR });
 const eo = (over: Partial<EconomyOptions> = {}) => economyOptions({ prices: BIG_CAPS, ...over });
 const OPT = eo();
 const NO_ENDOW = eo({ endowmentWeeks: 0 });
@@ -671,7 +679,7 @@ describe('ECO-16: dote é por pessoa', () => {
 describe('§3.4: dote limitado pela faixa de renda', () => {
   it('cada pessoa recebe min(parte na despesa × semanas, teto da faixa dela)', async () => {
     const h = await mkHousehold(pool, { people: [{}, { salary: 50_000 }, { birth: '1955-01-01' }] });
-    await pass(pool, at(2), [h.unit], economyOptions());
+    await pass(pool, at(2), [h.unit], economyOptions({ prices: resolveEconomyPrices(NO_FLOOR) }));
     // Parte: 4 × (comida de adulto + aluguel de 3 ÷ 3) = 85.300; tetos: none 20.000, low 60.000.
     const rows = await pool.query<{ citizen_id: string; amount: number }>(
       'SELECT citizen_id, amount_cents::int AS amount FROM economy_endowments WHERE household_id = $1',
@@ -1092,6 +1100,202 @@ describe('ECO-15: recuperação de 8 semanas igual ao tempo real', () => {
     expect(d.arrears.length).toBeGreaterThan(0);
     expect(d.markers.some((x) => x.summary.eviction === 'done')).toBe(true);
   });
+
+  it('com a calibração padrão (renda mínima e consumo discricionário ligados, unidade solo com renda de fora): recuperação igual ao tempo real', async () => {
+    const f = fixedIds();
+    const g = { hh: randomUUID(), people: [randomUUID(), randomUUID()], occ: [randomUUID()], place: randomUUID() };
+    // Cenário do ECO-15 mais um domicílio cuja segunda pessoa sai em vida (unidade solo em Sandy
+    // Shores) e recebe salário real na P(4) e na P(7) (chave salary:, fora de econ:; o caminho da liquidação real, money_request:<id>, está no CAL-05 e no CAL-06).
+    const build = async (p: Pool): Promise<EconomyUnit[]> => {
+      const units = await buildScenario(p, f);
+      const h = await mkHousehold(p, { people: [{ salary: 15_000 }, {}], ids: g });
+      await withTransaction(p, (c) =>
+        migrateIndividuals(c, { citizenIds: [g.people[1]!], toRegion: 'sandy_shores', idempotencyKey: `eco15cal:mig:${g.hh}`, causedBy: 'tick:eco15cal', virtualTime: at(1, 2) }),
+      );
+      const acc = (await ensureCitizenAccount(p, g.people[1]!)).id;
+      for (const k of [3, 6]) {
+        await issueFromWorld(p, { idempotency_key: `salary:eco15cal:${g.people[1]}:${k}`, description: 'salário', caused_by: 'seed:eco15cal', virtual_time: at(k, 2), account: { account_id: acc }, amount_cents: 45_000 });
+      }
+      return [...units, h.unit, { key: g.people[1]!, kind: 'solo' }];
+    };
+    const unitsA = await build(a.pool);
+    const unitsB = await build(b.pool);
+    const keys = new Set(unitsA.map((u) => u.key));
+
+    // A: semana a semana, em tempo real, com as opções padrão.
+    const CALON = economyOptions();
+    for (let k = 2; k <= 9; k++) await pass(a.pool, at(k), unitsA, CALON);
+
+    // B: tudo de uma vez, com vários workers, unidades embaralhadas, passadas curtas e uma falha injetada.
+    let fail = true;
+    const flaky = economyOptions({
+      maxWeeksPerRun: 3,
+      hooks: {
+        afterDebtPayment: async () => {
+          if (fail) {
+            fail = false;
+            throw new Error('falha injetada');
+          }
+        },
+      },
+    });
+    let seed = 11;
+    const rnd = () => ((seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648);
+    const shuffled = () => [...unitsB].sort(() => rnd() - 0.5);
+    for (let round = 0; round < 10; round++) {
+      const reports = await Promise.all([0, 1, 2, 3].map(() => pass(b.pool, at(9), shuffled(), flaky)));
+      if (reports.every((r) => r.closed + r.frozen === 0 && r.failed === 0)) break;
+    }
+
+    const da = await dump(a.pool);
+    expect(await dump(b.pool)).toEqual(da);
+    const marks = (da as { markers: Array<{ household_id: string; seq: number; period: string; summary: WeekSummary }> }).markers.filter((x) =>
+      keys.has(x.household_id),
+    );
+    for (const u of unitsA) {
+      const mine = marks.filter((x) => x.household_id === u.key);
+      expect(mine.length).toBeGreaterThan(0);
+      expect(mine.map((x) => x.seq)).toEqual(mine.map((_, i) => i + 1));
+    }
+    // O cenário exercita a renda mínima, o consumo discricionário e a renda de fora da unidade solo.
+    expect(marks.some((x) => (x.summary.income.min_income ?? 0) > 0)).toBe(true);
+    expect(marks.some((x) => (x.summary.paid.other ?? 0) > 0)).toBe(true);
+    const solo = marks.filter((x) => x.household_id === g.people[1]);
+    expect(solo.filter((x) => (x.summary.income.external ?? 0) > 0).map((x) => x.period)).toEqual([P(4), P(7)]);
+    expect(await getGlobalSum(a.pool)).toBe(0);
+    expect(await getGlobalSum(b.pool)).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Calibração F4-01: renda mínima e consumo discricionário, com a tabela padrão (prices.ts).
+// ---------------------------------------------------------------------------
+
+/** Salário pelo caminho real: pedido de cobrança com hora virtual do vencimento e liquidação da ponte (chave money_request:<id>). */
+async function settleSalary(p: Pool, citizen: string, account: string, cents: number, due: Date): Promise<void> {
+  const key = `salary:cal:${randomUUID()}`;
+  await requestChargePlayer(p, { idempotency_key: key, citizenid: `QB-${citizen.slice(0, 8)}`, account: { account_id: account }, amount_cents: cents, reason: 'Salário', caused_by: 'task:cal', virtual_time: due });
+  await applyBridgeMoneyResult(p, { idempotency_key: key, status: 'ok' });
+}
+
+describe('CAL: renda mínima e consumo discricionário (F4-01)', () => {
+  const CAL = economyOptions({ endowmentWeeks: 0 });
+  const check = async (n: number) => withTransaction(pool, (c) => computeEconomyCheck(c, P(n), CAL));
+
+  it('CAL-01: adulto sem renda recebe o piso da região (aluguel de 1 + comida de 1 adulto) e não se endivida', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    await pass(pool, at(3), [h.unit], CAL);
+    // Los Santos: 20.000 + 8.000 por semana, chave por unidade e semana, causa tick:.
+    for (const n of [2, 3]) {
+      expect(await txByKey(pool, `econ:wage:floor:${h.hh}:${P(n)}`)).toMatchObject({ caused_by: cause(n), amount: 28_000 });
+      expect(await txByKey(pool, `econ:expense:${h.hh}:rent:${P(n)}`)).toMatchObject({ amount: 20_000 });
+      expect(await txByKey(pool, `econ:expense:${h.hh}:food:${P(n)}`)).toMatchObject({ amount: 8_000 });
+    }
+    expect(await debts(pool, h.hh)).toEqual([]);
+    expect((await markers(pool, h.hh)).map((m) => m.summary.income.min_income)).toEqual([28_000, 28_000]);
+    // Sem sobra, sem consumo discricionário; saldo zerado toda semana.
+    expect(await txByKey(pool, `econ:expense:${h.hh}:other:${P(2)}`)).toBeNull();
+    expect(await balanceOf(pool, await hhAccount(pool, h.hh))).toBe(0);
+    // A E2 confere o pago contra o marcador (nenhuma divergência desta unidade).
+    expect((await check(3)).detail.e2.filter((r) => r.key.includes(h.hh))).toEqual([]);
+    // Reprocessar não paga de novo.
+    const before = await counts(pool);
+    await pass(pool, at(3), [h.unit], CAL);
+    expect(await counts(pool)).toEqual(before);
+  });
+
+  it('CAL-02: o piso soma a comida dos dependentes; com salário abaixo do piso, só o complemento', async () => {
+    const kids = await mkHousehold(pool, { people: [{}, { birth: '2016-06-01' }] });
+    const low = await mkHousehold(pool, { region: 'sandy_shores', people: [{ salary: 10_000 }] });
+    await pass(pool, at(2), [kids.unit, low.unit], CAL);
+    // Adulto + criança de 5–14: 20.000 + 8.000 + 5.000; o aluguel de 2 (23.000) fica acima do piso.
+    expect(await txByKey(pool, `econ:wage:floor:${kids.hh}:${P(2)}`)).toMatchObject({ amount: 33_000 });
+    // Sandy Shores: piso 12.000 + 8.000 = 20.000; salário de 10.000 → complemento de 10.000.
+    expect(await txByKey(pool, `econ:wage:floor:${low.hh}:${P(2)}`)).toMatchObject({ amount: 10_000 });
+    // Piso 0 na região desliga a renda mínima (também a parte dos dependentes).
+    const off = economyOptions({ endowmentWeeks: 0, prices: resolveEconomyPrices({ minIncome: { los_santos: 0 } }) });
+    const h = await mkHousehold(pool, { people: [{}, { birth: '2016-06-01' }] });
+    await pass(pool, at(2), [h.unit], off);
+    expect(await txByKey(pool, `econ:wage:floor:${h.hh}:${P(2)}`)).toBeNull();
+  });
+
+  it('CAL-03: quem ganha acima do básico gasta 60% da sobra em consumo discricionário (nunca vira dívida)', async () => {
+    const h = await mkHousehold(pool, { people: [{ salary: 90_000 }] });
+    await pass(pool, at(2), [h.unit], CAL);
+    // Devido: aluguel 20.000 + comida 8.000 + transporte 5 × 600 = 31.000; sobra 59.000 × 60% = 35.400.
+    expect(await txByKey(pool, `econ:wage:floor:${h.hh}:${P(2)}`)).toBeNull();
+    expect(await txByKey(pool, `econ:expense:${h.hh}:other:${P(2)}`)).toMatchObject({ caused_by: cause(2), amount: 35_400 });
+    expect(await balanceOf(pool, await hhAccount(pool, h.hh))).toBe(90_000 - 31_000 - 35_400);
+    expect(await debts(pool, h.hh)).toEqual([]);
+  });
+
+  it('CAL-04: a E2 acusa renda mínima paga sem marcador que a sustente', async () => {
+    const h = await mkHousehold(pool, { people: [{}] });
+    await pass(pool, at(2), [h.unit], CAL);
+    // Emissão forjada na família (o banco aceita a chave; a conferência pega).
+    const acc = await hhAccount(pool, h.hh);
+    const forged = `econ:wage:floor:${randomUUID()}:${P(2)}`;
+    await withTransaction(pool, (c) =>
+      issueFromWorld(c, { idempotency_key: forged, description: 'forjada', caused_by: cause(2), virtual_time: new Date(at(2).getTime() - 1), account: { account_id: acc }, amount_cents: 1_000 }),
+    );
+    expect((await check(2)).detail.e2).toContainEqual({ key: forged, paid: 1_000, arrears: 0, salary: 0 });
+  });
+
+  it('CAL-05: unidade solo conta como renda os créditos de fora da família econ: (salary:, money_request:<id>, bridge) no piso e no discricionário', async () => {
+    // A segunda pessoa sai em vida na quarta da P(2) e vira unidade solo (conta pessoal) em Sandy Shores.
+    const h = await mkHousehold(pool, { people: [{}, {}] });
+    const who = h.ids[1]!;
+    await withTransaction(pool, (c) =>
+      migrateIndividuals(c, { citizenIds: [who], toRegion: 'sandy_shores', idempotencyKey: `cal05:mig:${h.hh}`, causedBy: 'tick:cal05', virtualTime: at(1, 2) }),
+    );
+    const solo: EconomyUnit = { key: who, kind: 'solo' };
+    const acc = (await ensureCitizenAccount(pool, who)).id;
+    // US$ 500 de salário real creditados na P(3) pela liquidação real (chave money_request:<id>,
+    // contrapartida ext:qbox), fora da família econ:.
+    await settleSalary(pool, who, acc, 50_000, at(2, 1));
+    await pass(pool, at(3), [solo], CAL);
+    const byPeriod = new Map((await markers(pool, who)).map((m) => [m.period, m.summary]));
+    // P(2), sem renda: piso de Sandy Shores (12.000 + 8.000).
+    expect(byPeriod.get(P(2))!.income.min_income).toBe(20_000);
+    // P(3): a renda de fora cobre o piso; o discricionário é 60% da sobra sobre o devido.
+    const w3 = byPeriod.get(P(3))!;
+    expect(w3.income.external).toBe(50_000);
+    expect(w3.income.min_income).toBe(0);
+    expect(await txByKey(pool, `econ:wage:floor:${who}:${P(3)}`)).toBeNull();
+    const due = Object.values(w3.due).reduce((a, v) => a + v, 0);
+    expect(due).toBeGreaterThan(0);
+    const other = Math.floor(Math.floor(((50_000 - due) * 6_000) / 10_000) / 100) * 100;
+    expect(other).toBeGreaterThan(0);
+    expect(await txByKey(pool, `econ:expense:${who}:other:${P(3)}`)).toMatchObject({ caused_by: cause(3), amount: other });
+    expect(w3.paid.other).toBe(other);
+    expect(await debts(pool, who)).toEqual([]);
+  });
+
+  it('CAL-06: crédito liquidado atrasado (money_request:<id>, hora virtual de semana já fechada) entra na semana seguinte, uma só vez', async () => {
+    const h = await mkHousehold(pool, { people: [{}, {}] });
+    const who = h.ids[1]!;
+    await withTransaction(pool, (c) =>
+      migrateIndividuals(c, { citizenIds: [who], toRegion: 'sandy_shores', idempotencyKey: `cal06:mig:${h.hh}`, causedBy: 'tick:cal06', virtualTime: at(1, 2) }),
+    );
+    const solo: EconomyUnit = { key: who, kind: 'solo' };
+    const acc = (await ensureCitizenAccount(pool, who)).id;
+    // As semanas P(2) e P(3) fecham sem renda de fora: piso inteiro nas duas.
+    await pass(pool, at(3), [solo], CAL);
+    let byPeriod = new Map((await markers(pool, who)).map((m) => [m.period, m.summary]));
+    expect(byPeriod.get(P(3))!.income.external).toBe(0);
+    expect(byPeriod.get(P(3))!.income.min_income).toBe(20_000);
+    // A confirmação chega depois: US$ 500 com a chave real da liquidação e hora virtual do vencimento (P(3)).
+    await settleSalary(pool, who, acc, 50_000, at(2, 1));
+    await pass(pool, at(5), [solo], CAL);
+    byPeriod = new Map((await markers(pool, who)).map((m) => [m.period, m.summary]));
+    // P(4) conta o crédito (cobre o piso); P(5) não conta de novo e volta ao piso.
+    expect(byPeriod.get(P(4))!.income.external).toBe(50_000);
+    expect(byPeriod.get(P(4))!.income.min_income).toBe(0);
+    expect(byPeriod.get(P(5))!.income.external).toBe(0);
+    expect(byPeriod.get(P(5))!.income.min_income).toBe(20_000);
+    // Marcadores antigos intactos.
+    expect(byPeriod.get(P(3))!.income.external).toBe(0);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1113,10 +1317,9 @@ describe('ECO-12: um ano virtual acelerado com o MVP', () => {
   });
 
   it('E1–E5 ok em todas as semanas, soma global zero, nenhum alerta', async () => {
-    // Faixa da E5 calibrada para o MVP: com a tabela ilustrativa, os salários do gerador deixam
-    // cerca de +US$ 240 por pessoa e semana; a faixa padrão (±US$ 200) alertaria toda semana.
-    // Calibração é pendência do ADR (§10); aqui o teste fixa a faixa e confere o resto exato.
-    const o = economyOptions({ maxWeeksPerRun: 60, netIssueBand: [-20_000, 30_000] });
+    // Padrões calibrados (F4-01): renda mínima, consumo discricionário e a faixa padrão da E5
+    // (−US$ 100 a +US$ 200 por pessoa e semana), sem alargar.
+    const o = economyOptions({ maxWeeksPerRun: 60 });
     const report = await runEconomyPass(y.pool, o, { now: at(53) });
     expect(report.failed).toBe(0);
     expect(report.closed).toBeGreaterThan(40 * 50);
@@ -1126,6 +1329,14 @@ describe('ECO-12: um ano virtual acelerado com o MVP', () => {
     const alerts = await y.pool.query(`SELECT kind, detail FROM system_alerts WHERE kind LIKE 'economy.%'`);
     expect(alerts.rows).toEqual([]);
     expect(await getGlobalSum(y.pool)).toBe(0);
+    // A maioria das unidades não termina o ano endividada (renda mínima, F4-01).
+    const share = (
+      await y.pool.query<{ debt: number; units: number }>(
+        `SELECT (SELECT count(DISTINCT household_id)::int FROM household_debts WHERE status = 'open') AS debt,
+                (SELECT count(DISTINCT household_id)::int FROM economy_household_weeks WHERE status = 'closed') AS units`,
+      )
+    ).rows[0]!;
+    expect(share.debt / share.units).toBeLessThan(0.25);
     const individuals = (await y.pool.query(`SELECT count(*)::int AS n FROM citizens WHERE kind = 'npc' AND population_tier = 'individual'`)).rows[0].n;
     expect(individuals).toBeGreaterThanOrEqual(90);
   }, 900_000);

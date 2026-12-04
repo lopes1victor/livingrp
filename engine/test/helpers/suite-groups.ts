@@ -9,6 +9,7 @@ export const HEAVY = [
   'test/population.test.ts',
   'test/population-flows.test.ts',
   'test/cli-smoke.test.ts',
+  'test/economy-calibration.test.ts',
   'test/observability.test.ts',
   'test/activity-perf.test.ts',
   'test/relations-sim.test.ts',
