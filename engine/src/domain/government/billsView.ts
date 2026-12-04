@@ -50,6 +50,9 @@ type Detail = Pick<BillItem, 'theme' | 'category' | 'summary' | 'objective' | 'p
  * para projeto aberto: num projeto já votado o "de" seria a lei de hoje, não a da época) e das bases
  * da última semana fechada (`last`).
  */
+/** Nomes (deputado + voto) somados entre os projetos do `data`; cada nome são ~5 nós na ponte. */
+export const ROLL_BUDGET = 240;
+
 export function billDetail(
   effects: readonly BillEffect[],
   now: FiscalState | null,
@@ -152,7 +155,18 @@ export const billsView: GovView = {
     const pname = new Map(parties.map((p) => [p.code, p.name]));
     const ref = await latestFiscal(client).catch(() => null);
     const treasury = await treasuryBalance(client);
-    const lastWeek = (await weekFacts(client, treasury.accountId, 1))[0] ?? null;
+    // A estimativa com a última semana fechada (arrecadação, resultado) é número do tesouro: só para o
+    // governador. Quem só lê recebe os efeitos que saem da lei vigente (pública), sem o ledger.
+    const lastWeek = inOffice ? ((await weekFacts(client, treasury.accountId, 1))[0] ?? null) : null;
+    // Teto de nomes (previsão por deputado + voto nominal) somado entre os projetos, para o `data`
+    // ficar bem abaixo do limite de nós da ponte (MAX_DATA_NODES = 4000) mesmo com assembleia maior.
+    // Os projetos em votação vêm primeiro e ficam com a lista; o placar por partido sempre vai.
+    let rollLeft = ROLL_BUDGET;
+    const roll = <T,>(list: readonly T[]): T[] => {
+      const out = list.slice(0, Math.min(40, rollLeft));
+      rollLeft -= out.length;
+      return out;
+    };
     const sections: PanelSection[] = [];
     const options: PanelOption[] = [];
     const items: BillItem[] = [];
@@ -254,14 +268,14 @@ export const billsView: GovView = {
         ...(votedAt ? { voted: fmtDate(new Date(votedAt)) } : {}),
         ...(governorMandateId && b.author_ref === `mandate:${governorMandateId}` ? { mine: true } : {}),
         events: timeline,
-        ...(forecast ? { forecast: { ...forecast, parties: forecast.parties.map((p) => ({ ...p, name: clip(p.name, 40) })), deputies: forecast.deputies.slice(0, 40) } } : {}),
+        ...(forecast ? { forecast: { ...forecast, parties: forecast.parties.map((p) => ({ ...p, name: clip(p.name, 40) })), deputies: roll(forecast.deputies) } } : {}),
         ...(votes.length
           ? {
               result: {
                 ...tally,
                 parties: [...byParty].slice(0, 8).map(([k, t]) => ({ key: k, name: clip(pname.get(k) ?? 'sem partido', 40), ...t })),
               },
-              votes: votes.slice(0, 40).map((v) => ({
+              votes: roll(votes).map((v) => ({
                 name: clip(v.name, 80),
                 ...(v.party_code && pname.has(v.party_code) ? { party: clip(pname.get(v.party_code)!, 40), party_key: v.party_code } : {}),
                 vote: v.vote,

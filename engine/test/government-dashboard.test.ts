@@ -16,8 +16,11 @@ import {
   seedGovernment,
   treasuryAccountId,
 } from '../src/domain/government/index.js';
+import { ROLL_BUDGET } from '../src/domain/government/billsView.js';
+import { weekFacts } from '../src/domain/government/dashboard.js';
+import { headOf } from '../src/domain/government/panel.js';
 import { dealsAt } from '../src/domain/government/vote.js';
-import { getBalance } from '../src/domain/ledger/index.js';
+import { getBalance, issueFromWorld } from '../src/domain/ledger/index.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
@@ -271,6 +274,25 @@ describe('Gabinete v2: data estruturado por visão', () => {
     expect(p.data!.head!.balance_cents).toBeUndefined();
     expect(p.data!.head!.approval).toBeUndefined();
     expect(block(p, 'bills').items.every((b) => b.mine === undefined)).toBe(true);
+    // Sem números do tesouro na leitura: nada de arrecadação estimada nem resultado da semana; o que
+    // sobra em `expected` sai só da lei vigente (fatias por área).
+    const ro = block(p, 'bills').items;
+    expect(ro.some((b) => b.category === 'tax' && (b.status === 'voting' || b.status === 'passed'))).toBe(true);
+    for (const b of ro) {
+      for (const e of b.expected ?? []) expect(e).not.toMatch(/Arrecadação estimada|Resultado de/);
+      if (b.expected) expect(b.category).toBe('budget');
+    }
+    // O governador vê a estimativa do mesmo projeto.
+    const gv = block(await view('bills'), 'bills').items.find((b) => b.title === 'Consumo menor')!;
+    expect(gv.expected![0]).toContain('Arrecadação estimada:');
+  });
+
+  it('Projetos: o data fica abaixo do limite de nós da ponte e respeita o teto de nomes', async () => {
+    const p = await view('bills');
+    const nodes = (v: unknown): number => (v !== null && typeof v === 'object' ? 1 + Object.values(v).reduce<number>((s, x) => s + nodes(x), 0) : 1);
+    expect(nodes(p.data)).toBeLessThan(4000);
+    const names = block(p, 'bills').items.reduce((s, b) => s + (b.forecast?.deputies?.length ?? 0) + (b.votes?.length ?? 0), 0);
+    expect(names).toBeLessThanOrEqual(ROLL_BUDGET);
   });
 
   it('previsão: acordo de voto aberto (termo privado) não muda a previsão pública', async () => {
@@ -338,5 +360,118 @@ describe('Gabinete v2: data estruturado por visão', () => {
     expect(alert[0]!.severity).toBe('warning');
     expect(alert[0]!.detail.view).toBe('quebrada');
     expect(alert[0]!.detail.issues.length).toBeGreaterThan(0);
+    // Leituras repetidas da mesma visão quebrada não inundam system_alerts (um por visão por hora).
+    for (let i = 0; i < 3; i++) {
+      await ingestEvents({ pool, registry: reg, logger }, [
+        { id: randomUUID(), type: 'gov.action', occurred_at: new Date().toISOString(), payload: { citizenid: GOVERNOR, action: 'panel.view', params: { view: 'quebrada' } } },
+      ]);
+    }
+    expect(await num(`SELECT count(*) AS n FROM system_alerts WHERE kind = 'gov.panel_data_invalid'`)).toBe(1);
+  });
+
+  it('data: campo fora do esquema não chega ao jogador (vai a saída do parse)', async () => {
+    const reg = new EventHandlerRegistry();
+    const gov = registerGovPanel(reg, { ...OPTIONS, contractVersion: '0.5' });
+    gov.setView('extra', {
+      title: 'Extra',
+      public: true,
+      async build() {
+        return {
+          sections: [{ title: 'Texto', rows: [{ label: 'a', value: 'b' }] }],
+          data: { view: 'summary', blocks: [{ kind: 'facts', title: 'Fatos', items: [{ label: 'x', value: 'y', segredo: 'nao' }], privado: 1 }] } as never,
+        };
+      },
+    });
+    const id = randomUUID();
+    await ingestEvents({ pool, registry: reg, logger }, [
+      { id, type: 'gov.action', occurred_at: new Date().toISOString(), payload: { citizenid: GOVERNOR, action: 'panel.view', params: { view: 'extra' } } },
+    ]);
+    const panel = (await pool.query<{ payload: GovPanel }>(`SELECT payload FROM bridge_commands WHERE idempotency_key = $1`, [`gov:panel:${id}`])).rows[0]!.payload;
+    const facts = panel.data!.blocks[0] as Record<string, unknown> & { items: Record<string, unknown>[] };
+    expect(facts.privado).toBeUndefined();
+    expect(facts.items[0]).toEqual({ label: 'x', value: 'y' });
+  });
+
+  it('Orçamento: depois de um decreto aceito, decree_used fica true e o segundo decreto da semana é recusado', async () => {
+    const before = block(await view('fiscal'), 'budget');
+    expect(before.decree_used).toBe(false);
+    const shares = Object.fromEntries(before.items.map((i) => [i.key, i.law_bps!]));
+    const [a, b] = before.items.map((i) => i.key);
+    shares[a!] = shares[a!]! + 100;
+    shares[b!] = shares[b!]! - 100;
+    const ok = await act(GOVERNOR, 'budget.decree', shares);
+    expect(ok.notice?.code).toBe('ok');
+    const after = block(ok, 'budget');
+    expect(after.decree_used).toBe(true);
+    expect(after.decree_target).toBe(before.decree_target);
+    const again = await act(GOVERNOR, 'budget.decree', shares);
+    expect(again.notice?.code).toBe('decree_limit');
+  });
+
+  it('4 semanas fechadas: média de 4 semanas por imposto e saldo acumulado por semana (lançamento depois do fechamento fica fora)', async () => {
+    const LATER = new Date(NOW.getTime() + 14 * DAY);
+    const econ = economyOptions();
+    for (const r of ['los_santos', 'paleto_bay', 'sandy_shores']) while (await withTransaction(pool, (c) => closeCohortWeek(c, r, LATER, econ)));
+    while (await withTransaction(pool, (c) => closeTreasuryWeek(c, LATER, govOptions())));
+    expect(await num('SELECT count(*) AS n FROM gov_treasury_weeks')).toBe(4);
+    await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [LATER]);
+    const acc = await treasuryAccountId(pool);
+    // Lançamento depois do último fechamento: entra no saldo de agora, não no de nenhuma semana fechada.
+    await issueFromWorld(pool, {
+      idempotency_key: 'test:govdash:after-close',
+      description: 'lançamento depois do fechamento',
+      caused_by: 'admin:test',
+      virtual_time: new Date(LATER.getTime() + 3_600_000),
+      account: { account_id: acc! },
+      amount_cents: 12_345,
+    });
+    const facts = await weekFacts(pool, acc!, 12);
+    expect(facts).toHaveLength(4);
+    for (const w of facts) {
+      const direct = await num(
+        `SELECT coalesce(sum(e.amount_cents), 0) AS n FROM ledger_entries e JOIN ledger_transactions t ON t.id = e.transaction_id
+          WHERE e.account_id = $1 AND t.virtual_time <= (SELECT closed_virtual FROM gov_treasury_weeks WHERE week = $2)`,
+        [acc, w.week],
+      );
+      expect(w.balance_end).toBe(direct);
+    }
+    const bal = Number((await getBalance(pool, { account_id: acc! })).balance_cents);
+    expect(bal - facts[3]!.balance_end!).toBeGreaterThanOrEqual(12_345);
+
+    const taxes = block(await view('revenue'), 'taxes');
+    for (const it of taxes.items) {
+      expect(it.avg4_cents).toBeDefined();
+      const pts = it.trend!.slice(-4).map((p) => p.v);
+      expect(pts).toHaveLength(4);
+      expect(it.avg4_cents).toBe(Math.trunc(pts.reduce((s, v) => s + v, 0) / 4));
+    }
+  });
+});
+
+describe('Gabinete v2: barra do topo sem dados', () => {
+  let fresh: TestDatabase;
+  afterAll(async () => {
+    await fresh?.drop();
+  });
+
+  it('sem governo, sem semana fechada e sem pesquisa: os campos ficam fora (nada de zero inventado)', async () => {
+    fresh = await createTestDatabase('govdash_head');
+    await runMigrations(fresh.pool);
+    const law = { votingDays: 2, sanctionDays: 2 };
+    const empty = await withTransaction(fresh.pool, (c) => headOf(c, NOW, true, law, 500));
+    expect(empty).toEqual({ week: '2027-W04', vote_days: 2, sanction_days: 2, decree_shift_bps: 500 });
+    // Com governo empossado e nenhuma semana fechada: eleição, governador e saldo, mas sem receita/resultado.
+    await fresh.pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [SEED_VT]);
+    await seedPopulationMvp(fresh.pool);
+    await seedGovernment(fresh.pool, govOptions());
+    await withTransaction(fresh.pool, (c) => bindPlayerGovernor(c, { citizenid: GOVERNOR, eventId: randomUUID(), virtualTime: SEED_VT }));
+    const head = await withTransaction(fresh.pool, (c) => headOf(c, SEED_VT, true, law, 500));
+    expect(head.election).toBeDefined();
+    expect(head.governor?.name).toBeTruthy();
+    expect(head.opposition).toBeDefined();
+    expect(head.revenue_cents).toBeUndefined();
+    expect(head.result_cents).toBeUndefined();
+    expect(head.balance_prev_cents).toBeUndefined();
+    expect(head.revenue_prev_cents).toBeUndefined();
   });
 });
