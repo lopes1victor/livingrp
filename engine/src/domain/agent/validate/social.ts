@@ -29,6 +29,11 @@ export interface SocialWorldFacts {
   person_known(text: string): boolean;
   /** Nome de exibição da pessoa resolvida (para a pergunta), se houver. */
   person_label?(text: string): string | undefined;
+  /**
+   * Governo ligado (porta de política presente): vale o `ask_support` com objeto `vote`. Sem isso
+   * (padrão), o pedido de apoio passa como na versão sem governo, qualquer que seja o objeto.
+   */
+  gov?: boolean;
 }
 
 export type SocialRejection =
@@ -75,7 +80,7 @@ function amountMatches(cents: number, facts: SocialWorldFacts): boolean {
 export function checkSocialObject(act: SocialActKind, object: SocialObject | undefined, facts: SocialWorldFacts): ObjectCheck {
   if (act === 'pressure_arrest' && facts.target_public_role !== 'police') return no('target_not_police');
   if (act === 'offer_bribe' && facts.target_public_role === null) return no('no_public_role');
-  const kinds = OBJECT_KINDS[act];
+  const kinds = act === 'ask_support' && facts.gov !== true ? undefined : OBJECT_KINDS[act];
   if (!kinds) return ok;
   if (!object && act === 'ask_support') return ok;
   if (!object) return act === 'offer_bribe' ? no('no_quid_pro_quo') : no('no_object');

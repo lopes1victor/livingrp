@@ -1,4 +1,5 @@
 import type { PoolClient } from '../../db.js';
+import { activeCustodyOf, isHeld } from '../justice/operations.js';
 import { governorIs, reject, type GovResult } from './bills.js';
 import { recomputeOfficeLock } from './officeLock.js';
 import { assignAssemblyPresident, promoteOfficeHolder } from './seed.js';
@@ -19,15 +20,21 @@ import { governorNow } from './vote.js';
 
 const LIVE = `('pending', 'active', 'on_leave')`;
 
-/** Apto (ADR 0009, §3.4): vivo, sem custódia e não afastado por condenação ou impeachment. */
+/**
+ * Apto (ADR 0009, §3.4): vivo, fora de custódia e não afastado por condenação ou impeachment. A
+ * custódia vem do estado real do #85 (`isHeld`: booking, remand, serving ou condução; mais o
+ * foragido, `escaped`, cuja custódia continua devida), não da trava `custody:`, que é só
+ * informativa e não é gravada em quem já tem mandato (`office:`) ou outra trava.
+ */
 export async function isApt(client: Pick<PoolClient, 'query'>, citizenId: string): Promise<boolean> {
   const { rows } = await client.query<{ ok: boolean }>(
-    `SELECT c.status = 'alive' AND coalesce(c.demotion_locked_reason, '') NOT LIKE 'custody:%'
+    `SELECT c.status = 'alive'
             AND NOT EXISTS (SELECT 1 FROM mandates m WHERE m.holder_citizen_id = c.id AND m.ended_reason IN ('criminal_conviction', 'impeachment')) AS ok
        FROM citizens c WHERE c.id = $1`,
     [citizenId],
   );
-  return rows[0]?.ok ?? false;
+  if (!(rows[0]?.ok ?? false)) return false;
+  return !(await isHeld(client, citizenId)) && (await activeCustodyOf(client, citizenId)) === undefined;
 }
 
 async function lockCitizenIds(client: Pick<PoolClient, 'query'>, ids: ReadonlyArray<string | null | undefined>): Promise<void> {
@@ -127,6 +134,9 @@ export async function seatSubstitute(
   causedBy: string,
 ): Promise<{ mandate_id: string; citizen_id: string; rank: number }> {
   const region = await regionOfOffice(client, seat.office);
+  // Ordem de travas (§9): os cidadãos da lista (por id) antes dos mandatos e da própria party_lists.
+  const listed = await client.query<{ citizen_id: string | null }>('SELECT citizen_id FROM party_lists WHERE region_code = $1 AND party_code = $2', [region, seat.party]);
+  await lockCitizenIds(client, listed.rows.map((r) => r.citizen_id));
   const list = (
     await client.query<{ rank: number; citizen_id: string | null; legislative_votes: number }>(
       `SELECT rank, citizen_id, legislative_votes FROM party_lists WHERE region_code = $1 AND party_code = $2 ORDER BY rank FOR UPDATE`,

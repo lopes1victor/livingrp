@@ -2,7 +2,9 @@ import type { EventHandlerRegistry, StoredEvent } from '../../events/registry.js
 import type { PoolClient } from '../../db.js';
 import type { GovPanel } from '../../bridge/contract.js';
 import { nextWeek, weekOf } from '../economy/weeks.js';
-import { AREAS, type Area } from './options.js';
+import { billsView } from './billsView.js';
+import { LAW_ACTIONS } from './lawActions.js';
+import { AREAS, DEFAULT_GOV_OPTIONS, type Area, type GovOptions } from './options.js';
 import { DEFAULT_GOV_VIEWS, VIEW_ORDER, lastLawFiscal, type GovView, type PanelBody, type PanelOption, type PanelViewContext } from './panel.js';
 
 /**
@@ -16,9 +18,8 @@ import { DEFAULT_GOV_VIEWS, VIEW_ORDER, lastLawFiscal, type GovView, type PanelB
  * - **Ação de mudança** grava uma linha em `gov_actions` (o id do evento é a chave: o mesmo id não
  *   executa duas vezes e devolve o mesmo painel), com `result` ok ou rejected. Recusa não grava
  *   efeito de jogo: só a linha de auditoria, que também alimenta o limite de taxa e a métrica.
- * - **Extensível por tipo:** a parte 2 (projetos de lei, nomeações) registra `bill.*` e `office.*`
- *   com `registerGovAction`, sem mexer no despacho. Ação ainda não registrada é recusada com
- *   `not_governor` para quem não governa (a regra de todas as ações do §5.3) e com
+ * - **Extensível por tipo:** `bill.*` e `office.*` (parte 2, `LAW_ACTIONS`) entram em `defaultGovRegistry`.
+ *   Ação sem registro é recusada com `not_governor` para quem não governa (a regra de todas as ações do §5.3) e com
  *   `unsupported_action` para o governador.
  *
  * O handler não roda no replay: responde ao jogador (comando) e grava auditoria em hora real.
@@ -100,6 +101,8 @@ export interface GovPanelOptions {
   decreeShiftBps: number;
   /** Limite de taxa do motor para ações de mudança (defesa: a ponte corta antes). */
   actionRate: { max: number; windowS: number };
+  /** Opções do governo para as ações de lei (`bill.*`, `office.*`); sem elas, as padrão. */
+  law?: GovOptions;
 }
 
 export class GovRegistry {
@@ -189,6 +192,26 @@ export function defaultGovRegistry(): GovRegistry {
   const r = new GovRegistry();
   for (const v of VIEW_ORDER) r.setView(v, DEFAULT_GOV_VIEWS[v]);
   r.registerAction('budget.decree', budgetDecree);
+  // Parte 2 (F5-14): projetos de lei e nomeações. A recusa do domínio vira GovReject; o savepoint
+  // do despacho desfaz o que a ação já tinha gravado.
+  r.setView('bills', billsView);
+  for (const [name, a] of Object.entries(LAW_ACTIONS)) {
+    r.registerAction(name, {
+      mutating: true,
+      governorOnly: true,
+      view: a.view,
+      async run(ctx) {
+        const out = await a.run(ctx.client, ctx.options.law ?? DEFAULT_GOV_OPTIONS, {
+          citizenId: ctx.actor.citizenId!,
+          params: ctx.params,
+          at: ctx.virtualTime,
+          causedBy: ctx.causedBy,
+        });
+        if (!out.ok) throw new GovReject(out.reason);
+        return { text: out.text };
+      },
+    });
+  }
   return r;
 }
 

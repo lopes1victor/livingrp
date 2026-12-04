@@ -12,7 +12,7 @@ import {
   OBJECT_ACTS,
   PROMISE_WHAT_QUESTION,
   SOCIAL_LEXICON_VERSION,
-  SOCIAL_PATTERNS_VERSION,
+  socialPatternsVersion,
   checkSocialObject,
   classifySocial,
   confirmAct,
@@ -42,7 +42,7 @@ import type { PoliticsPort } from './politics.js';
 import { ensureRulesVersion, readTone, writeEntry, writeKarma } from './repository.js';
 
 const HOUR_MS = 3_600_000;
-const LEXICON_VERSION = `${SOCIAL_LEXICON_VERSION}+${SOCIAL_PATTERNS_VERSION}`;
+const lexiconVersion = (gov: boolean) => `${SOCIAL_LEXICON_VERSION}+${socialPatternsVersion(gov)}`;
 
 // Lista FECHADA de títulos (revisão do #68): nada de "agente", "cabo", "soldado", "guarda" ou
 // "fiscal" soltos ("agente de viagens", "cabo eleitoral", "guarda-volumes", "fiscal de loja").
@@ -168,6 +168,7 @@ async function worldFacts(
   return {
     target_public_role: publicRoleOf(occ.rows.map((r) => r.title)),
     message_amounts_cents: amounts,
+    gov: politics !== undefined,
     bill: (ref): BillFact | null => pol?.bill(ref) ?? null,
     office: (text) => pol?.office(text) ?? null,
     place_known: (t) => places.has(t),
@@ -196,7 +197,7 @@ export class SocialActRules {
     // Versão das regras antes de qualquer par (§8.3): a trava consultiva nunca espera segurando par.
     // A mesma versão vale para todas as escritas do turno (uma leitura só, não uma por escrita).
     const rulesVersion = await ensureRulesVersion(client, this.cfg.rules);
-    const detected = classifySocial(input.text);
+    const detected = classifySocial(input.text, { gov: this.politics !== undefined });
     const proposals = normalizeActs(input.turn.social_acts ?? []);
     const rows: ActRow[] = [];
     let question: string | undefined;
@@ -263,7 +264,7 @@ export class SocialActRules {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
          ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
         [r.key, eventId, speakerId, npcId, r.act, r.n, r.proposed, r.applied, r.confirmed, r.via, r.status, r.reason,
-          r.object ? JSON.stringify(r.object) : null, r.confirmsActId ?? null, input.turn.parser, LEXICON_VERSION, at, causedBy],
+          r.object ? JSON.stringify(r.object) : null, r.confirmsActId ?? null, input.turn.parser, lexiconVersion(this.politics !== undefined), at, causedBy],
       );
       if (!ins.rows[0] || r.status !== 'applied') continue;
       if (r.applied > 0 && hasEffect(r.act)) {

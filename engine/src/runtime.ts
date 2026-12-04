@@ -110,18 +110,6 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Inclui o governo (ADR 0011 §3.5): vínculo do jogador ao mandato reservado no primeiro
   // player.loaded, só com LW_GOV_ENABLED.
   registerReplayableHandlers(eventRegistry, { gov: { enabled: config.LW_GOV_ENABLED, playerCitizenId: config.LW_GOV_PLAYER_CITIZENID } });
-  // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
-  // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
-  if (config.LW_GOV_ENABLED) {
-    registerGovPanel(eventRegistry, {
-      decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
-      actionRate: config.LW_GOV_ACTION_RATE,
-      contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
-    });
-    if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
-      logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
-    }
-  }
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
   const activityCfg = loadActivityConfig(process.env);
@@ -227,11 +215,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
   // Um cliente do SDK para o parser e para a resposta (mesmo modelo e orçamento).
   const llmClient = createLlmClient(process.env);
-  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
+  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger, gov: config.LW_GOV_ENABLED, ...(llmClient ? { client: llmClient } : {}) });
   // Resposta em linguagem natural (ADR 0004 §6): com LW_LLM_REPLY_ENABLED=true e o LLM ligado, o
   // LlmReplyComposer, sempre sob o ReplyGuard e o ImmersionGuard; senão, só templates.
   const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
-  const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' } });
+  const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
   const turnTimeout = parser.name === 'llm' ? effectiveTurnTimeoutMs(config.LW_AGENT_TURN_TIMEOUT_MS, process.env) : { ms: config.LW_AGENT_TURN_TIMEOUT_MS };
@@ -264,6 +252,19 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     worldSeed: config.LW_GOV_WORLD_SEED,
     commitmentDeadlineH: relations.commitmentDefaultDeadlineH,
   });
+  // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
+  // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
+  if (config.LW_GOV_ENABLED) {
+    registerGovPanel(eventRegistry, {
+      decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
+      actionRate: config.LW_GOV_ACTION_RATE,
+      contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
+      law: govOpts,
+    });
+    if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
+      logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
+    }
+  }
   // Provocação da agressão autônoma (insulto/ameaça confirmados): só com LW_AGR_ENABLED.
   const provocation = activityCfg.enabled ? provocationHook(activityCfg.agr, logger) : undefined;
   const agent = new AgentService({

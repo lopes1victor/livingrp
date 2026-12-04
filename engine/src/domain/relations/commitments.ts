@@ -337,13 +337,14 @@ export interface VoteOutcomeFact {
  * `vote` (ADR 0010 §6.2 com o ADR 0011 §4.3, §4.4), depois do COMMIT da sessão:
  *  - o devedor votou no projeto: `kept` se o voto é o prometido, `broken` se não (abster quando
  *    prometeu yes também quebra); `cancelled` se a contrapartida do credor já não valia na sessão
- *    (o acordo não contou: inputs.deals_void do voto), sem efeito para ninguém;
+ *    (o acordo não contou: inputs.deals_void do voto) ou o acordo nem entrou na conta da sessão
+ *    (não está em inputs.deals_counted: gravado depois do fechamento), sem efeito para ninguém;
  *  - o devedor deixou a cadeira (mandato de deputado em licença ou encerrado) sem votar: `cancelled`,
  *    porque o devedor deixou a cadeira (posse adiada do §4.4).
  */
 export async function pendingVoteOutcomes(client: PoolClient, limit: number): Promise<VoteOutcomeFact[]> {
   const { rows } = await client.query<{ id: string; position: string; vote: string | null; void: boolean | null; bill_id: string; deputy: string; vt: Date | null; left_mandate: string | null; left_vt: Date | null }>(
-    `SELECT c.id, c.object->>'position' AS position, v.vote, (v.inputs->'deals_void') ? c.id::text AS void,
+    `SELECT c.id, c.object->>'position' AS position, v.vote, ((v.inputs->'deals_void') ? c.id::text OR NOT ((v.inputs->'deals_counted') ? c.id::text)) AS void,
             b.id AS bill_id, substr(c.debtor_ref, 9) AS deputy, v.virtual_time AS vt, l.id AS left_mandate, l.vt AS left_vt
        FROM commitments c
        JOIN bills b ON b.number::text = c.object->>'bill_ref'

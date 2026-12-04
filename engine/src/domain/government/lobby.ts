@@ -5,7 +5,7 @@ import type { RelConfig } from '../relations/config.js';
 import { createCommitment } from '../relations/commitments.js';
 import type { LobbyInput, LobbyOutcome, PoliticalFacts, PoliticsPort } from '../relations/politics.js';
 import { deferPendingAppointment } from './appointments.js';
-import { billByNumber, billFactStatus, governorIs } from './bills.js';
+import { billByNumber, billByNumberShared, billFactStatus, governorIs } from './bills.js';
 import type { GovOptions } from './options.js';
 import { voteTerms, type DeputyForVote } from './vote.js';
 
@@ -75,7 +75,8 @@ export class GovernmentPolitics implements PoliticsPort {
   async lobby(client: PoolClient, input: LobbyInput): Promise<LobbyOutcome> {
     const deputy = (await client.query<DeputyForVote>(DEPUTY_SQL, [input.deputyId])).rows[0];
     if (!deputy || deputy.citizen_id === input.speakerId) return 'not_applicable';
-    const bill = await billByNumber(client, Number(input.bill_ref));
+    // FOR SHARE: serializa com a sessão (que trava o projeto). Depois do lock, o status é conferido de novo.
+    const bill = await billByNumberShared(client, Number(input.bill_ref));
     if (!bill || bill.status !== 'voting' || input.at.getTime() >= new Date(bill.voting_deadline_virtual).getTime()) return 'refused';
     // Já há acordo deste credor com este deputado neste projeto: o mesmo pedido não abre outro.
     const already = await client.query(

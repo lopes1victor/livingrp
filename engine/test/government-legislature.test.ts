@@ -4,7 +4,9 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
-import { classifySocial } from '../src/domain/agent/social/lexicon.js';
+import { classifySocial, SOCIAL_PATTERNS_VERSION, socialPatternsVersion } from '../src/domain/agent/social/lexicon.js';
+import { checkSocialObject } from '../src/domain/agent/validate/social.js';
+import { INTENT_SYSTEM_PROMPT, INTENT_SYSTEM_PROMPT_GOV } from '../src/domain/agent/parser/llm/prompt.js';
 import {
   appointSecretary,
   bindPlayerGovernor,
@@ -29,12 +31,14 @@ import type { Decision, ParsedTurn } from '../src/domain/agent/index.js';
 import { DEFAULT_REL_CONFIG } from '../src/domain/relations/config.js';
 import { SocialActRules } from '../src/domain/relations/SocialActRules.js';
 import { RelationshipEventConsumer } from '../src/domain/relations/consumer.js';
+import { createCommitment } from '../src/domain/relations/commitments.js';
 import { lockCitizens, writeEntry } from '../src/domain/relations/repository.js';
 import { knownReputation } from '../src/domain/relations/reputation.js';
 import { collectMetrics } from '../src/http/admin/metrics.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+import { holdCitizen, type HoldKind } from './helpers/custody.js';
 
 vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 });
 
@@ -441,7 +445,7 @@ describe('lobby por conversa e posse adiada (§4.3, §4.4)', () => {
     const rules = new SocialActRules(REL, undefined, politics);
     const turnOf = (text: string) => ({
       parser: 'rules',
-      social_acts: classifySocial(text).map((a) => ({ act: a.act, intensity: a.intensity, ...(a.object ? { object: a.object } : {}) })),
+      social_acts: classifySocial(text, { gov: true }).map((a) => ({ act: a.act, intensity: a.intensity, ...(a.object ? { object: a.object } : {}) })),
     }) as unknown as ParsedTurn;
     const decision = { outcome: 'reply_only', reasons: [], plan: [], primary_intent: 'smalltalk', reply_facts: {} } as unknown as Decision;
     const say = (text: string, at: Date) =>
@@ -548,18 +552,17 @@ describe('licença, suplência e presidência (§3.3)', () => {
     const list = await listOf(pres.office_code, pres.party_code);
     expect(list.find((r) => r.citizen_id === sub.h)!.rank).toBe(seated + 1);
 
-    // GOV-20: o suplente do topo em custódia é pulado e fica na mesma posição; outra trava não é sobrescrita.
-    await pool.query(`UPDATE citizens SET demotion_locked_reason = 'custody:teste' WHERE id = $1`, [sub.h]);
+    // GOV-20: o suplente do topo em custódia (a de verdade, como o #85 grava) é pulado e fica na mesma posição.
+    const release = await holdCitizen(pool, sub.h, 'booking', plus(t, HOUR));
     const ap2 = await withTransaction(pool, (c) =>
       appointSecretary(c, { citizenId: player, officeCode: 'state.secretary.security', appointeeId: pres.h, at: plus(t, 2 * HOUR), causedBy: `event:${randomUUID()}` }),
     );
     expect(ap2).toMatchObject({ ok: true, status: 'active' });
     const sub2 = (await pool.query<{ h: string }>(`SELECT holder_citizen_id AS h FROM mandates WHERE office_code = $1 AND status = 'active'`, [pres.office_code])).rows[0]!.h;
     expect(sub2).not.toBe(sub.h);
-    expect(await lockOf(sub.h)).toBe('custody:teste');
     expect((await listOf(pres.office_code, pres.party_code)).find((r) => r.citizen_id === sub.h)!.rank).toBe(seated + 1);
     // Volta ao estado de antes (a sucessão abaixo conta com os 4 secretários em exercício).
-    await pool.query(`UPDATE citizens SET demotion_locked_reason = NULL WHERE id = $1`, [sub.h]);
+    await release();
   });
 });
 
@@ -631,6 +634,124 @@ describe('ações do painel, leis na mesma semana e sucessão (§3.4, §5.3, §6
     expect(eff).toMatchObject({ consumption_tax_bps: 700, shares_bps: shares });
   });
 
+  it('GOV-20: custódia real (booking, condução, foragido) tira o vice da sucessão e o deputado da nomeação, mesmo com mandato (office:)', async () => {
+    const t = plus(T1, 21 * DAY + 12 * HOUR);
+    const vice = await deputy('state.vice_governor');
+    const president = (await pool.query<{ h: string }>(`SELECT holder_citizen_id AS h FROM mandates WHERE role = 'assembly_president' AND status = 'active'`)).rows[0]!.h;
+    // Cada caso numa transação que desfaz tudo no fim (a custódia e a sucessão não vazam para os outros testes).
+    const inRollback = async (fn: (c: PoolClient) => Promise<void>) => {
+      const c = await pool.connect();
+      try {
+        await c.query('BEGIN');
+        await fn(c);
+      } finally {
+        await c.query('ROLLBACK');
+        c.release();
+      }
+    };
+    const kinds: HoldKind[] = ['booking', 'transit', 'escaped'];
+    for (const kind of kinds) {
+      // O vice tem mandato vivo: a trava é office: e nunca custody:, então só a custódia real o enxerga.
+      await inRollback(async (c) => {
+        expect((await c.query<{ r: string | null }>('SELECT demotion_locked_reason AS r FROM citizens WHERE id = $1', [vice])).rows[0]!.r).toMatch(/^office:/);
+        await holdCitizen(c, vice, kind, t);
+        expect((await c.query<{ r: string | null }>('SELECT demotion_locked_reason AS r FROM citizens WHERE id = $1', [vice])).rows[0]!.r).toMatch(/^office:/);
+        const s = await succeedGovernor(c, { reason: 'criminal_conviction', at: t, causedBy: `event:${randomUUID()}` });
+        expect(s).toMatchObject({ successor: president, from: 'president' });
+      });
+      // Deputado preso (o presidente da assembleia, com office:) não é nomeado secretário.
+      await inRollback(async (c) => {
+        await holdCitizen(c, president, kind, t);
+        const r = await appointSecretary(c, { citizenId: player, officeCode: 'state.secretary.education', appointeeId: president, at: t, causedBy: `event:${randomUUID()}` });
+        expect(r).toEqual({ ok: false, reason: 'invalid_appointee' });
+      });
+    }
+    // Controle: solto, o vice sucede.
+    await inRollback(async (c) => {
+      const s = await succeedGovernor(c, { reason: 'criminal_conviction', at: t, causedBy: `event:${randomUUID()}` });
+      expect(s).toMatchObject({ successor: vice, from: 'vice' });
+    });
+  });
+
+  it('lobby serializa com a sessão: o acordo em curso é contado (a sessão espera); o que chega depois do fechamento é recusado ou vira cancelled, sem carma', async () => {
+    const t = plus(T1, 21 * DAY + 18 * HOUR);
+    const dep = await deputy('state.deputy.paleto_bay.2');
+    await setRelation(dep, player, 50, t, 'serial');
+    const bill = await propose(INCOME_900, t);
+
+    // 1) Lobby aberto (transação não confirmada, com FOR SHARE no projeto) × sessão no prazo.
+    const a = await pool.connect();
+    let session: Promise<unknown> | null = null;
+    try {
+      await a.query('BEGIN');
+      const out = await politics.lobby(a, {
+        deputyId: dep, speakerId: player, speakerLabel: 'Governador', bill_ref: String(bill.number), position: 'yes', offerOffice: 'secretaria de segurança',
+        key: 'test:serial', causedBy: 'msg:test:serial', eventId: 'test-serial', at: plus(t, HOUR),
+      });
+      expect(out).toBe('accepted');
+      let done = false;
+      session = pass(bill.deadline).then((r) => ((done = true), r));
+      await new Promise((r) => setTimeout(r, 1500));
+      expect(done, 'a sessão deveria esperar o lobby em curso').toBe(false);
+      await a.query('COMMIT');
+    } catch (err) {
+      await a.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      a.release();
+    }
+    await session;
+    const vote = (await voteOf(bill.id, dep))!;
+    const deal = (await commitmentsOf(dep, bill.number)).find((c) => c.kind === 'vote')!;
+    expect(vote.inputs.deals_counted).toEqual([deal.id]);
+    expect(['kept', 'broken']).toContain(deal.status);
+    if ((await pool.query<{ s: string }>('SELECT status AS s FROM bills WHERE id = $1', [bill.id])).rows[0]!.s === 'passed') await veto(bill.id, plus(bill.deadline, HOUR));
+
+    // 2) Depois do fechamento, o lobby vê o status novo e recusa.
+    expect(await lobby(dep, bill.number, plus(bill.deadline, -1000), 'serial-late')).toBe('refused');
+
+    // 3) Acordo que a sessão nunca considerou (gravado depois, com created_virtual antes do prazo): vira cancelled, sem carma.
+    const late = await propose(INCOME_900, plus(t, 3 * DAY));
+    await pass(late.deadline);
+    expect((await voteOf(late.id, dep))!.inputs.deals_counted).toEqual([]);
+    const karma0 = await karmaOf(dep);
+    const id = await withTransaction(pool, (c) =>
+      createCommitment(c, REL, {
+        creditor: player, debtor: dep, object: { kind: 'vote', bill_ref: String(late.number), position: 'yes' },
+        stored: { kind: 'vote', bill_ref: String(late.number), position: 'yes', counterpart: null }, deadline: late.deadline,
+        idempotencyKey: 'test:serial:late:vote', causedBy: 'msg:test:serial-late', at: plus(late.deadline, -HOUR), debtorLabel: 'Ele', eventId: 'test-serial-late',
+      }),
+    );
+    await consumer.commitments();
+    const row = (await pool.query<{ status: string; verified_by: string }>(
+      `SELECT c.status, e.verified_by FROM commitments c JOIN commitment_events e ON e.commitment_id = c.id WHERE c.id = $1 LIMIT 1`,
+      [id],
+    )).rows[0]!;
+    expect(row.status).toBe('cancelled');
+    expect(row.verified_by).toMatch(/^vote:/);
+    expect(await karmaOf(dep)).toBe(karma0);
+    if ((await pool.query<{ s: string }>('SELECT status AS s FROM bills WHERE id = $1', [late.id])).rows[0]!.s === 'passed') await veto(late.id, plus(late.deadline, HOUR));
+  });
+
+  it('o limite de projetos abertos é contado depois da trava: duas propostas simultâneas no limite, só uma passa', async () => {
+    const t = plus(T1, 21 * DAY + 20 * HOUR);
+    const openNow = await count(`SELECT count(*) AS n FROM bills WHERE status = 'voting' AND author_ref LIKE 'mandate:%'`);
+    const tight: GovOptions = { ...GOV, openBillsMax: openNow + 1 };
+    const attempt = (title: string) =>
+      withTransaction(pool, async (c) => {
+        const r = await proposeBill(c, tight, { citizenId: player, title, effects: INCOME_900, at: t, causedBy: `event:${randomUUID()}` });
+        await new Promise((res) => setTimeout(res, 300));
+        return r;
+      });
+    const results = await Promise.all([attempt('Corrida A'), attempt('Corrida B')]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok)).toEqual([{ ok: false, reason: 'too_many_bills' }]);
+    const made = results.find((r) => r.ok) as { bill_id: string; deadline?: Date };
+    const dl = (await pool.query<{ d: Date }>('SELECT voting_deadline_virtual AS d FROM bills WHERE id = $1', [made.bill_id])).rows[0]!.d;
+    await pass(dl);
+    if ((await pool.query<{ s: string }>('SELECT status AS s FROM bills WHERE id = $1', [made.bill_id])).rows[0]!.s === 'passed') await veto(made.bill_id, plus(dl, HOUR));
+  });
+
   it('GOV-05/06: condenado, o vice assume; o jogador recebe not_governor; o governador NPC sanciona pela regra do §4.2', async () => {
     // Antes do fim do mandato (28 dias do seed): o sucessor assume até a data original.
     const t = plus(T1, 22 * DAY);
@@ -674,21 +795,55 @@ describe('ações do painel, leis na mesma semana e sucessão (§3.4, §5.3, §6
 
 describe('fala, métricas', () => {
   it('léxico: pedido de voto com cargo oferecido vira ask_support (vote) + offer_appointment; "seu voto" não é promessa', () => {
-    const acts = classifySocial('Vota sim no projeto 3 que eu te nomeio secretário de saúde');
+    const acts = classifySocial('Vota sim no projeto 3 que eu te nomeio secretário de saúde', { gov: true });
     expect(acts).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ act: 'ask_support', object: { kind: 'vote', bill_ref: '3', position: 'yes' } }),
         expect.objectContaining({ act: 'offer_appointment', object: { kind: 'appoint', office: expect.stringMatching(/saude|saúde/) } }),
       ]),
     );
-    const ask = classifySocial('preciso do seu voto contra o projeto 2');
+    const ask = classifySocial('preciso do seu voto contra o projeto 2', { gov: true });
     expect(ask).toEqual([expect.objectContaining({ act: 'ask_support', object: { kind: 'vote', bill_ref: '2', position: 'no' } })]);
+  });
+
+  it('LW_GOV_ENABLED=false: léxico, validador, prompt e versão dos padrões iguais aos do main; "Conto com seu voto sim no projeto 3" segue ask_support sem objeto e é aplicado', async () => {
+    const text = 'Conto com seu voto sim no projeto 3';
+    // Léxico: sem a opção gov, é o ask_support genérico (sem objeto vote), como no main.
+    // (como no main, "voto sim no projeto 3" também casa a promessa v1; o ask_support não ganha objeto.)
+    expect(classifySocial(text).filter((a) => a.act === 'ask_support')).toEqual([{ act: 'ask_support', intensity: 2, via: 'pattern' }]);
+    expect(classifySocial('preciso do seu voto sim no projeto 3').map((a) => a.act)).toEqual(['promise']); // v1: a regex antiga
+    expect(classifySocial('Vota sim no projeto 3', { gov: true })).toEqual([expect.objectContaining({ act: 'ask_support', object: { kind: 'vote', bill_ref: '3', position: 'yes' } })]);
+    // Validador: sem a porta de política não existe projeto, mas o pedido sem governo não é rejeitado.
+    const noBills = { target_public_role: null, message_amounts_cents: [], bill: () => null, office: () => null, place_known: () => false, task: () => null, person_known: () => false };
+    const vote = { kind: 'vote', bill_ref: '3', position: 'yes' } as const;
+    expect(checkSocialObject('ask_support', vote, noBills)).toEqual({ ok: true });
+    expect(checkSocialObject('ask_support', vote, { ...noBills, gov: true })).toMatchObject({ ok: false, reason: 'bill_not_found' });
+    // Versão dos padrões e prompt.
+    expect(SOCIAL_PATTERNS_VERSION).toBe('social_patterns_v1');
+    expect(socialPatternsVersion(false)).toBe('social_patterns_v1');
+    expect(socialPatternsVersion(true)).toBe('social_patterns_v2');
+    expect(INTENT_SYSTEM_PROMPT).not.toMatch(/object_kind vote quando pede o voto/);
+    expect(INTENT_SYSTEM_PROMPT_GOV).toMatch(/object_kind vote quando pede o voto/);
+    expect(INTENT_SYSTEM_PROMPT_GOV.replace(' (object_kind appoint; office)', '').replace(' (object_kind vote quando pede o voto num projeto: bill_ref, vote_position)', '')).toBe(INTENT_SYSTEM_PROMPT);
+    // No motor, sem a porta de política: o ato é gravado e aplicado, sem rejeição, com a versão v1.
+    const dep = (await pool.query<{ h: string }>(`SELECT holder_citizen_id AS h FROM mandates WHERE office_code LIKE 'state.deputy.paleto_bay.%' AND status = 'active' ORDER BY office_code LIMIT 1`)).rows[0]!.h;
+    const eventId = randomUUID();
+    const turn = { parser: 'rules', social_acts: classifySocial(text).filter((a) => a.act === 'ask_support').map((a) => ({ act: a.act, intensity: a.intensity })) } as unknown as ParsedTurn;
+    const decision = { outcome: 'reply_only', reasons: [], plan: [], primary_intent: 'smalltalk', reply_facts: {} } as unknown as Decision;
+    await withTransaction(pool, (c) =>
+      new SocialActRules(REL, undefined, undefined).apply(c, {
+        eventId, npcId: dep, speakerId: player, speakerLabel: 'Governador', text, turn, decision, at: plus(T1, 17 * DAY), ingestSeq: '1', npcPhone: '5550000002', speakerQboxId: 'QBXGOV',
+      }),
+    );
+    expect((await pool.query(`SELECT act, status, rejected_reason, object, lexicon_version FROM social_acts WHERE inbound_event_id = $1 AND act = 'ask_support'`, [eventId])).rows).toEqual([
+      { act: 'ask_support', status: 'applied', rejected_reason: null, object: null, lexicon_version: 'social_lexicon_v1+social_patterns_v1' },
+    ]);
   });
 
   it('GOV-19: /metrics só com contagens globais, sem id, nome, voto nominal nem valor', async () => {
     const m = await collectMetrics(pool, { windowS: 3600, virtualDays: 1 });
     const g = m.government;
-    expect(Object.keys(g).sort()).toEqual(['gov_bills_total', 'gov_cohort_tax_cap_exceeded_total', 'gov_votes_total']);
+    expect(Object.keys(g).sort()).toEqual(['gov_actions_total', 'gov_bills_total', 'gov_cohort_tax_cap_exceeded_total', 'gov_votes_total', 'window_s']);
     expect(Object.keys(g.gov_votes_total).every((k) => ['yes', 'no', 'abstain'].includes(k))).toBe(true);
     expect(Object.keys(g.gov_bills_total).every((k) => ['voting', 'passed', 'rejected', 'enacted', 'vetoed'].includes(k))).toBe(true);
     expect(Object.values(g.gov_votes_total).reduce((a, b) => a + b, 0)).toBe(await count('SELECT count(*) AS n FROM bill_votes'));

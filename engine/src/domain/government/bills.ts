@@ -67,6 +67,15 @@ export async function billByNumber(client: Pick<PoolClient, 'query'>, n: number)
   return rows[0] ?? null;
 }
 
+/**
+ * Lê o projeto com FOR SHARE (o lobby): a sessão trava o projeto com FOR UPDATE, então ela espera o
+ * lobby em curso terminar (e conta o acordo dele) e o lobby que chega depois do fechamento vê o status novo.
+ */
+export async function billByNumberShared(client: Pick<PoolClient, 'query'>, n: number): Promise<BillRow | null> {
+  const { rows } = await client.query<BillRow>(`SELECT ${BILL_COLUMNS} FROM bills WHERE number = $1 FOR SHARE`, [n]);
+  return rows[0] ?? null;
+}
+
 async function lockBill(client: Pick<PoolClient, 'query'>, id: string): Promise<BillRow | null> {
   const { rows } = await client.query<BillRow>(`SELECT ${BILL_COLUMNS} FROM bills WHERE id = $1 FOR UPDATE`, [id]);
   return rows[0] ?? null;
@@ -130,6 +139,8 @@ export async function proposeBill(
     if (e.kind === 'set_tax_rate' && (e.rate_bps < o.taxMinBps || e.rate_bps > o.taxMaxBps)) return reject('out_of_range');
   }
   const author = `mandate:${gov.mandate_id}`;
+  // O limite é contado depois da trava do número: duas propostas simultâneas não passam dele juntas.
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:bill_number'))`);
   const open = await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM bills WHERE author_ref = $1 AND status = 'voting'`, [author]);
   if (open.rows[0]!.n >= o.openBillsMax) return reject('too_many_bills');
   const b = await openBill(client, o, { authorRef: author, title, effects: parsed.data, at: input.at, causedBy: input.causedBy, governorPosition: 1 });

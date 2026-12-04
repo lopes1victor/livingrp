@@ -68,7 +68,7 @@ CREATE TABLE bills (
   caused_by                 text NOT NULL CHECK (lw_caused_by_ok(caused_by)),
   created_virtual           timestamptz NOT NULL,
   created_at                timestamptz NOT NULL DEFAULT now(),
-  CHECK ((status = 'enacted') = (enacted_fiscal_id IS NOT NULL)),
+  CONSTRAINT bills_enacted_fiscal_ck CHECK ((status = 'enacted') = (enacted_fiscal_id IS NOT NULL)),
   CHECK (status = 'voting' OR status = 'rejected' OR sanction_deadline_virtual IS NOT NULL)
 );
 -- Sessões devidas, sanção tácita e o limite de projetos do governador em votação.

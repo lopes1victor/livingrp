@@ -14,3 +14,4 @@ export * from './legislature.js';
 export * from './lobby.js';
 export * from './vote.js';
 export * from './lawActions.js';
+export * from './billsView.js';

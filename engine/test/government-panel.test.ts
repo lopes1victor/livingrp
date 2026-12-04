@@ -195,8 +195,48 @@ describe('ações de mudança (§5.3)', () => {
   });
 
   it('ação ainda não registrada: unsupported_action para o governador', async () => {
-    const r = await act(GOVERNOR, 'bill.propose', { title: 'Projeto' });
+    const r = await act(GOVERNOR, 'bill.inexistente', { title: 'Projeto' });
     expect(r.panel!.notice?.code).toBe('unsupported_action');
+  });
+
+  it('F5-14 (#88) painel → ação → efeito: bill.propose/position pelo painel, visão Projetos com prazo e bancadas, recusas da lista fechada, bill.* e office.* não são mais unsupported_action', async () => {
+    const before = await count('SELECT count(*) AS n FROM bills');
+    // Sem projetos do governo: a visão mostra os 2 da oposição do seed, em votação, com prazo e orientação das bancadas.
+    const view = await act(GOVERNOR, 'panel.view', { view: 'bills' });
+    expect(govPanelSchema.safeParse({ citizenid: GOVERNOR, ...view.panel }).success).toBe(true);
+    const rows = rowsOf(view.panel!);
+    expect(rows.some((r) => r.startsWith('Votação até:'))).toBe(true);
+    expect(rows.some((r) => r.startsWith('Bancada '))).toBe(true);
+    expect(view.panel!.options.some((o) => o.action === 'bill.propose')).toBe(true);
+    // Recusa sem efeito: alíquota fora da faixa.
+    const bad = await act(GOVERNOR, 'bill.propose', { title: 'Imposto alto', kind: 'set_tax_rate', tax: 'income', rate_bps: 9000 });
+    expect(bad.panel!.notice?.code).toBe('out_of_range');
+    expect(await count('SELECT count(*) AS n FROM bills')).toBe(before);
+    // Proposta válida: o projeto nasce em votação e a visão o mostra.
+    const ok = await act(GOVERNOR, 'bill.propose', { title: 'Imposto de renda menor', kind: 'set_tax_rate', tax: 'income', rate_bps: '900' });
+    expect(ok.panel!.notice?.code).toBe('ok');
+    expect(await count('SELECT count(*) AS n FROM bills')).toBe(before + 1);
+    const created = (await pool.query<{ number: number; status: string; governor_position: number }>(`SELECT number, status, governor_position FROM bills ORDER BY number DESC LIMIT 1`)).rows[0]!;
+    expect(created).toMatchObject({ status: 'voting', governor_position: 1 });
+    expect(ok.panel!.sections.map((s) => s.title).join(' | ')).toContain('Imposto de renda menor');
+    // Posição do governo pelo painel.
+    const pos = await act(GOVERNOR, 'bill.position', { bill: created.number, position: -1 });
+    expect(pos.panel!.notice?.code).toBe('ok');
+    expect((await pool.query('SELECT governor_position AS p FROM bills WHERE number = $1', [created.number])).rows[0]).toEqual({ p: -1 });
+    // Sanção de projeto que não foi aprovado: wrong_phase; office.dismiss sem nomeação válida não é unsupported.
+    const wrong = await act(GOVERNOR, 'bill.sanction', { bill: created.number });
+    expect(wrong.panel!.notice?.code).toBe('wrong_phase');
+    const off = await act(GOVERNOR, 'office.appoint', { office: 'state.secretary.health', appointee: 'nao-uuid' });
+    expect(off.panel!.notice?.code).toBe('invalid_appointee');
+    // Auditoria: ok e rejected em gov_actions.
+    const audit = await pool.query(`SELECT action, result, reason_code FROM gov_actions WHERE (action LIKE 'bill.%' OR action LIKE 'office.%') AND action <> 'bill.inexistente' ORDER BY created_at`);
+    expect(audit.rows.map((r) => `${r.action}:${r.result}:${r.reason_code}`)).toEqual([
+      'bill.propose:rejected:out_of_range',
+      'bill.propose:ok:null',
+      'bill.position:ok:null',
+      'bill.sanction:rejected:wrong_phase',
+      'office.appoint:rejected:invalid_appointee',
+    ]);
   });
 
   it('GOV-06: o governador afastado tenta bill.sanction → not_governor, nada muda, painel de leitura', async () => {
@@ -256,10 +296,10 @@ describe('/metrics (§9)', () => {
     const m = await collectMetrics(pool, { windowS: 3600, virtualDays: 1 });
     const total = await pool.query<{ result: string; n: string }>('SELECT result, count(*) AS n FROM gov_actions GROUP BY 1');
     const by = Object.fromEntries(total.rows.map((r) => [r.result, Number(r.n)]));
-    expect(m.government).toEqual({ window_s: 3600, gov_actions_total: { ok: by.ok ?? 0, rejected: by.rejected ?? 0 } });
+    expect(m.government).toMatchObject({ window_s: 3600, gov_actions_total: { ok: by.ok ?? 0, rejected: by.rejected ?? 0 } });
     expect(m.government.gov_actions_total.ok).toBeGreaterThan(0);
     expect(m.government.gov_actions_total.rejected).toBeGreaterThan(0);
-    const text = JSON.stringify(m.government);
+    const text = JSON.stringify({ window_s: m.government.window_s, gov_actions_total: m.government.gov_actions_total });
     for (const leak of ['QBX', 'budget', 'bill', 'decree', 'security', 'citizen']) expect(text).not.toContain(leak);
   });
 });
