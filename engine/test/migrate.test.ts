@@ -44,6 +44,7 @@ const EXPECTED_TABLES = [
   'elections',
   'fiscal_params',
   'flagrante_records',
+  'gov_actions',
   'gov_cohort_tax_bases',
   'gov_rules_versions',
   'gov_treasury_checks',
@@ -288,6 +289,8 @@ describe('runner de migrações', () => {
       const no34 = '0034_justica_operacao_custodia.sql';
       const no35 = '0035_agressao_regras_briga.sql';
       const no33 = '0033_governo_nucleo.sql';
+      // A 0039 (painel) usa lw_gov_append_only, da 0033: sem a 0033 ela também chega depois.
+      const no39 = '0039_governo_painel.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
@@ -296,9 +299,9 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no39]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34]);
+      expect(second.applied).toEqual([no33, no34, no39]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');

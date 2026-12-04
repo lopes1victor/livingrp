@@ -1,9 +1,11 @@
-# Contrato motor ↔ ponte (v0.2)
+# Contrato motor ↔ ponte (v0.5)
 
-Versão: **v0.2** (rascunho da guardiã do plano; mudanças entram por PR que altere este arquivo e os dois lados).
+Versão: **v0.5** (rascunho da guardiã do plano; mudanças entram por PR que altere este arquivo e os dois lados).
 
 - v0.1: telefonia do NPC via npwd (ADR 0003): `phone.message.inbound` ajustado, evento `phone.call.inbound`, `phone.send_message` com `to_number` e dedupe persistente, comando `phone.suggest_contact`, formato dos números de NPC em §4.
 - v0.2: orquestrador físico do NPC (ADR 0002): comandos `npc.*` e evento `npc.entity.state` (linhas marcadas **v0.2**), regras físicas em §2.
+- v0.3 e v0.4: **reservadas** ao ADR 0009 (polícia: `player.jail`; `npc.transport_prisoner`, `npc.dismount`). O ADR 0011 §5.1 pressupõe as duas antes da v0.5; este PR chegou antes delas e a guardiã decide no merge se troca a ordem (nota no ADR 0009). Nada da v0.5 depende delas.
+- v0.5: painel do governador (ADR 0011 §5): evento `gov.action`, comando `gov.panel` (linhas marcadas **v0.5**), regras do painel em §2. O motor só emite `gov.panel` com `LW_BRIDGE_CONTRACT_VERSION` ≥ 0.5.
 
 ## Decisão de transporte
 
@@ -33,6 +35,7 @@ Idempotente por `id`: reenviar não tem efeito. A ponte reenvia com backoff até
 | `player.position` | `{ citizenid, coords:{x,y,z}, heading, in_vehicle_net_id? }` (no máx. 1 a cada `lw_position_interval_ms`, padrão 5000) |
 | `phone.message.inbound` | `{ from_citizenid, from_number, to_number, text, npwd_conversation_id?, has_embed }` — jogador escreveu para um número de NPC. `from_number` vem do Qbox (`charinfo.phone`), não do cliente. O npwd não entrega o id da mensagem; a idempotência é o `id` do evento, gerado uma vez pela ponte. `text` pode ser vazio só quando `has_embed` |
 | `phone.call.inbound` | `{ from_citizenid, from_number, to_number, outcome: "auto_declined" \| "voice_requested" }` — jogador ligou para um número de NPC. `auto_declined`: no MVP (ou com a voz desligada, ou o motor fora/lento visto pela ponte) a ponte responde com SMS fixo (convar `lw_phone_call_reply`) e a ligação cai como indisponível. `voice_requested` (ADR 0005): voz ligada e motor saudável; a ponte **não** manda o SMS e o motor decide (abre sessão de voz ou responde por `phone.send_message`). `answered`/`missed` reservados |
+| `gov.action` (v0.5) | `{ citizenid, action, params? }` — clique no painel do governador. `citizenid` é o que o **servidor** da ponte resolveu pelo `source` (o do cliente é ignorado); `action` = `<grupo>.<verbo>` em `[a-z_]` (até 64), ex.: `panel.view`, `budget.decree`; `params` objeto com até 12 chaves `[a-z_]` (até 32), valores inteiro, booleano ou texto de uma linha até 100, JSON até 2000 caracteres (sem params: o campo some e o motor usa `{}`). O `id` do evento é gerado uma vez por clique e é a chave de idempotência. O motor responde com `gov.panel` |
 | `npc.entity.state` (v0.2) | `{ citizen_id, task_id, command_id?, state, coords:{x,y,z}, heading, detail?, state_seq, speed_mps?, distance_remaining_m?, citizenid?, seat?, jump? }` onde `state` ∈ `materialized`, `dematerialized`, `en_route`, `arrived`, `player_entered_vehicle`, `player_left_vehicle`, `stuck`, `vehicle_destroyed`, `ped_dead`, `player_unreachable`, `left_relevance` (ver notas abaixo) |
 
 Notas sobre `player.loaded`:
@@ -81,6 +84,7 @@ O `seq` segue a ordem de COMMIT no motor: um comando nunca aparece com `seq` men
 | `npc.dematerialize` (v0.2) | `{ citizen_id, task_id, mode?: "when_hidden" \| "now", timeout_s?, away_hint?:{x,y,z} }` | `{ coords, heading, hidden: bool, vehicle_condition?:{ fuel_pct, engine_health, body_health } }` (última posição física) |
 | `phone.send_message` | `{ from_number, to_citizenid, to_number, text }` — `from_number` precisa estar na lista de §4; `to_number` obrigatório (o npwd endereça pelo número); `text` com 1 a 500 caracteres | `{ delivered: bool, online: bool }` — `delivered` = aceito pelo npwd (`emitMessage` não confirma entrega); `online` = jogador estava em jogo |
 | `phone.suggest_contact` | `{ to_citizenid, number, display_name, avatar_url? }` — `number` da lista de §4; `display_name` 1 a 64 caracteres; `avatar_url` só `https://` | `{ shown: bool }` — `false` se o jogador não tem celular; `rejected` `player_offline` se offline; `failed` `client_timeout` se o cliente não responder em `lw_phone_contact_timeout_ms` (padrão 10 s) |
+| `gov.panel` (v0.5) | `{ citizenid, reply_to?, title, sections: [{ title, rows: [{ label, value }] }], options: [{ label, action, params, inputs?: [{ name, label, type: "number" \| "text", min?, max?, default? }] }], notice?: { code, text } }` — árvore genérica de menu (ver regras do painel). `reply_to` = `id` do `gov.action` respondido | `{ shown: bool }`; `rejected` `player_offline` se o jogador não está em jogo; `failed` `client_timeout` se o cliente não responder em `lw_gov_panel_timeout_ms` (padrão 10 s) |
 | `money.charge_player` | `{ citizenid, account: "bank", amount_cents, reason, idempotency_key }` | `{ charged: bool }` |
 | `money.pay_player` | `{ citizenid, account: "bank", amount_cents, reason, idempotency_key }` | `{ paid: bool }` |
 
@@ -135,6 +139,14 @@ Regras de telefonia (`phone.*`):
 - `phone.send_message`: o npwd não deduplica, então a ponte grava o `id` do comando em KVP **antes** de chamar o npwd. Comando repetido (inclusive após reinício) devolve o resultado gravado sem reenviar; o resultado gravado vence o `deadline`. Se havia gravação sem resultado (queda no meio), responde `failed` `unknown_after_restart` e **não** reenvia.
 - `phone.send_message`, **resultado incerto:** `failed` com `unknown_after_restart` ou `npwd_error` traz `data.uncertain = true` (e `delivered: false`): a mensagem pode ou não ter sido gravada no npwd. O motor não deve reenviar automaticamente com outro `id` (risco de duplicar); se reenviar, assume a duplicata. Nos demais `failed`/`rejected` nada foi enviado e `uncertain` não vem. `phone.suggest_contact` não usa `uncertain` (não grava nada; repetir é inofensivo).
 - `phone.send_message`: jogador offline **não** é motivo de recusa; a mensagem fica gravada no npwd e aparece quando ele abrir o app (`online: false`). A ponte recusa (`rejected`) se o jogador estiver online com outro número (`to_number_mismatch`). Códigos de `detail` (fixos, em inglês): `invalid_payload`, `invalid_citizenid`, `unknown_from_number`, `invalid_to_number`, `to_number_mismatch`, `text_empty`, `text_too_long`, `text_invalid`, `npwd_unavailable`, `npwd_error`, `unknown_after_restart`; em `phone.suggest_contact` também `unknown_number`, `invalid_display_name`, `invalid_avatar_url`, `player_offline`, `client_timeout`.
+
+Regras do painel do governador (`gov.*`, **v0.5**; ADR `docs/adr/0011-instituicoes-governo-jogavel.md` §5):
+- **A ponte só mostra e repassa.** `gov.panel` é uma árvore genérica de menu: a ponte desenha com o `ox_lib` (`lib.registerContext`; seção com mais de 8 linhas vira submenu; `inputs` abrem `lib.inputDialog`) e devolve a opção escolhida como `gov.action` com `action` e `params` da opção mais os valores digitados. Nenhum texto por visão nem regra de negócio no Lua.
+- Limites do `gov.panel`: `title` e `label` até 80 caracteres, `value` até 120, uma linha; até 8 seções, 40 linhas por seção, 20 opções, 8 entradas por opção; `notice.code` `[a-z_]`, `notice.text` até 200. Fora disso, `rejected` `invalid_payload` (ou `invalid_citizenid`).
+- `/governo` (e tecla configurável) abre o painel: é um `gov.action` `panel.view` sem params. Só com `lw_gov_enabled` (padrão 0); desligado, o comando avisa o jogador e não emite nada, e o `gov.panel` fica sem handler (`rejected` `not_implemented`).
+- **Limite de taxa na ponte**, por jogador, em janela deslizante: ações de mudança `lw_gov_action_rate` (padrão `5/10s`) e a leitura `panel.view` `lw_gov_view_rate` (padrão `30/10s`). O excesso é descartado sem ir ao motor (o jogador recebe um aviso). O motor repete o limite das ações de mudança (`rate_limited`) como defesa.
+- **Resposta do motor** (`notice.code`): `ok` (ação aplicada) ou um código de recusa da lista fechada do ADR 0011 §5.3: `not_governor`, `out_of_range`, `wrong_phase`, `deadline_passed`, `decree_limit`, `invalid_appointee`, `too_many_bills`, `rate_limited`, mais `unsupported_action` (ação ainda sem implementação no motor; a quem não é governador ela volta `not_governor`). Quem não é o governador em exercício recebe as visões públicas (Projetos e Pessoas) com `not_governor` e o título marcado `(leitura)`.
+- **Idempotência:** o motor grava cada ação de mudança em `gov_actions` (chave = `id` do evento, com o resultado e o painel devolvido); o mesmo `id` não executa duas vezes e o comando de resposta usa a chave `gov:panel:<id do evento>`. `panel.view` não grava nada.
 
 ## 3. Saúde
 

@@ -8,8 +8,9 @@ import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
+import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
-import { GovTreasuryWorker, govOptions, resolveCohortWage } from './domain/government/index.js';
+import { GovTreasuryWorker, ensureGovPanelSupport, govOptions, registerGovPanel, resolveCohortWage } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -109,6 +110,18 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Inclui o governo (ADR 0011 §3.5): vínculo do jogador ao mandato reservado no primeiro
   // player.loaded, só com LW_GOV_ENABLED.
   registerReplayableHandlers(eventRegistry, { gov: { enabled: config.LW_GOV_ENABLED, playerCitizenId: config.LW_GOV_PLAYER_CITIZENID } });
+  // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
+  // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
+  if (config.LW_GOV_ENABLED) {
+    registerGovPanel(eventRegistry, {
+      decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
+      actionRate: config.LW_GOV_ACTION_RATE,
+      contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
+    });
+    if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
+      logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
+    }
+  }
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
   const activityCfg = loadActivityConfig(process.env);

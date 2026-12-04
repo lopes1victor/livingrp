@@ -235,6 +235,14 @@ export async function collectMetrics(
       `SELECT (SELECT max(id) FROM social_acts) AS acts, (SELECT max(seq) FROM relationship_entries) AS entries`,
     ),
   ]);
+  // Governo (ADR 0011 §9): só a contagem global das ações de mudança do painel por resultado, sem
+  // pessoa nem tipo de ação. A tabela PODE crescer: as recusas de quem não governa também são
+  // auditadas (até 5 por 10 s por jogador). Por isso a contagem é só da janela `window_s`, pelo
+  // índice gov_actions_created_idx, e não uma varredura da tabela inteira a cada scrape.
+  const govActions = await q<{ result: string; n: string }>(
+    `SELECT result, count(*) AS n FROM gov_actions WHERE ${win} GROUP BY 1 ORDER BY 1`,
+    [w],
+  );
 
   // Agressão (ADR 0013 §8): só contagens globais, sem pessoa, região nem degrau por pessoa. Com um
   // único jogador, um rótulo de degrau por cena diria o que aconteceu com ele: o rótulo é só
@@ -352,6 +360,13 @@ export async function collectMetrics(
       // Aproximados (maior seq; a sequência pode ter buracos): para tendência, não para auditoria.
       social_acts_total_approx: num(totals[0]?.acts),
       relationship_entries_total_approx: num(totals[0]?.entries),
+    },
+    government: {
+      window_s: w,
+      gov_actions_total: {
+        ok: num(govActions.find((r) => r.result === 'ok')?.n),
+        rejected: num(govActions.find((r) => r.result === 'rejected')?.n),
+      },
     },
     aggression: {
       window_s: w,
