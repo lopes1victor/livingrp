@@ -831,6 +831,8 @@ describe('conversa: caminho expressed (server/talk.lua)', function()
             GetPlayerPed = function() return 1 end,
             DoesEntityExist = function() return true end,
             GetEntityCoords = function() return { x = 0.0, y = 0.0, z = 30.0 } end,
+            GetEntityHeading = function() return 0.0 end,
+            GetVehiclePedIsIn = function() return 0 end,
             lib = { notify = function(_, n) log[#log + 1] = { 'notify', n.description } end },
             source = 5,
         }
@@ -893,6 +895,22 @@ describe('conversa: caminho expressed (server/talk.lua)', function()
         assert.are.equal(0, #env.of('express'))
         assert.is_false(env.of('lw_bridge:talk:say')[1][3].expressed)
         assert.is_false(data.spoke)
+    end)
+
+    it('npc.say de NPC fora do diretório: a legenda usa o speaker_name do motor; no diretório, vale o nome de lá', function()
+        env = install_talk({})
+        local ghost = '22222222-2222-4222-8222-222222222222'
+        env.handlers['npc.say']({ payload = { npc_citizen_id = ghost, to_citizenid = 'ABC123', text = 'Oi!', tone = 'saudacao', speaker_name = 'Marta' } })
+        local say = env.of('lw_bridge:talk:say')[1][3]
+        assert.are.equal('Marta', say.name)
+        assert.are.equal('Marta: Oi!', say.parts[1].text)
+        env.handlers['npc.say']({ payload = { npc_citizen_id = NPC_ID, to_citizenid = 'ABC123', text = 'Oi!', tone = 'saudacao', speaker_name = 'Outro' } })
+        assert.are.equal('Carlos', env.of('lw_bridge:talk:say')[2][3].name)
+        -- sem nenhum dos dois: sem prefixo
+        env.handlers['npc.say']({ payload = { npc_citizen_id = ghost, to_citizenid = 'ABC123', text = 'Oi!', tone = 'saudacao' } })
+        local bare = env.of('lw_bridge:talk:say')[3][3]
+        assert.is_nil(bare.name)
+        assert.are.equal('Oi!', bare.parts[1].text)
     end)
 
     it('abrir a conversa: o NPC escuta (listen no jogador) antes da caixa de texto', function()

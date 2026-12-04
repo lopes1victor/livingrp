@@ -706,14 +706,14 @@ C = {
 ---------------------------------------------------------------------------
 -- Consulta para a conversa presencial (server/talk.lua)
 ---------------------------------------------------------------------------
----NPCs com ped vivo: { citizen_id, coords }.
+---NPCs com ped vivo: { citizen_id, coords, vehicle } (vehicle = carro em que o ped está, 0 a pé).
 function M.npcs()
     local out = {}
     for cid, entry in pairs(entries) do
         local ped = entry.ped
         if ped and DoesEntityExist(ped) then
             local c = GetEntityCoords(ped)
-            out[#out + 1] = { citizen_id = cid, coords = { x = c.x, y = c.y, z = c.z } }
+            out[#out + 1] = { citizen_id = cid, coords = { x = c.x, y = c.y, z = c.z }, vehicle = GetVehiclePedIsIn(ped, false) or 0 }
         end
     end
     return out
