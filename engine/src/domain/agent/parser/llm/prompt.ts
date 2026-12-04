@@ -42,6 +42,12 @@ Atos sociais (campo social_acts, opcional; deixe vazio se não houver):
 - offer_appointment, offer_amendment, ask_support, ask_favor: propostas políticas e pedidos.
 - Só classifique. Atos sobre terceiros ("o Zé é um ladrão") não entram.
 
+Corrida em andamento:
+- Se estado.passageiro_a_bordo for true, o contato já está dentro do carro: pedido de destino ("me leva pra X") é DRIVE_TO,
+  nunca PICKUP_PLAYER.
+- "Para aqui", "pode parar", "encosta" com a corrida em andamento: CANCEL_TASK.
+- Pressa explícita ("anda logo", "é urgente", "tô com pressa", "corre") marca urgency "high" na intenção do pedido.
+
 Regras:
 - Lugares são só referências: "named" com o texto do lugar, ou os tipos simbólicos. Nunca escreva coordenadas.
 - "aqui"/"onde estou" = requester_position; "casa" do contato = requester_home; casa/trabalho da pessoa = npc_home/npc_workplace.

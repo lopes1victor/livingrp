@@ -76,7 +76,7 @@ export class IntentResolver {
       case 'named': {
         const norm = normalizeText(m.text);
         const { rows } = await client.query<PlaceRow>(
-          `SELECT p.id, p.code, p.name, p.kind, p.x, p.y, p.z, p.heading
+          `SELECT p.id, p.code, p.name, p.kind, coalesce(p.boarding_x, p.x) AS x, coalesce(p.boarding_y, p.y) AS y, coalesce(p.boarding_z, p.z) AS z, p.heading
              FROM places p LEFT JOIN place_aliases a ON a.place_id = p.id AND a.alias_norm = $1
             WHERE a.alias_norm IS NOT NULL OR p.code = $1
             ORDER BY (a.alias_norm IS NOT NULL) DESC LIMIT 1`,
@@ -85,7 +85,7 @@ export class IntentResolver {
         let p = rows[0];
         if (!p) {
           // Por nome normalizado (comparação feita aqui, com a mesma normalização do parser).
-          const all = await client.query<PlaceRow>('SELECT id, code, name, kind, x, y, z, heading FROM places');
+          const all = await client.query<PlaceRow>('SELECT id, code, name, kind, coalesce(boarding_x, x) AS x, coalesce(boarding_y, y) AS y, coalesce(boarding_z, z) AS z, heading FROM places');
           p = all.rows.find((r) => normalizeText(r.name) === norm);
         }
         // Residência é privada: só por memória com fonte (C1) ou npc_place. No slice: não.
@@ -96,12 +96,12 @@ export class IntentResolver {
         // home e garage = casa do NPC (households.place_id); workplace = lugar da agenda de trabalho.
         const sql =
           m.which === 'workplace'
-            ? `SELECT p.id, p.code, p.name, p.kind, p.x, p.y, p.z, p.heading
+            ? `SELECT p.id, p.code, p.name, p.kind, coalesce(p.boarding_x, p.x) AS x, coalesce(p.boarding_y, p.y) AS y, coalesce(p.boarding_z, p.z) AS z, p.heading
                  FROM citizens c
                  CROSS JOIN LATERAL jsonb_array_elements(coalesce(c.schedule->'entries', '[]'::jsonb)) e
                  JOIN places p ON p.id = (e->>'place_id')::uuid
                 WHERE c.id = $1 AND e->>'activity' = 'work' LIMIT 1`
-            : `SELECT p.id, p.code, p.name, p.kind, p.x, p.y, p.z, p.heading
+            : `SELECT p.id, p.code, p.name, p.kind, coalesce(p.boarding_x, p.x) AS x, coalesce(p.boarding_y, p.y) AS y, coalesce(p.boarding_z, p.z) AS z, p.heading
                  FROM household_members hm JOIN households h ON h.id = hm.household_id
                  JOIN places p ON p.id = h.place_id
                 WHERE hm.citizen_id = $1 AND hm.left_at IS NULL LIMIT 1`;

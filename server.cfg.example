@@ -89,6 +89,8 @@ ensure lw_bootfix
 # LivingWorld: ponte com o motor (veja lw_secrets.cfg.example e docs/lw_bridge-teste-manual.md)
 # exec lw_secrets.cfg
 # ensure lw_bridge
+# Relogio do jogo = hora virtual do motor (desligado por padrao; conflita com qbx_weathersync/vSync):
+# set lw_sync_game_clock 0
 
 ensure [npwd-apps]
 ensure qbx_npwd

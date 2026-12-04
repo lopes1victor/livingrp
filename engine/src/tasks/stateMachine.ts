@@ -79,7 +79,18 @@ export type Signal =
   /** O comando físico em voo do cidadão terminou: a materialização enfileirada pode sair. */
   | { kind: 'physical_free' };
 
-export type NoticeKind = 'pickup_arrived' | 'pickup_waiting' | 'destination_arrived' | 'no_show' | 'stuck_failed' | 'delayed';
+export type NoticeKind =
+  | 'pickup_arrived'
+  | 'pickup_waiting'
+  | 'destination_arrived'
+  | 'no_show'
+  | 'stuck_failed'
+  | 'delayed'
+  // Falha física (bug 15): o jogador nunca fica sem resposta depois de "chego em 5 min".
+  | 'failed_no_spawn'
+  | 'failed_generic'
+  // O passageiro desceu: o NPC avisa que terminou e que está liberado (bug 14).
+  | 'ride_done';
 
 export type Effect =
   /** PICKUP fora de cena: parte de onde está em in_transit até o embarque (C4); se já no raio, materializa. */
@@ -122,9 +133,22 @@ export interface StateMachineConfig {
 const isMovement = (t: TaskView) => t.type === 'PICKUP_PLAYER' || t.type === 'DRIVE_TO';
 const physicallyPresent = (t: TaskView) => t.physical === 'materialize_sent' || t.physical === 'materialized';
 
-/** Falha terminal com limpeza: desmaterializa se presente e cancela os sucessores. */
+/** Motivos de falha de deslocamento que o solicitante precisa saber (SMS), com o texto a usar. */
+const FAILURE_NOTICE: Partial<Record<FailureReason, NoticeKind>> = {
+  materialize_failed: 'failed_no_spawn',
+  timeout: 'failed_generic',
+  command_failed: 'failed_generic',
+  command_deadline: 'failed_generic',
+  bridge_rejected: 'failed_generic',
+  bridge_restart: 'failed_generic',
+  vehicle_destroyed: 'failed_generic',
+};
+
+/** Falha terminal com limpeza: avisa o solicitante, desmaterializa se presente e cancela os sucessores. */
 function fail(t: TaskView, reason: FailureReason, extra: Effect[] = []): TransitionResult {
   const effects: Effect[] = [...extra];
+  const failNotice = FAILURE_NOTICE[reason];
+  if (failNotice && isMovement(t) && !effects.some((e) => e.kind === 'notice')) effects.push({ kind: 'notice', notice: failNotice });
   if (isMovement(t) && physicallyPresent(t)) effects.push({ kind: 'dematerialize' });
   effects.push({ kind: 'cancel_successors' });
   return { steps: ['failed'], failure: reason, effects };
@@ -327,8 +351,11 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig, detail
     case 'player_entered_vehicle':
       return pickupBoarded(t);
     case 'player_left_vehicle':
+      if (t.type === 'PICKUP_PLAYER' && t.status === 'completed' && t.physical === 'materialized') {
+        return { steps: [], effects: [{ kind: 'notice', notice: 'ride_done' }, { kind: 'dematerialize' }] };
+      }
       if (t.type !== 'DRIVE_TO' || t.status !== 'in_progress') return { ignored: `desembarque em ${t.type}/${t.status}` };
-      return { steps: ['completed'], effects: [{ kind: 'end_position' }, { kind: 'dematerialize' }] };
+      return { steps: ['completed'], effects: [{ kind: 'end_position' }, { kind: 'notice', notice: 'ride_done' }, { kind: 'dematerialize' }] };
     case 'stuck': {
       // Contrato v0.2: 'recover:N' é progresso da escada de recuperação da PONTE (não mandar
       // comando: reiniciaria a escada). Stuck definitivo acompanha o failed do drive_to, e quem
@@ -368,7 +395,11 @@ function requesterGone(t: TaskView): TransitionResult {
 export function transition(t: TaskView, s: Signal, cfg: StateMachineConfig): TransitionResult {
   if (TERMINAL.has(t.status)) {
     // Resultado físico atrasado ainda atualiza a situação física (sem transição).
-    if ((s.kind === 'entity' && (s.state === 'dematerialized' || s.state === 'materialized')) ||
+    // Corrida só de busca (M4): o PICKUP concluiu ao embarcar e o passageiro desce sem sucessor; o carro
+    // ainda está no mundo e precisa ser liberado (aviso + dematerialize), senão fica parado.
+    const pickupRideEnd = s.kind === 'entity' && s.state === 'player_left_vehicle' && t.type === 'PICKUP_PLAYER' &&
+      t.status === 'completed' && t.physical === 'materialized';
+    if (pickupRideEnd || (s.kind === 'entity' && (s.state === 'dematerialized' || s.state === 'materialized')) ||
         (s.kind === 'command_result' && s.command === 'npc.dematerialize')) {
       const r = s.kind === 'entity' ? entity(t, s.state, cfg, s.detail, s.coords) : commandResult(t, s, cfg);
       return r;

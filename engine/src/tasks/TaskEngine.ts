@@ -44,6 +44,7 @@ import {
   type DeferredMarker,
   type PhysicalPriority,
 } from './density.js';
+import { pushAnchor } from './anchor.js';
 import { noticeText } from './notices.js';
 import {
   TERMINAL,
@@ -55,6 +56,8 @@ import {
   type TaskStatus,
   type TaskType,
 } from './stateMachine.js';
+
+const TERMINAL_SQL = `('completed', 'failed', 'cancelled')`;
 
 export interface TaskEngineConfig {
   /** LW_TASK_MAX_ATTEMPTS */
@@ -70,6 +73,23 @@ export interface TaskEngineConfig {
    * (interpolada) do NPC está a esta distância do jogador.
    */
   materializeRadiusM: number;
+  /**
+   * Faixa da âncora de materialização em relação ao jogador (m): a ponte exige >= lw_npc_min_spawn_m
+   * (120) e <= lw_npc_max_spawn_m (350). Com pressa o mínimo é `materializeRushMinDistanceM`.
+   */
+  materializeMinDistanceM: number;
+  materializeMaxDistanceM: number;
+  materializeRushMinDistanceM: number;
+  /**
+   * Antecedência (s virtuais de carro) com que o PICKUP materializa ANTES de entrar no raio: o tick
+   * rápido (60 s) deixaria o carro pular o raio e o NPC só apareceria minutos depois. Com pressa, o dobro.
+   */
+  materializeLeadS: number;
+  /** Entidade que ficou no mundo (dematerialize sem ok): espera (s reais) e tentativas do reenvio (bug 14). */
+  orphanRetryAfterS: number;
+  orphanMaxRetries: number;
+  /** O pickup ao vivo segue o jogador: reaponta a viagem abstrata se ele andou mais que isto (m). */
+  pickupRetargetM: number;
   /** Depois de perder a entidade (left_relevance, ponte reiniciada): raio × este fator (histerese). */
   rematerializeHysteresis: number;
   /**
@@ -102,6 +122,13 @@ export const DEFAULT_TASK_ENGINE_CONFIG: TaskEngineConfig = {
   arriveRadiusM: 15,
   defaultPedModel: 'a_m_y_business_01',
   materializeRadiusM: 300,
+  materializeMinDistanceM: 150,
+  materializeMaxDistanceM: 330,
+  materializeRushMinDistanceM: 130,
+  materializeLeadS: 90,
+  pickupRetargetM: 100,
+  orphanRetryAfterS: 45,
+  orphanMaxRetries: 3,
   rematerializeHysteresis: 0.7,
   rematerializeMinIntervalS: 120,
   realNowMs: () => Date.now(),
@@ -147,6 +174,10 @@ export interface TaskParams {
   /** Depois de perder a entidade: não rematerializa antes disto (virtual e real, ms) e exige histerese. */
   rematerialize_not_before?: string;
   rematerialize_not_before_real_ms?: number;
+  /** Apressar (urgência alta): materializa mais perto/cedo e dirige no estilo 'rush'. */
+  rush?: boolean;
+  /** DRIVE_TO com o passageiro a bordo: herdou a entidade materializada desta tarefa (bug 13). */
+  inherit_entity_from_task_id?: string;
   /** "Cheguei, cadê você?" já enviado (uma vez por tarefa). */
   waiting_notice_sent?: boolean;
   /** Região física (F3-08) do último npc.materialize, herdada pelos sucessores: conta no teto. */
@@ -247,6 +278,9 @@ export class TaskEngine {
     });
     opts.ticks.register('fast', 'tasks:density_retry', async (ctx) => {
       await this.retryDeferred(ctx.client, ctx.virtualTime, ctx.causedBy);
+    });
+    opts.ticks.register('fast', 'tasks:orphan_entities', async (ctx) => {
+      await this.retryOrphanDematerialize(ctx.client, ctx.virtualTime, ctx.causedBy);
     });
     opts.ticks.register('fast', 'tasks:density_watch', async (ctx) => {
       await this.densityWatch.run(ctx.client, ctx.causedBy);
@@ -406,6 +440,32 @@ export class TaskEngine {
         physical: 'none',
         ...(t.eta_minutes !== undefined ? { eta_minutes: t.eta_minutes } : {}),
       };
+      // Passageiro a bordo (bug 13): herda a entidade materializada da tarefa anterior; sem novo
+      // materialize (a ponte recusaria com invalid_state). Fonte sem entidade: materializa normal.
+      if (params.inherit_entity_from_task_id) {
+        // O que vale é o estado físico MAIS RECENTE do NPC (como density.taskOccupants: abertas antes,
+        // depois as encerradas por finished_at), não o params de uma tarefa encerrada que ninguém
+        // atualiza: o carro vivo pode ter ficado em outra tarefa (ex.: dematerialize_failed).
+        const srcTask = await client.query<{ params: TaskParams }>(
+          `SELECT params FROM tasks
+            WHERE assignee_citizen_id = $1 AND coalesce(params->>'physical', 'none') NOT IN ('none', 'queued')
+              AND (status NOT IN ${TERMINAL_SQL} OR finished_at > now() - interval '24 hours')
+            ORDER BY (status NOT IN ${TERMINAL_SQL}) DESC, finished_at DESC NULLS FIRST, created_at DESC, chain_seq DESC NULLS LAST, id
+            LIMIT 1`,
+          [input.npc_citizen_id],
+        );
+        const sp = srcTask.rows[0]?.params;
+        if (sp && (sp.physical === 'materialized' || sp.physical === 'materialize_sent')) {
+          params.physical = 'materialized';
+          params.ever_materialized = true;
+          if (sp.materialize_anchor) params.materialize_anchor = sp.materialize_anchor;
+          if (sp.materialized_at_virtual) params.materialized_at_virtual = sp.materialized_at_virtual;
+          if (sp.physical_region) params.physical_region = sp.physical_region;
+          if (sp.vehicle_condition) params.vehicle_condition = sp.vehicle_condition;
+        } else {
+          delete params.inherit_entity_from_task_id;
+        }
+      }
       const { rows } = await client.query<{ id: string }>(
         `INSERT INTO tasks (type, is_movement, assignee_citizen_id, requester_citizen_id, params, status, caused_by,
                             virtual_created_at, decision_id, chain_id, chain_seq, depends_on_task_id, start_condition,
@@ -573,6 +633,63 @@ export class TaskEngine {
   }
 
   /**
+   * Tick rápido (bug 14): tarefa encerrada cujo npc.dematerialize não apagou a entidade
+   * (params.dematerialize_failed: passageiro a bordo, prazo, esconderijo impossível) deixaria o NPC
+   * parado no mundo para sempre. Depois de `orphanRetryAfterS` (s reais), pede de novo: a primeira
+   * vez when_hidden, depois 'now' (o passageiro já desceu). No máximo `orphanMaxRetries` vezes.
+   */
+  async retryOrphanDematerialize(client: PoolClient, now: Date, causedBy: string): Promise<string[]> {
+    const { rows } = await client.query<TaskRow>(
+      `SELECT ${TASK_COLUMNS} FROM tasks t
+        WHERE t.is_movement AND t.status IN ('completed', 'failed', 'cancelled') AND t.params ? 'dematerialize_failed'
+          AND t.finished_at > now() - interval '2 hours'
+          AND coalesce((t.params->>'dematerialize_retries')::int, 0) < $1
+          AND (t.params->'dematerialize_failed'->>'at')::timestamptz < now() - make_interval(secs => $2)
+          AND NOT EXISTS (SELECT 1 FROM tasks n WHERE n.assignee_citizen_id = t.assignee_citizen_id AND n.is_movement
+                           AND n.status NOT IN ('completed', 'failed', 'cancelled'))
+          AND NOT EXISTS (SELECT 1 FROM tasks n WHERE n.assignee_citizen_id = t.assignee_citizen_id AND n.created_at > t.created_at AND n.is_movement)
+        ORDER BY t.assignee_citizen_id, t.created_at`,
+      [this.cfg.orphanMaxRetries, this.cfg.orphanRetryAfterS],
+    );
+    const sent: string[] = [];
+    const unit = new Unit(client, now);
+    for (const task of rows) {
+      await client.query('SAVEPOINT lw_task_orphan');
+      try {
+        await client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [task.assignee_citizen_id]);
+        if (await this.physicalInFlight(unit, task.assignee_citizen_id)) {
+          await client.query('RELEASE SAVEPOINT lw_task_orphan');
+          continue;
+        }
+        const n = Number((task.params as { dematerialize_retries?: number }).dematerialize_retries ?? 0);
+        const key = `task:${task.id}:orphan:${n}:npc.dematerialize`;
+        unit.commands.push({
+          type: 'npc.dematerialize',
+          // Nunca some à vista (B4): sempre when_hidden, com espera maior nas tentativas seguintes.
+          payload: { citizen_id: task.assignee_citizen_id, task_id: task.id, ...(n >= 1 ? { timeout_s: 300 } : {}) },
+          causedBy: `task:${task.id}`,
+          idempotencyKey: key,
+          taskId: task.id,
+        });
+        await client.query(
+          `UPDATE tasks SET params = (params - 'dematerialize_failed') || jsonb_build_object('physical', 'dematerialize_sent', 'current_cmd', $2::text, 'dematerialize_retries', $3::int)
+            WHERE id = $1`,
+          [task.id, key, n + 1],
+        );
+        this.deps.logger.warn({ task_id: task.id, citizen_id: task.assignee_citizen_id, attempt: n + 1, caused_by: causedBy }, 'tarefas: nova tentativa de apagar a entidade que ficou no mundo');
+        sent.push(task.id);
+        await client.query('RELEASE SAVEPOINT lw_task_orphan');
+      } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT lw_task_orphan');
+        await client.query('RELEASE SAVEPOINT lw_task_orphan');
+        this.deps.logger.error({ err, alert: 'task_orphan_retry_failed', task_id: task.id, caused_by: causedBy }, 'tarefas: falha ao reenviar o dematerialize');
+      }
+    }
+    await this.flush(unit);
+    return sent;
+  }
+
+  /**
    * Tick rápido: viagem abstrata dos PICKUP a caminho que ainda não estão materializados.
    * Para cada um (savepoint própria): avança a posição lógica ao longo do trajeto (ou
    * registra a chegada ao ponto de embarque, com o ETA vencido), com causa `task:<id>`; se
@@ -619,6 +736,7 @@ export class TaskEngine {
     if (!task || task.status !== 'en_route' || (ph !== 'none' && ph !== 'dematerialized')) return false;
     // Comando físico do cidadão ainda em voo (ex.: o dematerialize de outra tarefa): espera.
     if (await this.physicalInFlight(u, task.assignee_citizen_id)) return false;
+    await this.retargetLivePickup(u, task, now);
     const citizen = await this.lockCitizen(u.client, task.assignee_citizen_id);
     let pos = citizen?.logical_position ?? null;
     if (!citizen || pos === null) return false;
@@ -662,6 +780,42 @@ export class TaskEngine {
     return after.rows[0]?.physical === 'materialize_sent' || after.rows[0]?.physical === 'queued';
   }
 
+  /**
+   * O embarque "onde você está" segue o jogador (bug 6): se ele andou mais que `pickupRetargetM` desde
+   * o ponto gravado no pedido, o ponto do pedido e o trajeto abstrato passam a apontar a posição atual.
+   */
+  private async retargetLivePickup(u: Unit, task: TaskRow, now: Date): Promise<void> {
+    const pk = task.params.pickup;
+    if (!pk || pk.kind !== 'live_position') return;
+    const player = await this.requesterXyz(u.client, task);
+    if (!player || distanceM(pk.coords, player) < this.cfg.pickupRetargetM) return;
+    const cause = `task:${task.id}`;
+    const citizen = await this.lockCitizen(u.client, task.assignee_citizen_id);
+    const pos = citizen?.logical_position;
+    await this.patchParams(u, task, { pickup: { ...pk, coords: player, observed_at: now.toISOString() } });
+    if (!citizen || !pos || pos.kind !== 'in_transit' || citizen.position_caused_by !== cause) return;
+    const here = await positionXyzAt(u.client, pos, now);
+    const cur = (await this.move(u.client, { citizenId: citizen.id, to: { kind: 'coords', ...here }, causedBy: cause, expectedFrom: pos, at: now }))
+      .citizen.logical_position!;
+    const carId = await usableCarHere(u.client, { ...citizen, logical_position: cur });
+    const seconds = travelSeconds(here, player, carId !== undefined ? 'car' : 'walk', this.cfg.travel);
+    const eta = new Date(now.getTime() + seconds * 1000);
+    await this.move(u.client, {
+      citizenId: citizen.id,
+      to: {
+        kind: 'in_transit',
+        from: here,
+        to: { ...player },
+        departed_at_virtual: now.toISOString(),
+        eta_virtual: eta.toISOString(),
+        ...(carId !== undefined ? { vehicle_id: carId } : {}),
+      },
+      causedBy: cause,
+      expectedFrom: cur,
+    });
+    await u.client.query('UPDATE tasks SET eta_virtual = $2 WHERE id = $1', [task.id, eta]);
+  }
+
   /** Trava a linha do cidadão (FOR UPDATE) antes de ler a posição: expectedFrom não conflita. */
   private async lockCitizen(client: PoolClient, citizenId: string) {
     await client.query('SELECT 1 FROM citizens WHERE id = $1 FOR UPDATE', [citizenId]);
@@ -682,7 +836,8 @@ export class TaskEngine {
     if (hold && now.getTime() < Date.parse(hold)) return false;
     const holdReal = task.params.rematerialize_not_before_real_ms;
     if (holdReal !== undefined && this.cfg.realNowMs() < holdReal) return false;
-    const radius = this.cfg.materializeRadiusM * (hold ? this.cfg.rematerializeHysteresis : 1);
+    const lead = this.cfg.travel.carSpeedMps * this.cfg.materializeLeadS * (task.params.rush ? 2 : 1);
+    const radius = (this.cfg.materializeRadiusM + lead) * (hold ? this.cfg.rematerializeHysteresis : 1);
     const player = await this.requesterXyz(client, task);
     return player !== null && distanceM(npc, player) <= radius;
   }
@@ -980,8 +1135,16 @@ export class TaskEngine {
         // dematerialize da tarefa anterior), espera o resultado dele (sinal physical_free).
         if (await this.physicalInFlight(u, task.assignee_citizen_id)) return 'queued';
         const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
-        const at = npc.coords;
-        if (!at) throw new Error(`NPC ${task.assignee_citizen_id} sem posição lógica`); // barrado antes, em process()
+        const logicalAt = npc.coords;
+        if (!logicalAt) throw new Error(`NPC ${task.assignee_citizen_id} sem posição lógica`); // barrado antes, em process()
+        // Âncora fora do raio mínimo de spawn (bug 16): empurra ao longo da reta jogador → NPC.
+        const playerAt = await this.requesterXyz(u.client, task);
+        const at = playerAt
+          ? pushAnchor(logicalAt, playerAt, {
+              minM: params.rush ? this.cfg.materializeRushMinDistanceM : this.cfg.materializeMinDistanceM,
+              maxM: this.cfg.materializeMaxDistanceM,
+            })
+          : logicalAt;
         // Contrato v0.2: relevant_citizenid = jogador cujo escopo a ponte usa (o solicitante).
         const relevant = await this.qboxId(u.client, task.requester_citizen_id);
         if (!relevant) throw new Error(`tarefa ${task.id}: solicitante sem citizenid (relevant_citizenid)`);
@@ -1000,7 +1163,7 @@ export class TaskEngine {
             await this.patchParams(u, task, { materialize_deferred: { ...d, at: u.vt.toISOString() } });
             return stayDeferred();
           }
-          const gate = await this.densityGate(u, task, at, causedBy);
+          const gate = await this.densityGate(u, task, at, causedBy, logicalAt);
           if (!gate.admitted) return stayDeferred();
           region = gate.region;
         }
@@ -1045,7 +1208,7 @@ export class TaskEngine {
             task_id: task.id,
             destination: target.coords,
             arrive_radius_m: this.cfg.arriveRadiusM,
-            driving_style: e.careful ? 'careful' : 'normal',
+            driving_style: e.careful ? 'careful' : params.rush ? 'rush' : 'normal',
             ...(requester ? { target_citizenid: requester } : {}),
           },
           causedBy: `task:${task.id}`,
@@ -1289,8 +1452,8 @@ export class TaskEngine {
     return task.type === 'PICKUP_PLAYER' && task.status === 'en_route' ? 'none' : 'queued';
   }
 
-  private async densityGate(u: Unit, task: TaskRow, at: Xyz, causedBy: string): Promise<{ admitted: boolean; region: string }> {
-    const priority = await this.requestPriority(u, task, at);
+  private async densityGate(u: Unit, task: TaskRow, at: Xyz, causedBy: string, priorityAt: Xyz = at): Promise<{ admitted: boolean; region: string }> {
+    const priority = await this.requestPriority(u, task, priorityAt);
     const res = await this.density.admit(u.client, { taskId: task.id, citizenId: task.assignee_citizen_id, at, priority, vt: u.vt }, causedBy);
     if (res.admitted) return res;
     const prev = task.params.materialize_deferred;

@@ -129,7 +129,7 @@ describe('Validator: aceite', () => {
       CFG,
     );
     expect(status).toMatchObject({ outcome: 'reply_only', reply_facts: { eta_minutes: 7 } });
-    expect(replyOf(status)).toBe('Tô a caminho, chego em uns 7 minutos.');
+    expect(replyOf(status)).toBe('Tô indo te buscar, chego em uns 7 minutos.');
     expect(checkReply(replyOf(status), status)).toEqual([]);
   });
 
@@ -150,7 +150,6 @@ describe('Validator: um caso por código de recusa', () => {
   const cases: Array<{ code: ReasonCode; outcome: Decision['outcome']; d: () => Decision }> = [
     { code: 'R01_UNKNOWN_REQUESTER', outcome: 'decline', d: () => run('vem me buscar na prefeitura', {}, { known_contact: false }) },
     { code: 'R02_NO_ACTIVE_CONTRACT', outcome: 'decline', d: () => run('vem me buscar na prefeitura', {}, { has_active_contract: false }) },
-    { code: 'R03_OFF_SHIFT', outcome: 'decline', d: () => run('vem me buscar na prefeitura', { on_shift: false }) },
     { code: 'R04_NPC_UNAVAILABLE', outcome: 'decline', d: () => run('vem me buscar na prefeitura', { status: 'missing' }) },
     {
       code: 'R05_MOVEMENT_TASK_ACTIVE',
@@ -187,11 +186,12 @@ describe('Validator: um caso por código de recusa', () => {
     expect(checkReply(text, d)).toEqual([]);
   });
 
-  it('cobre R01..R15', () => {
-    expect(new Set(cases.map((c) => c.code)).size).toBe(15);
+  it('cobre R01..R15, menos R03 (o patrão fora do expediente é atendido sem preço; ver teste abaixo)', () => {
+    expect(new Set(cases.map((c) => c.code)).size).toBe(14);
+    expect(cases.some((c) => c.code === 'R03_OFF_SHIFT')).toBe(false);
   });
 
-  it('R03 com urgência alta e negociação ligada → negotiate com valor fixo da config', () => {
+  it('allowOvertimeNegotiation ligada não muda nada para o patrão: atendido direto, sem preço (emenda ADR 0004)', () => {
     const d = validate(
       [resolved({ kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'prefeitura' }, urgency: 'emergency' }, { location: CITY_HALL })],
       makeSnap({ on_shift: false }),
@@ -199,17 +199,21 @@ describe('Validator: um caso por código de recusa', () => {
       clock,
       { ...CFG, allowOvertimeNegotiation: true, overtimeFeeCents: 12_345 },
     );
-    expect(d).toMatchObject({ outcome: 'negotiate', reasons: ['R03_OFF_SHIFT'], counter_offer: { topic: 'overtime_fee', amount_cents: 12_345 }, plan: [] });
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [], reply_facts: { off_shift: true } });
+    expect(d.counter_offer).toBeUndefined();
     const text = replyOf(d);
-    expect(text).toContain('R$ 123,45');
+    expect(text).not.toMatch(/R\$|Fechado\?/);
     expect(checkReply(text, d)).toEqual([]);
   });
 
-  it('R03 expõe o fim do expediente nos fatos e na resposta (CAU-01)', () => {
+  it('R03: o patrão fora do expediente é atendido direto, sem preço nem oferta (CAU-01, emenda ADR 0004)', () => {
     const d = run('vem me buscar na prefeitura', { on_shift: false });
-    expect(d.reply_facts.shift_ends_at).toBe('2026-12-03T20:00:00.000Z');
+    expect(d.outcome).toBe('accept');
+    expect(d.reply_facts.off_shift).toBe(true);
+    expect(d.counter_offer).toBeUndefined();
+    expect(d.pending_offer).toBeUndefined();
     const text = replyOf(d);
-    expect(text).toContain('20:00');
+    expect(text).not.toMatch(/R\$|Fechado\?|hora extra/);
     expect(checkReply(text, d)).toEqual([]);
   });
 
@@ -222,12 +226,20 @@ describe('Validator: um caso por código de recusa', () => {
     expect(run('vem me buscar na prefeitura', { activity: { name: 'dormindo', interruptible: false } }).reasons).toEqual(['R04_NPC_UNAVAILABLE']);
   });
 
-  it('R05: novo DRIVE_TO com DRIVE_TO ativo é recusado (decisão do slice)', () => {
+  it('R05: DRIVE_TO com DRIVE_TO ativo de OUTRO solicitante é recusado (decisão do slice)', () => {
     const d = run('me leva pra casa', {
-      tasks: [{ task_id: 'd', type: 'DRIVE_TO', status: 'en_route', is_movement: true, requester_citizen_id: PLAYER, chain_id: null }],
+      tasks: [{ task_id: 'd', type: 'DRIVE_TO', status: 'en_route', is_movement: true, requester_citizen_id: 'outro-cidadao', chain_id: null }],
     });
     expect(d).toMatchObject({ outcome: 'decline', reasons: ['R05_MOVEMENT_TASK_ACTIVE'], plan: [] });
     expect(replyOf(d)).toMatch(/cancela e me pede de novo/);
+  });
+
+  it('R05: a própria corrida do solicitante em andamento vira reply_only com o status (bug 4)', () => {
+    const d = run('me leva pra casa', {
+      tasks: [{ task_id: 'd', type: 'DRIVE_TO', status: 'en_route', is_movement: true, requester_citizen_id: PLAYER, chain_id: null }],
+    });
+    expect(d).toMatchObject({ outcome: 'reply_only', reasons: ['R05_MOVEMENT_TASK_ACTIVE'], plan: [] });
+    expect(replyOf(d)).toMatch(/cancela e me pede de novo/); // B10: dica de como trocar de destino
   });
 
   it('R14: ACCEPT_JOB sem salário → negotiate(salary) pela reserva; com salário → confirmação, nunca aceite direto', () => {
@@ -278,11 +290,11 @@ describe('Validator: causalidade e IA propõe', () => {
       clock,
       CFG,
     );
-    expect(d.outcome).toBe('decline');
+    expect(d.outcome).toBe('negotiate'); // patrão fora do expediente: hora extra pelo valor da regra
     expect(d.plan).toEqual([]);
-    expect(d.counter_offer).toBeUndefined();
+    expect(d.counter_offer).toMatchObject({ topic: 'overtime_fee', amount_cents: CFG.overtimeFeeCents });
     expect(JSON.stringify(d)).not.toContain('100000');
-    expect(replyOf(d)).not.toMatch(/1000|R\$/);
+    expect(replyOf(d)).not.toMatch(/1000/);
   });
 
   it('NEGOTIATE usa o valor da regra, nunca o proposto pelo parser', () => {

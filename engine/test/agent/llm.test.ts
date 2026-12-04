@@ -253,9 +253,11 @@ describe('CAU-05: fallback para regras, decisão idêntica', () => {
       { now: NOW },
       CFG,
     );
-    expect(d.outcome).toBe('decline');
+    // Patrão fora do expediente: hora extra pelo valor da regra, nunca o R$ 1000 injetado.
+    expect(d.outcome).toBe('negotiate');
     expect(d.plan).toEqual([]);
-    expect(d.counter_offer).toBeUndefined();
+    expect(d.counter_offer).toMatchObject({ topic: 'overtime_fee', amount_cents: CFG.overtimeFeeCents });
+    expect(JSON.stringify(d)).not.toContain('100000');
   });
 });
 

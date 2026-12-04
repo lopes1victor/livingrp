@@ -16,6 +16,7 @@ import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { PhysicalDensity } from '../src/tasks/density.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
+import { distanceM } from '../src/domain/routine/plan.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 import { insertNpc } from './helpers/npc.js';
 
@@ -709,15 +710,23 @@ describe('follow-up do #37: trilha de posição', () => {
     });
     const [d] = await insertPlan(npc, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
     await outbox.report((await lastCommand(d!, 'npc.materialize')).id, { status: 'ok', data: {} });
-    const anchor = (await params(d!)).materialize_anchor as { x: number; y: number; z: number };
+    const matP = await params(d!);
     advanceMinutes(5);
     await clock.checkpoint(db.pool); // como o agendador faria (o `at` é validado contra o relógio persistido)
     await entity(npc, d!, 'arrived');
     await entity(npc, d!, 'player_left_vehicle');
     const t = await trail(npc, d!);
     expect(t.map((p) => p.kind)).toEqual(['coords', 'in_transit', 'at_place']);
-    expect(t[0]!.x as number).toBeCloseTo(anchor.x, 3);
-    expect(t[0]!.y as number).toBeCloseTo(anchor.y, 3);
+    // O ponto de saída é o interpolado da rotina no instante do materialize (a âncora enviada à ponte é
+    // empurrada para a faixa de spawn, bug 16, e não é a posição lógica): Prefeitura + f * (ponto de táxi - Prefeitura).
+    const ts = (await db.pool.query<{ x: number; y: number; z: number }>('SELECT x, y, z FROM places WHERE id = $1', [SEED_IDS.places.taxiStand])).rows[0]!;
+    const departed = Date.parse(routine.departed_at_virtual);
+    const f = (Date.parse(matP.materialized_at_virtual as string) - departed) / (Date.parse(routine.eta_virtual) - departed);
+    const from = t[0] as unknown as { x: number; y: number; z: number };
+    expect(from.x).toBeCloseTo(CITY_HALL.coords.x + f * (ts.x - CITY_HALL.coords.x), 2);
+    expect(from.y).toBeCloseTo(CITY_HALL.coords.y + f * (ts.y - CITY_HALL.coords.y), 2);
+    expect(distanceM(from, ts)).toBeGreaterThan(300); // nunca direto para o destino da rotina
+    expect(matP.materialize_anchor).toBeDefined();
     expect(t[2]).toEqual({ kind: 'at_place', place_id: HOSPITAL.place_id });
   });
 

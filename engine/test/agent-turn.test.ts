@@ -19,7 +19,7 @@ import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
 import { ensureCell, moveCell, moveCitizen, openEvent } from '../src/domain/population/index.js';
 import { orderArrest, recordArrest, recordIncident, recordPerception } from '../src/domain/justice/index.js';
-import { InMemoryAiBudget, RuleBasedIntentParser, selectReply, type Decision, type IntentParser } from '../src/domain/agent/index.js';
+import { DEFAULT_VALIDATOR_CONFIG, InMemoryAiBudget, RuleBasedIntentParser, selectReply, type Decision, type IntentParser, type ValidatorConfig } from '../src/domain/agent/index.js';
 import { createIntentParser, effectiveTurnTimeoutMs, llmWorstCaseMs, TURN_DEADLINE_MARGIN_MS } from '../src/domain/agent/parser/factory.js';
 import type { LlmMessagesClient } from '../src/domain/agent/parser/llm/LlmIntentParser.js';
 import type { LlmTurnWire, WireIntent } from '../src/domain/agent/parser/llm/wire.js';
@@ -155,10 +155,10 @@ async function commandsOf(npc: Npc) {
 const replies = async (npc: Npc) => (await commandsOf(npc)).filter((c) => c.type === 'phone.send_message');
 
 /** Serviço e worker próprios (parser/registro isolados), sem varredura periódica. */
-function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: ContextAssembler) {
+function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: ContextAssembler, validator?: ValidatorConfig) {
   const engine = new TaskEngine({ clock, logger });
   const reg = new EventHandlerRegistry();
-  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs }, ...(assembler ? { assembler } : {}) });
+  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs, ...(validator ? { validator } : {}) }, ...(assembler ? { assembler } : {}) });
   const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4 });
   w.register(reg);
   ownWorkers.push(w);
@@ -203,6 +203,96 @@ afterAll(async () => {
   await db?.drop();
 });
 
+describe('teto do apressar por pedido (M7)', () => {
+  it('busca + corrida encadeadas num só pedido contam 1 pedido, não 2 tarefas', async () => {
+    const { reg, worker: w } = serviceWith(new RuleBasedIntentParser(), 12_000, undefined, { ...DEFAULT_VALIDATOR_CONFIG, rushEnabled: true, rushMaxPerDay: 2 });
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'é urgente, vem me buscar na prefeitura e me leva pro hospital');
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept' });
+    const tasks = await db.pool.query("SELECT count(*)::int AS n FROM tasks WHERE assignee_citizen_id = $1 AND params->>'rush' = 'true'", [npc.id]);
+    expect(tasks.rows[0].n).toBe(2);
+    const { readNpcSnapshot, readRequesterSnapshot } = await import('../src/agent/snapshot.js');
+    const now = new Date(clock.nowMs());
+    const req = await withTransaction(db.pool, async (c) => {
+      const s = (await readNpcSnapshot(c, npc.id, now, { defaultReservationWageCents: 15000 })).snapshot;
+      return readRequesterSnapshot(c, s, boss.id, now);
+    });
+    expect(req.rush_requests_today).toBe(1);
+  });
+});
+
+describe('sobreaviso do patrão (bug 2)', () => {
+  it('patrão às 21h com o NPC acordado e fora do expediente (padrões de produção): aceita direto, sem preço', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    await send(ev);
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [] });
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER' }]);
+    const [r] = await replies(npc);
+    expect(String(r!.payload.text)).not.toMatch(/^Tava dormindo/);
+    expect(String(r!.payload.text)).not.toMatch(/R\$|Fechado\?/);
+    const offers = await db.pool.query("SELECT kind FROM agent_offers WHERE npc_citizen_id = $1", [npc.id]);
+    expect(offers.rows).toEqual([]);
+    // Custo leve na relação, sem dinheiro: nenhuma cobrança de hora extra.
+    const rel = await db.pool.query("SELECT 1 FROM relationship_entries WHERE kind = 'off_shift_call' AND caused_by = $1", [`decision:${d.id}`]);
+    expect(rel.rowCount).toBe(1);
+  });
+
+  it('às 3h com o NPC dormindo (padrões de produção): acorda, abre com "tava dormindo, mas já vou" e aceita', async () => {
+    const sleepAllDay = { version: 1, entries: [{ days: ALL_DAYS, start: '00:00', end: '24:00', activity: 'sleep', place_id: SEED_IDS.places.ramosHome }] };
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: sleepAllDay });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    await send(ev);
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [] });
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER' }]);
+    const [r] = await replies(npc);
+    expect(String(r!.payload.text)).toMatch(/^Tava dormindo, chefe, mas já vou/);
+    expect(String(r!.payload.text)).not.toMatch(/R\$|Fechado\?/);
+    const offers = await db.pool.query("SELECT kind FROM agent_offers WHERE npc_citizen_id = $1", [npc.id]);
+    expect(offers.rows).toEqual([]);
+  });
+});
+
+describe('reprocessamento dos custos do patrão', () => {
+  async function entries(npcId: string, kind: string) {
+    const r = await db.pool.query('SELECT count(*)::int AS n FROM relationship_entries WHERE subject_id = $1 AND kind = $2', [npcId, kind]);
+    return r.rows[0].n as number;
+  }
+
+  it('off_shift_call: o mesmo inbound reprocessado não grava de novo', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    await send(ev);
+    expect(await entries(npc.id, 'off_shift_call')).toBe(1);
+    expect((await send(ev)).duplicates).toEqual([ev.id]);
+    expect(await agent.processInbound(ev.id)).toMatchObject({ status: 'duplicate' });
+    expect(await entries(npc.id, 'off_shift_call')).toBe(1);
+    expect(await tasksOf(npc)).toHaveLength(1);
+  });
+
+  it('woken_up: o mesmo inbound reprocessado não grava de novo', async () => {
+    const sleepAllDay = { version: 1, entries: [{ days: ALL_DAYS, start: '00:00', end: '24:00', activity: 'sleep', place_id: SEED_IDS.places.ramosHome }] };
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: sleepAllDay });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    await send(ev);
+    expect(await entries(npc.id, 'woken_up')).toBe(1);
+    expect((await send(ev)).duplicates).toEqual([ev.id]);
+    expect(await agent.processInbound(ev.id)).toMatchObject({ status: 'duplicate' });
+    expect(await entries(npc.id, 'woken_up')).toBe(1);
+    expect(await entries(npc.id, 'off_shift_call')).toBe(0);
+  });
+});
+
 describe('turno do agente', () => {
   it('aceite: "vem me buscar na prefeitura" → decisão accept, PICKUP en_route, comandos físicos e resposta', async () => {
     const boss = await newPlayer();
@@ -223,17 +313,17 @@ describe('turno do agente', () => {
     expect(pos.rows[0]).toMatchObject({ logical_position: { kind: 'in_transit' }, position_caused_by: `task:${tasks[0]!.id}` });
   });
 
-  it('CAU-01: fora do expediente → decline R03, 0 tarefas, só 1 phone.send_message sem aceite, memórias da mensagem e da recusa', async () => {
+  it('CAU-01: patrão fora do expediente → atendido direto (sem preço), 1 tarefa, 1 phone.send_message, memórias', async () => {
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
     await send(ev);
     const [d] = await decisionOf(ev.id);
-    expect(d).toMatchObject({ outcome: 'decline', reasons: ['R03_OFF_SHIFT'] });
-    expect(await tasksOf(npc)).toEqual([]);
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [] });
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER' }]);
     const cmds = await commandsOf(npc);
     expect(cmds.map((c) => c.type)).toEqual(['phone.send_message']);
-    expect(String(cmds[0]!.payload.text)).not.toMatch(ACCEPT_RE);
+    expect(String(cmds[0]!.payload.text)).not.toMatch(/R\$|Fechado\?/);
     const mem = await db.pool.query('SELECT caused_by FROM memories WHERE citizen_id = $1 ORDER BY caused_by', [npc.id]);
     expect(mem.rows.map((r) => r.caused_by).sort()).toEqual([`decision:${d.id}`, `event:${ev.id}`].sort());
   });
@@ -286,7 +376,7 @@ describe('turno do agente', () => {
     await worker.drain();
     expect(results.flatMap((r) => r.accepted).sort()).toEqual([e1.id, e2.id].sort());
     const outcomes = [...(await decisionOf(e1.id)), ...(await decisionOf(e2.id))].map((d) => d.outcome).sort();
-    expect(outcomes).toEqual(['accept', 'decline']);
+    expect(outcomes).toEqual(['accept', 'reply_only']);
     const active = (await tasksOf(npc)).filter((t) => ['accepted', 'en_route', 'arrived', 'in_progress'].includes(t.status));
     expect(active).toHaveLength(1);
   });
@@ -641,9 +731,9 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     const [d1] = await decisionOf(first.id);
     const [d2] = await decisionOf(second.id);
     const [d3] = await decisionOf(elsewhere.id);
-    // Na ordem de chegada: a 1ª aceita e a 2ª é recusada por já haver deslocamento ativo.
+    // Na ordem de chegada: a 1ª aceita e a 2ª (mesmo solicitante) só recebe o status da corrida em andamento, sem tarefa nova (reply_only).
     expect(d1).toMatchObject({ outcome: 'accept' });
-    expect(d2).toMatchObject({ outcome: 'decline', reasons: ['R05_MOVEMENT_TASK_ACTIVE'] });
+    expect(d2).toMatchObject({ outcome: 'reply_only', reasons: ['R05_MOVEMENT_TASK_ACTIVE'] });
     expect(d1.created_at.getTime()).toBeLessThanOrEqual(d2.created_at.getTime());
     // O outro NPC roda em paralelo: decide antes da 1ª (que está presa no parse lento).
     expect(d3).toMatchObject({ outcome: 'accept' });
@@ -662,7 +752,7 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     expect(await agent.processInbound(second.id)).toEqual({ status: 'deferred' });
     expect(await decisionOf(second.id)).toEqual([]);
     expect(await agent.processInbound(first.id)).toMatchObject({ status: 'decided', outcome: 'accept' });
-    expect(await agent.processInbound(second.id)).toMatchObject({ status: 'decided', outcome: 'decline' });
+    expect(await agent.processInbound(second.id)).toMatchObject({ status: 'decided', outcome: 'reply_only' });
   });
 
   it('recusa sem tarefa pelo worker: decline com zero tarefas e zero comandos físicos; só a resposta, causada pela decisão', async () => {

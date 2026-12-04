@@ -11,6 +11,7 @@ local Recovery = require 'modules.physical.recovery'
 local Fsm = require 'modules.physical.fsm'
 local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
+local Arrival = require 'modules.physical.arrival'
 
 local M = {}
 
@@ -80,6 +81,17 @@ local function park(C, entry, job, dest)
     return nil
 end
 
+---Ponto de via mais próximo do destino (bug 17: o destino pode ser a porta de um prédio, fora da
+---via; o NPC rodaria em círculo). Devolve o nó se houver dono e ele estiver a <= 80 m; senão o destino.
+local function snap_to_road(C, entry, dest)
+    local src = owner_src(entry)
+    if not src then return dest end
+    local node = C.client_call('lw_bridge:physical:park_node', src, OWNER_TIMEOUT_MS, dest)
+    local c = type(node) == 'table' and geo.coords(node) or nil
+    if c and geo.dist2d(c, dest) <= 80.0 then return { x = c.x, y = c.y, z = c.z } end
+    return dest
+end
+
 ---------------------------------------------------------------------------
 -- npc.drive_to
 ---------------------------------------------------------------------------
@@ -88,6 +100,15 @@ function M.run_drive(C, entry, job, p)
     local dest = p.destination
     local do_park = p.park
     if do_park == nil then do_park = p.target_citizenid ~= nil end
+
+    -- carro destrancado para o passageiro durante a corrida (volta a trancar ao ele sair)
+    if p.target_citizenid or p.passenger_citizenid then Spawn.set_locked(entry.veh, false) end
+    local requested_dest = dest
+    dest = snap_to_road(C, entry, dest)
+    -- O snap faz ida e volta ao cliente (até 2 s): se o comando foi superado nesse meio tempo (ex.: "para
+    -- aqui" com o dematerialize freando), não publica o destino velho por cima da parada.
+    if C.stale(job) then return end
+    local arrival = Arrival.new()
 
     entry.recovery = entry.recovery or Recovery.new()
     entry.recovery:reset_drive() -- novo comando: escada, sondas e saltos do zero
@@ -112,8 +133,10 @@ function M.run_drive(C, entry, job, p)
         if entry.target_src and now - last_follow >= 5000 then
             last_follow = now
             local c = C.player_coords(entry.target_src)
-            if c and geo.dist(c, dest) > 30.0 then
-                dest = c
+            if c and geo.dist(c, requested_dest) > 30.0 then
+                requested_dest = c
+                dest = snap_to_road(C, entry, c)
+                if C.stale(job) then return end
                 entry.drive_dest = dest
                 publish(C, entry, dest, st, p.arrive_radius_m)
             end
@@ -140,6 +163,21 @@ function M.run_drive(C, entry, job, p)
                     coords = round3(snap.coords),
                     heading = geo.round(snap.heading, 1),
                     parked = parked,
+                    distance_m = geo.round(remaining, 1),
+                })
+            end
+            -- Não chega nunca (bug 17): voltas, tempo demais perto ou batidas -> para onde está.
+            local why = arrival:observe(now, remaining, snap.vehicle_condition and snap.vehicle_condition.body_health)
+            if why then
+                entry.health:stop_drive()
+                C.set_drive(entry, { op = 'stop' })
+                C.apply_event(entry, 'arrived', 'double_parked', { distance_remaining_m = geo.round(remaining, 1) })
+                entry.recovery:reset_ladder()
+                C.log('info', ('%s: chegada forçada perto do destino (%s, %.0f m)'):format(entry.citizen_id, why, remaining))
+                return C.finish(entry, job, 'ok', 'double_parked', {
+                    coords = round3(snap.coords),
+                    heading = geo.round(snap.heading, 1),
+                    parked = false,
                     distance_m = geo.round(remaining, 1),
                 })
             end

@@ -38,6 +38,12 @@ interface Verdict {
   /** Recusado só pelo GistGuard: não conta no outcome do turno, a cadeia segue. */
   notifyRefused?: boolean;
   status?: Pick<ReplyFacts, 'status_text' | 'eta_minutes'>;
+  unavailable?: 'sleeping';
+  /** Acordado para o patrão (sobreaviso 24 h): a resposta diz que estava dormindo e o NPC paga o custo. */
+  woke?: boolean;
+  /** Patrão fora do expediente, acordado: atendido sem preço (custo leve 'off_shift_call'). */
+  off_shift?: boolean;
+  rush?: 'granted' | 'refused';
   cancel?: Decision['cancel'];
   job?: JobAction;
   offer?: PendingOffer;
@@ -278,6 +284,8 @@ class TurnValidator {
       if (acceptance) decision.offer_acceptance = acceptance;
     }
     if (notifyRefused) decision.notify_refused = true;
+    const rushV = this.verdicts.find((v) => v.rush)?.rush;
+    if (rushV && outcome === 'accept') decision.rush_request = rushV;
     return decision;
   }
 
@@ -293,6 +301,9 @@ class TurnValidator {
     }
     // ADR 0013 §3.2: pergunta meta ('você é um NPC?') = SMALL_TALK que o template deflete.
     if (outcome === 'reply_only' && this.a.intents.length === 1 && this.a.intents.every(isMeta)) f.deflect = true;
+    if (this.verdicts.some((v) => v.unavailable)) f.unavailable = 'sleeping';
+    if (outcome === 'accept' && this.verdicts.some((v) => v.woke)) f.woke_up = true;
+    if (outcome === 'accept' && this.verdicts.some((v) => v.off_shift)) f.off_shift = true;
     if (this.verdicts.some((v) => v.reason === 'R03_OFF_SHIFT') && this.a.snap.shift_ends_at) {
       f.shift_ends_at = this.a.snap.shift_ends_at;
     }
@@ -438,11 +449,15 @@ class TurnValidator {
   private statusFacts(about: 'eta' | 'location' | 'general'): NonNullable<Verdict['status']> {
     const { snap } = this.a;
     const active = snap.tasks.find((t) => t.is_movement && ACTIVE_STATUSES.includes(t.status));
+    // A corrida do próprio solicitante nunca é "outra corrida" (bug 4).
+    const mine = active !== undefined && active.requester_citizen_id === this.a.req.citizen_id;
+    const verb = active?.type === 'PICKUP_PLAYER' ? 'indo te buscar' : 'te levando';
     if (active && active.eta_minutes !== undefined && about !== 'location') {
       const eta = Math.max(1, Math.ceil(active.eta_minutes));
-      return { status_text: `Tô a caminho, chego em uns ${eta} minutos.`, eta_minutes: eta };
+      return { status_text: mine ? `Tô ${verb}, chego em uns ${eta} minutos.` : `Tô a caminho, chego em uns ${eta} minutos.`, eta_minutes: eta };
     }
     if (active) {
+      if (mine) return { status_text: `Tô ${verb}${active.type === 'DRIVE_TO' && active.place_label ? ` até ${active.place_label}` : ''}.` };
       return { status_text: active.place_label ? `Tô a caminho de ${active.place_label}.` : 'Tô no meio de uma corrida.' };
     }
     if (snap.logical_place_label) return { status_text: `Tô em ${snap.logical_place_label}, sem corrida agora.` };
@@ -525,33 +540,71 @@ class TurnValidator {
     i: number,
   ): Verdict {
     const { snap, req, clock, cfg } = this.a;
-    // 4) R04 disponibilidade
+    // 4) R04 disponibilidade. Dormindo, o patrão acorda o NPC (sai com atraso, bug 2); os demais
+    // pedidos recebem "tô dormindo".
+    const sleeping = snap.status === 'alive' && !snap.incapacitated && snap.activity.name === 'sleep';
+    let wakeDelay = 0;
+    let woke = false;
     if (snap.status !== 'alive' || snap.incapacitated || !snap.activity.interruptible) {
-      return { outcome: 'decline', reason: 'R04_NPC_UNAVAILABLE' };
-    }
-    // 5) R03 expediente
-    if (!snap.on_shift && !this.a.approved?.overtime) {
-      if ((it.urgency === 'high' || it.urgency === 'emergency') && cfg.allowOvertimeNegotiation) {
-        return {
-          outcome: 'negotiate',
-          reason: 'R03_OFF_SHIFT',
-          counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents },
-          offer: this.newOffer('overtime_fee', { amount_cents: cfg.overtimeFeeCents, unit: 'request' }, this.replayable()),
-        };
+      if (sleeping && req.has_active_contract) {
+        wakeDelay = cfg.wakeUpMinutes;
+        woke = true;
       }
-      return { outcome: 'decline', reason: 'R03_OFF_SHIFT' };
+      else return { outcome: 'decline', reason: 'R04_NPC_UNAVAILABLE', ...(sleeping ? { unavailable: 'sleeping' as const } : {}) };
+    }
+    // Passageiro a bordo (bug 13): o pedido de destino vira DRIVE_TO sobre o carro já materializado.
+    const aboard = snap.aboard && snap.aboard.requester_citizen_id === req.citizen_id ? snap.aboard : undefined;
+    let kind: 'PICKUP_PLAYER' | 'DRIVE_TO' = it.kind;
+    let loc = ri.location;
+    let thenLoc = ri.then_location;
+    if (aboard && it.kind === 'PICKUP_PLAYER') {
+      // "vem me buscar e me leva pra X" com o jogador já no carro: só o trecho até X.
+      if (!it.then_to) return { outcome: 'clarify', clarify: ['destination'] };
+      kind = 'DRIVE_TO';
+      loc = ri.then_location;
+      thenLoc = undefined;
+    }
+    // Apressar: só urgência alta/emergência, com a flag ligada; acima do teto diário, ritmo normal.
+    const wantsRush = cfg.rushEnabled && (it.urgency === 'high' || it.urgency === 'emergency');
+    const rush = wantsRush && (req.rush_requests_today ?? 0) < cfg.rushMaxPerDay;
+    const rushV: Pick<Verdict, 'rush'> = wantsRush ? { rush: rush ? 'granted' : 'refused' } : {};
+    // 5) R03 expediente. O patrão (empregador do contrato) nunca recebe recusa seca nem preço fora do
+    // expediente: é atendido direto, sem negociação (acordado, aceita com custo leve na relação,
+    // 'off_shift_call'; dormindo, abre com "tava dormindo", o ETA soma o tempo de acordar e vale o
+    // 'woken_up'). A hora extra cobrada pelo ledger fica para depois (BACKLOG; emenda do ADR 0004).
+    // Quem não é o patrão só negocia hora extra com urgência e a flag allowOvertimeNegotiation (default
+    // false, sem efeito no caminho do patrão); senão R03 recusa. ATENÇÃO: os ramos de recusa e de hora
+    // extra para quem não é patrão são inalcançáveis, porque o R02 (sem contrato ativo) vem antes e
+    // recusa; ficam só como defesa. A pergunta direta NEGOTIATE overtime_fee (counterFor) é outro caminho,
+    // anterior à main, e segue como estava.
+    let offShift = false;
+    if (!snap.on_shift && !this.a.approved?.overtime) {
+      if (req.has_active_contract) {
+        offShift = true;
+      } else {
+        const urgent = it.urgency === 'high' || it.urgency === 'emergency';
+        if (urgent && cfg.allowOvertimeNegotiation) {
+          return {
+            outcome: 'negotiate',
+            reason: 'R03_OFF_SHIFT',
+            counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents },
+            offer: this.newOffer('overtime_fee', { amount_cents: cfg.overtimeFeeCents, unit: 'request' }, this.replayable()),
+          };
+        }
+        return { outcome: 'decline', reason: 'R03_OFF_SHIFT' };
+      }
     }
     // 6) R09 solicitante online
-    if (it.kind === 'PICKUP_PLAYER' && !req.online) return { outcome: 'decline', reason: 'R09_REQUESTER_OFFLINE' };
+    if (kind === 'PICKUP_PLAYER' && !req.online) return { outcome: 'decline', reason: 'R09_REQUESTER_OFFLINE' };
     // 7) R07 lugar resolvido
-    if (!ri.location) {
+    if (!loc) {
       return {
         outcome: 'clarify',
         reason: 'R07_LOCATION_UNRESOLVED',
-        clarify: [it.kind === 'PICKUP_PLAYER' ? 'pickup_place' : 'destination'],
+        clarify: [kind === 'PICKUP_PLAYER' ? 'pickup_place' : 'destination'],
       };
     }
-    if (it.kind === 'PICKUP_PLAYER' && it.then_to && !ri.then_location) {
+    if (kind === 'PICKUP_PLAYER' && it.kind === 'PICKUP_PLAYER' && it.then_to && !thenLoc) {
       return { outcome: 'clarify', reason: 'R07_LOCATION_UNRESOLVED', clarify: ['destination'] };
     }
 
@@ -562,16 +615,18 @@ class TurnValidator {
     );
     const plannedMovement = [...this.plan].reverse().find((p) => p.is_movement);
     let dependsOnExisting: string | null = null;
-    if (it.kind === 'PICKUP_PLAYER') {
-      if (active.length > 0 || pendingMine.length > 0 || plannedMovement) {
-        return { outcome: 'decline', reason: 'R05_MOVEMENT_TASK_ACTIVE' };
-      }
+    // A própria corrida do solicitante em andamento não é "outra corrida" (bug 4): responde o
+    // estado dela em vez da recusa R05.
+    const r05 = (): Verdict =>
+      active.length > 0 && active.every((t) => t.requester_citizen_id === req.citizen_id)
+        ? { outcome: 'reply_only', reason: 'R05_MOVEMENT_TASK_ACTIVE', status: this.statusFacts('general') }
+        : { outcome: 'decline', reason: 'R05_MOVEMENT_TASK_ACTIVE' };
+    if (kind === 'PICKUP_PLAYER') {
+      if (active.length > 0 || pendingMine.length > 0 || plannedMovement) return r05();
     } else if (!plannedMovement && (active.length > 0 || pendingMine.length > 0)) {
       // Exceção: DRIVE_TO do mesmo solicitante com o PICKUP dele ativo → tarefa encadeada.
       const pickup = active.find((t) => t.type === 'PICKUP_PLAYER' && t.requester_citizen_id === req.citizen_id);
-      if (!pickup || active.length > 1 || pendingMine.length > 0) {
-        return { outcome: 'decline', reason: 'R05_MOVEMENT_TASK_ACTIVE' };
-      }
+      if (!pickup || active.length > 1 || pendingMine.length > 0) return r05();
       dependsOnExisting = pickup.task_id;
     }
 
@@ -583,10 +638,12 @@ class TurnValidator {
 
     // 10) R08 distância/tempo (tudo em minutos virtuais)
     const origin = plannedMovement ? lastCoords(plannedMovement) : snap.logical_position;
-    const leg1 = plannedMovement || dependsOnExisting
-      ? driveMinutes(origin, ri.location.coords, cfg)
-      : etaMinutes(origin, ri.location.coords, cfg);
-    const leg2 = it.kind === 'PICKUP_PLAYER' && ri.then_location ? driveMinutes(ri.location.coords, ri.then_location.coords, cfg) : 0;
+    // Pressa: viagem ~20% mais curta. Dormindo: soma o tempo de acordar e sair.
+    const speedUp = rush ? 0.8 : 1;
+    const leg1 =
+      (plannedMovement || dependsOnExisting || aboard ? driveMinutes(origin, loc.coords, cfg) : etaMinutes(origin, loc.coords, cfg)) * speedUp +
+      wakeDelay;
+    const leg2 = kind === 'PICKUP_PLAYER' && thenLoc ? driveMinutes(loc.coords, thenLoc.coords, cfg) * speedUp : 0;
     if (leg1 > cfg.maxEtaMinutes || leg2 > cfg.maxEtaMinutes) return { outcome: 'decline', reason: 'R08_TOO_FAR_OR_LATE' };
 
     let start: StartCondition | null = null;
@@ -623,7 +680,7 @@ class TurnValidator {
 
     const deadline1 = addMinutes(clock.now, offset + leg1 + cfg.deadlineSlackMinutes);
     const seq = this.plan.length;
-    if (it.kind === 'PICKUP_PLAYER') {
+    if (kind === 'PICKUP_PLAYER') {
       this.plan.push({
         seq,
         intent_index: i,
@@ -631,12 +688,12 @@ class TurnValidator {
         is_movement: true,
         initial_status: start ? 'pending' : 'accepted',
         start_condition: start,
-        params: { pickup: ri.location, requester_citizen_id: req.citizen_id },
+        params: { pickup: loc, requester_citizen_id: req.citizen_id, ...(rush ? { rush: true as const } : {}) },
         eta_minutes: leg1,
         deadline_virtual: deadline1,
       });
       this.lastSeqOf.set(i, seq);
-      if (ri.then_location) {
+      if (thenLoc) {
         this.plan.push({
           seq: seq + 1,
           intent_index: i,
@@ -644,7 +701,7 @@ class TurnValidator {
           is_movement: true,
           initial_status: 'pending',
           start_condition: { type: 'after_task', seq, state: 'completed' },
-          params: { destination: ri.then_location, requester_citizen_id: req.citizen_id },
+          params: { destination: thenLoc, requester_citizen_id: req.citizen_id, ...(rush ? { rush: true as const } : {}) },
           eta_minutes: leg2,
           deadline_virtual: addMinutes(deadline1, leg2),
         });
@@ -658,7 +715,12 @@ class TurnValidator {
         is_movement: true,
         initial_status: start ? 'pending' : 'accepted',
         start_condition: start,
-        params: { destination: ri.location, requester_citizen_id: req.citizen_id },
+        params: {
+          destination: loc,
+          requester_citizen_id: req.citizen_id,
+          ...(rush ? { rush: true as const } : {}),
+          ...(aboard ? { inherit_entity_from_task_id: aboard.task_id } : {}),
+        },
         eta_minutes: leg1,
         deadline_virtual: deadline1,
       });
@@ -666,9 +728,9 @@ class TurnValidator {
     }
     if (this.facts.eta_minutes === undefined) {
       this.facts.eta_minutes = Math.max(1, Math.ceil(leg1));
-      this.facts.place_label = labelOf(ri.location);
+      this.facts.place_label = labelOf(loc);
     }
-    return { outcome: 'accept' };
+    return { outcome: 'accept', ...rushV, ...(woke ? { woke: true } : {}), ...(offShift && !woke ? { off_shift: true } : {}) };
   }
 }
 

@@ -47,6 +47,8 @@ import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
 import type { PoliticsPort } from '../domain/relations/politics.js';
 import { SocialActRules, type ProvocationHook } from '../domain/relations/SocialActRules.js';
+import { eventDelta } from '../domain/relations/math.js';
+import { writeEntry } from '../domain/relations/repository.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
@@ -273,6 +275,7 @@ export class AgentService {
   private readonly cfg: AgentConfig;
   private readonly resolver: IntentResolver;
   private readonly social: SocialActRules;
+  private readonly relCfg: RelConfig;
 
   constructor(private readonly deps: AgentDeps) {
     // Com o worker de turno, o parse roda fora de qualquer transação: o adaptador LLM é aceito
@@ -282,7 +285,8 @@ export class AgentService {
     this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
-    this.social = new SocialActRules(deps.relations ?? DEFAULT_REL_CONFIG, deps.provocation, deps.politics);
+    this.relCfg = deps.relations ?? DEFAULT_REL_CONFIG;
+    this.social = new SocialActRules(this.relCfg, deps.provocation, deps.politics);
   }
 
   get parserName(): IntentParser['name'] {
@@ -637,6 +641,7 @@ export class AgentService {
         on_shift: snapshot.on_shift,
         ...(snapshot.shift_ends_at ? { shift_ends_at: snapshot.shift_ends_at } : {}),
         vehicle_ok: snapshot.vehicle?.state === 'ok',
+        ...(snapshot.aboard?.requester_citizen_id === requesterId ? { passageiro_a_bordo: true } : {}),
       },
       ...(live
         ? {
@@ -781,6 +786,47 @@ export class AgentService {
         caused_by: `event:${eventId}`,
         transition_caused_by: `decision:${decisionId}`,
         plan: decision.plan,
+      });
+    }
+    // Apressar (custo determinístico): cada pedido de pressa irrita um pouco o NPC; acima do teto
+    // diário o pedido é negado (ritmo normal) e a irritação é maior, com perda de confiança.
+    if (decision.rush_request && this.relCfg.enabled) {
+      const refused = decision.rush_request === 'refused';
+      await writeEntry(client, this.relCfg, {
+        subject: npcId,
+        object: requesterId,
+        kind: refused ? 'rush_abuse' : 'rush_request',
+        source: 'task',
+        idempotencyKey: `decision:${decisionId}:rush:${npcId}:${requesterId}`,
+        causedBy: `decision:${decisionId}`,
+        at: vt,
+        delta: (_cur, temp) => eventDelta(refused ? { anger: 5, trust: -2 } : { anger: 2 }, temp),
+      });
+    }
+    // Acordado para o patrão (sobreaviso 24 h): custo determinístico, uma irritação leve por pedido.
+    if (decision.reply_facts.woke_up && decision.outcome === 'accept' && this.relCfg.enabled) {
+      await writeEntry(client, this.relCfg, {
+        subject: npcId,
+        object: requesterId,
+        kind: 'woken_up',
+        source: 'task',
+        idempotencyKey: `decision:${decisionId}:woken:${npcId}:${requesterId}`,
+        causedBy: `decision:${decisionId}`,
+        at: vt,
+        delta: (_cur, temp) => eventDelta({ anger: 1 }, temp),
+      });
+    }
+    // Patrão atendido fora do expediente, acordado: custo leve, sem cobrança em dinheiro (BACKLOG).
+    if (decision.reply_facts.off_shift && decision.outcome === 'accept' && this.relCfg.enabled) {
+      await writeEntry(client, this.relCfg, {
+        subject: npcId,
+        object: requesterId,
+        kind: 'off_shift_call',
+        source: 'task',
+        idempotencyKey: `decision:${decisionId}:offshift:${npcId}:${requesterId}`,
+        causedBy: `decision:${decisionId}`,
+        at: vt,
+        delta: (_cur, temp) => eventDelta({ anger: 1 }, temp),
       });
     }
     if (decision.cancel && decision.cancel.task_ids.length > 0) {

@@ -424,6 +424,18 @@ describe('entrega, teto de execução e reconciliação (deadline = prazo para c
     expect((await graceful.pending(BigInt(after))).map((c) => c.id)).toEqual([cmd.id]);
   });
 
+  it('npc.dematerialize: o teto de execução é 2x o timeout_s do payload (a ponte só força o apagamento depois disso)', async () => {
+    const out = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
+    const after = await maxSeq();
+    const cmd = await out.enqueue({ ...dematerialize(), payload: { ...dematerialize().payload, timeout_s: 1 } });
+    await out.pending(BigInt(after));
+    // Relógio injetado a partir do delivered_at real (sem tempo de parede): 1,4 s passou de 1x mas não de 2x.
+    const { rows } = await db.pool.query<{ delivered_at: Date }>('SELECT delivered_at FROM bridge_commands WHERE id = $1', [cmd.id]);
+    const delivered = rows[0]!.delivered_at.getTime();
+    expect(await out.expireOverdue(100, new Date(delivered + 1_400))).not.toContain(cmd.id);
+    expect(await out.expireOverdue(100, new Date(delivered + 2_200))).toContain(cmd.id);
+  });
+
   it('entregue e sem resultado além do teto → failed/execution_timeout incerto; resultado tardio reconcilia', async () => {
     const seen: CommandResultContext[] = [];
     const strict = new CommandOutbox({

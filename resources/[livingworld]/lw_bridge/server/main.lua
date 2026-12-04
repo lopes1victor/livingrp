@@ -277,6 +277,11 @@ gov_service = require('server.gov').start({
     get_source = active_source,
 })
 
+-- Relógio do jogo = hora virtual do motor (opt-in; conflita com recursos de clima/tempo).
+if cfg.sync_game_clock then
+    require('server.clock_sync').start({ http = http, log = log, interval_s = cfg.sync_game_clock_s })
+end
+
 -- Long-poll de comandos.
 CreateThread(function()
     Wait(500)

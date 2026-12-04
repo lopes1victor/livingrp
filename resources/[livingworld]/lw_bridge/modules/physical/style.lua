@@ -9,10 +9,14 @@
 local M = {}
 
 M.PRESET = 786603
+-- rush (apressar): mais rápido e agressivo, sem a margem de segurança do preset; aumenta o risco de
+-- infração e batida (custo do pedido de pressa). 786468 = DrivingMode_AvoidCars_Reckless.
+M.PRESET_RUSH = 786468
 
 local STYLES = {
     normal = { speed = 17.0, ability = 1.0, aggressiveness = 0.25, stop_extra = 0.0, stuck_window_ms = 20000 },
     careful = { speed = 11.0, ability = 1.0, aggressiveness = 0.0, stop_extra = 3.0, stuck_window_ms = 45000 },
+    rush = { speed = 26.0, ability = 1.0, aggressiveness = 0.9, stop_extra = 0.0, stuck_window_ms = 15000, flags = 786468 },
 }
 
 ---@param name any
@@ -28,7 +32,7 @@ function M.resolve(name)
     local key = M.is_valid(name) and name or 'normal'
     local s = STYLES[key]
     return {
-        name = key, flags = M.PRESET, speed = s.speed, ability = s.ability,
+        name = key, flags = s.flags or M.PRESET, speed = s.speed, ability = s.ability,
         aggressiveness = s.aggressiveness, stop_extra = s.stop_extra, stuck_window_ms = s.stuck_window_ms,
     }
 end
