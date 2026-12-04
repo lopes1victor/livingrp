@@ -126,7 +126,8 @@ export interface VirtualClock {
 export interface ValidatorConfig {
   /** LW_AGENT_MAX_TURNS_PER_MIN */
   maxTurnsPerMinute: number;
-  /** LW_ALLOW_OVERTIME_NEGOTIATION */
+  /** Hora extra negociada só para NÃO patrão com urgência (default false). Sem efeito no caminho do patrão:
+   *  o patrão fora do expediente é atendido direto, sem preço; a cobrança pelo ledger está no BACKLOG. */
   allowOvertimeNegotiation: boolean;
   /** Valor fixo de hora extra (regra de C5; nunca vem do LLM). */
   overtimeFeeCents: number;
@@ -266,8 +267,10 @@ export interface ReplyFacts {
   deflect?: boolean;
   /** R04 por sono: o template diz que está dormindo (bug 2). */
   unavailable?: 'sleeping';
-  /** Pedido do patrão com o NPC dormindo (aceite ou negociação de hora extra): a resposta abre com "tava dormindo". */
+  /** Pedido do patrão com o NPC dormindo (aceite): a resposta abre com "tava dormindo". */
   woke_up?: boolean;
+  /** Pedido do patrão fora do expediente, NPC acordado: aceito direto, sem preço (custo leve na relação). */
+  off_shift?: boolean;
 }
 
 export type JobAction =

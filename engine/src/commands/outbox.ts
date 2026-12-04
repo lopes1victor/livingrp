@@ -535,7 +535,8 @@ export class CommandOutbox {
    * Um resultado real da ponte que chegue depois de um final incerto é aceito como
    * reconciliação (ver report). Um a um, cada um na sua transação com SKIP LOCKED.
    */
-  async expireOverdue(limit = 100): Promise<string[]> {
+  /** `at`: instante de referência (relógio injetável para teste; padrão = now() do banco). */
+  async expireOverdue(limit = 100, at?: Date): Promise<string[]> {
     const expired: string[] = [];
     // Ids que falharam nesta passada: ficam de fora e a varredura segue com os próximos.
     const skipped: string[] = [];
@@ -555,11 +556,11 @@ export class CommandOutbox {
                             CASE WHEN jsonb_typeof(payload -> 'timeout_s') = 'number'
                                  THEN (payload ->> 'timeout_s')::double precision
                                       * (CASE WHEN type = 'npc.dematerialize' THEN 2 ELSE 1 END) END,
-                            ($4::jsonb ->> type)::double precision, 600) + $3) <= now()
+                            ($4::jsonb ->> type)::double precision, 600) + $3) <= coalesce($6::timestamptz, now())
                           THEN 'execution_timeout' END
                    WHEN type = ANY($1::text[]) THEN
-                     CASE WHEN issued_at <= now() - make_interval(days => $2) THEN 'money_retention' END
-                   WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $3) <= now() THEN 'deadline'
+                     CASE WHEN issued_at <= coalesce($6::timestamptz, now()) - make_interval(days => $2) THEN 'money_retention' END
+                   WHEN deadline IS NOT NULL AND deadline + make_interval(secs => $3) <= coalesce($6::timestamptz, now()) THEN 'deadline'
                  END AS reason
                FROM bridge_commands
                WHERE status = 'pending' AND id <> ALL($5::uuid[])
@@ -568,7 +569,7 @@ export class CommandOutbox {
              ORDER BY seq
              LIMIT 1
              FOR UPDATE SKIP LOCKED`,
-            [MONEY_TYPES, this.moneyRetentionDays, this.graceS, this.execTimeouts, skipped],
+            [MONEY_TYPES, this.moneyRetentionDays, this.graceS, this.execTimeouts, skipped, at ?? null],
           );
           const row = rows[0];
           current = row;

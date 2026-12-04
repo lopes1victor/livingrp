@@ -150,7 +150,6 @@ describe('Validator: um caso por código de recusa', () => {
   const cases: Array<{ code: ReasonCode; outcome: Decision['outcome']; d: () => Decision }> = [
     { code: 'R01_UNKNOWN_REQUESTER', outcome: 'decline', d: () => run('vem me buscar na prefeitura', {}, { known_contact: false }) },
     { code: 'R02_NO_ACTIVE_CONTRACT', outcome: 'decline', d: () => run('vem me buscar na prefeitura', {}, { has_active_contract: false }) },
-    { code: 'R03_OFF_SHIFT', outcome: 'negotiate', d: () => run('vem me buscar na prefeitura', { on_shift: false }) },
     { code: 'R04_NPC_UNAVAILABLE', outcome: 'decline', d: () => run('vem me buscar na prefeitura', { status: 'missing' }) },
     {
       code: 'R05_MOVEMENT_TASK_ACTIVE',
@@ -187,11 +186,12 @@ describe('Validator: um caso por código de recusa', () => {
     expect(checkReply(text, d)).toEqual([]);
   });
 
-  it('cobre R01..R15', () => {
-    expect(new Set(cases.map((c) => c.code)).size).toBe(15);
+  it('cobre R01..R15, menos R03 (o patrão fora do expediente é atendido sem preço; ver teste abaixo)', () => {
+    expect(new Set(cases.map((c) => c.code)).size).toBe(14);
+    expect(cases.some((c) => c.code === 'R03_OFF_SHIFT')).toBe(false);
   });
 
-  it('R03 com urgência alta e negociação ligada → negotiate com valor fixo da config', () => {
+  it('allowOvertimeNegotiation ligada não muda nada para o patrão: atendido direto, sem preço (emenda ADR 0004)', () => {
     const d = validate(
       [resolved({ kind: 'PICKUP_PLAYER', pickup: { kind: 'named', text: 'prefeitura' }, urgency: 'emergency' }, { location: CITY_HALL })],
       makeSnap({ on_shift: false }),
@@ -199,18 +199,21 @@ describe('Validator: um caso por código de recusa', () => {
       clock,
       { ...CFG, allowOvertimeNegotiation: true, overtimeFeeCents: 12_345 },
     );
-    expect(d).toMatchObject({ outcome: 'negotiate', reasons: ['R03_OFF_SHIFT'], counter_offer: { topic: 'overtime_fee', amount_cents: 12_345 }, plan: [] });
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [], reply_facts: { off_shift: true } });
+    expect(d.counter_offer).toBeUndefined();
     const text = replyOf(d);
-    expect(text).toContain('R$ 123,45');
+    expect(text).not.toMatch(/R\$|Fechado\?/);
     expect(checkReply(text, d)).toEqual([]);
   });
 
-  it('R03 expõe o fim do expediente nos fatos; o patrão recebe a oferta de hora extra, não recusa seca (CAU-01)', () => {
+  it('R03: o patrão fora do expediente é atendido direto, sem preço nem oferta (CAU-01, emenda ADR 0004)', () => {
     const d = run('vem me buscar na prefeitura', { on_shift: false });
-    expect(d.outcome).toBe('negotiate');
-    expect(d.reply_facts.shift_ends_at).toBe('2026-12-03T20:00:00.000Z');
+    expect(d.outcome).toBe('accept');
+    expect(d.reply_facts.off_shift).toBe(true);
+    expect(d.counter_offer).toBeUndefined();
+    expect(d.pending_offer).toBeUndefined();
     const text = replyOf(d);
-    expect(text).toContain('hora extra');
+    expect(text).not.toMatch(/R\$|Fechado\?|hora extra/);
     expect(checkReply(text, d)).toEqual([]);
   });
 

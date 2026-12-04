@@ -41,6 +41,8 @@ interface Verdict {
   unavailable?: 'sleeping';
   /** Acordado para o patrão (sobreaviso 24 h): a resposta diz que estava dormindo e o NPC paga o custo. */
   woke?: boolean;
+  /** Patrão fora do expediente, acordado: atendido sem preço (custo leve 'off_shift_call'). */
+  off_shift?: boolean;
   rush?: 'granted' | 'refused';
   cancel?: Decision['cancel'];
   job?: JobAction;
@@ -300,7 +302,8 @@ class TurnValidator {
     // ADR 0013 §3.2: pergunta meta ('você é um NPC?') = SMALL_TALK que o template deflete.
     if (outcome === 'reply_only' && this.a.intents.length === 1 && this.a.intents.every(isMeta)) f.deflect = true;
     if (this.verdicts.some((v) => v.unavailable)) f.unavailable = 'sleeping';
-    if ((outcome === 'accept' || outcome === 'negotiate') && this.verdicts.some((v) => v.woke)) f.woke_up = true;
+    if (outcome === 'accept' && this.verdicts.some((v) => v.woke)) f.woke_up = true;
+    if (outcome === 'accept' && this.verdicts.some((v) => v.off_shift)) f.off_shift = true;
     if (this.verdicts.some((v) => v.reason === 'R03_OFF_SHIFT') && this.a.snap.shift_ends_at) {
       f.shift_ends_at = this.a.snap.shift_ends_at;
     }
@@ -565,22 +568,29 @@ class TurnValidator {
     const wantsRush = cfg.rushEnabled && (it.urgency === 'high' || it.urgency === 'emergency');
     const rush = wantsRush && (req.rush_requests_today ?? 0) < cfg.rushMaxPerDay;
     const rushV: Pick<Verdict, 'rush'> = wantsRush ? { rush: rush ? 'granted' : 'refused' } : {};
-    // 5) R03 expediente. O patrão (empregador do contrato) nunca recebe recusa seca fora do expediente:
-    // vai para a negociação de hora extra (overtime_fee), acordado ou dormindo (dormindo, o NPC acorda,
-    // abre com "tava dormindo" e o ETA soma o tempo de acordar). Quem não é o patrão só negocia com
-    // urgência e a flag allowOvertimeNegotiation; senão R03 recusa.
+    // 5) R03 expediente. O patrão (empregador do contrato) nunca recebe recusa seca nem preço fora do
+    // expediente: é atendido direto, sem negociação (acordado, aceita com custo leve na relação,
+    // 'off_shift_call'; dormindo, abre com "tava dormindo", o ETA soma o tempo de acordar e vale o
+    // 'woken_up'). A hora extra cobrada pelo ledger fica para depois (BACKLOG; emenda do ADR 0004).
+    // Quem não é o patrão só negocia hora extra com urgência e a flag allowOvertimeNegotiation (default
+    // false, sem efeito no caminho do patrão); senão R03 recusa. Para o patrão a recusa abaixo é
+    // inalcançável (defensiva: o não patrão normalmente já parou no R02).
+    let offShift = false;
     if (!snap.on_shift && !this.a.approved?.overtime) {
-      const urgent = it.urgency === 'high' || it.urgency === 'emergency';
-      if (req.has_active_contract || (urgent && cfg.allowOvertimeNegotiation)) {
-        return {
-          outcome: 'negotiate',
-          reason: 'R03_OFF_SHIFT',
-          ...(woke ? { woke: true } : {}),
-          counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents },
-          offer: this.newOffer('overtime_fee', { amount_cents: cfg.overtimeFeeCents, unit: 'request' }, this.replayable()),
-        };
+      if (req.has_active_contract) {
+        offShift = true;
+      } else {
+        const urgent = it.urgency === 'high' || it.urgency === 'emergency';
+        if (urgent && cfg.allowOvertimeNegotiation) {
+          return {
+            outcome: 'negotiate',
+            reason: 'R03_OFF_SHIFT',
+            counter: { topic: 'overtime_fee', amount_cents: cfg.overtimeFeeCents },
+            offer: this.newOffer('overtime_fee', { amount_cents: cfg.overtimeFeeCents, unit: 'request' }, this.replayable()),
+          };
+        }
+        return { outcome: 'decline', reason: 'R03_OFF_SHIFT' };
       }
-      return { outcome: 'decline', reason: 'R03_OFF_SHIFT' };
     }
     // 6) R09 solicitante online
     if (kind === 'PICKUP_PLAYER' && !req.online) return { outcome: 'decline', reason: 'R09_REQUESTER_OFFLINE' };
@@ -718,7 +728,7 @@ class TurnValidator {
       this.facts.eta_minutes = Math.max(1, Math.ceil(leg1));
       this.facts.place_label = labelOf(loc);
     }
-    return { outcome: 'accept', ...rushV, ...(woke ? { woke: true } : {}) };
+    return { outcome: 'accept', ...rushV, ...(woke ? { woke: true } : {}), ...(offShift && !woke ? { off_shift: true } : {}) };
   }
 }
 

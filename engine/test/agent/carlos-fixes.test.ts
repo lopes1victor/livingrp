@@ -127,22 +127,27 @@ describe('bug 2: NPC dormindo', () => {
     expect(d.plan[0]!.eta_minutes).toBeCloseTo((awake.plan[0]!.eta_minutes ?? 0) + CFG.wakeUpMinutes, 5);
   });
 
-  it('patrão às 3h (dormindo, fora do expediente): acorda e entra na hora extra, abrindo com "tava dormindo"', () => {
+  it('patrão às 3h (dormindo, fora do expediente): acorda e aceita direto, sem preço, abrindo com "tava dormindo"', () => {
+    const awake = validate([pickupNow()], makeSnap({ on_shift: false }), makeReq(), clock, CFG);
     const d = validate([pickupNow()], makeSnap(sleeping), makeReq(), clock, CFG);
-    expect(d.outcome).toBe('negotiate');
-    expect(d.reasons).toEqual(['R03_OFF_SHIFT']);
-    expect(d.counter_offer).toMatchObject({ topic: 'overtime_fee', amount_cents: CFG.overtimeFeeCents });
-    expect(d.pending_offer?.kind).toBe('overtime_fee');
+    expect(d.outcome).toBe('accept');
+    expect(d.counter_offer).toBeUndefined();
+    expect(d.pending_offer).toBeUndefined();
     expect(d.reply_facts.woke_up).toBe(true);
-    expect(reply(d)).toMatch(/^Tava dormindo, chefe./);
+    expect(d.reply_facts.off_shift).toBeUndefined();
+    expect(d.plan[0]!.eta_minutes).toBeCloseTo((awake.plan[0]!.eta_minutes ?? 0) + CFG.wakeUpMinutes, 5);
+    expect(reply(d)).toMatch(/^Tava dormindo, chefe, mas já vou/);
+    expect(reply(d)).not.toMatch(/R\$|Fechado\?/);
     expect(checkReply(reply(d), d)).toEqual([]);
   });
 
-  it('patrão acordado fora do expediente (21h) vai para a hora extra, nunca recusa seca, sem o aviso de sono', () => {
+  it('patrão acordado fora do expediente (21h) é atendido direto, sem preço nem "Fechado?", sem o aviso de sono', () => {
     const d = validate([pickupNow()], makeSnap({ on_shift: false }), makeReq(), clock, CFG);
-    expect(d.outcome).toBe('negotiate');
-    expect(d.counter_offer).toMatchObject({ topic: 'overtime_fee' });
+    expect(d.outcome).toBe('accept');
+    expect(d.counter_offer).toBeUndefined();
     expect(d.reply_facts.woke_up).toBeUndefined();
+    expect(d.reply_facts.off_shift).toBe(true);
+    expect(reply(d)).not.toMatch(/R\$|Fechado\?/);
   });
 
   it('sem contrato (não patrão) recusa dizendo que está dormindo', () => {

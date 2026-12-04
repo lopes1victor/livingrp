@@ -86,7 +86,6 @@ const DEFLECT: Template[] = ['Hã? Não entendi, {req}.', 'Como assim, {req}? N�
 const MISC = {
   r05_hint: ' Se quiser mudar, cancela e me pede de novo.',
   woke_up: 'Tava dormindo, {req}, mas já vou.',
-  woke_up_negotiate: 'Tava dormindo, {req}.',
   drive_chained: 'Combinado, {req}. Assim que você entrar no carro a gente segue pra {place}.',
   pickup_chained: 'Combinado, {req}. No horário eu passo pra te pegar em {place}.',
   confirm_plain: 'Fechado, {req}. Combinado.',
@@ -250,7 +249,7 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
       const needsAmount = topic === 'overtime_fee' || topic === 'salary' || topic === 'salary_confirm';
       if (needsAmount && v.amount === undefined) return fill(MISC.negotiate_ask, v);
       t = pick(NEGOTIATE[topic], seed) ?? MISC.negotiate_default;
-      return d.reply_facts.woke_up ? `${fill(MISC.woke_up_negotiate, v)} ${fill(t, v)}` : fill(t, v);
+      return fill(t, v);
     }
     case 'reply_only':
       if (d.reasons.includes('R11_RATE_LIMITED')) return fill(MISC.rate_limited, v);

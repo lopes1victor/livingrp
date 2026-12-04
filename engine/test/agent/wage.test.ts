@@ -178,16 +178,29 @@ describe('última oferta vale: emprego → hora extra → "fechado" aplica a hor
     location: { kind: 'place', place_id: 'p1', code: 'city_hall', label: 'Prefeitura', coords: { x: 1000, y: 0, z: 0 }, heading: 0 } as const,
   };
 
+  // A oferta de hora extra com replay não nasce mais do R03 (o patrão fora do expediente é atendido sem
+  // preço); a máquina de ofertas segue valendo para o NEGOTIATE explícito, então o replay é montado aqui.
+  function overtimeOffer(eventId: string) {
+    const o = validate(
+      [{ intent: { kind: 'NEGOTIATE', topic: 'overtime_fee', urgency: 'normal', when: { type: 'now' } } }],
+      makeSnap(OFF),
+      makeReq(),
+      { now: '2026-12-03T22:01:00.000Z' },
+      cfgOvertime,
+      { inbound_event_id: eventId },
+    ).pending_offer!;
+    return { ...o, replay: [pickup] };
+  }
+
   it('a sequência termina com a hora extra aplicada e SEM contrato', async () => {
     const store = new InMemoryPendingOfferStore();
     // 1) emprego
     const t1 = await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia', { now: '2026-12-03T22:00:00.000Z' });
     await store.save(t1.d.pending_offer!);
     // 2) pedido fora do expediente, urgente → contraproposta de hora extra (nova oferta substitui a anterior)
-    const t2 = validate([pickup], makeSnap(OFF), makeReq(), { now: '2026-12-03T22:01:00.000Z' }, cfgOvertime, { inbound_event_id: 'evt-2' });
-    expect(t2).toMatchObject({ outcome: 'negotiate', counter_offer: { topic: 'overtime_fee', amount_cents: 12_000 } });
+    const t2 = { pending_offer: overtimeOffer('evt-2') };
     expect(t2.pending_offer).toMatchObject({ kind: 'overtime_fee', amount_cents: 12_000, replay: [pickup] });
-    await store.save(t2.pending_offer!);
+    await store.save(t2.pending_offer);
     expect(store.answerOf(t1.d.pending_offer!.id)).toBe('superseded');
     const open = await store.open(CARLOS, PLAYER);
     expect(open.map((o) => o.kind)).toEqual(['overtime_fee']);
@@ -203,7 +216,7 @@ describe('última oferta vale: emprego → hora extra → "fechado" aplica a hor
     );
     expect(t3.outcome).toBe('accept');
     expect(t3.job_action).toBeUndefined(); // não contrata
-    expect(t3.offer_acceptance).toEqual({ offer_id: t2.pending_offer!.id, kind: 'overtime_fee', amount_cents: 12_000 });
+    expect(t3.offer_acceptance).toEqual({ offer_id: t2.pending_offer.id, kind: 'overtime_fee', amount_cents: 12_000 });
     expect(t3.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
     expect(t3.pending_offer).toBeUndefined();
     expect(checkReply(reply(t3), t3)).toEqual([]);
@@ -211,7 +224,7 @@ describe('última oferta vale: emprego → hora extra → "fechado" aplica a hor
 
   it('mesmo se o snapshot trouxer as duas ofertas, só a mais recente é considerada', async () => {
     const job = (await decide(rules, 'quer trabalhar comigo? pago R$ 300 por dia', { now: '2026-12-03T22:00:00.000Z' })).d.pending_offer!;
-    const over = validate([pickup], makeSnap(OFF), makeReq(), { now: '2026-12-03T22:01:00.000Z' }, cfgOvertime, { inbound_event_id: 'evt-x' }).pending_offer!;
+    const over = overtimeOffer('evt-x');
     const t = validate(
       [{ intent: { kind: 'CONFIRM_OFFER', answer: 'yes', urgency: 'normal', when: { type: 'now' } } }],
       makeSnap({ ...OFF, pending_offers: [job, over] }),
@@ -224,7 +237,7 @@ describe('última oferta vale: emprego → hora extra → "fechado" aplica a hor
   });
 
   it('hora extra confirmada mas o carro foi destruído nesse meio tempo → recusa, sem aceite', () => {
-    const over = validate([pickup], makeSnap(OFF), makeReq(), { now: '2026-12-03T22:01:00.000Z' }, cfgOvertime, { inbound_event_id: 'evt-y' }).pending_offer!;
+    const over = overtimeOffer('evt-y');
     const t = validate(
       [{ intent: { kind: 'CONFIRM_OFFER', answer: 'yes', urgency: 'normal', when: { type: 'now' } } }],
       makeSnap({ ...OFF, vehicle: null, pending_offers: [over] }),
@@ -365,11 +378,13 @@ describe('OFR-05: confirmação junto com outro pedido no mesmo turno', () => {
     expect(d.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
   });
 
-  it('emprego: o contrato fecha mesmo se a busca for recusada (fora do expediente), e a resposta diz por quê', async () => {
+  it('emprego: contratado e pedindo a busca fora do expediente, o patrão é atendido direto, sem preço', async () => {
     const offer = await jobOffer();
     const { d } = withLocations('sim, vem me buscar', here, { on_shift: false }, [offer]);
-    expect(d).toMatchObject({ outcome: 'accept', plan: [], job_action: { kind: 'accept_job' }, followup: { outcome: 'negotiate', reasons: ['R03_OFF_SHIFT'] } });
+    expect(d).toMatchObject({ outcome: 'accept', job_action: { kind: 'accept_job' } });
+    expect(d.plan.map((p) => p.type)).toEqual(['PICKUP_PLAYER']);
     expect(reply(d)).toMatch(/por dia/);
+    expect(reply(d)).not.toMatch(/hora extra/);
   });
 
   it('hora extra viva: confirmação + outro pedido pede uma coisa de cada vez e não resolve nada', async () => {

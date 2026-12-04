@@ -429,11 +429,11 @@ describe('entrega, teto de execução e reconciliação (deadline = prazo para c
     const after = await maxSeq();
     const cmd = await out.enqueue({ ...dematerialize(), payload: { ...dematerialize().payload, timeout_s: 1 } });
     await out.pending(BigInt(after));
-    // Passou de 1x (1 s) mas não de 2x (2 s): o motor ainda espera a ponte.
-    await new Promise((r) => setTimeout(r, 1400));
-    expect(await out.expireOverdue()).not.toContain(cmd.id);
-    await new Promise((r) => setTimeout(r, 800));
-    expect(await out.expireOverdue()).toContain(cmd.id);
+    // Relógio injetado a partir do delivered_at real (sem tempo de parede): 1,4 s passou de 1x mas não de 2x.
+    const { rows } = await db.pool.query<{ delivered_at: Date }>('SELECT delivered_at FROM bridge_commands WHERE id = $1', [cmd.id]);
+    const delivered = rows[0]!.delivered_at.getTime();
+    expect(await out.expireOverdue(100, new Date(delivered + 1_400))).not.toContain(cmd.id);
+    expect(await out.expireOverdue(100, new Date(delivered + 2_200))).toContain(cmd.id);
   });
 
   it('entregue e sem resultado além do teto → failed/execution_timeout incerto; resultado tardio reconcilia', async () => {

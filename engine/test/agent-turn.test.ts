@@ -226,40 +226,38 @@ describe('teto do apressar por pedido (M7)', () => {
 });
 
 describe('sobreaviso do patrão (bug 2)', () => {
-  it('patrão às 21h com o NPC acordado e fora do expediente (padrões de produção): hora extra, sem recusa seca', async () => {
+  it('patrão às 21h com o NPC acordado e fora do expediente (padrões de produção): aceita direto, sem preço', async () => {
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
     const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
     await send(ev);
     const [d] = await decisionOf(ev.id);
-    expect(d).toMatchObject({ outcome: 'negotiate', reasons: ['R03_OFF_SHIFT'] });
-    expect(await tasksOf(npc)).toEqual([]);
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [] });
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER' }]);
     const [r] = await replies(npc);
     expect(String(r!.payload.text)).not.toMatch(/^Tava dormindo/);
-    expect(String(r!.payload.text)).toMatch(/R$|hora extra|extra/i);
+    expect(String(r!.payload.text)).not.toMatch(/R\$|Fechado\?/);
     const offers = await db.pool.query("SELECT kind FROM agent_offers WHERE npc_citizen_id = $1", [npc.id]);
-    expect(offers.rows.map((o) => o.kind)).toContain('overtime_fee');
+    expect(offers.rows).toEqual([]);
+    // Custo leve na relação, sem dinheiro: nenhuma cobrança de hora extra.
+    const rel = await db.pool.query("SELECT 1 FROM relationship_entries WHERE kind = 'off_shift_call' AND caused_by = $1", [`decision:${d.id}`]);
+    expect(rel.rowCount).toBe(1);
   });
 
-  it('às 3h com o NPC dormindo (padrões de produção): acorda, abre com "tava dormindo" e entra na hora extra', async () => {
+  it('às 3h com o NPC dormindo (padrões de produção): acorda, abre com "tava dormindo, mas já vou" e aceita', async () => {
     const sleepAllDay = { version: 1, entries: [{ days: ALL_DAYS, start: '00:00', end: '24:00', activity: 'sleep', place_id: SEED_IDS.places.ramosHome }] };
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id], schedule: sleepAllDay });
     const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
     await send(ev);
     const [d] = await decisionOf(ev.id);
-    expect(d).toMatchObject({ outcome: 'negotiate', reasons: ['R03_OFF_SHIFT'] });
-    expect(await tasksOf(npc)).toEqual([]);
-    const [r] = await replies(npc);
-    expect(String(r!.payload.text)).toMatch(/^Tava dormindo, chefe./);
-    const offers = await db.pool.query("SELECT kind FROM agent_offers WHERE npc_citizen_id = $1", [npc.id]);
-    expect(offers.rows.map((o) => o.kind)).toContain('overtime_fee');
-    // O patrão fecha a hora extra: aceita (ainda dormindo, o ETA soma o tempo de acordar) e abre com o aviso de sono.
-    const yes = inbound(npc, boss, 'fechado');
-    await send(yes);
-    const [d2] = await decisionOf(yes.id);
-    expect(d2).toMatchObject({ outcome: 'accept' });
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [] });
     expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER' }]);
+    const [r] = await replies(npc);
+    expect(String(r!.payload.text)).toMatch(/^Tava dormindo, chefe, mas já vou/);
+    expect(String(r!.payload.text)).not.toMatch(/R\$|Fechado\?/);
+    const offers = await db.pool.query("SELECT kind FROM agent_offers WHERE npc_citizen_id = $1", [npc.id]);
+    expect(offers.rows).toEqual([]);
   });
 });
 
@@ -283,17 +281,17 @@ describe('turno do agente', () => {
     expect(pos.rows[0]).toMatchObject({ logical_position: { kind: 'in_transit' }, position_caused_by: `task:${tasks[0]!.id}` });
   });
 
-  it('CAU-01: patrão fora do expediente → negociação de hora extra (R03), 0 tarefas, só 1 phone.send_message sem aceite, memórias', async () => {
+  it('CAU-01: patrão fora do expediente → atendido direto (sem preço), 1 tarefa, 1 phone.send_message, memórias', async () => {
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
     await send(ev);
     const [d] = await decisionOf(ev.id);
-    expect(d).toMatchObject({ outcome: 'negotiate', reasons: ['R03_OFF_SHIFT'] });
-    expect(await tasksOf(npc)).toEqual([]);
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [] });
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER' }]);
     const cmds = await commandsOf(npc);
     expect(cmds.map((c) => c.type)).toEqual(['phone.send_message']);
-    expect(String(cmds[0]!.payload.text)).not.toMatch(ACCEPT_RE);
+    expect(String(cmds[0]!.payload.text)).not.toMatch(/R\$|Fechado\?/);
     const mem = await db.pool.query('SELECT caused_by FROM memories WHERE citizen_id = $1 ORDER BY caused_by', [npc.id]);
     expect(mem.rows.map((r) => r.caused_by).sort()).toEqual([`decision:${d.id}`, `event:${ev.id}`].sort());
   });

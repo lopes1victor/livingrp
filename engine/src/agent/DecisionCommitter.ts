@@ -816,6 +816,19 @@ export class AgentService {
         delta: (_cur, temp) => eventDelta({ anger: 1 }, temp),
       });
     }
+    // Patrão atendido fora do expediente, acordado: custo leve, sem cobrança em dinheiro (BACKLOG).
+    if (decision.reply_facts.off_shift && decision.outcome === 'accept' && this.relCfg.enabled) {
+      await writeEntry(client, this.relCfg, {
+        subject: npcId,
+        object: requesterId,
+        kind: 'off_shift_call',
+        source: 'task',
+        idempotencyKey: `decision:${decisionId}:offshift:${npcId}:${requesterId}`,
+        causedBy: `decision:${decisionId}`,
+        at: vt,
+        delta: (_cur, temp) => eventDelta({ anger: 1 }, temp),
+      });
+    }
     if (decision.cancel && decision.cancel.task_ids.length > 0) {
       await this.deps.engine.cancelTasks(client, decision.cancel.task_ids, 'requester_cancel', `decision:${decisionId}`);
     }
