@@ -800,6 +800,19 @@ export class AgentService {
         delta: (_cur, temp) => eventDelta(refused ? { anger: 5, trust: -2 } : { anger: 2 }, temp),
       });
     }
+    // Acordado para o patrão (sobreaviso 24 h): custo determinístico, uma irritação leve por pedido.
+    if (decision.reply_facts.woke_up && decision.outcome === 'accept' && this.relCfg.enabled) {
+      await writeEntry(client, this.relCfg, {
+        subject: npcId,
+        object: requesterId,
+        kind: 'woken_up',
+        source: 'task',
+        idempotencyKey: `decision:${decisionId}:woken:${npcId}:${requesterId}`,
+        causedBy: `decision:${decisionId}`,
+        at: vt,
+        delta: (_cur, temp) => eventDelta({ anger: 1 }, temp),
+      });
+    }
     if (decision.cancel && decision.cancel.task_ids.length > 0) {
       await this.deps.engine.cancelTasks(client, decision.cancel.task_ids, 'requester_cancel', `decision:${decisionId}`);
     }

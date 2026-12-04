@@ -7,7 +7,7 @@ import { checkReply } from '../../src/domain/agent/reply/ReplyGuard.js';
 import { templateReply } from '../../src/domain/agent/reply/templates.js';
 import { DEFAULT_VALIDATOR_CONFIG, type ResolvedIntent } from '../../src/domain/agent/validate/types.js';
 import { validate } from '../../src/domain/agent/validate/Validator.js';
-import { CARLOS, CFG, CITY_HALL, makeReq, makeSnap, NOW, PLAYER, REQUESTER_HOME, resolved } from './fixtures.js';
+import { CARLOS, CFG, CITY_HALL, ON_CALL_CFG, makeReq, makeSnap, NOW, PLAYER, REQUESTER_HOME, resolved } from './fixtures.js';
 
 const clock = { now: NOW };
 const rules = new RuleBasedIntentParser();
@@ -117,36 +117,52 @@ function pickupNow(extra: Record<string, unknown> = {}): ResolvedIntent {
 }
 
 describe('bug 2: NPC dormindo', () => {
-  const sleeping = { activity: { name: 'sleep', interruptible: false } };
+  // Estado REAL do snapshot dormindo: nunca em expediente (on_shift = atividade 'work').
+  const sleeping = { activity: { name: 'sleep', interruptible: false }, on_shift: false };
 
   it('patrão acorda o NPC: aceita e soma o tempo de acordar ao ETA', () => {
-    const awake = validate([pickupNow()], makeSnap(), makeReq(), clock, CFG);
-    const d = validate([pickupNow()], makeSnap(sleeping), makeReq(), clock, CFG);
+    const awake = validate([pickupNow()], makeSnap(), makeReq(), clock, ON_CALL_CFG);
+    const d = validate([pickupNow()], makeSnap(sleeping), makeReq(), clock, ON_CALL_CFG);
     expect(d.outcome).toBe('accept');
-    expect(d.plan[0]!.eta_minutes).toBeCloseTo((awake.plan[0]!.eta_minutes ?? 0) + CFG.wakeUpMinutes, 5);
+    expect(d.plan[0]!.eta_minutes).toBeCloseTo((awake.plan[0]!.eta_minutes ?? 0) + ON_CALL_CFG.wakeUpMinutes, 5);
+  });
+
+  it('patrão às 3h (dormindo, fora do expediente): aceita, sem R03, abre com "tava dormindo" e marca o custo', () => {
+    const d = validate([pickupNow()], makeSnap(sleeping), makeReq(), clock, ON_CALL_CFG);
+    expect(d.outcome).toBe('accept');
+    expect(d.reasons).toEqual([]);
+    expect(d.reply_facts.woke_up).toBe(true);
+    expect(reply(d)).toMatch(/^Tava dormindo, chefe, mas já vou./);
+    expect(checkReply(reply(d), d)).toEqual([]);
+  });
+
+  it('patrão acordado fora do expediente também é atendido (sobreaviso 24 h), sem o aviso de sono', () => {
+    const d = validate([pickupNow()], makeSnap({ on_shift: false }), makeReq(), clock, ON_CALL_CFG);
+    expect(d.outcome).toBe('accept');
+    expect(d.reply_facts.woke_up).toBeUndefined();
   });
 
   it('sem contrato (não patrão) recusa dizendo que está dormindo', () => {
-    const d = validate([pickupNow()], makeSnap(sleeping), makeReq({ has_active_contract: false }), clock, CFG);
+    const d = validate([pickupNow()], makeSnap(sleeping), makeReq({ has_active_contract: false }), clock, ON_CALL_CFG);
     expect(d.outcome).toBe('decline');
     // R02 vem antes de R04 para quem não tem vínculo; o caso de sono sem vínculo cai em R02.
     expect(d.reasons).toEqual(['R02_NO_ACTIVE_CONTRACT']);
   });
 
   it('preso/incapacitado continua R04 sem "dormindo"', () => {
-    const d = validate([pickupNow()], makeSnap({ incapacitated: true }), makeReq(), clock, CFG);
+    const d = validate([pickupNow()], makeSnap({ incapacitated: true }), makeReq(), clock, ON_CALL_CFG);
     expect(d.reasons).toEqual(['R04_NPC_UNAVAILABLE']);
     expect(reply(d)).not.toContain('dormindo');
   });
 
   it('atividade não interrompível que não é sono segue "Agora não consigo"', () => {
-    const d = validate([pickupNow()], makeSnap({ activity: { name: 'meeting', interruptible: false } }), makeReq(), clock, CFG);
+    const d = validate([pickupNow()], makeSnap({ activity: { name: 'meeting', interruptible: false } }), makeReq(), clock, ON_CALL_CFG);
     expect(d.reasons).toEqual(['R04_NPC_UNAVAILABLE']);
     expect(reply(d)).toContain('Agora não consigo');
   });
 
   it('o texto "tô dormindo" sai quando o motivo é sono (fato do Validator)', () => {
-    const d = validate([pickupNow()], makeSnap(sleeping), makeReq(), clock, CFG);
+    const d = validate([pickupNow()], makeSnap(sleeping), makeReq(), clock, ON_CALL_CFG);
     const fake = { ...d, outcome: 'decline' as const, reasons: ['R04_NPC_UNAVAILABLE' as const], plan: [], reply_facts: { unavailable: 'sleeping' as const } };
     expect(reply(fake)).toContain('dormindo');
     expect(checkReply(reply(fake), fake)).toEqual([]);
@@ -177,7 +193,7 @@ describe('apressar', () => {
   });
 
   it('acima do teto diário o pedido segue no ritmo normal e é marcado como abuso', () => {
-    const d = validate([pickupNow({ urgency: 'emergency' })], makeSnap({ rush_count_today: 3 }), makeReq(), clock, on);
+    const d = validate([pickupNow({ urgency: 'emergency' })], makeSnap(), makeReq({ rush_requests_today: 3 }), clock, on);
     expect(d.outcome).toBe('accept');
     expect(d.rush_request).toBe('refused');
     expect(d.plan[0]!.params).not.toHaveProperty('rush');
@@ -201,6 +217,21 @@ describe('bug 18: "para aqui" e "cancela" com passageiro a bordo', () => {
       const i = parse(t).intents[0]!;
       expect(i.kind, t).toBe('CANCEL_TASK');
       expect(i.kind === 'CANCEL_TASK' && i.scope, t).toBe('current');
+    }
+  });
+
+  it('negação e frases que não são parada NÃO cancelam a corrida (M1)', () => {
+    for (const t of [
+      'não precisa parar, pode seguir',
+      'não para aí não, segue',
+      'pode parar no posto antes?',
+      'pare de me mandar mensagem',
+      'vou parar de te ligar',
+      'para no mercado antes de ir',
+      'não encosta ainda',
+    ]) {
+      const kinds = parse(t).intents.map((i) => i.kind);
+      expect(kinds, t).not.toContain('CANCEL_TASK');
     }
   });
 

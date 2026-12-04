@@ -57,6 +57,8 @@ import {
   type TaskType,
 } from './stateMachine.js';
 
+const TERMINAL_SQL = `('completed', 'failed', 'cancelled')`;
+
 export interface TaskEngineConfig {
   /** LW_TASK_MAX_ATTEMPTS */
   maxAttempts: number;
@@ -441,9 +443,16 @@ export class TaskEngine {
       // Passageiro a bordo (bug 13): herda a entidade materializada da tarefa anterior; sem novo
       // materialize (a ponte recusaria com invalid_state). Fonte sem entidade: materializa normal.
       if (params.inherit_entity_from_task_id) {
+        // O que vale é o estado físico MAIS RECENTE do NPC (como density.taskOccupants: abertas antes,
+        // depois as encerradas por finished_at), não o params de uma tarefa encerrada que ninguém
+        // atualiza: o carro vivo pode ter ficado em outra tarefa (ex.: dematerialize_failed).
         const srcTask = await client.query<{ params: TaskParams }>(
-          'SELECT params FROM tasks WHERE id = $1 AND assignee_citizen_id = $2',
-          [params.inherit_entity_from_task_id, input.npc_citizen_id],
+          `SELECT params FROM tasks
+            WHERE assignee_citizen_id = $1 AND coalesce(params->>'physical', 'none') NOT IN ('none', 'queued')
+              AND (status NOT IN ${TERMINAL_SQL} OR finished_at > now() - interval '24 hours')
+            ORDER BY (status NOT IN ${TERMINAL_SQL}) DESC, finished_at DESC NULLS FIRST, created_at DESC, chain_seq DESC NULLS LAST, id
+            LIMIT 1`,
+          [input.npc_citizen_id],
         );
         const sp = srcTask.rows[0]?.params;
         if (sp && (sp.physical === 'materialized' || sp.physical === 'materialize_sent')) {
@@ -656,7 +665,8 @@ export class TaskEngine {
         const key = `task:${task.id}:orphan:${n}:npc.dematerialize`;
         unit.commands.push({
           type: 'npc.dematerialize',
-          payload: { citizen_id: task.assignee_citizen_id, task_id: task.id, ...(n >= 1 ? { mode: 'now' as const } : {}) },
+          // Nunca some à vista (B4): sempre when_hidden, com espera maior nas tentativas seguintes.
+          payload: { citizen_id: task.assignee_citizen_id, task_id: task.id, ...(n >= 1 ? { timeout_s: 300 } : {}) },
           causedBy: `task:${task.id}`,
           idempotencyKey: key,
           taskId: task.id,

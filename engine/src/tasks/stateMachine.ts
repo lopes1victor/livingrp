@@ -351,6 +351,9 @@ function entity(t: TaskView, state: EntityState, cfg: StateMachineConfig, detail
     case 'player_entered_vehicle':
       return pickupBoarded(t);
     case 'player_left_vehicle':
+      if (t.type === 'PICKUP_PLAYER' && t.status === 'completed' && t.physical === 'materialized') {
+        return { steps: [], effects: [{ kind: 'notice', notice: 'ride_done' }, { kind: 'dematerialize' }] };
+      }
       if (t.type !== 'DRIVE_TO' || t.status !== 'in_progress') return { ignored: `desembarque em ${t.type}/${t.status}` };
       return { steps: ['completed'], effects: [{ kind: 'end_position' }, { kind: 'notice', notice: 'ride_done' }, { kind: 'dematerialize' }] };
     case 'stuck': {
@@ -392,7 +395,11 @@ function requesterGone(t: TaskView): TransitionResult {
 export function transition(t: TaskView, s: Signal, cfg: StateMachineConfig): TransitionResult {
   if (TERMINAL.has(t.status)) {
     // Resultado físico atrasado ainda atualiza a situação física (sem transição).
-    if ((s.kind === 'entity' && (s.state === 'dematerialized' || s.state === 'materialized')) ||
+    // Corrida só de busca (M4): o PICKUP concluiu ao embarcar e o passageiro desce sem sucessor; o carro
+    // ainda está no mundo e precisa ser liberado (aviso + dematerialize), senão fica parado.
+    const pickupRideEnd = s.kind === 'entity' && s.state === 'player_left_vehicle' && t.type === 'PICKUP_PLAYER' &&
+      t.status === 'completed' && t.physical === 'materialized';
+    if (pickupRideEnd || (s.kind === 'entity' && (s.state === 'dematerialized' || s.state === 'materialized')) ||
         (s.kind === 'command_result' && s.command === 'npc.dematerialize')) {
       const r = s.kind === 'entity' ? entity(t, s.state, cfg, s.detail, s.coords) : commandResult(t, s, cfg);
       return r;

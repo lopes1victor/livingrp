@@ -44,7 +44,7 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0039 | Painel do governador (ADR 0011 §5, contrato v0.5): `gov_actions` (só acréscimo, índice por `created_at` para a janela da métrica, `event_id` PK = idempotência do `gov.action`; resultado `ok`/`rejected`, código da recusa e o `gov.panel` devolvido; base do limite de taxa do motor e de `gov_actions_total{result}`) e `gov.panel` no CHECK `bridge_commands_known_type` (lista da 0013 + `gov.panel`: outra migração pendente que reescreva esse CHECK, ex.: v0.3/v0.4 do ADR 0009, precisa incluir `gov.panel`) | feat/F5-02-painel-governo | 0001, 0002/0013, 0017, 0033 | em revisão |
 | 0042 | Ponto de embarque na via (bug 17 do teste ao vivo do motorista): `places.boarding_x/y/z` nulas (tudo ou nada); o resolvedor usa o ponto de embarque como destino do carro quando existe. Só colunas novas | fix/carlos-teste-ao-vivo | 0003 | em revisão (0040 e 0041 reservadas a outra frente) |
 
-Próximo livre: 0040 (0036 reservada para o governo, parte 2, PR #88; 0038 reservada para a Leva 1 do ADR 0014; 0039 é do #86, já no main).
+Próximo livre: 0043 (0036 reservada para o governo, parte 2, PR #88; 0038 reservada para a Leva 1 do ADR 0014; 0039 é do #86, já no main; 0040 reservada para a escolta, PR #90; 0041 reservada para a patrulha da polícia; 0042 é do #91).
 
 ## Regras
 

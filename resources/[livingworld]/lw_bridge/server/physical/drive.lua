@@ -105,6 +105,9 @@ function M.run_drive(C, entry, job, p)
     if p.target_citizenid or p.passenger_citizenid then Spawn.set_locked(entry.veh, false) end
     local requested_dest = dest
     dest = snap_to_road(C, entry, dest)
+    -- O snap faz ida e volta ao cliente (até 2 s): se o comando foi superado nesse meio tempo (ex.: "para
+    -- aqui" com o dematerialize freando), não publica o destino velho por cima da parada.
+    if C.stale(job) then return end
     local arrival = Arrival.new()
 
     entry.recovery = entry.recovery or Recovery.new()
@@ -133,6 +136,7 @@ function M.run_drive(C, entry, job, p)
             if c and geo.dist(c, requested_dest) > 30.0 then
                 requested_dest = c
                 dest = snap_to_road(C, entry, c)
+                if C.stale(job) then return end
                 entry.drive_dest = dest
                 publish(C, entry, dest, st, p.arrive_radius_m)
             end

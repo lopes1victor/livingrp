@@ -19,7 +19,7 @@ import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
 import { ensureCell, moveCell, moveCitizen, openEvent } from '../src/domain/population/index.js';
 import { orderArrest, recordArrest, recordIncident, recordPerception } from '../src/domain/justice/index.js';
-import { InMemoryAiBudget, RuleBasedIntentParser, selectReply, type Decision, type IntentParser } from '../src/domain/agent/index.js';
+import { DEFAULT_VALIDATOR_CONFIG, InMemoryAiBudget, RuleBasedIntentParser, selectReply, type Decision, type IntentParser, type ValidatorConfig } from '../src/domain/agent/index.js';
 import { createIntentParser, effectiveTurnTimeoutMs, llmWorstCaseMs, TURN_DEADLINE_MARGIN_MS } from '../src/domain/agent/parser/factory.js';
 import type { LlmMessagesClient } from '../src/domain/agent/parser/llm/LlmIntentParser.js';
 import type { LlmTurnWire, WireIntent } from '../src/domain/agent/parser/llm/wire.js';
@@ -155,10 +155,10 @@ async function commandsOf(npc: Npc) {
 const replies = async (npc: Npc) => (await commandsOf(npc)).filter((c) => c.type === 'phone.send_message');
 
 /** Serviço e worker próprios (parser/registro isolados), sem varredura periódica. */
-function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: ContextAssembler) {
+function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: ContextAssembler, validator?: ValidatorConfig) {
   const engine = new TaskEngine({ clock, logger });
   const reg = new EventHandlerRegistry();
-  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs }, ...(assembler ? { assembler } : {}) });
+  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs, ...(validator ? { validator } : {}) }, ...(assembler ? { assembler } : {}) });
   const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4 });
   w.register(reg);
   ownWorkers.push(w);
@@ -203,6 +203,43 @@ afterAll(async () => {
   await db?.drop();
 });
 
+describe('teto do apressar por pedido (M7)', () => {
+  it('busca + corrida encadeadas num só pedido contam 1 pedido, não 2 tarefas', async () => {
+    const { reg, worker: w } = serviceWith(new RuleBasedIntentParser(), 12_000, undefined, { ...DEFAULT_VALIDATOR_CONFIG, rushEnabled: true, rushMaxPerDay: 2 });
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'é urgente, vem me buscar na prefeitura e me leva pro hospital');
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept' });
+    const tasks = await db.pool.query("SELECT count(*)::int AS n FROM tasks WHERE assignee_citizen_id = $1 AND params->>'rush' = 'true'", [npc.id]);
+    expect(tasks.rows[0].n).toBe(2);
+    const { readNpcSnapshot, readRequesterSnapshot } = await import('../src/agent/snapshot.js');
+    const now = new Date(clock.nowMs());
+    const req = await withTransaction(db.pool, async (c) => {
+      const s = (await readNpcSnapshot(c, npc.id, now, { defaultReservationWageCents: 15000 })).snapshot;
+      return readRequesterSnapshot(c, s, boss.id, now);
+    });
+    expect(req.rush_requests_today).toBe(1);
+  });
+});
+
+describe('sobreaviso do patrão (bug 2)', () => {
+  it('às 3h com o NPC dormindo (snapshot real): o patrão é aceito, acorda e a resposta abre com "tava dormindo"', async () => {
+    const sleepAllDay = { version: 1, entries: [{ days: ALL_DAYS, start: '00:00', end: '24:00', activity: 'sleep', place_id: SEED_IDS.places.ramosHome }] };
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id], schedule: sleepAllDay });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    await send(ev);
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept', reasons: [] });
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER' }]);
+    const [r] = await replies(npc);
+    expect(String(r!.payload.text)).toMatch(/^Tava dormindo/);
+  });
+});
+
 describe('turno do agente', () => {
   it('aceite: "vem me buscar na prefeitura" → decisão accept, PICKUP en_route, comandos físicos e resposta', async () => {
     const boss = await newPlayer();
@@ -224,10 +261,13 @@ describe('turno do agente', () => {
   });
 
   it('CAU-01: fora do expediente → decline R03, 0 tarefas, só 1 phone.send_message sem aceite, memórias da mensagem e da recusa', async () => {
+    // Sobreaviso do patrão desligado: a política antiga (R03 vale para o patrão).
+    const { reg, worker: w } = serviceWith(new RuleBasedIntentParser(), 12_000, undefined, { ...DEFAULT_VALIDATOR_CONFIG, employerOnCall: false });
     const boss = await newPlayer();
     const npc = await newNpc({ employers: [boss.id], schedule: HOME_ALL_DAY });
     const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
-    await send(ev);
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
     const [d] = await decisionOf(ev.id);
     expect(d).toMatchObject({ outcome: 'decline', reasons: ['R03_OFF_SHIFT'] });
     expect(await tasksOf(npc)).toEqual([]);
@@ -641,7 +681,7 @@ describe('worker de turno (ADR 0004 §4.1/§4.5, PER-04)', () => {
     const [d1] = await decisionOf(first.id);
     const [d2] = await decisionOf(second.id);
     const [d3] = await decisionOf(elsewhere.id);
-    // Na ordem de chegada: a 1ª aceita e a 2ª é recusada por já haver deslocamento ativo.
+    // Na ordem de chegada: a 1ª aceita e a 2ª (mesmo solicitante) só recebe o status da corrida em andamento, sem tarefa nova (reply_only).
     expect(d1).toMatchObject({ outcome: 'accept' });
     expect(d2).toMatchObject({ outcome: 'reply_only', reasons: ['R05_MOVEMENT_TASK_ACTIVE'] });
     expect(d1.created_at.getTime()).toBeLessThanOrEqual(d2.created_at.getTime());

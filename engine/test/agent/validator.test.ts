@@ -235,6 +235,7 @@ describe('Validator: um caso por código de recusa', () => {
       tasks: [{ task_id: 'd', type: 'DRIVE_TO', status: 'en_route', is_movement: true, requester_citizen_id: PLAYER, chain_id: null }],
     });
     expect(d).toMatchObject({ outcome: 'reply_only', reasons: ['R05_MOVEMENT_TASK_ACTIVE'], plan: [] });
+    expect(replyOf(d)).toMatch(/cancela e me pede de novo/); // B10: dica de como trocar de destino
   });
 
   it('R14: ACCEPT_JOB sem salário → negotiate(salary) pela reserva; com salário → confirmação, nunca aceite direto', () => {

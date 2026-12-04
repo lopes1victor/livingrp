@@ -4,7 +4,7 @@
 -- o NPC para onde está (fila dupla), avisa `arrived` com detail 'double_parked' e segue a vida.
 --   near_timeout: ficou perto do destino (<= near_m) por mais de near_timeout_ms sem chegar;
 --   laps: entrou na zona perto do destino `max_passes` vezes (deu voltas em torno dele);
---   collisions: sofreu `max_hits` batidas (queda de lataria >= hit_drop) perto do destino.
+--   collisions: sofreu `max_hits` batidas (queda de lataria >= hit_drop) dentro da zona de chegada.
 local M = {}
 M.__index = M
 
@@ -40,9 +40,10 @@ function M:observe(now_ms, dist_m, body_health)
         self.inside = false
         self.near_since = nil
     end
-    -- batidas: só contam perto do destino (3x a zona), para não parar o NPC no meio do caminho
+    -- batidas: só contam DENTRO da zona de chegada (near_m, com a histerese de saída), para não parar o
+    -- NPC no meio do caminho (no estilo rush, 3 batidas a 150 m não declaram chegada)
     if type(body_health) == 'number' then
-        if self.last_body and self.last_body - body_health >= o.hit_drop and (dist_m or math.huge) <= o.near_m * 3 then
+        if self.last_body and self.last_body - body_health >= o.hit_drop and (dist_m or math.huge) <= o.near_m * 1.5 then
             self.hits = self.hits + 1
         end
         self.last_body = body_health

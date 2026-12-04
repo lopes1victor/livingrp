@@ -269,7 +269,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     config: {
       turnTimeoutMs: turnTimeout.ms,
       inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,
-      validator: { ...DEFAULT_VALIDATOR_CONFIG, rushEnabled: config.LW_RUSH_ENABLED, rushMaxPerDay: config.LW_RUSH_MAX_PER_DAY },
+      validator: {
+        ...DEFAULT_VALIDATOR_CONFIG,
+        // Apressar só com a flag E a capacidade `rush` da ponte (a ponte antiga recusa o estilo).
+        rushEnabled: config.LW_RUSH_ENABLED && config.LW_BRIDGE_CAPABILITIES.includes('rush'),
+        rushMaxPerDay: config.LW_RUSH_MAX_PER_DAY,
+      },
     },
   });
   logger.info({ parser: agent.parserName, reply: replyComposer ? 'llm' : 'template' }, 'agente: parser do turno');

@@ -83,31 +83,38 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
     [npcId, now],
   );
 
-  // Passageiro a bordo (bug 13): o último estado de ocupação/presença da entidade do NPC vem da ponte
-  // (npc.entity.state). Aboard = o último entre entrou/saiu/apagada é "player_entered_vehicle".
-  const occ = await client.query<{ state: string; task_id: string | null }>(
-    `SELECT payload->>'state' AS state, payload->>'task_id' AS task_id FROM world_events
+  // Passageiro a bordo (bug 13): a ocupação vem da ponte (npc.entity.state) e é POR JOGADOR: vale o
+  // último estado de cada citizenid desde a última desmaterialização. Aboard = quem tem "entrou" como
+  // último estado (o mais recente, se houver mais de um). Dois ocupantes (ex.: alguém entra pelo banco
+  // de trás na espera) não se confundem.
+  const occ = await client.query<{ state: string; task_id: string | null; qbox: string | null }>(
+    `SELECT payload->>'state' AS state, payload->>'task_id' AS task_id, payload->>'citizenid' AS qbox FROM world_events
       WHERE type = 'npc.entity.state' AND payload->>'citizen_id' = $1
         AND payload->>'state' IN ('player_entered_vehicle', 'player_left_vehicle', 'dematerialized')
-      ORDER BY ingest_seq DESC LIMIT 1`,
+      ORDER BY ingest_seq DESC LIMIT 50`,
     [npcId],
   );
   let aboard: NpcSnapshot['aboard'];
-  if (occ.rows[0]?.state === 'player_entered_vehicle' && occ.rows[0].task_id) {
+  const seenOcc = new Set<string>();
+  for (const e of occ.rows) {
+    if (e.state === 'dematerialized') break;
+    const who = e.qbox ?? '';
+    if (seenOcc.has(who)) continue;
+    seenOcc.add(who);
+    if (e.state !== 'player_entered_vehicle' || !e.task_id) continue;
+    // Sem citizenid no evento (ponte antiga): cai no solicitante da tarefa do evento.
     const owner = await client.query<{ requester_citizen_id: string | null }>(
-      `SELECT requester_citizen_id FROM tasks WHERE id = $1 AND assignee_citizen_id = $2`,
-      [occ.rows[0].task_id, npcId],
+      e.qbox
+        ? `SELECT id AS requester_citizen_id FROM citizens WHERE kind = 'player' AND qbox_citizenid = $1`
+        : `SELECT requester_citizen_id FROM tasks WHERE id = $1 AND assignee_citizen_id = $2`,
+      e.qbox ? [e.qbox] : [e.task_id, npcId],
     );
     const rq = owner.rows[0]?.requester_citizen_id;
-    if (rq) aboard = { task_id: occ.rows[0].task_id, requester_citizen_id: rq };
+    if (rq) {
+      aboard = { task_id: e.task_id, requester_citizen_id: rq };
+      break;
+    }
   }
-  // Pedidos de pressa do dia virtual (teto diário do apressar).
-  const rush = await client.query<{ n: number }>(
-    `SELECT count(*)::int AS n FROM tasks
-      WHERE assignee_citizen_id = $1 AND params->>'rush' = 'true' AND virtual_created_at > $2::timestamptz - interval '24 hours'`,
-    [npcId, now],
-  );
-
   // Preso (ADR 0009 §6.4, etapa 2): R04 recusa deslocamento; a custódia manda na posição.
   const held = await client.query(
     `SELECT 1 FROM custody WHERE citizen_id = $1 AND status IN ('booking', 'remand', 'serving')
@@ -144,7 +151,6 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
       }),
     ),
     ...(aboard ? { aboard } : {}),
-    rush_count_today: rush.rows[0]?.n ?? 0,
     employer_citizen_id: employer.rows[0]?.employer_citizen_id ?? null,
     reservation_wage_cents_per_day: c.reservation ? Number(c.reservation) : cfg.defaultReservationWageCents,
   };
@@ -189,6 +195,14 @@ export async function readRequesterSnapshot(
     [npc.citizen_id, requesterId, now],
   );
   const isEmployer = (contract.rowCount ?? 0) > 0;
+  // Teto do apressar: PEDIDOS concedidos (uma decisão, mesmo com busca + corrida encadeadas) deste
+  // solicitante a este NPC no dia virtual (UTC), não tarefas.
+  const rush = await client.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM agent_decisions
+      WHERE citizen_id = $1 AND requester_citizen_id = $2 AND decision->>'rush_request' = 'granted'
+        AND virtual_time >= date_trunc('day', $3::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`,
+    [npc.citizen_id, requesterId, now],
+  );
   return {
     citizen_id: requesterId,
     label: isEmployer ? 'chefe' : 'amigo',
@@ -197,5 +211,6 @@ export async function readRequesterSnapshot(
     online: presence.rows[0]?.type === 'player.loaded',
     turns_last_minute: (turns.rows[0]?.n ?? 0) + 1,
     qbox_citizenid: r?.qbox_citizenid ?? null,
+    rush_requests_today: rush.rows[0]?.n ?? 0,
   };
 }

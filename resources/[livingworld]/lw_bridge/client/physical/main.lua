@@ -109,7 +109,7 @@ local function hazard(veh, on)
     SetVehicleIndicatorLights(veh, 1, on)
 end
 
-local radio_off = {} -- veículo -> true (já forçado a OFF por este cliente)
+local radio_off = {} -- net id do veículo -> true (já forçado a OFF por este cliente)
 
 local function apply(ped, st)
     local veh = entity_from_net(st.veh)
@@ -123,8 +123,13 @@ local function apply(ped, st)
     if veh == 0 or not DoesEntityExist(veh) then return end
     -- Rádio do carro do NPC nasce DESLIGADO (bug 10), uma vez por carro: o passageiro pode ligar
     -- depois pela roda de rádio e a próxima intenção de direção não o desliga de novo.
-    if not radio_off[veh] then
-        radio_off[veh] = true
+    -- Chave = net id (o handle local é reaproveitado); entradas de carros que sumiram são podadas.
+    for net in pairs(radio_off) do
+        if not NetworkDoesNetworkIdExist(net) then radio_off[net] = nil end
+    end
+    local veh_net = NetworkGetNetworkIdFromEntity(veh)
+    if not radio_off[veh_net] then
+        radio_off[veh_net] = true
         SetVehRadioStation(veh, 'OFF')
     end
     local fuel = tonumber(Entity(veh).state.fuel)

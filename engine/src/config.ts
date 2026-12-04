@@ -249,6 +249,13 @@ export const configFields = z
       .string()
       .regex(/^\d{1,3}\.\d{1,3}$/, 'LW_BRIDGE_CONTRACT_VERSION: <maior>.<menor>, ex.: 0.5')
       .default('0.2'),
+    // Extensões ADITIVAS da ponte, por nome (não são versões do contrato: a numeração v0.x segue só os
+    // marcos do contrato). `rush` = a ponte entende driving_style "rush" (docs/CONTRACT.md, extensões).
+    // Vazio = nenhuma; ponte antiga recusaria o estilo com invalid_driving_style.
+    LW_BRIDGE_CAPABILITIES: z
+      .string()
+      .default('')
+      .transform((v) => v.split(',').map((x) => x.trim()).filter((x) => x !== '')),
     LW_LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
   });
 

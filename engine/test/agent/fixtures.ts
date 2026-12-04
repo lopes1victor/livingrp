@@ -86,7 +86,9 @@ export function makeReq(over: Partial<RequesterSnapshot> = {}): RequesterSnapsho
   };
 }
 
-export const CFG: ValidatorConfig = { ...DEFAULT_VALIDATOR_CONFIG };
+// Sem o sobreaviso do patrão (bug 2): os testes antigos exercitam o R03/hora extra; os do bug 2 ligam ON_CALL_CFG.
+export const CFG: ValidatorConfig = { ...DEFAULT_VALIDATOR_CONFIG, employerOnCall: false };
+export const ON_CALL_CFG: ValidatorConfig = { ...DEFAULT_VALIDATOR_CONFIG, employerOnCall: true };
 
 /** Atalho: intenção com defaults do schema aplicados. */
 export function intent(i: Record<string, unknown>): Intent {

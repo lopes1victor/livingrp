@@ -244,7 +244,9 @@ export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
   'npc.materialize': 120,
   'npc.drive_to': 1800,
   'npc.wait_for_player': 600, // normalmente vem timeout_s no payload
-  'npc.dematerialize': 120,
+  // Acima de 2x o timeout_s padrão da ponte (120 s): o fallback dela (apagar à força) chega antes de o
+  // motor finalizar o comando como falha.
+  'npc.dematerialize': 300,
   'phone.send_message': 60,
   'phone.suggest_contact': 30, // a ponte desiste do cliente em lw_phone_contact_timeout_ms (10 s)
   'money.charge_player': 300,

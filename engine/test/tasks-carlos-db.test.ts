@@ -264,6 +264,71 @@ describe('bug 13: passageiro a bordo, DRIVE_TO sobre a entidade já materializad
   });
 });
 
+describe('M4: corrida só de busca', () => {
+  it('o passageiro desce do PICKUP concluído sem sucessor: aviso "tô liberado" e dematerialize (uma vez)', async () => {
+    const npc = await newNpc();
+    await playerAt(CITYHALL_XY);
+    const [p] = await insertPlan(npc, [pickup()]);
+    await entity(npc, p!, 'materialized');
+    await entity(npc, p!, 'arrived');
+    await entity(npc, p!, 'player_entered_vehicle');
+    expect((await params(p!)).status).toBe('completed');
+    await entity(npc, p!, 'player_left_vehicle');
+    await entity(npc, p!, 'player_left_vehicle'); // reentrega: não duplica
+    const cmds = await commands(p!);
+    expect(cmds.filter((c) => c.type === 'npc.dematerialize')).toHaveLength(1);
+    const sms = cmds.filter((c) => c.type === 'phone.send_message' && String(c.payload.text).includes('liberado'));
+    expect(sms).toHaveLength(1);
+  });
+});
+
+describe('M3: aboard por jogador e herança pelo estado físico mais recente', () => {
+  const snapOf = async (npc: string) => {
+    const { readNpcSnapshot } = await import('../src/agent/snapshot.js');
+    return withTransaction(db.pool, async (c) => (await readNpcSnapshot(c, npc, new Date(clock.nowMs()), { defaultReservationWageCents: 15000 })).snapshot);
+  };
+  const occupancy = async (npc: string, taskId: string, state: string, citizenid: string) => {
+    const r = await ingestEvents({ pool: db.pool, registry: events, logger, clock }, [
+      { id: randomUUID(), type: 'npc.entity.state', occurred_at: new Date().toISOString(), payload: { citizen_id: npc, task_id: taskId, state, citizenid, coords: { x: 1, y: 2, z: 3 }, heading: 0 } },
+    ]);
+    expect(r.rejected).toEqual([]);
+  };
+
+  it('dois ocupantes: B entra, A entra, B desce → A segue a bordo; só B → B, nunca A', async () => {
+    const { rows } = await db.pool.query<{ id: string }>(
+      `INSERT INTO citizens (kind, first_name, qbox_citizenid, phone_number) VALUES ('player', 'Outro', 'XYZ789', '4155999999') RETURNING id`,
+    );
+    const bId = rows[0]!.id;
+    const npc = await newNpc();
+    await playerAt(CITYHALL_XY);
+    const [p] = await insertPlan(npc, [pickup()]);
+    await entity(npc, p!, 'materialized');
+    await occupancy(npc, p!, 'player_entered_vehicle', 'XYZ789');
+    expect((await snapOf(npc)).aboard).toEqual({ task_id: p, requester_citizen_id: bId });
+    await occupancy(npc, p!, 'player_entered_vehicle', 'ABC123');
+    await occupancy(npc, p!, 'player_left_vehicle', 'XYZ789');
+    expect((await snapOf(npc)).aboard).toEqual({ task_id: p, requester_citizen_id: playerId });
+    await occupancy(npc, p!, 'player_left_vehicle', 'ABC123');
+    expect((await snapOf(npc)).aboard).toBeUndefined();
+  });
+
+  it('a herança usa a tarefa física mais recente do NPC, não a do evento de embarque', async () => {
+    const npc = await newNpc();
+    await playerAt(CITYHALL_XY);
+    const [p] = await insertPlan(npc, [pickup()]);
+    await entity(npc, p!, 'materialized');
+    await entity(npc, p!, 'arrived');
+    await entity(npc, p!, 'player_entered_vehicle');
+    // O estado físico vivo mudou para outra tarefa: a antiga (encerrada) fica com o params dela.
+    await db.pool.query(`UPDATE tasks SET params = jsonb_set(params, '{physical}', '"none"') WHERE id = $1`, [p]);
+    const open = await db.pool.query<{ id: string }>(`SELECT id FROM bridge_commands WHERE status = 'pending' AND payload->>'citizen_id' = $1 AND type LIKE 'npc.%'`, [npc]);
+    for (const r of open.rows) await outbox.report(r.id, { status: 'ok', data: {} });
+    const [d] = await insertPlan(npc, [driveNow({ inherit_entity_from_task_id: p })]);
+    // Sem entidade viva conhecida: materializa normalmente em vez de herdar uma fantasma.
+    expect((await commands(d!)).map((c) => c.type)).toEqual(['npc.materialize']);
+  });
+});
+
 describe('bug 15: falha física gera SMS ao jogador', () => {
   it('materialize recusado 3 vezes (no_hidden_spawn): tarefa falha e o jogador recebe o aviso', async () => {
     const npc = await newNpc();
@@ -283,7 +348,7 @@ describe('bug 15: falha física gera SMS ao jogador', () => {
 });
 
 describe('bug 14: entidade que ficou no mundo', () => {
-  it('dematerialize recusado/falhado é reenviado: 1ª when_hidden, 2ª now, limitado', async () => {
+  it('dematerialize recusado/falhado é reenviado: sempre when_hidden (nunca some à vista), espera maior depois da 1ª, limitado', async () => {
     const npc = await newNpc();
     await playerAt(CITYHALL_XY);
     const [p] = await insertPlan(npc, [pickup()]);
@@ -305,13 +370,14 @@ describe('bug 14: entidade que ficou no mundo', () => {
     expect(sent1).toContain(d);
     const second = await lastCommand(d!, 'npc.dematerialize');
     expect(second.id).not.toBe(first.id);
-    expect(second.payload.mode).toBeUndefined();
+    expect(second.payload.mode).toBeUndefined(); // when_hidden: nunca some à vista
     await outbox.report(second.id, { status: 'failed', detail: 'deadline', data: {} });
 
     await new Promise((r) => setTimeout(r, 20));
     await withTransaction(db.pool, (c) => engine.retryOrphanDematerialize(c, new Date(clock.nowMs()), 'tick:test:o2'));
     const third = await lastCommand(d!, 'npc.dematerialize');
-    expect(third.payload.mode).toBe('now');
+    expect(third.payload.mode).toBeUndefined();
+    expect(third.payload.timeout_s).toBe(300);
     await outbox.report(third.id, { status: 'ok', data: { coords: { x: 1, y: 2, z: 3 }, hidden: false } });
     expect((await params(d!)).params.physical).toBe('dematerialized');
 

@@ -39,6 +39,8 @@ interface Verdict {
   notifyRefused?: boolean;
   status?: Pick<ReplyFacts, 'status_text' | 'eta_minutes'>;
   unavailable?: 'sleeping';
+  /** Acordado para o patrão (sobreaviso 24 h): a resposta diz que estava dormindo e o NPC paga o custo. */
+  woke?: boolean;
   rush?: 'granted' | 'refused';
   cancel?: Decision['cancel'];
   job?: JobAction;
@@ -298,6 +300,7 @@ class TurnValidator {
     // ADR 0013 §3.2: pergunta meta ('você é um NPC?') = SMALL_TALK que o template deflete.
     if (outcome === 'reply_only' && this.a.intents.length === 1 && this.a.intents.every(isMeta)) f.deflect = true;
     if (this.verdicts.some((v) => v.unavailable)) f.unavailable = 'sleeping';
+    if (outcome === 'accept' && this.verdicts.some((v) => v.woke)) f.woke_up = true;
     if (this.verdicts.some((v) => v.reason === 'R03_OFF_SHIFT') && this.a.snap.shift_ends_at) {
       f.shift_ends_at = this.a.snap.shift_ends_at;
     }
@@ -538,8 +541,12 @@ class TurnValidator {
     // pedidos recebem "tô dormindo".
     const sleeping = snap.status === 'alive' && !snap.incapacitated && snap.activity.name === 'sleep';
     let wakeDelay = 0;
+    let woke = false;
     if (snap.status !== 'alive' || snap.incapacitated || !snap.activity.interruptible) {
-      if (sleeping && req.has_active_contract) wakeDelay = cfg.wakeUpMinutes;
+      if (sleeping && req.has_active_contract) {
+        wakeDelay = cfg.wakeUpMinutes;
+        woke = true;
+      }
       else return { outcome: 'decline', reason: 'R04_NPC_UNAVAILABLE', ...(sleeping ? { unavailable: 'sleeping' as const } : {}) };
     }
     // Passageiro a bordo (bug 13): o pedido de destino vira DRIVE_TO sobre o carro já materializado.
@@ -556,10 +563,13 @@ class TurnValidator {
     }
     // Apressar: só urgência alta/emergência, com a flag ligada; acima do teto diário, ritmo normal.
     const wantsRush = cfg.rushEnabled && (it.urgency === 'high' || it.urgency === 'emergency');
-    const rush = wantsRush && (snap.rush_count_today ?? 0) < cfg.rushMaxPerDay;
+    const rush = wantsRush && (req.rush_requests_today ?? 0) < cfg.rushMaxPerDay;
     const rushV: Pick<Verdict, 'rush'> = wantsRush ? { rush: rush ? 'granted' : 'refused' } : {};
-    // 5) R03 expediente
-    if (!snap.on_shift && !this.a.approved?.overtime) {
+    // 5) R03 expediente. O motorista pessoal fica de sobreaviso 24 h para o patrão (o empregador do
+    // contrato): fora do expediente ou dormindo, o pedido dele passa pelo R03 (sem recusa nem hora
+    // extra); o custo é a irritação de ser acordado (DecisionCommitter). Os demais seguem o R03.
+    const onCall = cfg.employerOnCall && req.has_active_contract;
+    if (!snap.on_shift && !onCall && !this.a.approved?.overtime) {
       if ((it.urgency === 'high' || it.urgency === 'emergency') && cfg.allowOvertimeNegotiation) {
         return {
           outcome: 'negotiate',
@@ -706,7 +716,7 @@ class TurnValidator {
       this.facts.eta_minutes = Math.max(1, Math.ceil(leg1));
       this.facts.place_label = labelOf(loc);
     }
-    return { outcome: 'accept', ...rushV };
+    return { outcome: 'accept', ...rushV, ...(woke ? { woke: true } : {}) };
   }
 }
 

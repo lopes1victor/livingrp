@@ -84,6 +84,8 @@ const DEFLECT: Template[] = ['Hã? Não entendi, {req}.', 'Como assim, {req}? N�
 
 /** Frases fixas usadas em mais de um ponto (e varridas pelo IMM-01). */
 const MISC = {
+  r05_hint: ' Se quiser mudar, cancela e me pede de novo.',
+  woke_up: 'Tava dormindo, {req}, mas já vou.',
   drive_chained: 'Combinado, {req}. Assim que você entrar no carro a gente segue pra {place}.',
   pickup_chained: 'Combinado, {req}. No horário eu passo pra te pegar em {place}.',
   confirm_plain: 'Fechado, {req}. Combinado.',
@@ -230,6 +232,7 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
         text = fill(text, v);
       }
       if (d.notify_refused) text += MISC.notify_refused;
+      if (d.reply_facts.woke_up) text = `${fill(MISC.woke_up, v)} ${text}`;
       return text;
     }
     case 'decline':
@@ -247,7 +250,10 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
     }
     case 'reply_only':
       if (d.reasons.includes('R11_RATE_LIMITED')) return fill(MISC.rate_limited, v);
-      if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER' || d.reasons.includes('R05_MOVEMENT_TASK_ACTIVE'))) return String(v.status);
+      if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER' || d.reasons.includes('R05_MOVEMENT_TASK_ACTIVE'))) {
+        // Pedido de nova corrida com uma em andamento: o status e a dica de como trocar (B10).
+        return d.reasons.includes('R05_MOVEMENT_TASK_ACTIVE') ? `${String(v.status)}${MISC.r05_hint}` : String(v.status);
+      }
       t = (d.primary_intent === 'SMALL_TALK' ? toneSmallTalk(d) : undefined) ?? pick(REPLY_ONLY[d.primary_intent], seed) ?? MISC.reply_default;
       return fill(t, v);
   }

@@ -57,7 +57,11 @@ const NAME_STOPWORDS = new Set([
 const CANCEL_RE = /\b(?:cancela|cancele|cancelar|cancelou|deixa para la|nao precisa mais|(?<!nao )esquece)\b/;
 // Parada imediata com o passageiro a bordo (bug 18): vira CANCEL_TASK da corrida atual; o carro para
 // com segurança e o NPC espera o passageiro descer. Só frases de parada explícitas ("para aqui").
-const STOP_RE = /\b(?:pode parar|pare|parar|encosta|encoste|para (?:aqui|ai|ali|ja|agora|o carro)|chega de andar)\b/;
+const STOP_RE = /\b(?:pode parar|(?:para|pare|parar) (?:aqui|ai|ali|ja|agora|o carro)|encosta(?:r)?|encoste|chega de andar)\b/;
+// Frases que parecem parada mas não são ("não precisa parar", "pode parar no posto antes?", "pare de me
+// mandar mensagem"): negação, "parar de" e "parar em/no/na <lugar>" nunca cancelam a corrida.
+const NOT_STOP_RE = /\bnao\b|\b(?:pare|parar|para) (?:de|no|na|nos|nas|em|antes|depois|pra|para|ate|um|uma)\b|\bpode parar (?:no|na|nos|nas|em|antes|depois|de|pra|para|ate|um|uma)\b/;
+const isStop = (c: string): boolean => !NOT_STOP_RE.test(c) && STOP_RE.test(c);
 const QUIT_EMPLOYER_RE =
   /\b(?:(?:voce )?esta demitido|voce foi demitido|vou te demitir|te demito|nao preciso mais (?:de voce|dos seus servicos))\b/;
 // "quer trabalhar de motorista pra mim", "trabalhar pra mim", "quer ser meu motorista". Só
@@ -235,7 +239,7 @@ export class RuleBasedIntentParser implements IntentParser {
         return { intent: { kind: 'DRIVE_TO', destination: mapPlace(text), when, ...common }, defaulted: false };
       }
     }
-    if (STOP_RE.test(c)) {
+    if (isStop(c)) {
       return { intent: { kind: 'CANCEL_TASK', scope: 'current', when: { type: 'now' }, ...common }, defaulted: false };
     }
 
