@@ -3,6 +3,7 @@
 --    abre a caixa de texto do ox_lib (lib.inputDialog) e devolve o texto ao servidor.
 --  * lw_bridge:talk:say (resposta do NPC): legenda nativa do GTA (BeginTextCommandPrint) em partes e
 --    fala ambiente do ped (PlayPedAmbientSpeechNative) escolhida pelo tom, com fallback silencioso.
+--    Com `expressed`, a fala, a boca, o rosto, o olhar e o gesto vêm do client/expression.lua (state bag).
 -- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve.
 
 local SPEECH_PARAM = 'SPEECH_PARAMS_FORCE_NORMAL'
@@ -53,7 +54,7 @@ local function play(data)
             ped = nil
         end
     end
-    if ped and type(data.speech) == 'table' then
+    if ped and type(data.speech) == 'table' and data.expressed ~= true then
         CreateThread(function() pcall(speak, ped, data.speech) end)
     end
     for _, part in ipairs(data.parts) do

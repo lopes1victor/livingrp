@@ -226,6 +226,16 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 4. Com o passageiro a bordo: "para aqui", "cancela", "anda logo" e "quanto falta?" funcionam como no SMS; a resposta vem em legenda, não em SMS.
 5. Resposta longa quebra em várias legendas em sequência.
 
+### 3.y Expressividade do NPC (boca, rosto, olhar e gesto)
+
+Liga sozinha (`lw_expression_enabled` padrão 1). Para desligar no servidor e nos clientes: `setr lw_expression_enabled 0` (com a ponte desligada, a conversa volta ao comportamento antigo: só a fala ambiente).
+
+1. **Enquanto digita:** no passo 2 da conversa presencial, com o NPC a pé e parado, ele vira para você e fica olhando enquanto a caixa está aberta (até 15 s). No carro, só olha.
+2. **Na resposta, a pé:** durante a legenda inteira a boca mexe (mesmo sem fala do jogo para aquele modelo), o rosto acompanha o tom (`saudacao` sorri, `reclamar`/`xingar` fecha a cara, `recusar` fica sério), ele olha para você e faz um gesto (aceno no "oi", não com a cabeça no "não", "por quê?" na reclamação). Sério ou irritado e parado, cruza os braços depois do gesto. Ao terminar, o rosto volta ao normal e ele para de encarar.
+3. **Na resposta, no carro (motorista dirigindo):** só boca, rosto e olhar. O carro não freia, não desvia e a corrida segue.
+4. **Outro jogador perto:** vê a boca e o rosto do NPC mexendo; a fala ambiente toca só para quem conversa (como antes).
+5. **API de reação** (`setr lw_expression_debug 1`): perto de um pedestre do GTA, `/lw_expr greet`, `stare`, `scowl`, `insult` e `guard_alert`. Ele para, vira, reage e depois volta a andar sozinho (nada de ped travado). Repetir no mesmo ped em menos de 10 s não faz nada (cooldown; o console do F8 mostra `cooldown`). Em outro recurso: `exports.lw_bridge:react(ped, 'greet', PlayerPedId())` devolve `true` ou `false, motivo`.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

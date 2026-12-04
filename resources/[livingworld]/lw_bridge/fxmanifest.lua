@@ -27,6 +27,8 @@ client_scripts {
     -- Painel do governador (/governo; ADR 0011 §5): tela própria em NUI (html/) a partir do
     -- gov.panel; `setr lw_gov_ui menu` volta ao menu do ox_lib.
     'client/gov.lua',
+    -- Expressividade do NPC (boca, rosto, olhar, gesto; state bag lw:expr e export react).
+    'client/expression.lua',
     -- Conversa presencial (/falar; capacidade talk): caixa de texto + legenda e fala ambiente do NPC.
     'client/talk.lua',
     -- Relógio do jogo = hora virtual do motor (opt-in: lw_sync_game_clock 1).
@@ -41,6 +43,7 @@ files {
     'modules/gov/menu.lua',
     'modules/physical/roadnode.lua', -- flags de nó de estrada (client/physical/main.lua)
     'modules/gov/view.lua',
+    'modules/talk/expression.lua',
     'html/index.html',
     'html/style.css',
     'html/app.js',
