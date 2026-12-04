@@ -344,6 +344,16 @@ export const commandPayloadSchemas = {
   'money.pay_player': money,
   // v0.5: só para ponte com contrato ≥ 0.5 (LW_BRIDGE_CONTRACT_VERSION).
   'gov.panel': govPanelSchema,
+  // Extensão `escort` (F5-18): carro de escolta segue em comboio o carro de follow_citizen_id (o
+  // líder ou o carro da frente) até o líder sumir; só para ponte com `escort` em LW_BRIDGE_CAPABILITIES.
+  'npc.escort_follow': z.object({
+    citizen_id: z.uuid(),
+    task_id: z.uuid(),
+    leader_citizen_id: z.uuid(),
+    follow_citizen_id: z.uuid(),
+    distance_m: z.number().min(5).max(40).optional(),
+    timeout_s: z.number().int().min(30).max(7200).optional(),
+  }),
 } as const;
 
 export type CommandType = keyof typeof commandPayloadSchemas;
@@ -395,6 +405,11 @@ export const commandResultDataSchemas = {
   'money.charge_player': z.looseObject({ charged: z.boolean(), ...uncertainFlag }),
   'money.pay_player': z.looseObject({ paid: z.boolean(), ...uncertainFlag }),
   'gov.panel': z.looseObject({ shown: z.boolean() }),
+  'npc.escort_follow': z.looseObject({
+    coords: coordsSchema.optional(),
+    heading: heading.optional(),
+    distance_m: z.number().nonnegative().optional(),
+  }),
 } as const satisfies Record<CommandType, z.ZodType>;
 
 /** Confere o `data` de um resultado `ok` (só para log). Devolve a descrição do problema ou null. */

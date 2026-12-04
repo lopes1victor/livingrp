@@ -1,7 +1,14 @@
 import type { Logger } from 'pino';
 import type { Pool } from '../db.js';
 import { resolveEconomyPrices, type EconomyPricesOverride } from '../domain/economy/index.js';
-import { govOptions, resolveCohortWage, seedGovernment, type CohortWageOverride } from '../domain/government/index.js';
+import {
+  govOptions,
+  resolveCohortWage,
+  seedGovernment,
+  seedGovernorStaff,
+  type CohortWageOverride,
+  type EscortRulesInput,
+} from '../domain/government/index.js';
 import { generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
 import { seedJusticeFacilities } from '../domain/justice/facilities.js';
 import { seedCarlos } from './carlos.js';
@@ -25,6 +32,12 @@ export interface SeedWorldOptions {
   govCohortWage?: CohortWageOverride;
   govCapWagePerWorker?: number;
   govCapConsumptionPerCapita?: number;
+  /**
+   * Equipe do governador e regra da escolta (F5-18). Só com `gov` e só quando o chamador liga a
+   * escolta (LW_GOV_ESCORT_ENABLED): a simulação da economia e o teste de fumaça não passam isto,
+   * então o mundo deles é o do main (sem os 3 NPCs, os 2 carros e o número do chefe).
+   */
+  govStaff?: EscortRulesInput;
 }
 
 type Log = Pick<Logger, 'info'>;
@@ -53,6 +66,9 @@ export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = s
       }),
     );
     logger.info(gov, 'governo do estado semeado');
+    if (o.govStaff) {
+      logger.info(await seedGovernorStaff(pool, o.govStaff), 'equipe do governador e regra da escolta semeadas');
+    }
   } else {
     logger.info('governo não semeado (LW_GOV_ENABLED=false e sem --gov)');
   }

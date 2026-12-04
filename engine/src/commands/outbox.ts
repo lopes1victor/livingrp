@@ -252,6 +252,7 @@ export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
   'money.charge_player': 300,
   'money.pay_player': 300,
   'gov.panel': 30, // a ponte desiste do cliente em lw_gov_panel_timeout_ms (10 s)
+  'npc.escort_follow': 3600, // normalmente vem timeout_s no payload
 };
 
 export interface CommandOutboxDeps {

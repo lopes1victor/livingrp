@@ -23,19 +23,20 @@ local S = {
     PARKING = 'parking',       -- chegou perto do destino e está encostando (park = true)
     WAITING = 'waiting',       -- parado, destrancado, esperando o jogador entrar
     CARRYING = 'carrying',     -- dirigindo com passenger_citizenid a bordo
+    ESCORTING = 'escorting',   -- seguindo outro carro em comboio (npc.escort_follow, extensão escort)
     DESPAWNING = 'despawning', -- esperando ficar escondida para apagar
     FAILED = 'failed',         -- entidade viva mas inutilizada: só dematerialize
 }
 M.S = S
 
 local HAS_ENTITY = {
-    stopped = true, driving = true, parking = true, waiting = true, carrying = true,
+    stopped = true, driving = true, parking = true, waiting = true, carrying = true, escorting = true,
     despawning = true, failed = true,
 }
 -- Estados em que a entidade está viva e utilizável (aceita novos comandos de direção/espera).
-local USABLE = { stopped = true, driving = true, parking = true, waiting = true, carrying = true }
--- Estados com tarefa de direção ativa.
-local MOVING = { driving = true, parking = true, carrying = true }
+local USABLE = { stopped = true, driving = true, parking = true, waiting = true, carrying = true, escorting = true }
+-- Estados com tarefa de direção ativa (a escolta também: para no fim, na morte e no prazo).
+local MOVING = { driving = true, parking = true, carrying = true, escorting = true }
 
 ---O estado tem entidade (possivelmente) no mundo?
 function M.has_entity(state)
@@ -72,6 +73,11 @@ local COMMANDS = {
     ['npc.wait_for_player'] = function(state)
         if not USABLE[state] then return not_usable(state) end
         return accept(S.WAITING)
+    end,
+    -- extensão escort: seguir outro carro em comboio (o orquestrador confere líder e veículo próprio)
+    ['npc.escort_follow'] = function(state)
+        if not USABLE[state] then return not_usable(state) end
+        return accept(S.ESCORTING)
     end,
     ['npc.dematerialize'] = function(state)
         if state == S.IDLE or state == S.SPAWNING then
@@ -137,6 +143,11 @@ local EVENTS = {
     arrived = function(state, detail)
         if not MOVING[state] then return { next = state } end
         return { next = S.STOPPED, emit = 'arrived', detail = detail, stop = true }
+    end,
+    -- fim do comboio (líder sumiu, perdido, prazo da escolta): para onde está, sem emitir nada
+    escort_ended = function(state)
+        if state ~= S.ESCORTING then return { next = state } end
+        return { next = S.STOPPED, stop = true }
     end,
     deleted = function(_, detail)
         return { next = S.IDLE, emit = 'dematerialized', detail = detail }

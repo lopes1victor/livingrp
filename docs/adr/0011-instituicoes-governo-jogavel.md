@@ -379,6 +379,7 @@ Projetos e decretos **nunca** lançam dinheiro: só mudam `fiscal_params`. Quem 
     - `gov:tax:consumption:` = `floor100(x × consumption_tax_bps / 10000)` sobre o `econ:expense:` correspondente (mesmo domicílio, categoria e semana), com a alíquota de W, e há exatamente um para cada `econ:expense:` com imposto maior que 0.
   - Um imposto sem a linha de origem, uma linha de origem sem o imposto devido, ou um valor diferente do recalculado quebra a E6.
   - Divergência grava `economy_checks` com `ok = false` e `system_alerts`.
+- **Gasto de área consumido por serviço do governo (nota de 04/12/2026, F5-18, revisão do #90):** um serviço pago pela verba de uma área (ex.: a comitiva de escolta do governador, paga pela segurança) **não lança nada no ledger**. O dinheiro da área já sai inteiro do tesouro no fechamento da semana (`gov:spend:<W>:<área>`); um lançamento a mais gastaria a verba duas vezes, quebraria a E5 (sumidouro sem contrapartida em conta de NPC) e a E6 (chave fora das quatro famílias). A verba só decide **quanto** do serviço sai (na escolta, de 0 a 2 carros), lida com a mesma conta do fechamento (`spendFor` da lei vigente em W): vale a lei, e só a semana inicial do tesouro já fechada sem receita dá 0; enquanto a semana inicial está aberta, a receita ainda não existe e vale a lei (`domain/government/security-budget.ts`). Se um serviço um dia precisar de custo próprio, ele entra como família nova na E5 e na E6, com o `gov:spend:` da área reduzido do que já foi cobrado.
 
 ## 7. Opinião das coortes (pesquisa)
 

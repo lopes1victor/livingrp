@@ -11,7 +11,7 @@ import { EconomyWorker } from './domain/economy/index.js';
 import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy/from-config.js';
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
-import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, ensureGovPanelSupport, govOptions, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
+import { ensureEscortSupport, ensureGovPanelSupport, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -195,16 +195,18 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   outbox.startExpiry(opts.expiryIntervalMs);
 
   // Motor de tarefas (C3) e turno do agente (phone.message.inbound → decisão → tarefas).
+  // Paleto Bay tem teto próprio só depois do seed do governo (a região existe em `regions`).
+  const regionOf = regionOfFor(new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code)));
+  const escortOn = config.LW_GOV_ENABLED && config.LW_GOV_ESCORT_ENABLED;
   const taskEngine = new TaskEngine(
     {
       clock,
       logger,
-      density: new PhysicalDensity({
-        maxPerRegion: config.LW_PHYS_MAX_PER_REGION,
-        fullAlertMin: config.LW_PHYS_FULL_ALERT_MIN,
-        // Paleto Bay tem teto próprio só depois do seed do governo (a região existe em `regions`).
-        regionOf: regionOfFor(new Set((await pool.query<{ code: string }>('SELECT code FROM regions')).rows.map((r) => r.code))),
-      }),
+      // Com a escolta ligada, os carros de escolta ocupam vaga no teto da região (F5-18, M5 do #90).
+      density: new PhysicalDensity(
+        { maxPerRegion: config.LW_PHYS_MAX_PER_REGION, fullAlertMin: config.LW_PHYS_FULL_ALERT_MIN, regionOf },
+        escortOn ? new EscortOccupants(regionOf) : undefined,
+      ),
     },
     {
       materializeRadiusM: config.LW_MATERIALIZE_RADIUS_M,
@@ -215,6 +217,19 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     },
   );
   taskEngine.register({ events: eventRegistry, outbox, ticks: tickRegistry });
+  // Escolta do governador (F5-18, etapa 2): o chefe da segurança delega a corrida ao motorista e a
+  // comitiva segue no tick rápido. Só com LW_GOV_ENABLED e LW_GOV_ESCORT_ENABLED (desligada por
+  // padrão); sem a capacidade `escort` na ponte (LW_BRIDGE_CAPABILITIES), o motorista vai sem carros de escolta.
+  let escort: GovEscort | undefined;
+  if (escortOn) {
+    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density });
+    escort.register({ ticks: tickRegistry, outbox, tasks: taskEngine });
+    if (!(await ensureEscortSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID()))) {
+      logger.warn({ alert: 'gov.escort_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'escolta: ponte sem a capacidade escort, comitiva sem carros');
+    }
+  } else if (config.LW_GOV_ESCORT_ENABLED) {
+    logger.warn('escolta: LW_GOV_ESCORT_ENABLED exige LW_GOV_ENABLED; escolta desligada');
+  }
   // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
   // trava de C → linha de camada (src/activity/store.ts), a mesma do gatilho de posição.
   activity?.register(tickRegistry, eventRegistry);
@@ -282,6 +297,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     relations,
     ...(config.LW_GOV_ENABLED ? { politics: new GovernmentPolitics(relations, govOpts) } : {}),
     ...(provocation ? { provocation } : {}),
+    ...(escort ? { delegation: escort } : {}),
     config: {
       turnTimeoutMs: turnTimeout.ms,
       inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,

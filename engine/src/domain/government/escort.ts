@@ -1,0 +1,760 @@
+import type { Logger } from 'pino';
+import type { DelegatedPlan, TurnDelegate, TurnDelegation } from '../../agent/delegation.js';
+import type { CommandPayload } from '../../bridge/contract.js';
+import type { TickRegistry } from '../../clock/scheduler.js';
+import type { CommandOutbox, CommandResultContext, EnqueueInput } from '../../commands/outbox.js';
+import type { Pool, PoolClient } from '../../db.js';
+import type { AdmitRequest, AdmitResult, AmbientOccupant, PhysicalAmbient, PhysicalPriority, Queryable } from '../../tasks/density.js';
+import type { Xyz } from '../citizens/index.js';
+import { stableUuid } from '../population/random.js';
+import { securityBudget } from './security-budget.js';
+import { GOVERNOR_OFFICE, GUARD_PED_MODEL } from './staff.js';
+
+type Db = Pool | PoolClient;
+
+/**
+ * Comitiva de escolta do governador (F5-18, etapa 2; BACKLOG Fase 5, Onda 1).
+ *
+ * O governador manda SMS ao chefe da segurança ("me busca na prefeitura"). O turno é delegado
+ * (src/agent/delegation.ts): o motorista (o Carlos) recebe as tarefas de sempre (PICKUP_PLAYER,
+ * DRIVE_TO) e o fluxo de corrida dele não muda. Na mesma transação, `afterPlan` monta a comitiva:
+ * quantos carros de escolta a verba de segurança da semana permite (regra inteira em escortCars)
+ * e os seguranças que dirigem cada um.
+ *
+ * Dinheiro (decisão da guardiã no #90): a escolta NÃO lança nada no ledger. O gasto da segurança
+ * já sai inteiro do tesouro no fechamento da semana (gov:spend:<W>:security); a verba só decide
+ * quantos carros saem. A verba é a do spendFor do tesouro (zero só na semana inicial sem receita), ver securityBudget.
+ *
+ * Ciclo de vida (tick rápido `gov:escort`; só lê o estado da cadeia do motorista, nunca o muda):
+ *  - planned: espera o carro do motorista existir no jogo (alguma tarefa da cadeia com
+ *    physical = materialized) → forming;
+ *  - forming/following: cada carro pendente é materializado escondido perto do líder, passando
+ *    pelo teto físico da região do motor (LW_PHYS_MAX_PER_REGION): sem vaga, ou com `rejected
+ *    capacity` da ponte, o carro espera e tenta de novo (não some da comitiva). Cada carro
+ *    materializado recebe npc.escort_follow (o 1º segue o líder, o 2º segue o 1º) → following.
+ *    Um segurança ainda saindo de outra comitiva entra quando fica livre;
+ *  - a cadeia do motorista terminou (concluída, falha ou cancelada) → dissolving: cada carro vivo
+ *    recebe npc.dematerialize when_hidden (some fora da vista);
+ *  - todos os carros fora do mundo → dissolved. Sem carros (verba, regra ou seguranças) a comitiva
+ *    já nasce cancelled, com o motivo.
+ * Um carro cujo escort_follow termina (líder sumiu, ficou para trás, morte) é apagado e não volta
+ * na mesma comitiva; o fim por prazo (`deadline`) com a cadeia viva só renova o escort_follow.
+ * Um pedido novo durante o dissolving abre outra comitiva (o índice de "uma por líder" só olha
+ * planned/forming/following).
+ *
+ * Os comandos dos carros usam o id do membro como task_id e NÃO preenchem bridge_commands.task_id:
+ * o motor de tarefas não os vê (e o npc.entity.state deles não vira task.signal_ignored, por
+ * registerSignalOwner). O resultado é casado pela chave do comando (motorcade_members.cmd_key);
+ * resultado de comando antigo é ignorado.
+ *
+ * Travas: sempre comitiva (FOR NO KEY UPDATE, que não briga com a FK das transições) antes do
+ * membro (FOR UPDATE), no tick e no resultado; a alocação de seguranças vem depois, sob a trava
+ * de transação `gov:escort:guards`.
+ */
+
+/** Capacidade da ponte (LW_BRIDGE_CAPABILITIES) que traz o npc.escort_follow. */
+export const ESCORT_CAPABILITY = 'escort';
+/** Comitivas que acompanham uma cadeia (uma por líder). */
+export const ESCORT_ACTIVE = ['planned', 'forming', 'following'] as const;
+/** Comitivas que o tick ainda avança (as ativas e a que está sumindo). */
+export const ESCORT_ALIVE = [...ESCORT_ACTIVE, 'dissolving'] as const;
+const TERMINAL_TASK = new Set(['completed', 'failed', 'cancelled']);
+/** Membros com entidade no mundo (ou pedida) que precisam de dematerialize para sair. */
+const NEEDS_DEMAT = new Set(['materialize_sent', 'materialized', 'follow_sent', 'follow_ended']);
+/** Membros que ocupam vaga no teto físico (entidade pedida, existente ou saindo). */
+export const ESCORT_OCCUPYING = ['materialize_sent', 'materialized', 'follow_sent', 'follow_ended', 'dematerialize_sent'] as const;
+const FINAL_MEMBER = new Set(['gone', 'skipped', 'lost']);
+/** Detalhe do membro liberado pelo teto físico da região (EscortOccupants.release). */
+export const DENSITY_RELEASED = 'density_released';
+/** Prazo de cada escort_follow (s). Com a cadeia viva, o fim por prazo só renova o comando. */
+export const ESCORT_FOLLOW_TIMEOUT_S = 3600;
+/** Renovações do escort_follow por carro (12 h de comboio no total). */
+export const ESCORT_FOLLOW_MAX_RENEWALS = 11;
+export const ESCORT_DEMATERIALIZE_TIMEOUT_S = 120;
+/** `rejected capacity` da ponte: espera isto (s reais) antes de pedir de novo. */
+export const ESCORT_CAPACITY_RETRY_S = 30;
+const CITIZENID_RE = /^[A-Za-z0-9]{1,32}$/;
+/** Como a equipe chama o principal (rótulo da resposta e das tarefas do motorista). */
+const PRINCIPAL_LABEL: Record<string, string> = { [GOVERNOR_OFFICE]: 'governador' };
+
+export interface EscortRule {
+  id: number;
+  threshold_a_cents: number;
+  threshold_b_cents: number;
+  follow_distance_m: number;
+}
+
+/**
+ * Quantos carros de escolta (0 a 2) a verba de segurança da semana permite. Inteira e
+ * determinística: verba zero (ou negativa) → 0; abaixo do limiar A → 0; de A até antes de B → 1;
+ * a partir de B → 2. Nada é cobrado: a verba só decide quantos carros saem.
+ */
+export function escortCars(rule: Pick<EscortRule, 'threshold_a_cents' | 'threshold_b_cents'>, weeklyCents: number): number {
+  if (!Number.isFinite(weeklyCents) || weeklyCents <= 0) return 0;
+  return weeklyCents < rule.threshold_a_cents ? 0 : weeklyCents < rule.threshold_b_cents ? 1 : 2;
+}
+
+/** Regra vigente (linha de maior id), ou null antes do seed. */
+export async function currentEscortRule(client: Pick<PoolClient, 'query'>): Promise<EscortRule | null> {
+  const { rows } = await client.query<{ id: string; a: string; b: string; d: number }>(
+    `SELECT id, threshold_a_cents AS a, threshold_b_cents AS b, follow_distance_m AS d FROM gov_escort_rules ORDER BY id DESC LIMIT 1`,
+  );
+  const r = rows[0];
+  return r ? { id: Number(r.id), threshold_a_cents: Number(r.a), threshold_b_cents: Number(r.b), follow_distance_m: r.d } : null;
+}
+
+export { securityBudget, type SecurityBudget } from './security-budget.js';
+
+interface MotorcadeRow {
+  id: string;
+  principal_office: string;
+  leader_citizen_id: string;
+  requester_citizen_id: string;
+  chain_task_ids: string[];
+  rules_id: string;
+  cars: number;
+  state: (typeof ESCORT_ALIVE)[number] | 'dissolved' | 'cancelled';
+}
+
+interface MemberRow {
+  id: string;
+  motorcade_id: string;
+  slot: number;
+  citizen_id: string;
+  vehicle_id: string;
+  status: string;
+  cmd_key: string | null;
+  step: number;
+  last_detail: string | null;
+  /** retry_at ainda no futuro (relógio real). */
+  waiting: boolean;
+  /** O teto físico pediu a saída (EscortOccupants.release): sai fora da vista e não volta nesta comitiva. */
+  released: boolean;
+}
+
+const MOTORCADE_COLS = 'id, principal_office, leader_citizen_id, requester_citizen_id, chain_task_ids, rules_id, cars, state';
+const MEMBER_COLS = `id, motorcade_id, slot, citizen_id, vehicle_id, status, cmd_key, step, last_detail,
+                     coalesce(retry_at > now(), false) AS waiting, released_at IS NOT NULL AS released`;
+
+export interface GovEscortDeps {
+  clock: { peek(client: Db): Promise<Date> };
+  logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  /** LW_BRIDGE_CAPABILITIES: a escolta só sai com `escort` na lista. */
+  capabilities: readonly string[];
+  /** Teto físico por região do motor (TaskEngine.density). Sem ele, materializa direto (testes). */
+  density?: { admit(client: PoolClient, req: AdmitRequest, causedBy: string): Promise<AdmitResult> };
+}
+
+export class GovEscort implements TurnDelegation {
+  private readonly supported: boolean;
+
+  constructor(private readonly deps: GovEscortDeps) {
+    this.supported = deps.capabilities.includes(ESCORT_CAPABILITY);
+  }
+
+  // -------------------------------------------------------------------------
+  // Delegação do turno (chefe da segurança → motorista)
+  // -------------------------------------------------------------------------
+
+  async resolve(client: PoolClient, input: { npcId: string; requesterId: string; at: Date }): Promise<TurnDelegate | null> {
+    const chief = await client.query<{ principal_office: string }>(
+      `SELECT principal_office FROM gov_staff WHERE citizen_id = $1 AND role = 'chefe_seguranca' AND valid_to IS NULL`,
+      [input.npcId],
+    );
+    const office = chief.rows[0]?.principal_office;
+    if (!office) return null;
+    const driver = await client.query<{ citizen_id: string }>(
+      `SELECT citizen_id FROM gov_staff WHERE principal_office = $1 AND role = 'motorista' AND valid_to IS NULL ORDER BY slot LIMIT 1`,
+      [office],
+    );
+    const executorId = driver.rows[0]?.citizen_id;
+    if (!executorId) return null;
+    const principal = await client.query(
+      `SELECT 1 FROM mandates WHERE office_code = $1 AND status = 'active' AND holder_citizen_id = $2 LIMIT 1`,
+      [office, input.requesterId],
+    );
+    return { executorId, principal: (principal.rowCount ?? 0) > 0, principalLabel: PRINCIPAL_LABEL[office] ?? 'chefe' };
+  }
+
+  /** Monta a comitiva do pedido aceito (mesma transação do turno). */
+  async afterPlan(client: PoolClient, plan: DelegatedPlan): Promise<void> {
+    const moves = (
+      await client.query<{ id: string }>(
+        `SELECT id FROM tasks WHERE id = ANY($1::uuid[]) AND is_movement AND assignee_citizen_id = $2 ORDER BY created_at, id`,
+        [plan.taskIds, plan.executorId],
+      )
+    ).rows.map((r) => r.id);
+    if (moves.length === 0) return;
+    const office = (
+      await client.query<{ principal_office: string }>(`SELECT principal_office FROM gov_staff WHERE citizen_id = $1`, [plan.npcId])
+    ).rows[0]?.principal_office;
+    if (!office) return;
+    // O id deriva da decisão: reprocessar o mesmo turno não monta outra comitiva.
+    const id = stableUuid(`motorcade:${plan.decisionId}`);
+    if (((await client.query('SELECT 1 FROM motorcades WHERE id = $1', [id])).rowCount ?? 0) > 0) return;
+    // Um pedido novo com a comitiva ativa (ex.: "agora me leva pro aeroporto") só estende a cadeia
+    // que ela acompanha (só as tarefas que ainda não estão nela: reprocessar não estende de novo).
+    // Uma comitiva em dissolving não conta: o pedido abre outra.
+    const active = await client.query<{ id: string; state: MotorcadeRow['state']; added: number }>(
+      `SELECT id, state, (SELECT count(*)::int FROM unnest($3::uuid[]) t WHERE t <> ALL (chain_task_ids)) AS added
+         FROM motorcades WHERE leader_citizen_id = $1 AND state = ANY($2::text[]) FOR NO KEY UPDATE`,
+      [plan.executorId, ESCORT_ACTIVE, moves],
+    );
+    if (active.rows[0]) {
+      const m = active.rows[0];
+      if (m.added > 0) {
+        await client.query(
+          `UPDATE motorcades SET chain_task_ids = chain_task_ids || ARRAY(SELECT t FROM unnest($2::uuid[]) t WHERE t <> ALL (chain_task_ids)),
+                  updated_at = now() WHERE id = $1`,
+          [m.id, moves],
+        );
+        await this.transition(client, m.id, null, m.state, m.state, `chain_extended:${m.added}`, plan.causedBy, plan.at);
+      }
+      return;
+    }
+
+    const rule = await currentEscortRule(client);
+    // Sem regra no banco (seed antigo), a comitiva não tem linha de regra para apontar: nada a gravar.
+    if (!rule) {
+      this.deps.logger.warn({ caused_by: plan.causedBy }, 'escolta: gov_escort_rules vazia (rode o seed com --gov e a escolta ligada); motorista vai sem escolta');
+      return;
+    }
+    const budget = await securityBudget(client, plan.at);
+    let cars = escortCars(rule, budget.weekly_cents);
+    let reason: string | null = cars === 0 ? 'no_budget' : null;
+    if (cars > 0 && !this.supported) {
+      cars = 0;
+      reason = 'bridge_unsupported';
+    }
+    if (cars > 0) {
+      // Seguranças que existem (vivos, com carro), ocupados ou não: os ocupados entram depois.
+      const total = Number(
+        (
+          await client.query<{ n: string }>(
+            `SELECT count(DISTINCT s.citizen_id) AS n FROM gov_staff s
+               JOIN citizens c ON c.id = s.citizen_id AND c.status = 'alive'
+               JOIN vehicles v ON v.owner_citizen_id = s.citizen_id AND v.state IN ('ok', 'damaged')
+              WHERE s.principal_office = $1 AND s.role = 'seguranca' AND s.valid_to IS NULL`,
+            [office],
+          )
+        ).rows[0]!.n,
+      );
+      if (cars > total) {
+        cars = total;
+        if (cars === 0) reason = 'no_guards';
+      }
+    }
+    const state = cars > 0 ? 'planned' : 'cancelled';
+    await client.query(
+      `INSERT INTO motorcades (id, principal_office, leader_citizen_id, requester_citizen_id, chief_citizen_id, decision_id, chain_task_ids,
+                               week, rules_id, budget_cents, cars, state, end_reason, caused_by, created_virtual, ended_virtual)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::uuid[], $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+      [id, office, plan.executorId, plan.requesterId, plan.npcId, plan.decisionId, moves, budget.week, rule.id, budget.weekly_cents,
+        cars, state, reason, plan.causedBy, plan.at, state === 'cancelled' ? plan.at : null],
+    );
+    await this.transition(client, id, null, null, state, reason ?? `cars:${cars}`, plan.causedBy, plan.at);
+    if (cars === 0) {
+      this.deps.logger.info({ motorcade_id: id, reason, budget }, 'escolta: comitiva sem carros');
+      return;
+    }
+    await this.allocate(client, { id, principal_office: office, cars }, [], plan.causedBy, plan.at);
+    this.deps.logger.info({ motorcade_id: id, cars, budget, caused_by: plan.causedBy }, 'escolta: comitiva planejada');
+  }
+
+  // -------------------------------------------------------------------------
+  // Ligação com ticks, resultados e o motor de tarefas
+  // -------------------------------------------------------------------------
+
+  register(opts: {
+    ticks: TickRegistry;
+    outbox: Pick<CommandOutbox, 'onResult'>;
+    tasks: { registerSignalOwner(owner: (client: PoolClient, taskId: string) => Promise<boolean>): void };
+  }): void {
+    opts.ticks.register('fast', 'gov:escort', async (ctx) => {
+      await this.advanceAll(ctx.client, ctx.virtualTime, ctx.causedBy, (c) => ctx.enqueueCommand(c));
+    });
+    for (const type of ['npc.materialize', 'npc.escort_follow', 'npc.dematerialize'] as const) {
+      opts.outbox.onResult(type, 'gov.escort', (ctx) => this.onResult(ctx));
+    }
+    opts.tasks.registerSignalOwner(async (client, taskId) => {
+      const r = await client.query('SELECT 1 FROM motorcade_members WHERE id = $1', [taskId]);
+      return (r.rowCount ?? 0) > 0;
+    });
+  }
+
+  /** Avança todas as comitivas vivas (uma passada do tick). */
+  async advanceAll(client: PoolClient, vt: Date, causedBy: string, enqueue: (c: EnqueueInput) => void): Promise<void> {
+    const { rows } = await client.query<MotorcadeRow>(
+      `SELECT ${MOTORCADE_COLS} FROM motorcades WHERE state = ANY($1::text[]) ORDER BY created_at, id FOR NO KEY UPDATE`,
+      [ESCORT_ALIVE],
+    );
+    for (const m of rows) await this.advance(client, m, vt, causedBy, enqueue);
+  }
+
+  private async advance(client: PoolClient, m: MotorcadeRow, vt: Date, causedBy: string, enqueue: (c: EnqueueInput) => void): Promise<void> {
+    const chain = (
+      await client.query<{ id: string; status: string; physical: string | null }>(
+        `SELECT id, status, params->>'physical' AS physical FROM tasks WHERE id = ANY($1::uuid[])`,
+        [m.chain_task_ids],
+      )
+    ).rows;
+    const chainDone = chain.length === 0 || chain.every((t) => TERMINAL_TASK.has(t.status));
+    const members = (
+      await client.query<MemberRow>(`SELECT ${MEMBER_COLS} FROM motorcade_members WHERE motorcade_id = $1 ORDER BY slot FOR UPDATE`, [m.id])
+    ).rows;
+    let state = m.state;
+
+    // Segurança que estava saindo de outra comitiva (ou ficou livre depois) entra agora.
+    if (!chainDone && members.length < m.cars && (ESCORT_ACTIVE as readonly string[]).includes(state)) {
+      await this.allocate(client, m, members, causedBy, vt);
+    }
+
+    if (state === 'planned') {
+      if (chainDone) {
+        for (const mem of members) await this.setMember(client, m.id, mem, 'skipped', null, null, causedBy, vt);
+        await this.setState(client, m.id, state, 'cancelled', 'chain_ended', causedBy, vt);
+        return;
+      }
+      if (!chain.some((t) => t.physical === 'materialized')) return; // o motorista ainda não está no jogo
+      const relevant = await this.requesterCitizenid(client, m);
+      if (relevant !== 'ok') {
+        for (const mem of members) await this.setMember(client, m.id, mem, 'skipped', null, null, causedBy, vt);
+        await this.setState(client, m.id, state, 'cancelled', relevant, causedBy, vt);
+        return;
+      }
+      state = await this.setState(client, m.id, state, 'forming', null, causedBy, vt);
+    }
+
+    if (state === 'forming' || state === 'following') {
+      if (chainDone) {
+        state = await this.setState(client, m.id, state, 'dissolving', 'chain_ended', causedBy, vt);
+      } else {
+        const rule = await this.rule(client, m.rules_id);
+        let spawn: { anchor: Xyz; citizenid: string } | null | undefined;
+        for (const mem of members) {
+          if (mem.released) {
+            // Liberado pelo teto da região: sai fora da vista (when_hidden) e a vaga fica com quem pediu.
+            if (mem.status === 'pending') await this.setMember(client, m.id, mem, 'skipped', null, DENSITY_RELEASED, causedBy, vt);
+            else if (NEEDS_DEMAT.has(mem.status)) await this.dematerialize(client, m.id, mem, enqueue, causedBy, vt, DENSITY_RELEASED);
+            continue;
+          }
+          if (mem.status === 'pending') {
+            if (mem.waiting) continue;
+            spawn = spawn === undefined ? await this.spawnContext(client, m) : spawn;
+            if (spawn) await this.materialize(client, m.id, mem, spawn, enqueue, causedBy, vt);
+          } else if (mem.status === 'materialized') {
+            // Comboio: o 1º segue o líder; o 2º segue o 1º enquanto ele existe.
+            const ahead = members.find((o) => o.slot === mem.slot - 1);
+            const follow = ahead && (ahead.status === 'materialized' || ahead.status === 'follow_sent') ? ahead.citizen_id : m.leader_citizen_id;
+            const payload: CommandPayload<'npc.escort_follow'> = {
+              citizen_id: mem.citizen_id,
+              task_id: mem.id,
+              leader_citizen_id: m.leader_citizen_id,
+              follow_citizen_id: follow,
+              distance_m: rule.follow_distance_m,
+              timeout_s: ESCORT_FOLLOW_TIMEOUT_S,
+            };
+            await this.send(client, m.id, mem, 'follow_sent', { type: 'npc.escort_follow', payload, causedBy: `motorcade:${m.id}` }, enqueue, causedBy, vt);
+            if (state === 'forming') state = await this.setState(client, m.id, state, 'following', null, causedBy, vt);
+          } else if (mem.status === 'follow_ended') {
+            await this.dematerialize(client, m.id, mem, enqueue, causedBy, vt);
+          }
+        }
+      }
+    }
+
+    if (state === 'dissolving') {
+      for (const mem of members) {
+        if (mem.status === 'pending') await this.setMember(client, m.id, mem, 'skipped', null, null, causedBy, vt);
+        else if (NEEDS_DEMAT.has(mem.status)) await this.dematerialize(client, m.id, mem, enqueue, causedBy, vt);
+      }
+      if (members.every((mem) => FINAL_MEMBER.has(mem.status))) {
+        await this.setState(client, m.id, state, 'dissolved', null, causedBy, vt);
+      }
+    }
+  }
+
+  /** Resultado de um comando de carro de escolta (casado pela chave do comando corrente). */
+  async onResult(ctx: CommandResultContext): Promise<void> {
+    const key = (
+      await ctx.client.query<{ k: string | null }>('SELECT idempotency_key AS k FROM bridge_commands WHERE id = $1', [ctx.command.id])
+    ).rows[0]?.k;
+    if (!key?.startsWith('escort:')) return;
+    // Mesma ordem de travas do tick: comitiva, depois membro.
+    const ref = (await ctx.client.query<{ m: string }>('SELECT motorcade_id AS m FROM motorcade_members WHERE cmd_key = $1', [key])).rows[0];
+    if (!ref) return; // comando antigo (substituído): nada muda
+    const m = (
+      await ctx.client.query<MotorcadeRow>(`SELECT ${MOTORCADE_COLS} FROM motorcades WHERE id = $1 FOR NO KEY UPDATE`, [ref.m])
+    ).rows[0]!;
+    const mem = (await ctx.client.query<MemberRow>(`SELECT ${MEMBER_COLS} FROM motorcade_members WHERE cmd_key = $1 FOR UPDATE`, [key])).rows[0];
+    if (!mem) return;
+    const vt = await this.deps.clock.peek(ctx.client);
+    const cause = `command:${ctx.command.id}`;
+    const { status, detail } = ctx.result;
+    if (ctx.reconciliation) {
+      if (ctx.command.type === 'npc.materialize' && status === 'ok' && mem.status === 'gone') await this.reconcileSpawn(ctx.client, m, mem, cause, vt);
+      return;
+    }
+    switch (ctx.command.type) {
+      case 'npc.materialize':
+        if (mem.status !== 'materialize_sent') return;
+        if (status === 'rejected' && detail === 'capacity') {
+          // Teto global da ponte (rede de segurança): o carro espera e tenta de novo, sem sair da comitiva.
+          await this.setMember(ctx.client, m.id, mem, 'pending', null, 'bridge_capacity', cause, vt);
+          await ctx.client.query(`UPDATE motorcade_members SET retry_at = now() + make_interval(secs => $2) WHERE id = $1`, [mem.id, ESCORT_CAPACITY_RETRY_S]);
+          return;
+        }
+        await this.setMember(ctx.client, m.id, mem, status === 'ok' ? 'materialized' : 'gone', null, detail, cause, vt);
+        return;
+      case 'npc.escort_follow':
+        if (mem.status !== 'follow_sent' || detail === 'superseded') return;
+        if (detail === 'deadline' && (m.state === 'forming' || m.state === 'following') && (await this.renewals(ctx.client, mem.id)) < ESCORT_FOLLOW_MAX_RENEWALS) {
+          // Prazo do comando com a cadeia viva (corrida longa): o carro segue no mundo; o tick renova.
+          await this.setMember(ctx.client, m.id, mem, 'materialized', null, 'follow_renewed', cause, vt);
+          return;
+        }
+        await this.setMember(ctx.client, m.id, mem, 'follow_ended', null, detail ?? status, cause, vt);
+        return;
+      case 'npc.dematerialize':
+        if (mem.status !== 'dematerialize_sent') return;
+        if (status === 'ok') {
+          await this.setMember(ctx.client, m.id, mem, 'gone', null, detail, cause, vt);
+        } else {
+          // A ponte não apagou (prazo, jogador a bordo): o TTL de segurança dela limpa depois.
+          await this.setMember(ctx.client, m.id, mem, 'lost', null, detail ?? status, cause, vt);
+          await this.alert(ctx.client, 'gov.escort_lost', cause, { motorcade_id: m.id, member_id: mem.id, detail: detail ?? status });
+        }
+        return;
+      default:
+        return;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Ajudantes
+  // -------------------------------------------------------------------------
+
+  /**
+   * Reconciliação tardia: o motor deu o npc.materialize por incerto (membro gone) e a ponte disse
+   * ok depois. O carro existe: o membro volta a precisar de dematerialize. Se a comitiva já tinha
+   * acabado, ela reabre em dissolving para o tick mandar o dematerialize e liberar o segurança.
+   * Se o segurança já está em outra comitiva, fica lost com alerta (o TTL da ponte recolhe).
+   */
+  private async reconcileSpawn(client: PoolClient, m: MotorcadeRow, mem: MemberRow, cause: string, vt: Date): Promise<void> {
+    const busy = await client.query(
+      `SELECT 1 FROM motorcade_members WHERE citizen_id = $1 AND id <> $2 AND status NOT IN ('gone', 'skipped', 'lost') LIMIT 1`,
+      [mem.citizen_id, mem.id],
+    );
+    if ((busy.rowCount ?? 0) > 0) {
+      await this.setMember(client, m.id, mem, 'lost', null, 'reconciled_busy', cause, vt);
+      await this.alert(client, 'gov.escort_lost', cause, { motorcade_id: m.id, member_id: mem.id, detail: 'reconciled_busy' });
+      return;
+    }
+    await this.setMember(client, m.id, mem, 'follow_ended', null, 'reconciled', cause, vt);
+    if (m.state === 'dissolved' || m.state === 'cancelled') await this.setState(client, m.id, m.state, 'dissolving', 'reconciled', cause, vt);
+  }
+
+  private async renewals(client: PoolClient, memberId: string): Promise<number> {
+    const r = await client.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM motorcade_transitions WHERE member_id = $1 AND detail = 'follow_renewed'`,
+      [memberId],
+    );
+    return r.rows[0]?.n ?? 0;
+  }
+
+  /** Aloca seguranças livres até `m.cars` membros (slots seguintes), sob a trava de alocação. */
+  private async allocate(
+    client: PoolClient,
+    m: Pick<MotorcadeRow, 'id' | 'principal_office' | 'cars'>,
+    members: MemberRow[],
+    causedBy: string,
+    vt: Date,
+  ): Promise<void> {
+    const want = m.cars - members.length;
+    if (want <= 0) return;
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:escort:guards'))`);
+    const free = (
+      await client.query<{ citizen_id: string; vehicle_id: string }>(
+        `SELECT DISTINCT ON (s.slot) s.citizen_id, v.id AS vehicle_id
+           FROM gov_staff s
+           JOIN citizens c ON c.id = s.citizen_id AND c.status = 'alive'
+           JOIN vehicles v ON v.owner_citizen_id = s.citizen_id AND v.state IN ('ok', 'damaged')
+          WHERE s.principal_office = $1 AND s.role = 'seguranca' AND s.valid_to IS NULL
+            AND NOT EXISTS (SELECT 1 FROM motorcade_members mm WHERE mm.citizen_id = s.citizen_id
+                              AND (mm.motorcade_id = $3 OR mm.status NOT IN ('gone', 'skipped', 'lost')))
+          ORDER BY s.slot, v.created_at, v.id
+          LIMIT $2`,
+        [m.principal_office, want, m.id],
+      )
+    ).rows;
+    for (const [i, g] of free.entries()) {
+      const slot = members.length + 1;
+      const row: MemberRow = {
+        id: stableUuid(`motorcade:${m.id}:slot:${slot}`),
+        motorcade_id: m.id,
+        slot,
+        citizen_id: g.citizen_id,
+        vehicle_id: g.vehicle_id,
+        status: 'pending',
+        cmd_key: null,
+        step: 0,
+        last_detail: null,
+        waiting: false,
+        released: false,
+      };
+      await client.query(
+        `INSERT INTO motorcade_members (id, motorcade_id, slot, citizen_id, vehicle_id, status) VALUES ($1, $2, $3, $4, $5, 'pending')`,
+        [row.id, m.id, slot, g.citizen_id, g.vehicle_id],
+      );
+      await this.transition(client, m.id, row.id, null, 'pending', i === 0 && members.length > 0 ? 'joined_late' : null, causedBy, vt);
+      members.push(row);
+    }
+  }
+
+  /** citizenid do Qbox do solicitante: 'ok', ou o motivo para cancelar. */
+  private async requesterCitizenid(client: PoolClient, m: MotorcadeRow): Promise<'ok' | 'requester_unknown' | 'requester_invalid'> {
+    const q = (await client.query<{ q: string | null }>('SELECT qbox_citizenid AS q FROM citizens WHERE id = $1', [m.requester_citizen_id])).rows[0]?.q;
+    if (!q) return 'requester_unknown';
+    return CITIZENID_RE.test(q) ? 'ok' : 'requester_invalid';
+  }
+
+  /** Âncora (posição do líder) e jogador relevante para materializar; null se ainda não dá. */
+  private async spawnContext(client: PoolClient, m: MotorcadeRow): Promise<{ anchor: Xyz; citizenid: string } | null> {
+    const q = (await client.query<{ q: string | null }>('SELECT qbox_citizenid AS q FROM citizens WHERE id = $1', [m.requester_citizen_id])).rows[0]?.q;
+    if (!q || !CITIZENID_RE.test(q)) return null;
+    const anchor = await this.leaderPosition(client, m);
+    return anchor ? { anchor, citizenid: q } : null;
+  }
+
+  /** Pede o carro pelo teto físico da região; sem vaga, o membro fica pendente (adiado). */
+  private async materialize(
+    client: PoolClient,
+    motorcadeId: string,
+    mem: MemberRow,
+    spawn: { anchor: Xyz; citizenid: string },
+    enqueue: (c: EnqueueInput) => void,
+    causedBy: string,
+    vt: Date,
+  ): Promise<void> {
+    if (this.deps.density) {
+      const gate = await this.deps.density.admit(
+        client,
+        {
+          taskId: mem.id,
+          citizenId: mem.citizen_id,
+          at: spawn.anchor,
+          priority: escortRequestPriority(mem.citizen_id),
+          vt,
+        },
+        causedBy,
+      );
+      if (!gate.admitted) {
+        if (mem.last_detail !== 'region_density_cap') await this.setMember(client, motorcadeId, mem, 'pending', null, 'region_density_cap', causedBy, vt);
+        return;
+      }
+    }
+    const v = (await client.query<{ model: string; plate: string }>('SELECT model, plate FROM vehicles WHERE id = $1', [mem.vehicle_id])).rows[0];
+    if (!v) {
+      await this.setMember(client, motorcadeId, mem, 'skipped', null, 'vehicle_missing', causedBy, vt);
+      return;
+    }
+    const payload: CommandPayload<'npc.materialize'> = {
+      citizen_id: mem.citizen_id,
+      task_id: mem.id,
+      ped_model: GUARD_PED_MODEL,
+      relevant_citizenid: spawn.citizenid,
+      coords: spawn.anchor,
+      heading: 0,
+      vehicle: { model: v.model, plate: v.plate },
+    };
+    await client.query('UPDATE motorcade_members SET anchor = $2::jsonb, retry_at = NULL WHERE id = $1', [mem.id, JSON.stringify(spawn.anchor)]);
+    await this.send(client, motorcadeId, mem, 'materialize_sent', { type: 'npc.materialize', payload, causedBy: `motorcade:${motorcadeId}` }, enqueue, causedBy, vt);
+  }
+
+  /** Última posição física do líder numa tarefa da cadeia (ou a âncora de materialização). */
+  private async leaderPosition(client: PoolClient, m: MotorcadeRow): Promise<Xyz | null> {
+    const ev = await client.query<{ c: Xyz }>(
+      `SELECT payload->'coords' AS c FROM world_events
+        WHERE type = 'npc.entity.state' AND payload->>'citizen_id' = $1 AND payload->>'task_id' = ANY($2::text[])
+        ORDER BY ingest_seq DESC LIMIT 1`,
+      [m.leader_citizen_id, m.chain_task_ids],
+    );
+    const c = ev.rows[0]?.c;
+    if (validXyz(c)) return { x: c.x, y: c.y, z: c.z };
+    const t = await client.query<{ a: Xyz | null }>(
+      `SELECT params->'materialize_anchor' AS a FROM tasks
+        WHERE id = ANY($1::uuid[]) AND params->>'physical' = 'materialized' ORDER BY created_at DESC LIMIT 1`,
+      [m.chain_task_ids],
+    );
+    const a = t.rows[0]?.a;
+    return validXyz(a) ? { x: a.x, y: a.y, z: a.z } : null;
+  }
+
+  private async rule(client: PoolClient, id: string): Promise<EscortRule> {
+    const { rows } = await client.query<{ a: string; b: string; d: number }>(
+      `SELECT threshold_a_cents AS a, threshold_b_cents AS b, follow_distance_m AS d FROM gov_escort_rules WHERE id = $1`,
+      [id],
+    );
+    const r = rows[0]!;
+    return { id: Number(id), threshold_a_cents: Number(r.a), threshold_b_cents: Number(r.b), follow_distance_m: r.d };
+  }
+
+  private async dematerialize(
+    client: PoolClient,
+    motorcadeId: string,
+    mem: MemberRow,
+    enqueue: (c: EnqueueInput) => void,
+    causedBy: string,
+    vt: Date,
+    detail: string | null = null,
+  ): Promise<void> {
+    const payload: CommandPayload<'npc.dematerialize'> = {
+      citizen_id: mem.citizen_id,
+      task_id: mem.id,
+      mode: 'when_hidden',
+      timeout_s: ESCORT_DEMATERIALIZE_TIMEOUT_S,
+    };
+    await this.send(client, motorcadeId, mem, 'dematerialize_sent', { type: 'npc.dematerialize', payload, causedBy: `motorcade:${motorcadeId}` }, enqueue, causedBy, vt, detail);
+  }
+
+  /** Enfileira o comando (chave escort:<membro>:<passo>:<tipo>) e grava o novo estado do membro. */
+  private async send(
+    client: PoolClient,
+    motorcadeId: string,
+    mem: MemberRow,
+    status: string,
+    cmd: Omit<EnqueueInput, 'idempotencyKey'>,
+    enqueue: (c: EnqueueInput) => void,
+    causedBy: string,
+    vt: Date,
+    detail: string | null = null,
+  ): Promise<void> {
+    const step = mem.step + 1;
+    const key = `escort:${mem.id}:${step}:${cmd.type}`;
+    enqueue({ ...cmd, idempotencyKey: key } as EnqueueInput);
+    await this.setMember(client, motorcadeId, mem, status, { key, step }, detail, causedBy, vt);
+  }
+
+  private async setMember(
+    client: PoolClient,
+    motorcadeId: string,
+    mem: MemberRow,
+    status: string,
+    cmd: { key: string; step: number } | null,
+    detail: string | null,
+    causedBy: string,
+    vt: Date,
+  ): Promise<void> {
+    const from = mem.status;
+    await client.query(
+      `UPDATE motorcade_members
+          SET status = $2, cmd_key = coalesce($3, cmd_key), step = coalesce($4, step), last_detail = coalesce($5, last_detail), updated_at = now()
+        WHERE id = $1`,
+      [mem.id, status, cmd?.key ?? null, cmd?.step ?? null, detail],
+    );
+    mem.status = status;
+    if (detail) mem.last_detail = detail;
+    if (cmd) {
+      mem.cmd_key = cmd.key;
+      mem.step = cmd.step;
+    }
+    await this.transition(client, motorcadeId, mem.id, from, status, detail, causedBy, vt);
+  }
+
+  private async setState(client: PoolClient, id: string, from: MotorcadeRow['state'], to: MotorcadeRow['state'], reason: string | null, causedBy: string, vt: Date): Promise<MotorcadeRow['state']> {
+    const ended = to === 'dissolved' || to === 'cancelled';
+    await client.query(
+      `UPDATE motorcades SET state = $2, end_reason = coalesce($3, end_reason), ended_virtual = $4, updated_at = now() WHERE id = $1`,
+      [id, to, reason, ended ? vt : null],
+    );
+    await this.transition(client, id, null, from, to, reason, causedBy, vt);
+    if (ended) this.deps.logger.info({ motorcade_id: id, state: to, reason, caused_by: causedBy }, 'escolta: comitiva encerrada');
+    return to;
+  }
+
+  private async transition(client: PoolClient, motorcadeId: string, memberId: string | null, from: string | null, to: string, detail: string | null, causedBy: string, vt: Date): Promise<void> {
+    await client.query(
+      `INSERT INTO motorcade_transitions (motorcade_id, member_id, from_state, to_state, detail, caused_by, virtual_time)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [motorcadeId, memberId, from, to, detail, causedBy, vt],
+    );
+  }
+
+  private async alert(client: PoolClient, kind: string, cause: string, detail: Record<string, unknown>): Promise<void> {
+    await client.query(`INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ($1, 'warning', $2, $3::jsonb)`, [kind, cause, JSON.stringify(detail)]);
+  }
+}
+
+/**
+ * Prioridade do pedido de vaga de um carro de escolta: tarefa de jogador, mas sem distância (= a pior
+ * entre as de jogador). Assim o pedido nunca passa à frente de um carro de escolta já no mundo (da
+ * mesma comitiva ou de outra), qualquer que seja o citizenId; com distância 0 dos dois lados, o
+ * desempate por citizenId tiraria um carro vivo do teto.
+ */
+export function escortRequestPriority(citizenId: string): PhysicalPriority {
+  return { playerTask: true, sliceProtagonist: false, distanceM: null, citizenId };
+}
+
+/** Prioridade de um carro de escolta no mundo (ocupante do teto). */
+export function escortOccupantPriority(citizenId: string): PhysicalPriority {
+  return { playerTask: true, sliceProtagonist: false, distanceM: 0, citizenId };
+}
+
+function validXyz(c: unknown): c is Xyz {
+  const p = c as Partial<Xyz> | null | undefined;
+  return !!p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z);
+}
+
+/**
+ * Os carros de escolta no teto físico por região (ponto de extensão PhysicalAmbient de
+ * src/tasks/density.ts): cada membro com entidade pedida, existente ou saindo ocupa uma vaga na
+ * região da última posição dele (npc.entity.state) ou da âncora do materialize. Prioridade de
+ * tarefa com jogador. Quando o teto pede a vaga para algo mais importante, `release` marca o carro
+ * (`released_at`) e o próximo tick da comitiva manda o npc.dematerialize when_hidden (fora da vista);
+ * o membro não volta nesta comitiva. A marca é idempotente.
+ */
+export class EscortOccupants implements PhysicalAmbient {
+  constructor(private readonly regionOf: (p: Xyz) => string) {}
+
+  async occupants(client: Queryable, region: string | null): Promise<AmbientOccupant[]> {
+    const { rows } = await client.query<{ citizen_id: string; anchor: Xyz | null; pos: Xyz | null }>(
+      `SELECT mm.citizen_id, mm.anchor,
+              (SELECT w.payload->'coords' FROM world_events w
+                WHERE w.type = 'npc.entity.state' AND w.payload->>'citizen_id' = mm.citizen_id::text AND w.payload->>'task_id' = mm.id::text
+                ORDER BY w.ingest_seq DESC LIMIT 1) AS pos
+         FROM motorcade_members mm WHERE mm.status = ANY($1::text[]) ORDER BY mm.citizen_id`,
+      [ESCORT_OCCUPYING],
+    );
+    const out: AmbientOccupant[] = [];
+    for (const r of rows) {
+      const at = validXyz(r.pos) ? r.pos : validXyz(r.anchor) ? r.anchor : null;
+      if (!at) continue;
+      const reg = this.regionOf(at);
+      if (region !== null && reg !== region) continue;
+      out.push({ citizen_id: r.citizen_id, region: reg, priority: escortOccupantPriority(r.citizen_id) });
+    }
+    return out;
+  }
+
+  async release(client: PoolClient, citizenId: string): Promise<void> {
+    // SKIP LOCKED: o membro travado pelo tick da própria comitiva fica para o próximo pedido do
+    // teto (que tenta de novo); assim a liberação nunca espera trava de outra comitiva.
+    await client.query(
+      `UPDATE motorcade_members SET released_at = now(), updated_at = now()
+        WHERE id IN (SELECT id FROM motorcade_members
+                      WHERE citizen_id = $1 AND status = ANY($2::text[]) AND released_at IS NULL
+                      FOR UPDATE SKIP LOCKED)`,
+      [citizenId, [...NEEDS_DEMAT]],
+    );
+  }
+}
+
+/** Portão do boot: com a escolta ligada e a ponte sem a capacidade `escort`, um alerta por boot. */
+export async function ensureEscortSupport(client: Db, capabilities: readonly string[], bootId: string): Promise<boolean> {
+  if (capabilities.includes(ESCORT_CAPABILITY)) return true;
+  await client.query(
+    `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.escort_unsupported', 'warning', $1, $2::jsonb)`,
+    [`boot:${bootId}`, JSON.stringify({ capabilities, required: ESCORT_CAPABILITY })],
+  );
+  return false;
+}

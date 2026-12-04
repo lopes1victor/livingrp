@@ -269,6 +269,21 @@ export const configFields = z
         }
         return { max: Number(m[1]), windowS: Number(m[2]) };
       }),
+    // Escolta do governador (F5-18, etapa 2): o chefe da segurança monta a comitiva (motorista +
+    // 0 a 2 carros de escolta) quando o governador pede carro por SMS. DESLIGADO por padrão; exige
+    // LW_GOV_ENABLED e a ponte com a capacidade `escort` (npc.escort_follow, LW_BRIDGE_CAPABILITIES). Os limiares e a distância vão para
+    // gov_escort_rules no seed (só com a escolta ligada) (`npm run seed -- --gov`); depois disso, mudar aqui só vale num seed
+    // novo ou numa linha nova da regra.
+    LW_GOV_ESCORT_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Verba de segurança da semana (spendFor; zero em semana sem receita), em centavos: abaixo de
+    // A, nenhum carro; de A a B, 1; a partir de B, 2. A escolta não lança nada no ledger: o dinheiro
+    // da segurança já sai no fechamento do tesouro (gov:spend:<W>:security).
+    LW_GOV_ESCORT_THRESHOLD_A_CENTS: z.coerce.number().int().min(0).max(1_000_000_000_000).default(200_000),
+    LW_GOV_ESCORT_THRESHOLD_B_CENTS: z.coerce.number().int().min(0).max(1_000_000_000_000).default(800_000),
+    LW_GOV_ESCORT_FOLLOW_DISTANCE_M: z.coerce.number().int().min(5).max(40).default(12),
     // Versão do contrato da ponte instalada (docs/CONTRACT.md). O motor só emite comandos de uma
     // versão que a ponte entende: o painel do governo (gov.panel) exige 0.5 (ADR 0011 §5.1).
     LW_BRIDGE_CONTRACT_VERSION: z
@@ -277,7 +292,8 @@ export const configFields = z
       .default('0.2'),
     // Extensões ADITIVAS da ponte, por nome (não são versões do contrato: a numeração v0.x segue só os
     // marcos do contrato). `rush` = a ponte entende driving_style "rush" (docs/CONTRACT.md, extensões).
-    // Vazio = nenhuma; ponte antiga recusaria o estilo com invalid_driving_style.
+    // `escort` = npc.escort_follow (escolta do governador). Vazio = nenhuma; ponte antiga recusaria o
+    // estilo com invalid_driving_style.
     LW_BRIDGE_CAPABILITIES: z
       .string()
       .default('')
