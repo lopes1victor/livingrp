@@ -118,7 +118,9 @@ function speakerView(s: ReplySpeaker, self: Sex): Record<string, unknown> {
         ? `${g(s.sex, 'patrão', 'patroa')}${s.name ? ` (${s.name})` : ''}`
         : s.relation === 'principal'
           ? `${g(s.sex, 'o', 'a')} ${s.label}: quem a pessoa protege no trabalho; ela sabe bem quem é`
-          : s.relation === 'known'
+          : s.relation === 'governor'
+            ? `${g(s.sex, 'o', 'a')} ${s.label} em exercício, a quem a pessoa serve no trabalho: ${g(s.sex, 'o chefe', 'a chefe')} dela; ela sabe bem quem é e não pergunta`
+            : s.relation === 'known'
             ? 'alguém que já mandou mensagem antes; a pessoa não sabe o nome nem quem é'
             : 'desconhecido: número que a pessoa não tem salvo';
   return {

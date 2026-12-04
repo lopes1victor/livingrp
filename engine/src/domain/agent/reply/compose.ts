@@ -30,8 +30,11 @@ export interface ReplyPersona {
   duty?: DutyCard;
 }
 
-/** O que a pessoa sabe de quem escreveu. 'principal': quem ela protege no trabalho (Task E). */
-export type SpeakerRelation = 'family' | 'employer' | 'principal' | 'known' | 'stranger';
+/**
+ * O que a pessoa sabe de quem escreveu. 'principal': quem ela protege no trabalho (Task E, com voz);
+ * 'governor': o governador em exercício a quem ela serve no governo (equipe, secretário, vice), sem emprego.
+ */
+export type SpeakerRelation = 'family' | 'employer' | 'principal' | 'governor' | 'known' | 'stranger';
 
 export interface ReplySpeaker {
   relation: SpeakerRelation;

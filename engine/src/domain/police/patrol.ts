@@ -164,8 +164,8 @@ export async function ensurePatrolRules(client: Db, r: PatrolRuleInput, causedBy
 
 /**
  * Verba de segurança da semana virtual de `at`: a mesma base da escolta do governador
- * (`securityBudget`, a conta do fechamento do tesouro: a lei vigente em W; 0 sem lei ou na
- * semana inicial já fechada sem receita). Nada é lançado no ledger.
+ * (`securityBudget`, a conta do fechamento do tesouro: a lei vigente em W, ou a da semana inicial
+ * antes dela; 0 sem lei nenhuma ou na semana inicial já fechada sem receita). Nada é lançado no ledger.
  */
 export async function weeklySecurityBudget(client: Db, at: Date): Promise<SecurityBudget> {
   return securityBudget(client, at);
