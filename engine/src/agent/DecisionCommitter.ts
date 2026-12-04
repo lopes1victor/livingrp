@@ -1000,8 +1000,10 @@ export class AgentService {
         delta: (_cur, temp) => eventDelta({ anger: 1 }, temp),
       });
     }
-    if (delegate && taskIds.length > 0) {
-      await this.deps.delegation!.afterPlan(client, {
+    // Também na chamada direta (quem respondeu é quem executa): o governador falando com o motorista
+    // dele leva a comitiva como pelo chefe (a delegação decide se o pedido é dela).
+    if (this.deps.delegation && taskIds.length > 0) {
+      await this.deps.delegation.afterPlan(client, {
         npcId,
         executorId,
         requesterId,
