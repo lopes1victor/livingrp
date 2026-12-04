@@ -1,12 +1,14 @@
 -- lw_bridge (cliente): expressividade do NPC. Executa o plano de modules/talk/expression.lua com natives
 -- do GTA: boca, rosto, olhar, virada, gesto e postura.
---  * State bag `lw:expr` (só o servidor grava; server/expression.lua): cada cliente perto do ped aplica.
+--  * State bag `lw:expr` (server/expression.lua grava; o servidor desfaz o que um cliente dono escrever):
+--    cada cliente perto do ped aplica o sinal validado.
 --    Rosto e boca aparecem para todos; a fala ambiente toca só no cliente do jogador alvo (como antes);
 --    olhar, virada, gesto e postura só no dono da entidade (tarefa de ped é do dono).
 --  * export react(ped, kind, target): reação curta num ped (ambiente do GTA ou do mundo), com cooldown.
 --    Um ped ambiente é tomado por alguns segundos e devolvido ao jogo (ClearPedTasks, SetPedKeepTask false).
--- Nunca atrapalha a direção: no carro só boca, rosto e olhar (TaskLookAtEntity é tarefa secundária), e
--- ped do mundo (entidade de missão, como os da ponte) nunca leva ClearPedTasks.
+-- Nunca atrapalha a direção nem a tarefa a pé da ponte: no carro só boca, rosto e olhar (TaskLookAtEntity
+-- é tarefa secundária); ped do mundo (entidade de missão, como os da ponte) nunca leva ClearPedTasks e só
+-- vira de frente quando a ponte o deixou parado sem tarefa (lw:drive op 'hold'); fora isso, só olha.
 -- Convars (replicadas, `setr`): lw_expression_enabled (1), lw_expression_debug (0: comando /lw_expr).
 
 local Expression = require 'modules.talk.expression'
@@ -22,6 +24,9 @@ local TURN_MS = 1200
 local refs = Expression.Refs.new()
 local cooldown = Expression.Cooldown.new(Expression.REACT_COOLDOWN_MS, Expression.REACT_MAX_ACTIVE)
 local active = {} -- [ped] = geração da expressão em curso (a mais nova vence)
+-- [ped] = { dict, anim, gen }: animação em laço (braços cruzados) tocando no ped. A expressão que assume
+-- o ped para o laço da anterior; a dona para o seu no fim, mesmo substituída.
+local loops = {}
 local generation = 0
 
 local function enabled()
@@ -89,6 +94,21 @@ local function is_still(ped)
         and not IsPedInMeleeCombat(ped) and not IsPedFleeing(ped)
 end
 
+local function stop_loop(ped, gen)
+    local l = loops[ped]
+    if not l or (gen and l.gen ~= gen) then return end
+    loops[ped] = nil
+    if DoesEntityExist(ped) then StopAnimTask(ped, l.dict, l.anim, 2.0) end
+end
+
+---Virar de frente troca a tarefa principal. Ped ambiente pode; ped do mundo (missão) só se for da ponte e
+---ela o deixou parado sem tarefa (lw:drive op 'hold'): andar até o alvo, encarar, entrar ou descer não.
+local function may_turn(ped)
+    if not IsEntityAMissionEntity(ped) then return true end
+    local st = Entity(ped).state['lw:drive']
+    return type(st) == 'table' and st.op == 'hold'
+end
+
 local function can_drive_body(ped)
     if not NetworkGetEntityIsNetworked(ped) then return true end
     return NetworkGetEntityOwner(ped) == PlayerId()
@@ -100,6 +120,7 @@ local function play(ped, plan, opts)
     generation = generation + 1
     local gen = generation
     active[ped] = gen
+    stop_loop(ped)
     local function mine() return active[ped] == gen and DoesEntityExist(ped) end
 
     local t0 = GetGameTimer()
@@ -117,7 +138,7 @@ local function play(ped, plan, opts)
 
     if body and target and DoesEntityExist(target) then
         if plan.look then TaskLookAtEntity(ped, target, plan.look.ms, 2048, 3) end
-        if plan.turn and is_still(ped) then
+        if plan.turn and is_still(ped) and may_turn(ped) then
             TaskTurnPedToFaceEntity(ped, target, TURN_MS)
             Wait(TURN_MS // 2)
         end
@@ -159,6 +180,7 @@ local function play(ped, plan, opts)
                         loaded[#loaded + 1] = a.dict
                         TaskPlayAnim(ped, a.dict, a.anim, 2.0, -2.0, -1, posture.arms_flag, 0.0, false, false, false)
                         arms_dict, arms_anim = a.dict, a.anim
+                        loops[ped] = { dict = a.dict, anim = a.anim, gen = gen }
                         break
                     end
                     release_dict(a.dict)
@@ -172,9 +194,10 @@ local function play(ped, plan, opts)
     if mine() then
         ClearFacialIdleAnimOverride(ped)
         if gesture_anim then StopAnimTask(ped, gesture_dict, gesture_anim, 2.0) end
-        if arms_anim then StopAnimTask(ped, arms_dict, arms_anim, 2.0) end
         if body then TaskClearLookAt(ped) end
     end
+    -- O laço dos braços para sempre no fim desta expressão, mesmo substituída (se ainda for o dela).
+    if arms_anim then stop_loop(ped, gen) end
     for _, d in ipairs(loaded) do release_dict(d) end
     if walk_set then
         -- O jeito de andar segura mais um pouco e volta ao padrão do ped (se ninguém trocou de novo).
@@ -192,6 +215,9 @@ end
 -- State bag do servidor
 -- ---------------------------------------------------------------------------
 local function entity_from_bag(bag)
+    -- Fora do escopo (net id que este cliente não conhece): nem espera.
+    local net = tonumber(bag:match('^entity:(%d+)$'))
+    if not net or not NetworkDoesNetworkIdExist(net) then return 0 end
     local t0 = GetGameTimer()
     local ent = GetEntityFromStateBagName(bag)
     while ent == 0 and GetGameTimer() - t0 < 1000 do
@@ -247,6 +273,8 @@ local function react(ped, kind, target, opts)
     if type(ped) ~= 'number' or ped == 0 or not DoesEntityExist(ped) or not IsEntityAPed(ped) then return false, 'invalid_ped' end
     if IsPedAPlayer(ped) or IsPedDeadOrDying(ped, true) then return false, 'invalid_ped' end
     if kind == 'listen' or not Expression.is_kind(kind) then return false, 'invalid_kind' end
+    -- Sentado num banco (cenário), brigando ou fugindo: não se arranca o ped do que ele está fazendo.
+    if IsPedUsingAnyScenario(ped) or IsPedInCombat(ped, 0) or IsPedFleeing(ped) then return false, 'ped_busy' end
     opts = type(opts) == 'table' and opts or {}
     target = (type(target) == 'number' and target ~= 0 and DoesEntityExist(target)) and target or PlayerPedId()
     local ok, why = cooldown:start(ped, GetGameTimer())
@@ -258,7 +286,6 @@ local function react(ped, kind, target, opts)
         -- Ped do mundo (entidade de missão: os da ponte, de outro recurso): nunca tomado nem limpo.
         local ambient = not IsEntityAMissionEntity(ped) and not in_car
         local body = ambient and take_control(ped) or can_drive_body(ped)
-        local was_walking = ambient and (IsPedWalking(ped) or IsPedRunning(ped))
         if body and ambient then
             SetBlockingOfNonTemporaryEvents(ped, true)
             SetPedKeepTask(ped, true)
@@ -266,12 +293,16 @@ local function react(ped, kind, target, opts)
         end
         pcall(play, ped, plan --[[@as table]], { target = target, speak = true, body = body })
         if body and ambient and DoesEntityExist(ped) then
-            -- Devolve ao jogo: sem tarefa presa, eventos de volta e, se andava, volta a passear. Se outra
-            -- expressão assumiu o ped no meio, as tarefas ficam com ela (só a trava sai).
-            if active[ped] == nil then ClearPedTasks(ped) end
-            SetPedKeepTask(ped, false)
-            SetBlockingOfNonTemporaryEvents(ped, false)
-            if was_walking and active[ped] == nil then TaskWanderStandard(ped, 10.0, 10) end
+            -- Devolve ao jogo: a posse pode ter migrado durante a reação; sem ela, as natives abaixo não
+            -- valem, então pede de novo. Sempre volta passeando, com eventos e sem tarefa presa. Se outra
+            -- expressão assumiu o ped no meio, não leva ClearPedTasks (os gestos dela são secundários e
+            -- seguem por cima do passeio).
+            if take_control(ped) then
+                if active[ped] == nil then ClearPedTasks(ped) end
+                TaskWanderStandard(ped, 10.0, 10)
+                SetPedKeepTask(ped, false)
+                SetBlockingOfNonTemporaryEvents(ped, false)
+            end
         end
         cooldown:finish(ped)
         cooldown:prune(GetGameTimer())

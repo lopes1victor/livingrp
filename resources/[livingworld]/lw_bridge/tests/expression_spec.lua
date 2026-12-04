@@ -282,17 +282,23 @@ end
 local PLAYER_PED, NPC, ME_ID, ME_SRC = 1, 100, 0, 5
 
 ---Mundo falso + natives. `w` muda o comportamento (no carro, dono, missão...). Devolve o log de chamadas.
+---Com w.async, CreateThread/SetTimeout viram corrotinas e o tempo só anda com env.run(ms) (duas expressões
+---no mesmo ped ao mesmo tempo); sem ele, tudo roda na hora, em sequência.
 local function install(w)
     local log, saved, clock = {}, {}, 0
     local handlers, exported = {}, {}
+    local threads, current = {}, nil
+    local function spawn(fn, wake) threads[#threads + 1] = { co = coroutine.create(fn), wake = wake } end
     local function rec(name, ...) log[#log + 1] = { name, ... } end
     local loaded = {}
     local natives = {
         GetConvarInt = function(_, d) return d end,
         GetGameTimer = function() return clock end,
-        Wait = function(ms) clock = clock + math.max(ms, 1) end,
-        CreateThread = function(fn) fn() end,
-        SetTimeout = function(_, fn) fn() end,
+        Wait = function(ms)
+            if current then coroutine.yield(clock + math.max(ms, 1)) else clock = clock + math.max(ms, 1) end
+        end,
+        CreateThread = function(fn) if w.async then spawn(fn, clock) else fn() end end,
+        SetTimeout = function(ms, fn) if w.async then spawn(fn, clock + ms) else fn() end end,
         AddStateBagChangeHandler = function(key, _, fn) handlers[key] = fn end,
         exports = function(name, fn) exported[name] = fn end,
         RegisterCommand = function() end,
@@ -311,11 +317,18 @@ local function install(w)
         GetEntitySpeed = function() return w.speed or 0.0 end,
         IsPedRagdoll = function() return false end,
         IsPedInMeleeCombat = function() return false end,
-        IsPedFleeing = function() return false end,
+        IsPedFleeing = function() return w.fleeing == true end,
+        IsPedUsingAnyScenario = function() return w.scenario == true end,
+        IsPedInCombat = function() return w.combat == true end,
+        NetworkDoesNetworkIdExist = function() return w.net_missing ~= true end,
+        Entity = function() return { state = w.state or {} } end,
         NetworkGetEntityIsNetworked = function() return true end,
         NetworkGetEntityOwner = function() return w.owner == false and 9 or ME_ID end,
         NetworkRequestControlOfEntity = function() rec('RequestControl') end,
-        NetworkHasControlOfEntity = function() return w.control ~= false end,
+        NetworkHasControlOfEntity = function()
+            if w.lose_at and clock >= w.lose_at then return false end -- a posse migra no meio
+            return w.control ~= false
+        end,
         PlayerId = function() return ME_ID end,
         PlayerPedId = function() return PLAYER_PED end,
         GetPlayerServerId = function() return ME_SRC end,
@@ -362,6 +375,30 @@ local function install(w)
         return out
     end
     function env.bag(value) handlers[Expression.BAG]('entity:100', Expression.BAG, value) end
+    ---Roda as corrotinas por `ms` de jogo, na ordem do relógio.
+    function env.run(ms)
+        local stop = clock + ms
+        while true do
+            local best
+            for i, t in ipairs(threads) do
+                if t.wake <= stop and (not best or t.wake < threads[best].wake) then best = i end
+            end
+            if not best then break end
+            local t = threads[best]
+            if t.wake > clock then clock = t.wake end
+            current = t.co
+            local ok, res = coroutine.resume(t.co)
+            current = nil
+            if not ok then error(res) end
+            if coroutine.status(t.co) == 'dead' then table.remove(threads, best) else t.wake = res end
+        end
+        if stop > clock then clock = stop end
+    end
+    function env.count(name, dict)
+        local n = 0
+        for _, c in ipairs(log) do if c[1] == name and c[2] == dict then n = n + 1 end end
+        return n
+    end
     return env
 end
 
@@ -446,6 +483,42 @@ describe('aplicador do cliente (client/expression.lua)', function()
         env = install({ dist = 500 })
         env.bag(talk)
         assert.are.equal(0, #env.calls('Face'))
+        env.restore()
+        -- net id que este cliente não conhece: sai na hora, sem esperar a entidade
+        env = install({ net_missing = true })
+        env.bag(talk)
+        assert.are.equal(0, #env.log)
+    end)
+
+    it('expressão nova no mesmo ped solta os braços cruzados da anterior (nada fica em laço)', function()
+        env = install({ async = true })
+        local arms = Expression.ARMS[1].dict
+        env.bag({ seq = 1, tone = 'reclamar', target_src = ME_SRC, duration_ms = 8000, talking = true })
+        env.run(3000)
+        assert.are.equal(1, env.count('Anim', arms)) -- cruzou os braços depois do gesto
+        assert.are.equal(0, env.count('StopAnim', arms))
+        env.bag({ seq = 2, kind = 'listen', target_src = ME_SRC })
+        env.run(200)
+        assert.are.equal(1, env.count('StopAnim', arms)) -- a escuta assumiu: braços soltos na hora
+        env.run(30000)
+        assert.are.equal(1, env.count('StopAnim', arms))
+        assert.are.equal(1, env.count('Anim', arms))
+        assert.are.equal(1, #env.calls('ClearFace')) -- só a escuta (a dona do ped) limpa o rosto
+        assert.are.equal(#env.calls('RequestAnimDict'), #env.calls('RemoveAnimDict'))
+        assert.are.equal(#env.calls('RequestClipSet'), #env.calls('RemoveClipSet'))
+    end)
+
+    it('ped do mundo (missão) só olha; vira só quando a ponte o deixou parado (lw:drive hold)', function()
+        local cases = { { nil, 0 }, { { op = 'walk_to' }, 0 }, { { op = 'face' }, 0 }, { 'lixo', 0 }, { { op = 'hold' }, 1 } }
+        for i, case in ipairs(cases) do
+            env = install({ mission = true, state = { ['lw:drive'] = case[1] } })
+            env.bag(talk)
+            assert.are.equal(1, #env.calls('Look'), i)
+            assert.are.equal(case[2], #env.calls('Turn'), i)
+            assert.are.equal(0, #env.calls('ClearTasks'), i)
+            env.restore()
+            env = nil
+        end
     end)
 
     it('react em ped ambiente: toma (trava eventos, limpa), expressa e devolve ao jogo', function()
@@ -457,7 +530,7 @@ describe('aplicador do cliente (client/expression.lua)', function()
         assert.are.equal(2, #env.calls('ClearTasks')) -- ao tomar e ao devolver
         assert.are.same({ 'KeepTask', false }, env.calls('KeepTask')[2])
         assert.are.same({ 'BlockEvents', false }, env.calls('BlockEvents')[2])
-        assert.are.equal(1, #env.calls('Wander')) -- andava: volta a passear
+        assert.are.equal(1, #env.calls('Wander')) -- volta a passear
         assert.are.equal('GENERIC_HI', env.calls('Speech')[1][2])
         assert.are.equal('gesture_hello', env.calls('Anim')[1][3])
         -- cooldown por ped
@@ -484,6 +557,45 @@ describe('aplicador do cliente (client/expression.lua)', function()
         assert.are.equal('invalid_ped', why)
     end)
 
+    it('react recusa ped em cenário (banco), brigando ou fugindo', function()
+        for _, flag in ipairs({ 'scenario', 'combat', 'fleeing' }) do
+            env = install({ [flag] = true })
+            local ok, why = env.exported.react(NPC, 'greet', PLAYER_PED)
+            assert.is_false(ok, flag)
+            assert.are.equal('ped_busy', why, flag)
+            assert.are.equal(0, #env.log, flag)
+            env.restore()
+            env = nil
+        end
+    end)
+
+    it('react devolve o ped pedindo a posse de novo e sempre passeando; sem posse na volta, não mexe', function()
+        env = install({ owner = false })
+        assert.is_true(env.exported.react(NPC, 'stare', PLAYER_PED))
+        assert.is_truthy(#env.calls('RequestControl') >= 2) -- ao tomar e ao devolver
+        assert.are.equal(2, #env.calls('ClearTasks'))
+        assert.are.equal(1, #env.calls('Wander'))
+        assert.are.same({ 'KeepTask', false }, env.calls('KeepTask')[2])
+        env.restore()
+        env = install({ owner = false, lose_at = 1000 })
+        assert.is_true(env.exported.react(NPC, 'stare', PLAYER_PED))
+        assert.are.equal(1, #env.calls('ClearTasks')) -- só ao tomar
+        assert.are.equal(0, #env.calls('Wander'))
+        assert.are.equal(1, #env.calls('KeepTask'))
+    end)
+
+    it('react substituído no meio: volta a passear sem ClearPedTasks por cima da expressão nova', function()
+        env = install({ async = true })
+        assert.is_true(env.exported.react(NPC, 'greet', PLAYER_PED))
+        env.run(1000)
+        env.bag({ seq = 9, kind = 'listen', target_src = ME_SRC })
+        env.run(30000)
+        assert.are.equal(1, #env.calls('ClearTasks')) -- só ao tomar
+        assert.are.equal(1, #env.calls('Wander'))
+        assert.are.same({ 'KeepTask', false }, env.calls('KeepTask')[2])
+        assert.are.same({ 'BlockEvents', false }, env.calls('BlockEvents')[2])
+    end)
+
     it('react sem controle do ped ambiente: só rosto e fala, sem tarefas', function()
         env = install({ owner = false, control = false })
         assert.is_true(env.exported.react(NPC, 'scowl', PLAYER_PED))
@@ -491,5 +603,260 @@ describe('aplicador do cliente (client/expression.lua)', function()
         assert.are.equal(0, #env.calls('ClearTasks'))
         assert.are.equal(0, #env.calls('Anim'))
         assert.is_truthy(#env.calls('RequestControl') >= 1)
+    end)
+end)
+
+-- ---------------------------------------------------------------------------
+-- Servidor: server/expression.lua (grava, limpa e guarda o bag) e o caminho expressed do server/talk.lua
+-- ---------------------------------------------------------------------------
+describe('same_signal', function()
+    it('compara chaves e a fala item a item', function()
+        local a = { seq = 1, tone = 'saudacao', speech = { 'GENERIC_HI', 'CHAT_STATE' }, target_src = 5 }
+        assert.is_true(Expression.same_signal(a, { seq = 1, tone = 'saudacao', speech = { 'GENERIC_HI', 'CHAT_STATE' }, target_src = 5 }))
+        assert.is_false(Expression.same_signal(a, { seq = 1, tone = 'xingar', speech = { 'GENERIC_HI', 'CHAT_STATE' }, target_src = 5 }))
+        assert.is_false(Expression.same_signal(a, { seq = 1, tone = 'saudacao', speech = { 'GENERIC_HI' }, target_src = 5 }))
+        assert.is_false(Expression.same_signal(a, { seq = 1, tone = 'saudacao', speech = { 'GENERIC_HI', 'CHAT_STATE' }, target_src = 5, kind = 'insult' }))
+        assert.is_false(Expression.same_signal(a, { seq = 1, tone = 'saudacao', speech = { 'GENERIC_HI', 'CHAT_STATE', x = 1 }, target_src = 5 }))
+        assert.is_false(Expression.same_signal(a, nil))
+        assert.is_false(Expression.same_signal(nil, nil))
+    end)
+end)
+
+local SRV_NPC, SRV_NET, CAR_NET = 400, 7, 8
+
+local function install_server(w)
+    w = w or {}
+    local saved, handlers, events, timeouts, store, sets = {}, {}, {}, {}, {}, 0
+    local clock = 0
+    local function set(ent, key, value)
+        sets = sets + 1
+        store[ent] = store[ent] or {}
+        store[ent][key] = value
+        if handlers[key] then handlers[key]('entity:' .. ent, key, value) end
+    end
+    local natives = {
+        GetConvarInt = function(name, d) if name == 'lw_expression_enabled' and w.disabled then return 0 end return d end,
+        GetGameTimer = function() return clock end,
+        NetworkGetEntityFromNetworkId = function(net) return net == SRV_NET and SRV_NPC or (net == CAR_NET and 500 or 0) end,
+        DoesEntityExist = function(e) return (e == SRV_NPC or e == 500) and not w.gone end,
+        GetEntityType = function(e) return e == SRV_NPC and 1 or 2 end,
+        GetEntityFromStateBagName = function(bag) return tonumber(bag:match('^entity:(%d+)$')) or 0 end,
+        AddStateBagChangeHandler = function(key, _, fn) handlers[key] = fn end,
+        AddEventHandler = function(name, fn) events[name] = fn end,
+        SetTimeout = function(ms, fn) timeouts[#timeouts + 1] = { at = clock + ms, fn = fn } end,
+        Entity = function(ent)
+            return { state = setmetatable({ set = function(_, k, v) set(ent, k, v) end },
+                { __index = function(_, k) return store[ent] and store[ent][k] end }) }
+        end,
+    }
+    for k, v in pairs(natives) do
+        saved[k] = rawget(_G, k)
+        _G[k] = v
+    end
+    local env = { M = dofile('server/expression.lua'), events = events }
+    function env.restore() for k in pairs(natives) do _G[k] = saved[k] end end
+    function env.value(ent) return store[ent] and store[ent][Expression.BAG] end
+    function env.sets() return sets end
+    ---Um cliente dono da entidade grava no bag (chega ao servidor replicado).
+    function env.client_set(ent, value)
+        store[ent] = store[ent] or {}
+        store[ent][Expression.BAG] = value
+        handlers[Expression.BAG]('entity:' .. ent, Expression.BAG, value)
+    end
+    function env.advance(ms)
+        clock = clock + ms
+        local i = 1
+        while i <= #timeouts do
+            if timeouts[i].at <= clock then table.remove(timeouts, i).fn() else i = i + 1 end
+        end
+    end
+    return env
+end
+
+describe('servidor (server/expression.lua)', function()
+    local env
+    after_each(function() if env then env.restore() end end)
+
+    it('grava o sinal no bag e limpa depois da duração (mais a folga)', function()
+        env = install_server()
+        assert.is_true(env.M.express(SRV_NET, { tone = 'saudacao', target_src = 5, duration_ms = 2000, talking = true }))
+        local v = env.value(SRV_NPC)
+        assert.are.equal(1, v.seq)
+        assert.are.equal('saudacao', v.tone)
+        assert.are.equal(5, v.target_src)
+        env.advance(2999)
+        assert.is_not_nil(env.value(SRV_NPC))
+        env.advance(1)
+        assert.is_nil(env.value(SRV_NPC))
+    end)
+
+    it('o prazo de um sinal velho não apaga o novo', function()
+        env = install_server()
+        env.M.express(SRV_NET, { tone = 'saudacao', duration_ms = 2000 })
+        env.advance(1000)
+        env.M.express(SRV_NET, { tone = 'recusar', duration_ms = 4000 })
+        env.advance(2500) -- o prazo do primeiro passou
+        assert.are.equal('recusar', env.value(SRV_NPC).tone)
+        assert.are.equal(2, env.value(SRV_NPC).seq)
+        env.advance(5000)
+        assert.is_nil(env.value(SRV_NPC))
+    end)
+
+    it('recusa desligado, ped inválido e sinal inválido, sem gravar nada', function()
+        env = install_server({ disabled = true })
+        assert.are.equal('disabled', select(2, env.M.express(SRV_NET, { tone = 'neutro' })))
+        env.restore()
+        env = install_server()
+        for _, net in ipairs({ 7.5, '7', 99, CAR_NET }) do
+            local ok, why = env.M.express(net, { tone = 'neutro' })
+            assert.is_false(ok)
+            assert.are.equal('invalid_ped', why)
+        end
+        assert.are.equal('invalid_tone', select(2, env.M.express(SRV_NET, { tone = 'gritar' })))
+        assert.are.equal('invalid_kind', select(2, env.M.express(SRV_NET, { kind = 'dance' })))
+        assert.are.equal(0, env.sets())
+        env.restore()
+        env = install_server({ gone = true })
+        assert.are.equal('invalid_ped', select(2, env.M.express(SRV_NET, { tone = 'neutro' })))
+    end)
+
+    it('reações respeitam o cooldown por ped; fala e escuta não', function()
+        env = install_server()
+        assert.is_true(env.M.express(SRV_NET, { kind = 'greet', target_src = 5 }))
+        local ok, why = env.M.express(SRV_NET, { kind = 'stare', target_src = 5 })
+        assert.is_false(ok)
+        assert.are.equal('cooldown', why)
+        assert.is_true(env.M.express(SRV_NET, { kind = 'listen', target_src = 5 }))
+        assert.is_true(env.M.express(SRV_NET, { tone = 'neutro', target_src = 5 }))
+        env.advance(Expression.REACT_COOLDOWN_MS)
+        assert.is_true(env.M.express(SRV_NET, { kind = 'stare', target_src = 5 }))
+    end)
+
+    it('guarda: desfaz o que um cliente grava no bag (troca, apaga ou forja do nada)', function()
+        env = install_server()
+        env.M.express(SRV_NET, { tone = 'saudacao', target_src = 5, duration_ms = 3000 })
+        local mine = env.value(SRV_NPC)
+        env.client_set(SRV_NPC, { seq = 99, kind = 'insult', target_src = 5 })
+        assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
+        env.client_set(SRV_NPC, { seq = mine.seq, tone = 'xingar', target_src = 5, duration_ms = 3000 })
+        assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
+        env.client_set(SRV_NPC, nil)
+        assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
+        -- uma cópia idêntica (como chega replicada) fica
+        env.client_set(SRV_NPC, { seq = mine.seq, tone = 'saudacao', target_src = 5, duration_ms = 3000 })
+        assert.are.equal('saudacao', env.value(SRV_NPC).tone)
+        env.advance(5000)
+        assert.is_nil(env.value(SRV_NPC))
+        env.client_set(SRV_NPC, { seq = 100, kind = 'insult', target_src = 5 })
+        assert.is_nil(env.value(SRV_NPC))
+        -- entidade removida: o servidor esquece o sinal dela
+        env.M.express(SRV_NET, { tone = 'neutro', duration_ms = 3000 })
+        env.events.entityRemoved(SRV_NPC)
+        env.client_set(SRV_NPC, { seq = 101, kind = 'insult' })
+        assert.is_nil(env.value(SRV_NPC))
+    end)
+end)
+
+describe('conversa: caminho expressed (server/talk.lua)', function()
+    local NPC_ID = '7f9281d9-7592-4eb6-b7d1-01cd9b44c139'
+    local env
+    after_each(function() if env then env.restore() end end)
+
+    local function install_talk(w)
+        local saved, net, log, handlers = {}, {}, {}, {}
+        local prev = package.loaded['server.expression']
+        package.loaded['server.expression'] = {
+            express = function(ped_net, spec)
+                log[#log + 1] = { 'express', ped_net, spec }
+                if w.express_fails then return false, 'invalid_ped' end
+                return true
+            end,
+        }
+        local natives = {
+            GetConvarInt = function(name, d) if name == 'lw_talk_enabled' then return 1 end return d end,
+            GetConvar = function(_, d) return d end,
+            GetGameTimer = function() return 0 end,
+            RegisterNetEvent = function(name, fn) net[name] = fn end,
+            AddEventHandler = function() end,
+            TriggerClientEvent = function(name, src, ...) log[#log + 1] = { name, src, ... } end,
+            GetPlayerPed = function() return 1 end,
+            DoesEntityExist = function() return true end,
+            GetEntityCoords = function() return { x = 0.0, y = 0.0, z = 30.0 } end,
+            lib = { notify = function(_, n) log[#log + 1] = { 'notify', n.description } end },
+            source = 5,
+        }
+        for k, v in pairs(natives) do
+            saved[k] = rawget(_G, k)
+            _G[k] = v
+        end
+        local Talk = dofile('server/talk.lua')
+        local entry = { citizen_id = NPC_ID, number = '5550000001', display_name = 'Carlos' }
+        Talk.start({
+            emit = function() end,
+            dispatcher = { register = function(_, t, fn) handlers[t] = fn end },
+            log = function() end,
+            directory = { by_citizen = function(_, cid) return cid == NPC_ID and entry or nil end },
+            get_citizenid = function() return 'ABC123' end,
+            get_source = function(cid) return cid == 'ABC123' and 5 or nil end,
+            npcs = function() return { { citizen_id = NPC_ID, coords = { x = 2.0, y = 0.0, z = 30.0 } } } end,
+            ped_net_of = function() return w.ped_net end,
+        })
+        local env = { log = log, net = net, handlers = handlers }
+        function env.restore()
+            for k in pairs(natives) do _G[k] = saved[k] end
+            package.loaded['server.expression'] = prev
+        end
+        function env.of(name)
+            local out = {}
+            for _, c in ipairs(log) do if c[1] == name then out[#out + 1] = c end end
+            return out
+        end
+        function env.say()
+            return handlers['npc.say']({ payload = { npc_citizen_id = NPC_ID, to_citizenid = 'ABC123', text = 'Oi! Tudo bem?', tone = 'saudacao' } })
+        end
+        return env
+    end
+
+    it('npc.say com o ped em rede: expressa pelo tom durante a legenda e avisa o cliente (expressed)', function()
+        env = install_talk({ ped_net = 77 })
+        local status, _, data = env.say()
+        assert.are.equal('ok', status)
+        assert.is_true(data.spoke)
+        local call = env.of('express')[1]
+        assert.are.equal(77, call[2])
+        assert.are.equal('saudacao', call[3].tone)
+        assert.are.equal(5, call[3].target_src)
+        assert.is_true(call[3].talking)
+        assert.is_truthy(call[3].duration_ms > Expression.TAIL_MS)
+        local say = env.of('lw_bridge:talk:say')[1]
+        assert.are.equal(5, say[2])
+        assert.is_true(say[3].expressed)
+        assert.are.same(call[3].speech, say[3].speech)
+    end)
+
+    it('npc.say: se a expressão falhar, o cliente fala sozinho (expressed false); sem ped, nem tenta', function()
+        env = install_talk({ ped_net = 77, express_fails = true })
+        env.say()
+        assert.is_false(env.of('lw_bridge:talk:say')[1][3].expressed)
+        env.restore()
+        env = install_talk({})
+        local _, _, data = env.say()
+        assert.are.equal(0, #env.of('express'))
+        assert.is_false(env.of('lw_bridge:talk:say')[1][3].expressed)
+        assert.is_false(data.spoke)
+    end)
+
+    it('abrir a conversa: o NPC escuta (listen no jogador) antes da caixa de texto', function()
+        env = install_talk({ ped_net = 77 })
+        env.net['lw_bridge:talk:open']()
+        assert.are.equal('express', env.log[1][1])
+        assert.are.same({ kind = 'listen', target_src = 5 }, env.log[1][3])
+        assert.are.equal('lw_bridge:talk:prompt', env.log[2][1])
+        assert.are.equal('Carlos', env.log[2][4])
+        env.restore()
+        env = install_talk({})
+        env.net['lw_bridge:talk:open']()
+        assert.are.equal(0, #env.of('express'))
+        assert.are.equal(1, #env.of('lw_bridge:talk:prompt'))
     end)
 end)

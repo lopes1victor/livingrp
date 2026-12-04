@@ -344,6 +344,27 @@ function M.parse_signal(value)
     return sig
 end
 
+---O valor do state bag é exatamente o sinal que o servidor gravou? (mesmas chaves e valores; a fala
+---comparada item a item). Serve para o servidor desfazer o que um cliente dono da entidade escrever.
+---@param a any
+---@param b any
+---@return boolean
+function M.same_signal(a, b)
+    if type(a) ~= 'table' or type(b) ~= 'table' then return false end
+    for k, v in pairs(a) do
+        local w = b[k]
+        if type(v) == 'table' then
+            if type(w) ~= 'table' or #v ~= #w then return false end
+            for i = 1, #v do if v[i] ~= w[i] then return false end end
+            for k2 in pairs(w) do if math.type(k2) ~= 'integer' or k2 < 1 or k2 > #w then return false end end
+        elseif v ~= w then
+            return false
+        end
+    end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+end
+
 ---Plano a partir de um sinal e do contexto visto no cliente (no carro ou a pé).
 ---@param sig table resultado de parse_signal
 ---@param in_vehicle boolean

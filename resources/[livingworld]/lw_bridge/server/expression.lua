@@ -1,6 +1,8 @@
 -- lw_bridge (servidor): sinal de expressividade do NPC. Grava o state bag `lw:expr` (replicado) na
--- entidade do ped; cada cliente perto aplica (client/expression.lua). Só o servidor escreve o bag, e o
--- valor some depois da duração (um cliente que chega depois não repete uma expressão velha).
+-- entidade do ped; cada cliente perto aplica (client/expression.lua). O valor some depois da duração (um
+-- cliente que chega depois não repete uma expressão velha). O cliente dono da entidade CONSEGUE gravar
+-- state bag replicado nela: o servidor guarda o último sinal que gravou por entidade e desfaz qualquer
+-- outro valor (volta o dele, ou limpa).
 -- Reutilizável: a conversa presencial (server/talk.lua) usa; o reconhecimento na rua usará `express`.
 -- Convar: lw_expression_enabled (1). Para desligar também a API do cliente, use `setr`.
 local Expression = require 'modules.talk.expression'
@@ -11,6 +13,23 @@ local seq = 0
 -- Reações (kind) do servidor também respeitam o cooldown por ped (a fala e a escuta não).
 local react_cooldown = Expression.Cooldown.new(Expression.REACT_COOLDOWN_MS)
 local CLEAR_SLACK_MS = 1000
+-- [entidade] = último sinal gravado pelo servidor (o guarda compara com o valor do bag).
+local written = {}
+
+-- Guarda: valor do bag que não é o último sinal do servidor (escrito por um cliente) é desfeito.
+AddStateBagChangeHandler(Expression.BAG, nil, function(bag, _key, value)
+    local ent = GetEntityFromStateBagName(bag)
+    if not ent or ent == 0 then return end
+    local mine = written[ent]
+    if value == nil then
+        if mine then Entity(ent).state:set(Expression.BAG, mine, true) end
+        return
+    end
+    if Expression.same_signal(value, mine) then return end
+    Entity(ent).state:set(Expression.BAG, mine, true)
+end)
+
+AddEventHandler('entityRemoved', function(ent) written[ent] = nil end)
 
 function M.enabled()
     return GetConvarInt('lw_expression_enabled', 1) == 1
@@ -36,12 +55,12 @@ function M.express(ped_net, spec)
     local sig, err = Expression.signal(seq + 1, spec)
     if not sig then return false, err end
     seq = sig.seq
-    local state = Entity(ent).state
-    state:set(Expression.BAG, sig, true)
+    written[ent] = sig
+    Entity(ent).state:set(Expression.BAG, sig, true)
     SetTimeout(sig.duration_ms + CLEAR_SLACK_MS, function()
-        if not DoesEntityExist(ent) then return end
-        local cur = Entity(ent).state[Expression.BAG]
-        if type(cur) == 'table' and cur.seq == sig.seq then Entity(ent).state:set(Expression.BAG, nil, true) end
+        if written[ent] ~= sig then return end -- já veio outro sinal
+        written[ent] = nil
+        if DoesEntityExist(ent) then Entity(ent).state:set(Expression.BAG, nil, true) end
     end)
     return true
 end
