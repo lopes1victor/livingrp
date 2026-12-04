@@ -1,11 +1,12 @@
--- Gera o JSON dos modelos de tela das amostras (tests/fixtures/gov_panels.lua) pelo MESMO
+-- Gera o JSON dos modelos de tela das amostras (tests/fixtures/gov_panels_v2.lua, e um painel do motor antigo) pelo MESMO
 -- modules/gov/view.lua do jogo, para a prévia docs/preview/painel-governo.html. Uso (na raiz do
 -- recurso, com a imagem de testes):
 --   docker run --rm -v "<recurso>:/work:ro" lw-bridge-tests:lua5.4 lua tests/gen_preview.lua
 -- e cole a saída no bloco <script id="lw-gov-sample"> da prévia.
 package.path = './?.lua;' .. package.path
 local View = require 'modules.gov.view'
-local P = require 'tests.fixtures.gov_panels'
+local P = require 'tests.fixtures.gov_panels_v2'
+local Legacy = require 'tests.fixtures.gov_panels'
 
 local function is_array(t)
     local n = 0
@@ -40,4 +41,6 @@ end
 
 local out = {}
 for _, k in ipairs(P.ORDER) do out[#out + 1] = enc(k) .. ':' .. enc(View.build(P[k])) end
+-- Motor antigo (sem o campo data): a NUI cai nos blocos de texto.
+out[#out + 1] = enc('legacy_summary') .. ':' .. enc(View.build(Legacy.summary))
 io.write('{', table.concat(out, ',\n'), '}\n')

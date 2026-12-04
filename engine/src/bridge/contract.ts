@@ -256,6 +256,219 @@ export const govPanelInputSchema = z.object({
   max: z.number().int().optional(),
   default: z.union([z.number().int(), z.string().max(80)]).optional(),
 });
+// v0.5 (aditivo, opcional): `data`, os números do painel em forma estruturada (Gabinete v2), para a
+// NUI desenhar indicadores, gráficos e tabelas sem ler texto. As `sections` continuam obrigatórias e
+// completas (o menu do ox_lib e a ponte antiga só usam elas). Tudo inteiro (centavos, bps, pontos,
+// pessoas); campo ausente = sem dado no mundo (a NUI mostra "sem dado", nunca inventa). Arrays sem
+// null (a ponte em Lua não guarda buraco em array).
+const dKey = z.string().regex(/^[a-z0-9_]{1,32}$/);
+const dInt = z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER);
+const dPoint = z.object({ x: panelLine(16), v: dInt });
+const dTrend = z.array(dPoint).max(26);
+export const GOV_DATA_UNITS = ['cents', 'bps', 'points', 'people', 'count'] as const;
+const dUnit = z.enum(GOV_DATA_UNITS);
+const dKpi = z.object({
+  key: dKey,
+  label: panelLine(40),
+  unit: dUnit,
+  value: dInt.optional(),
+  prev: dInt.optional(),
+  trend: dTrend.optional(),
+  /** Direção boa (verde): 'up' ou 'down'. Sem campo, neutra. */
+  good: z.enum(['up', 'down']).optional(),
+  note: panelLine(80).optional(),
+});
+const dParty = { party: panelLine(40).optional(), party_key: dKey.optional() };
+const dTally = { yes: dInt, no: dInt, abstain: dInt };
+const dBill = z.object({
+  number: dInt,
+  title: panelLine(120),
+  status: z.enum(['voting', 'passed', 'rejected', 'enacted', 'vetoed']),
+  status_label: panelLine(40),
+  author: z.object({ name: panelLine(80), role: panelLine(60), ...dParty }),
+  effects: z.array(panelLine(120)).max(3),
+  proposed: panelLine(16).optional(),
+  vote_by: panelLine(16),
+  sanction_by: panelLine(16).optional(),
+  gov_position: z.number().int().min(-1).max(1).optional(),
+  /** Tema (o que a lei mexe): "Imposto de renda", "Gasto total", "Orçamento por área". */
+  theme: panelLine(40).optional(),
+  category: z.enum(['tax', 'spending', 'budget']).optional(),
+  /** Uma linha com o que muda ("10,00% → 8,00%"); "de" = lei vigente agora (só em projeto aberto). */
+  summary: panelLine(120).optional(),
+  /** Objetivo em pt-BR simples, gerado do tipo e dos parâmetros do projeto (nada inventado). */
+  objective: z.array(panelLine(120)).max(4).optional(),
+  /** Valor principal da proposta (alíquota ou gasto), com o de hoje e a faixa da lei quando houver. */
+  proposal: z
+    .object({ label: panelLine(40), unit: z.enum(['cents', 'bps']), value: dInt, from: dInt.optional(), min: dInt.optional(), max: dInt.optional() })
+    .optional(),
+  areas: z.array(panelLine(40)).max(6).optional(),
+  /** Efeitos esperados: só o que sai dos parâmetros e das bases reais da última semana fechada. */
+  expected: z.array(panelLine(120)).max(4).optional(),
+  /** Data em que a assembleia votou (projeto já votado). */
+  voted: panelLine(16).optional(),
+  /** Projeto do governador que está vendo o painel. */
+  mine: z.boolean().optional(),
+  events: z.array(z.object({ date: panelLine(16), text: panelLine(120), tone: z.enum(['ok', 'bad', 'info']) })).max(8).optional(),
+  /** Orientação de cada bancada (pública, projeto em votação). */
+  lines: z.array(z.object({ key: dKey, name: panelLine(40), seats: dInt, line: z.enum(['favor', 'contra', 'neutra']) })).max(8).optional(),
+  /** Previsão de voto: só para o governador em exercício. */
+  forecast: z
+    .object({
+      basis: panelLine(120),
+      parties: z.array(z.object({ key: dKey, name: panelLine(40), seats: dInt, line: z.enum(['favor', 'contra', 'neutra']), ...dTally })).max(8),
+      /** Previsão por deputado (mesmos termos públicos). */
+      deputies: z.array(z.object({ name: panelLine(80), ...dParty, vote: z.enum(['yes', 'no', 'abstain']) })).max(40).optional(),
+      ...dTally,
+    })
+    .optional(),
+  result: z.object({ ...dTally, parties: z.array(z.object({ key: dKey, name: panelLine(40), ...dTally })).max(8) }).optional(),
+  votes: z.array(z.object({ name: panelLine(80), ...dParty, vote: z.enum(['yes', 'no', 'abstain']) })).max(40).optional(),
+});
+const dSlice = z.object({ key: dKey, label: panelLine(40), v: dInt, trend: dTrend.optional() });
+export const govPanelBlockSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('kpis'), title: panelLine(80), items: z.array(dKpi).max(8) }),
+  z.object({
+    kind: z.literal('series'),
+    title: panelLine(80),
+    unit: dUnit,
+    style: z.enum(['line', 'bars']),
+    lines: z.array(z.object({ key: dKey, label: panelLine(40), points: dTrend })).max(4),
+    note: panelLine(120).optional(),
+  }),
+  z.object({
+    kind: z.literal('taxes'),
+    title: panelLine(80),
+    week: panelLine(16).optional(),
+    total_cents: dInt.optional(),
+    items: z
+      .array(
+        z.object({
+          key: dKey,
+          label: panelLine(40),
+          rate_bps: dInt,
+          next_rate_bps: dInt.optional(),
+          next_from: panelLine(16).optional(),
+          base_label: panelLine(40).optional(),
+          base_cents: dInt.optional(),
+          revenue_cents: dInt.optional(),
+          share_bps: dInt.optional(),
+          capped: z.boolean().optional(),
+          /** Média das últimas 4 semanas fechadas (tdiv). */
+          avg4_cents: dInt.optional(),
+          /** Faixa da lei para a alíquota. */
+          min_bps: dInt.optional(),
+          max_bps: dInt.optional(),
+          trend: dTrend.optional(),
+        }),
+      )
+      .max(8),
+    note: panelLine(120).optional(),
+  }),
+  z.object({
+    kind: z.literal('budget'),
+    title: panelLine(80),
+    cur_label: panelLine(40),
+    prev_label: panelLine(40).optional(),
+    total_cents: dInt,
+    prev_total_cents: dInt.optional(),
+    items: z
+      .array(
+        z.object({
+          key: dKey,
+          label: panelLine(40),
+          share_bps: dInt,
+          cents: dInt,
+          prev_cents: dInt.optional(),
+          holder: panelLine(80).optional(),
+          /** Fatia da última LEI (sem decreto): o decreto mede o limite a partir dela. */
+          law_bps: dInt.optional(),
+          /** Gasto da área por semana fechada. */
+          trend: dTrend.optional(),
+          /** Peso do gasto da área na última pesquisa (milésimos de ponto). */
+          driver: dInt.optional(),
+        }),
+      )
+      .max(8),
+    /** Semana em que um decreto feito agora passa a valer, e se ela já tem decreto (um por semana). */
+    decree_target: panelLine(16).optional(),
+    decree_used: z.boolean().optional(),
+    note: panelLine(120).optional(),
+  }),
+  z.object({ kind: z.literal('bills'), title: panelLine(80), items: z.array(dBill).max(12) }),
+  z.object({
+    kind: z.literal('approval'),
+    title: panelLine(80),
+    week: panelLine(16).optional(),
+    overall: dInt.optional(),
+    trend: dTrend.optional(),
+    regions: z.array(dSlice).max(8),
+    groups: z.array(dSlice).max(8),
+    /** Região × faixa: `region`/`group` são as chaves de regions/groups. */
+    cells: z.array(z.object({ region: dKey, group: dKey, v: dInt })).max(40).optional(),
+    /** Termos da pesquisa (milésimos de ponto), pela regra do §7: por que a aprovação está assim. */
+    drivers: z.array(z.object({ key: dKey, label: panelLine(40), v: dInt })).max(12).optional(),
+    note: panelLine(120).optional(),
+  }),
+  z.object({
+    kind: z.literal('people'),
+    title: panelLine(80),
+    items: z
+      .array(
+        z.object({
+          role: panelLine(60),
+          name: panelLine(80),
+          ...dParty,
+          region: panelLine(40).optional(),
+          portfolio: dKey.optional(),
+          budget_cents: dInt.optional(),
+          phone: panelLine(32).optional(),
+          note: panelLine(80).optional(),
+        }),
+      )
+      .max(40),
+  }),
+  z.object({
+    kind: z.literal('seats'),
+    title: panelLine(80),
+    total: dInt,
+    items: z.array(z.object({ key: dKey, name: panelLine(40), seats: dInt })).max(8),
+    president: panelLine(80).optional(),
+  }),
+  z.object({
+    kind: z.literal('feed'),
+    title: panelLine(80),
+    items: z.array(z.object({ date: panelLine(16), text: panelLine(120), tone: z.enum(['ok', 'bad', 'info']) })).max(12),
+  }),
+  z.object({ kind: z.literal('facts'), title: panelLine(80), items: z.array(z.object({ label: panelLine(40), value: panelLine(80) })).max(8) }),
+]);
+export type GovPanelBlock = z.infer<typeof govPanelBlockSchema>;
+/** Barra do topo (toda visão): tesouro, aprovação, eleição e as bancadas. Campo ausente = sem dado. */
+export const govPanelHeadSchema = z.object({
+  week: panelLine(16).optional(),
+  balance_cents: dInt.optional(),
+  balance_prev_cents: dInt.optional(),
+  revenue_cents: dInt.optional(),
+  revenue_prev_cents: dInt.optional(),
+  result_cents: dInt.optional(),
+  result_prev_cents: dInt.optional(),
+  approval: dInt.optional(),
+  approval_week: panelLine(16).optional(),
+  election: panelLine(16).optional(),
+  days_to_election: dInt.optional(),
+  governor: z.object({ name: panelLine(80), ...dParty }).optional(),
+  /** Maior bancada fora do partido do governador (cadeiras; não há aprovação por partido). */
+  opposition: z.object({ name: panelLine(40), key: dKey, seats: dInt, total: dInt }).optional(),
+  /** Prazos da lei (dias de jogo) para os textos de confirmação. */
+  vote_days: dInt.optional(),
+  sanction_days: dInt.optional(),
+  /** Limite do decreto por área (bps), para o controle de fatias. */
+  decree_shift_bps: dInt.optional(),
+});
+export type GovPanelHead = z.infer<typeof govPanelHeadSchema>;
+export const govPanelDataSchema = z.object({ view: dKey, head: govPanelHeadSchema.optional(), blocks: z.array(govPanelBlockSchema).max(12) });
+export type GovPanelData = z.infer<typeof govPanelDataSchema>;
+
 export const govPanelSchema = z.object({
   citizenid: cmdCitizenid,
   /** Id do evento `gov.action` que pediu este painel. */
@@ -281,6 +494,8 @@ export const govPanelSchema = z.object({
     .max(20),
   /** Recusa ou aviso: código da lista fechada (§5.3) e o texto para o jogador. */
   notice: z.object({ code: z.string().regex(/^[a-z][a-z_]{0,47}$/), text: bridgeText(200) }).optional(),
+  /** Gabinete v2 (opcional): os números da visão em forma estruturada; ver govPanelDataSchema. */
+  data: govPanelDataSchema.optional(),
 });
 export type GovPanel = z.infer<typeof govPanelSchema>;
 

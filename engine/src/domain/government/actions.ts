@@ -1,11 +1,11 @@
 import type { EventHandlerRegistry, StoredEvent } from '../../events/registry.js';
 import type { PoolClient } from '../../db.js';
-import type { GovPanel } from '../../bridge/contract.js';
+import { govPanelDataSchema, type GovPanel } from '../../bridge/contract.js';
 import { nextWeek, weekOf } from '../economy/weeks.js';
 import { billsView } from './billsView.js';
 import { LAW_ACTIONS } from './lawActions.js';
 import { AREAS, DEFAULT_GOV_OPTIONS, type Area, type GovOptions } from './options.js';
-import { DEFAULT_GOV_VIEWS, VIEW_ORDER, lastLawFiscal, type GovView, type PanelBody, type PanelOption, type PanelViewContext } from './panel.js';
+import { DEFAULT_GOV_VIEWS, VIEW_ORDER, headOf, lastLawFiscal, type GovView, type PanelBody, type PanelOption, type PanelViewContext } from './panel.js';
 
 /**
  * Despacho do painel do governador (ADR 0011 §5): o evento `gov.action` (v0.5) vira uma ação do
@@ -14,7 +14,8 @@ import { DEFAULT_GOV_VIEWS, VIEW_ORDER, lastLawFiscal, type GovView, type PanelB
  * - **Quem age** é o `citizenid` do evento, que o servidor da ponte resolveu pelo `source` (§5.1).
  *   Governador em exercício = titular do mandato `state.governor` com status `active`; afastado
  *   (`on_leave`), derrotado ou outro personagem do Qbox não é.
- * - **Leitura** (`panel.view`) não grava nada e não conta no limite de taxa (§5.3).
+ * - **Leitura** (`panel.view`) não grava ação e não conta no limite de taxa (§5.3); a única escrita
+ *   possível é o alerta `gov.panel_data_invalid` (bug do motor), no máximo um por visão por hora.
  * - **Ação de mudança** grava uma linha em `gov_actions` (o id do evento é a chave: o mesmo id não
  *   executa duas vezes e devolve o mesmo painel), com `result` ok ou rejected. Recusa não grava
  *   efeito de jogo: só a linha de auditoria, que também alimenta o limite de taxa e a métrica.
@@ -221,7 +222,7 @@ export function defaultGovRegistry(): GovRegistry {
 
 export async function buildPanel(
   registry: GovRegistry,
-  ctx: { client: PoolClient; virtualTime: Date; actor: GovActor; options: GovPanelOptions },
+  ctx: { client: PoolClient; virtualTime: Date; actor: GovActor; options: GovPanelOptions; causedBy?: string },
   requested: string | undefined,
   notice?: GovPanel['notice'],
 ): Promise<PanelBody> {
@@ -231,18 +232,47 @@ export async function buildPanel(
   // Quem não governa e pede uma visão do governo: a primeira pública, com not_governor (§5.2).
   if (!inOffice && !notice) notice = { code: 'not_governor', text: REJECT_TEXT.not_governor };
   if (requested && !registry.views.has(requested)) notice ??= { code: 'out_of_range', text: 'Visão desconhecida.' };
-  const vctx: PanelViewContext = { client: ctx.client, virtualTime: ctx.virtualTime, inOffice, decreeShiftBps: ctx.options.decreeShiftBps };
+  const vctx: PanelViewContext = {
+    client: ctx.client,
+    virtualTime: ctx.virtualTime,
+    inOffice,
+    decreeShiftBps: ctx.options.decreeShiftBps,
+    law: ctx.options.law ?? DEFAULT_GOV_OPTIONS,
+    governorMandateId: ctx.actor.governorMandateId,
+  };
   const def = registry.views.get(view)!;
   const built = await def.build(vctx);
   const nav: PanelOption[] = allowed
     .filter((v) => v !== view)
     .map((v) => ({ label: `Ver: ${registry.views.get(v)!.title}`, action: 'panel.view', params: { view: v } }));
   view = def.title;
+  // Barra do topo (Gabinete v2), em toda visão que já manda `data`.
+  const data = built.data ? { ...built.data, head: await headOf(ctx.client, ctx.virtualTime, inOffice, vctx.law, vctx.decreeShiftBps) } : undefined;
+  const checked = data ? govPanelDataSchema.safeParse(data) : null;
+  if (checked && !checked.success) {
+    // Fora do contrato: o painel segue só com o texto, mas fica registrado (bug do motor, não do jogador).
+    // Um alerta por visão por hora enquanto ninguém reconhecer: leituras repetidas não inundam a tabela.
+    await ctx.client.query(
+      `INSERT INTO system_alerts (kind, severity, caused_by, detail)
+       SELECT 'gov.panel_data_invalid', 'warning', $1, $2::jsonb
+        WHERE NOT EXISTS (SELECT 1 FROM system_alerts WHERE kind = 'gov.panel_data_invalid' AND acknowledged_at IS NULL
+                             AND detail->>'view' = $3 AND created_at > now() - interval '1 hour')`,
+      [
+        ctx.causedBy ?? `gov_panel:${def.title}`,
+        JSON.stringify({ view: data!.view, issues: checked.error.issues.slice(0, 5).map((i) => ({ path: i.path.join('.'), message: i.message })) }),
+        String(data!.view),
+      ],
+    );
+  }
   return {
     title: inOffice ? `Governo de San Andreas: ${view}` : `Governo de San Andreas: ${view} (leitura)`,
     sections: built.sections.slice(0, 8).map((s) => ({ title: s.title, rows: s.rows.slice(0, 40) })),
-    options: [...(built.options ?? []), ...nav].slice(0, 20),
+    // As abas nunca saem pelo limite de 20 opções: o corte é nas ações.
+    options: [...(built.options ?? []).slice(0, Math.max(0, 20 - nav.length)), ...nav].slice(0, 20),
     ...(notice ? { notice } : {}),
+    // Gabinete v2: o campo estruturado é opcional; se sair do contrato, o painel segue só com o texto.
+    // Vai o resultado do parse, não o objeto montado: campo fora do esquema nunca chega ao jogador.
+    ...(checked?.success ? { data: checked.data } : {}),
   };
 }
 
@@ -281,7 +311,7 @@ export async function handleGovAction(
   if (prior.rows[0]) return { kind: 'duplicate', panel: prior.rows[0].panel, ...(prior.rows[0].reason_code ? { reason: prior.rows[0].reason_code } : {}) };
 
   const actor = await resolveActor(client, event.citizenid);
-  const pctx = { client, virtualTime: event.virtualTime, actor, options };
+  const pctx = { client, virtualTime: event.virtualTime, actor, options, causedBy: `event:${event.id}` };
 
   if (event.action === 'panel.view') {
     const view = typeof event.params.view === 'string' ? event.params.view : undefined;

@@ -13,12 +13,14 @@
 local M = {}
 
 -- Ordem e rótulos das abas. `title` é o título da visão no motor (panel.ts / billsView.ts).
+-- `alt`: título da mesma visão num motor anterior ao Gabinete v2.
 M.VIEWS = {
     { key = 'summary', title = 'Resumo', tab = 'Resumo' },
+    { key = 'revenue', title = 'Receita', tab = 'Receita' },
     { key = 'fiscal', title = 'Fiscal', tab = 'Orçamento' },
     { key = 'bills', title = 'Projetos', tab = 'Projetos de lei' },
+    { key = 'poll', title = 'Opinião', alt = 'Pesquisa', tab = 'Opinião' },
     { key = 'people', title = 'Pessoas', tab = 'Pessoas' },
-    { key = 'poll', title = 'Pesquisa', tab = 'Pesquisa' },
 }
 
 local function trim(s) return (s:gsub('^%s+', ''):gsub('%s+$', '')) end
@@ -198,7 +200,11 @@ function M.build(panel, serial)
     local vm = { serial = serial, title = panel.title, head = head, view_title = view_title, readonly = readonly, tabs = {}, sections = {}, actions = {} }
 
     local current
-    for _, v in ipairs(M.VIEWS) do if v.title == view_title then current = v.key end end
+    for _, v in ipairs(M.VIEWS) do if v.title == view_title or (v.alt and v.alt == view_title) then current = v.key end end
+    -- Gabinete v2: o `data` diz a visão sem depender do título.
+    if type(panel.data) == 'table' and type(panel.data.view) == 'string' then
+        for _, v in ipairs(M.VIEWS) do if v.key == panel.data.view then current = v.key end end
+    end
     vm.view = current
 
     -- Abas: a atual mais cada `panel.view` com params.view; ordem fixa e, depois, as desconhecidas.
@@ -233,6 +239,9 @@ function M.build(panel, serial)
                 action = o.action,
                 group = GROUPS[o.action] or (math.tointeger(params.bill) and 'bill') or 'other',
                 bill = math.tointeger(params.bill),
+                -- Tipo da proposta (para o texto de confirmação na NUI); nada de regra aqui.
+                kind = type(params.kind) == 'string' and params.kind or nil,
+                tax = type(params.tax) == 'string' and params.tax or nil,
                 danger = o.action == 'bill.veto' or o.action == 'office.dismiss',
                 inputs = {},
             }
@@ -276,7 +285,68 @@ function M.build(panel, serial)
     if type(panel.notice) == 'table' then
         vm.notice = { code = panel.notice.code, text = panel.notice.text, ok = panel.notice.code == 'ok' }
     end
+    vm.dash = M.dash(panel.data, panel.options, by_bill)
     return vm
+end
+
+local function shallow(t)
+    local c = {}
+    for k, v in pairs(t) do c[k] = v end
+    return c
+end
+
+---Gabinete v2: os blocos do `data` (números já estruturados pelo motor) com as ligações às opções
+---do painel por ÍNDICE: o imposto à proposta que muda a alíquota dele, o orçamento ao decreto e às
+---propostas de gasto, cada projeto às suas ações. Sem `data`, nil (a tela usa as seções de texto).
+---@param data any
+---@param options table[]?
+---@param by_bill table<integer, integer[]>?
+---@return table?
+function M.dash(data, options, by_bill)
+    if type(data) ~= 'table' or type(data.blocks) ~= 'table' then return nil end
+    local function find(pred)
+        for i, o in ipairs(options or {}) do
+            if type(o) == 'table' and pred(o, type(o.params) == 'table' and o.params or {}) then return i end
+        end
+        return nil
+    end
+    local out = { view = data.view, blocks = {} }
+    -- Barra do topo: repassada como veio (o servidor já conferiu a forma).
+    if type(data.head) == 'table' then out.head = shallow(data.head) end
+    for _, b in ipairs(data.blocks) do
+        if type(b) == 'table' and type(b.kind) == 'string' then
+            local c = shallow(b)
+            local items = type(b.items) == 'table' and b.items or {}
+            if b.kind == 'taxes' then
+                c.items = {}
+                for _, it in ipairs(items) do
+                    local x = shallow(it)
+                    x.propose = find(function(o, p) return o.action == 'bill.propose' and p.kind == 'set_tax_rate' and p.tax == it.key end)
+                    c.items[#c.items + 1] = x
+                end
+            elseif b.kind == 'budget' then
+                c.decree = find(function(o) return o.action == 'budget.decree' end)
+                c.propose_total = find(function(o, p) return o.action == 'bill.propose' and p.kind == 'set_spending_total' end)
+                c.propose_shares = find(function(o, p) return o.action == 'bill.propose' and p.kind == 'set_budget_shares' end)
+            elseif b.kind == 'bills' then
+                c.items = {}
+                for _, it in ipairs(items) do
+                    local x = shallow(it)
+                    x.actions = (by_bill and math.tointeger(it.number) and by_bill[math.tointeger(it.number)]) or {}
+                    c.items[#c.items + 1] = x
+                end
+            elseif b.kind == 'people' then
+                c.items = {}
+                for _, it in ipairs(items) do
+                    local x = shallow(it)
+                    if type(it.phone) == 'string' then x.phone_digits = M.parse_phone(it.phone) end
+                    c.items[#c.items + 1] = x
+                end
+            end
+            out.blocks[#out.blocks + 1] = c
+        end
+    end
+    return out
 end
 
 ---Opção do painel pelo índice que a NUI devolveu (inteiro dentro da lista; senão nil).
