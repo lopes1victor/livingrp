@@ -78,7 +78,7 @@ Princípios técnicos (derivados do documento §4 e §13):
 
 Depois: Fase 3 (população híbrida), 4 (economia/social), 5 (política/justiça/imprensa; o governador condenado cumpre pena curta na cela e nunca fica inelegível, ADR 0009 §7; a vida pessoal do governador entra em ondas: equipe e agenda, depois família, finanças pessoais e corrupção, conforme o BACKLOG), 6 (expansão).
 - Fase 5, agressão autônoma e imersão (ADR 0013): NPCs nunca falam como NPC; a violência é decidida por regras em degraus, com tetos e consequência pela justiça do ADR 0009, e a morte do jogador segue o fluxo do Qbox, sem morte permanente. Fatias AGR-01..05 no BACKLOG.
-- Fase 5, catálogo de leis e simulação de comportamento (ADR 0014): leis por área, em levas. A Leva 1 só mexe em parâmetros que já existem (penas, preventiva, prazos, policiais, porte de armas, despejo, imigração); a Leva 2a traz impostos detalhados e transferências pagas pelo tesouro; a Leva 2b traz as funções de decisão, as normas de conduta (toque de recolher como referência) e a primeira função de crime (furto); a Leva 3+ traz os sistemas grandes. Itens F5-30..F5-40 no BACKLOG.
+- Fase 5, catálogo de leis e simulação de comportamento (ADR 0014): leis por área, em levas. A Leva 1 só mexe em parâmetros que já existem (penas, preventiva, prazos, policiais, despejo, imigração; o porte de armas vem depois da AGR-08); a Leva 2a traz impostos detalhados e transferências pagas pelo tesouro; a Leva 2b traz as funções de decisão, as normas de conduta (toque de recolher como referência) e a primeira função de crime (furto); a Leva 3+ traz os sistemas grandes. Itens F5-30..F5-40 no BACKLOG.
 
 ## 5. Critérios de aceitação do slice (check de produto)
 
