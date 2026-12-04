@@ -695,6 +695,31 @@ C = {
 }
 
 ---------------------------------------------------------------------------
+-- Consulta para a conversa presencial (server/talk.lua)
+---------------------------------------------------------------------------
+---NPCs com ped vivo: { citizen_id, coords }.
+function M.npcs()
+    local out = {}
+    for cid, entry in pairs(entries) do
+        local ped = entry.ped
+        if ped and DoesEntityExist(ped) then
+            local c = GetEntityCoords(ped)
+            out[#out + 1] = { citizen_id = cid, coords = { x = c.x, y = c.y, z = c.z } }
+        end
+    end
+    return out
+end
+
+---Net id do ped do NPC (nil se não está materializado).
+---@param citizen_id string
+---@return integer?
+function M.ped_net_of(citizen_id)
+    local entry = entries[citizen_id]
+    if entry and entry.ped and DoesEntityExist(entry.ped) then return NetworkGetNetworkIdFromEntity(entry.ped) end
+    return nil
+end
+
+---------------------------------------------------------------------------
 -- Início
 ---------------------------------------------------------------------------
 ---@param d { dispatcher: table, emit: function, log: function, store: table, get_source: fun(cid: string): integer?, position_interval_ms: integer }

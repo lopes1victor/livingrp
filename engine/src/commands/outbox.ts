@@ -248,6 +248,7 @@ export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
   // motor finalizar o comando como falha.
   'npc.dematerialize': 300,
   'phone.send_message': 60,
+  'npc.say': 30, // legenda no cliente: a ponte responde na hora
   'phone.suggest_contact': 30, // a ponte desiste do cliente em lw_phone_contact_timeout_ms (10 s)
   'money.charge_player': 300,
   'money.pay_player': 300,

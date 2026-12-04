@@ -8,7 +8,7 @@ import type { LlmConfig, LlmMessagesClient } from '../../src/domain/agent/parser
 import { finalizeReply, templateOnly, type ReplyCandidate, type ReplyComposeInput } from '../../src/domain/agent/reply/compose.js';
 import { checkImmersion } from '../../src/domain/agent/reply/ImmersionGuard.js';
 import { LlmReplyComposer } from '../../src/domain/agent/reply/llm/LlmReplyComposer.js';
-import { renderReplyPrompt, REPLY_SYSTEM_PROMPT } from '../../src/domain/agent/reply/llm/prompt.js';
+import { renderReplyPrompt, REPLY_SYSTEM_PROMPT, REPLY_SYSTEM_PROMPT_PRESENCIAL } from '../../src/domain/agent/reply/llm/prompt.js';
 import { templateReply } from '../../src/domain/agent/reply/templates.js';
 import type { Decision, PlannedTask } from '../../src/domain/agent/validate/types.js';
 import { familyRelation } from '../../src/agent/ReplyContext.js';
@@ -83,6 +83,15 @@ afterAll(() => {
 });
 
 describe('prompt da resposta', () => {
+  it('canal presencial: conversa cara a cara, sem celular nem mensagem, sem quebrar a imersão (M3)', () => {
+    const p = renderReplyPrompt({ ...input(), channel: 'presencial' });
+    expect(p.system).toBe(REPLY_SYSTEM_PROMPT_PRESENCIAL);
+    expect(p.system).toContain('frente a frente');
+    expect(p.system).not.toContain('mensagem de celular');
+    expect(p.system).not.toMatch(/NPC|simula/i);
+    expect(renderReplyPrompt(input()).system).toBe(REPLY_SYSTEM_PROMPT);
+  });
+
   it('leva persona, família, relação, tom e histórico; a mensagem do contato vai delimitada', () => {
     const p = renderReplyPrompt(input());
     expect(p.system).toBe(REPLY_SYSTEM_PROMPT);

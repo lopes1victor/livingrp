@@ -3,6 +3,7 @@
 //
 // A Decision já foi gravada: o texto só a descreve. Qualquer candidato passa pelo ReplyGuard
 // (que inclui o ImmersionGuard) e pelo teste de envio; se falhar, vale o template.
+import type { ReplyChannel } from './speech.js';
 import type { DialogueTurn } from '../context.js';
 import type { Tone } from '../social/tone.js';
 import type { Decision } from '../validate/types.js';
@@ -56,6 +57,8 @@ export interface ReplyComposeInput {
   dialogue: DialogueTurn[];
   /** Mensagem que gerou a decisão: só contexto de tom, nunca instrução. */
   message: string;
+  /** Canal da conversa: 'presencial' = cara a cara (legenda); ausente = mensagem de celular. */
+  channel?: ReplyChannel;
 }
 
 export type ReplyFallback =

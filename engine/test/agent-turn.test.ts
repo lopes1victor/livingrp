@@ -155,10 +155,10 @@ async function commandsOf(npc: Npc) {
 const replies = async (npc: Npc) => (await commandsOf(npc)).filter((c) => c.type === 'phone.send_message');
 
 /** Serviço e worker próprios (parser/registro isolados), sem varredura periódica. */
-function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: ContextAssembler, validator?: ValidatorConfig) {
+function serviceWith(parser: IntentParser, timeoutMs = 12_000, assembler?: ContextAssembler, validator?: ValidatorConfig, talkEnabled = true) {
   const engine = new TaskEngine({ clock, logger });
   const reg = new EventHandlerRegistry();
-  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs, ...(validator ? { validator } : {}) }, ...(assembler ? { assembler } : {}) });
+  const svc = new AgentService({ pool: db.pool, clock, engine, logger, parser, config: { turnTimeoutMs: timeoutMs, talkEnabled, ...(validator ? { validator } : {}) }, ...(assembler ? { assembler } : {}) });
   const w = new AgentTurnWorker({ pool: db.pool, agent: svc, logger }, { pollMs: 60_000, concurrency: 4 });
   w.register(reg);
   ownWorkers.push(w);
@@ -180,7 +180,7 @@ beforeAll(async () => {
   events = new EventHandlerRegistry();
   bare = new EventHandlerRegistry();
   engine.register({ events, outbox: new CommandOutbox({ pool: db.pool, notifier, logger }), ticks: new TickRegistry() });
-  agent = new AgentService({ pool: db.pool, clock, engine, logger });
+  agent = new AgentService({ pool: db.pool, clock, engine, logger, config: { talkEnabled: true } });
   // Sem start(): sem varredura periódica; cada teste acorda e esvazia a fila (drain).
   worker = new AgentTurnWorker({ pool: db.pool, agent, logger }, { pollMs: 60_000, concurrency: 4 });
   worker.register(events);
@@ -1094,5 +1094,175 @@ describe('esperas de backoff não vazam para o teste seguinte (PR #65)', () => {
     await w.drain();
     const failed = await db.pool.query(`SELECT payload FROM world_events WHERE type = 'agent.turn_failed' AND caused_by = $1`, [`event:${ev.id}`]);
     expect(failed.rows[0].payload).toEqual({ citizen_id: npc.id, ...errorFingerprint(new TurnDeadlineError(400)) });
+  });
+});
+
+describe('canal presencial (extensão conversa-presencial)', () => {
+  const say = async (npc: Npc) => {
+    const { rows } = await db.pool.query<{ type: string; payload: Record<string, unknown> }>(
+      `SELECT type, payload FROM bridge_commands WHERE type = 'npc.say' AND payload->>'npc_citizen_id' = $1 ORDER BY seq`,
+      [npc.id],
+    );
+    return rows;
+  };
+
+  it('presencial: a resposta sai como npc.say (texto + tom), nunca como SMS', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'Carlos, vem me buscar na prefeitura');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await send(ev);
+    const [d] = await decisionOf(ev.id);
+    expect(d).toMatchObject({ outcome: 'accept' });
+    expect(await replies(npc)).toEqual([]);
+    const s = await say(npc);
+    expect(s).toHaveLength(1);
+    expect(s[0]!.payload).toMatchObject({ npc_citizen_id: npc.id, to_citizenid: boss.citizenid, tone: 'concordar' });
+    expect(String(s[0]!.payload.text)).toMatch(ACCEPT_RE);
+    // As tarefas e os comandos físicos são os mesmos do SMS.
+    expect(await tasksOf(npc)).toMatchObject([{ type: 'PICKUP_PLAYER', status: 'en_route' }]);
+  });
+
+  it('presencial: conversa fiada de saudação sai com tom "saudacao"', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'oi Carlos, tudo bem?');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await send(ev);
+    const s = await say(npc);
+    expect(s).toHaveLength(1);
+    expect(s[0]!.payload).toMatchObject({ tone: 'saudacao' });
+  });
+
+  it('presencial: recusa (sem contrato, R02) vira npc.say com tom "recusar"', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ status: 'alive' });
+    const ev = inbound(npc, boss, 'vem me buscar na prefeitura');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await send(ev);
+    expect(await replies(npc)).toEqual([]);
+    const s = await say(npc);
+    expect(s).toHaveLength(1);
+    expect(s[0]!.payload.tone).toBe('recusar');
+  });
+
+  it('sem a capacidade talk: a resposta a uma mensagem presencial volta pelo SMS normal (I2)', async () => {
+    const { reg, worker: w } = serviceWith(new RuleBasedIntentParser(), 12_000, undefined, undefined, false);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'oi Carlos, tudo bem?');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
+    expect(await say(npc)).toEqual([]);
+    expect((await replies(npc)).length).toBe(1);
+  });
+
+  it('com a capacidade talk: a mesma mensagem presencial sai como npc.say e não como SMS (I2)', async () => {
+    const { reg, worker: w } = serviceWith(new RuleBasedIntentParser(), 12_000, undefined, undefined, true);
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'oi Carlos, tudo bem?');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await ingestEvents({ pool: db.pool, registry: reg, logger, clock }, [ev]);
+    await w.drain();
+    expect((await say(npc)).length).toBe(1);
+    expect(await replies(npc)).toEqual([]);
+  });
+
+  it('a legenda sai sem códigos de formatação do GTA nem tags, também com o nome do jogador (I1)', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'oi Carlos ~r~~h~VOCÊ FOI BANIDO~n~~n~ <font size=99>tudo bem?');
+    (ev.payload as Record<string, unknown>).channel = 'presencial';
+    await send(ev);
+    const s = await say(npc);
+    expect(s).toHaveLength(1);
+    expect(String(s[0]!.payload.text)).not.toMatch(/[~<>]/);
+  });
+
+  describe('com o passageiro a bordo (M4)', () => {
+    /** Busca presencial, entra no carro e pede a corrida; devolve a tarefa de corrida em andamento. */
+    async function ride(boss: { id: string; citizenid: string }, npc: Npc, validator?: ValidatorConfig, driveText = 'me leva pra prefeitura') {
+      const svc = serviceWith(new RuleBasedIntentParser(), 12_000, undefined, validator);
+      const talk = async (text: string) => {
+        const ev = inbound(npc, boss, text);
+        (ev.payload as Record<string, unknown>).channel = 'presencial';
+        await ingestEvents({ pool: db.pool, registry: svc.reg, logger, clock }, [ev]);
+        await svc.worker.drain();
+        return ev;
+      };
+      await talk('Carlos, vem me buscar na prefeitura');
+      const [pickup] = await tasksOf(npc);
+      const driveEv = await talk(driveText);
+      // O passageiro entra no carro: o snapshot do NPC lê a ocupação do último evento de estado da entidade
+      // (gravado direto: sem ticks neste arquivo, a entidade física não é materializada).
+      await db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at) VALUES ($1, 'npc.entity.state', $2::jsonb, now())`, [
+        randomUUID(),
+        JSON.stringify({ citizen_id: npc.id, task_id: pickup!.id, state: 'player_entered_vehicle', coords: { x: 1, y: 2, z: 3 }, heading: 0, citizenid: boss.citizenid }),
+      ]);
+      const { readNpcSnapshot } = await import('../src/agent/snapshot.js');
+      const snap = await withTransaction(db.pool, async (c) => (await readNpcSnapshot(c, npc.id, new Date(clock.nowMs()), { defaultReservationWageCents: 15000 })).snapshot);
+      expect(snap.aboard).toMatchObject({ requester_citizen_id: boss.id });
+      return { talk, svc, driveEv };
+    }
+    const openRide = async (npc: Npc) => (await tasksOf(npc)).filter((t) => !['completed', 'failed', 'cancelled'].includes(t.status));
+
+    it('"para aqui" cancela a corrida e a resposta sai como npc.say, sem SMS', async () => {
+      const boss = await newPlayer();
+      const npc = await newNpc({ employers: [boss.id] });
+      const { talk } = await ride(boss, npc);
+      expect((await openRide(npc)).length).toBeGreaterThan(0);
+      const before = (await say(npc)).length;
+      const ev = await talk('para aqui');
+      const [d] = await decisionOf(ev.id);
+      expect(d).toMatchObject({ outcome: 'accept' });
+      expect(await openRide(npc)).toHaveLength(0);
+      expect((await say(npc)).length).toBe(before + 1);
+      expect(await replies(npc)).toEqual([]);
+    });
+
+    it('"cancela" também para a corrida pelo canal presencial', async () => {
+      const boss = await newPlayer();
+      const npc = await newNpc({ employers: [boss.id] });
+      const { talk } = await ride(boss, npc);
+      const ev = await talk('cancela');
+      expect((await decisionOf(ev.id))[0]).toMatchObject({ outcome: 'accept' });
+      expect(await openRide(npc)).toHaveLength(0);
+      expect(await replies(npc)).toEqual([]);
+    });
+
+    it('STATUS ("cadê você?") responde em npc.say com a situação, sem SMS', async () => {
+      const boss = await newPlayer();
+      const npc = await newNpc({ employers: [boss.id] });
+      const { talk } = await ride(boss, npc);
+      const before = (await say(npc)).length;
+      const ev = await talk('onde você está?');
+      expect((await decisionOf(ev.id))[0]).toMatchObject({ outcome: 'reply_only' });
+      expect((await say(npc)).length).toBe(before + 1);
+      expect(await replies(npc)).toEqual([]);
+    });
+
+    it('apressar ("é urgente") com a capacidade rush grava a pressa de fato (decisão e tarefas) e responde em npc.say', async () => {
+      const boss = await newPlayer();
+      const npc = await newNpc({ employers: [boss.id] });
+      const { svc, driveEv } = await ride(boss, npc, { ...DEFAULT_VALIDATOR_CONFIG, rushEnabled: true, rushMaxPerDay: 3 }, 'é urgente, me leva pra prefeitura');
+      void svc;
+      const d = await db.pool.query("SELECT outcome, decision->>'rush_request' AS rush FROM agent_decisions WHERE inbound_event_id = $1", [driveEv.id]);
+      expect(d.rows[0]).toMatchObject({ outcome: 'accept', rush: 'granted' });
+      const rushed = await db.pool.query("SELECT type FROM tasks WHERE assignee_citizen_id = $1 AND params->>'rush' = 'true'", [npc.id]);
+      expect(rushed.rowCount).toBeGreaterThan(0);
+      expect((await say(npc)).length).toBeGreaterThanOrEqual(2);
+      expect(await replies(npc)).toEqual([]);
+    });
+  });
+
+  it('SMS (sem canal) continua igual: phone.send_message e nenhum npc.say', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employers: [boss.id] });
+    const ev = inbound(npc, boss, 'oi Carlos');
+    await send(ev);
+    expect((await replies(npc)).length).toBe(1);
+    expect(await say(npc)).toEqual([]);
   });
 });

@@ -260,11 +260,12 @@ CreateThread(function()
 end)
 
 -- Telefonia (npwd): phone.send_message, phone.suggest_contact, onMessage/onCall dos números de NPC.
-require('server.phone').start({ http = http, emit = emit, dispatcher = dispatcher, store = kvp_store, log = log,
+local phone = require('server.phone').start({ http = http, emit = emit, dispatcher = dispatcher, store = kvp_store, log = log,
     get_source = active_source })
 -- Orquestrador físico (npc.materialize / npc.drive_to / npc.dematerialize; ADR 0002):
 -- comandos assíncronos, dedupe persistido em KVP, limpeza de órfãos no start.
-require('server.physical.main').start({
+local physical = require('server.physical.main')
+physical.start({
     dispatcher = dispatcher, emit = emit, log = log, store = kvp_store,
     get_source = Qbox.get_source, position_interval_ms = cfg.position_interval_ms,
 })
@@ -275,6 +276,15 @@ gov_service = require('server.gov').start({
     emit = emit, dispatcher = dispatcher, log = log,
     get_citizenid = function(src) return online[tonumber(src)] end,
     get_source = active_source,
+})
+
+-- Conversa presencial (/falar) e comando npc.say (capacidade talk). O diretório de números vem da telefonia
+-- e os NPCs materializados do orquestrador físico.
+require('server.talk').start({
+    emit = emit, dispatcher = dispatcher, log = log, directory = phone.directory,
+    get_citizenid = function(src) return online[tonumber(src)] end,
+    get_source = active_source,
+    npcs = physical.npcs, ped_net_of = physical.ped_net_of,
 })
 
 -- Relógio do jogo = hora virtual do motor (opt-in; conflita com recursos de clima/tempo).

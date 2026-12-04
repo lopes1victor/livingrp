@@ -113,7 +113,7 @@ export async function collectMetrics(
     q<{ type: string; status: string; detail: string | null; n: string }>(
       `SELECT type, status, ${detailBase("result->>'detail'")} AS detail, count(*) AS n
          FROM bridge_commands
-        WHERE type LIKE 'npc.%' AND status IN ('failed', 'rejected') AND completed_at > now() - make_interval(secs => $1)
+        WHERE type LIKE 'npc.%' AND type <> 'npc.say' AND status IN ('failed', 'rejected') AND completed_at > now() - make_interval(secs => $1)
         GROUP BY 1, 2, 3 ORDER BY 4 DESC`,
       [w],
     ),

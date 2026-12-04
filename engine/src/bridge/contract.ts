@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { npcPhoneSchema } from '../domain/citizens/phone.js';
+import { REPLY_CHANNELS, SPEECH_TONES } from '../domain/agent/reply/speech.js';
 
 /**
  * Esquemas zod do contrato motor ↔ ponte (docs/CONTRACT.md v0.5, §1 e §2; o painel do governo,
@@ -122,6 +123,8 @@ export const eventPayloadSchemas = {
       to_number: z.string().min(1).max(32),
       text: z.string().max(2000),
       has_embed: z.boolean().default(false),
+      // conversa-presencial: 'presencial' = o jogador falou com o NPC materializado (caixa de texto na ponte). Ausente = 'sms'.
+      channel: z.enum(REPLY_CHANNELS).optional(),
       npwd_conversation_id: z.union([z.string().max(64), z.number().int()]).optional(),
       npwd_message_id: z.union([z.string().max(64), z.number().int()]).optional(),
     })
@@ -333,6 +336,15 @@ export const commandPayloadSchemas = {
     to_number: playerNumber,
     text: bridgeText(500),
   }),
+  // conversa-presencial: fala presencial do NPC materializado: legenda nativa + fala ambiente escolhida pelo tom.
+  // O NPC vai em `npc_citizen_id` (e não `citizen_id`) de propósito: não é comando físico e não
+  // entra na regra de "um comando físico por cidadão" (consultas LIKE 'npc.%' + citizen_id).
+  'npc.say': z.object({
+    npc_citizen_id: z.uuid(),
+    to_citizenid: cmdCitizenid,
+    text: bridgeText(500),
+    tone: z.enum(SPEECH_TONES),
+  }),
   // v0.1: sugere o contato do NPC no celular (o jogador confirma no app Contatos).
   'phone.suggest_contact': z.object({
     to_citizenid: cmdCitizenid,
@@ -432,6 +444,7 @@ export const commandResultDataSchemas = {
   }),
   'phone.send_message': z.looseObject({ delivered: z.boolean(), online: z.boolean().optional(), ...uncertainFlag }),
   'phone.suggest_contact': z.looseObject({ shown: z.boolean() }),
+  'npc.say': z.looseObject({ shown: z.boolean(), spoke: z.boolean().optional() }),
   'money.charge_player': z.looseObject({ charged: z.boolean(), ...uncertainFlag }),
   'money.pay_player': z.looseObject({ paid: z.boolean(), ...uncertainFlag }),
   'gov.panel': z.looseObject({ shown: z.boolean() }),
