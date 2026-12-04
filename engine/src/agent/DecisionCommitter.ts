@@ -21,7 +21,7 @@ import { errorFingerprint } from '../observability/error-fingerprint.js';
 import type { Logger } from 'pino';
 import { commandPayloadSchemas, type EventPayload } from '../bridge/contract.js';
 import type { VirtualClock } from '../clock/clock.js';
-import { classifyTone, type ReplyChannel, type SpeechTone } from '../domain/agent/reply/speech.js';
+import { classifyTone, sanitizeCaption, type ReplyChannel, type SpeechTone } from '../domain/agent/reply/speech.js';
 import { enqueueCommand, InvalidCommandError, logEnqueued, type EnqueueInput } from '../commands/outbox.js';
 import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from '../db.js';
 import {
@@ -88,6 +88,11 @@ export interface AgentConfig {
    * respondida (marcador agent.inbound_ignored, reason inbound_stale). Também é a janela da fila.
    */
   inboundMaxAgeS: number;
+  /**
+   * Capacidade `talk` da ponte (LW_BRIDGE_CAPABILITIES): só com ela a resposta do canal presencial sai como
+   * `npc.say`; sem ela volta pelo SMS normal.
+   */
+  talkEnabled: boolean;
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -96,6 +101,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   defaultReservationWageCents: 15_000,
   turnTimeoutMs: 20_000,
   inboundMaxAgeS: 3600,
+  talkEnabled: false,
 };
 
 /** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
@@ -297,7 +303,7 @@ export function replyCommand(
   tone: SpeechTone = 'neutro',
 ): Pick<EnqueueInput, 'type' | 'payload'> {
   if (channel === 'presencial') {
-    return { type: 'npc.say', payload: { npc_citizen_id: npcId, to_citizenid: addr.to_citizenid, text, tone } };
+    return { type: 'npc.say', payload: { npc_citizen_id: npcId, to_citizenid: addr.to_citizenid, text: sanitizeCaption(text), tone } };
   }
   return { type: 'phone.send_message', payload: { ...addr, text } };
 }
@@ -328,6 +334,11 @@ export class AgentService {
   private readonly rules: IntentParser;
   private readonly assembler: ContextAssembler;
   private readonly cfg: AgentConfig;
+
+  /** Canal efetivo da resposta: o presencial só vale com a capacidade `talk`; senão volta pelo SMS. */
+  private channelOf(msg: { channel?: ReplyChannel | undefined }): ReplyChannel | undefined {
+    return msg.channel === 'presencial' && this.cfg.talkEnabled ? 'presencial' : undefined;
+  }
   private readonly resolver: IntentResolver;
   private readonly social: SocialActRules;
   private readonly relCfg: RelConfig;
@@ -548,6 +559,7 @@ export class AgentService {
           npc_citizen_id: row.citizen_id,
           now_virtual: row.virtual_time.toISOString(),
           decision: d,
+          ...(t.channel ? { channel: t.channel } : {}),
           template: templateReply(d, ctx),
           persona: data.persona,
           speaker: data.speaker,
@@ -631,7 +643,7 @@ export class AgentService {
       const addr = replyAddress(msg.to_number, msg.from_citizenid, msg.from_number);
       if (addr) {
         await this.send(client, {
-          ...replyCommand(msg.channel, npcId, addr, AGGREGATED_REPLY, 'recusar'),
+          ...replyCommand(this.channelOf(msg), npcId, addr, AGGREGATED_REPLY, 'recusar'),
           causedBy: `event:${eventId}`,
           idempotencyKey: `event:${eventId}:npc_aggregated`,
         });
@@ -815,7 +827,7 @@ export class AgentService {
     const reply = selectReply(decision, { decision_id: decisionId, requester_label: req.label, npc_name: snapshot.display_name }, undefined, this.deps.metrics);
     assertSendable({ ...addr, text: reply.text });
     // Canal e tom da resposta (regra): gravados com a decisão, a recomposição não relê nada.
-    if (msg.channel === 'presencial') {
+    if (this.channelOf(msg) === 'presencial') {
       replyTarget.channel = 'presencial';
       replyTarget.tone = classifyTone(decision, spokenText(msg.text));
     }
@@ -959,7 +971,7 @@ export class AgentService {
       const addr = replyAddress(msg.to_number, msg.from_citizenid, msg.from_number);
       if (addr) {
         await this.send(client, {
-          ...replyCommand(msg.channel, npcId, addr, TURN_FAILED_REPLY, 'neutro'),
+          ...replyCommand(this.channelOf(msg), npcId, addr, TURN_FAILED_REPLY, 'neutro'),
           causedBy: `event:${eventId}`,
           idempotencyKey: `event:${eventId}:turn_failed`,
         });

@@ -30,3 +30,17 @@ export function classifyTone(decision: Decision, inboundText: string): SpeechTon
   }
   return 'neutro';
 }
+
+/**
+ * Legenda segura: remove os códigos de formatação do GTA (~r~, ~n~, ~INPUT_PICKUP~, ...) e os sinais < > (tags
+ * <font>/<C>) antes de a ponte quebrar a legenda. O texto pode ecoar o jogador (ou o nome dele nos templates).
+ * Nunca devolve vazio: sem nada legível, reticências.
+ */
+export function sanitizeCaption(text: string): string {
+  const clean = text
+    .replace(/~[^~]*~/g, ' ')
+    .replace(/[~<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return clean === '' ? '...' : clean;
+}

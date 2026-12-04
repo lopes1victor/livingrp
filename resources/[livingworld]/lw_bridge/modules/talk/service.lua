@@ -1,4 +1,4 @@
--- Conversa presencial, jogador -> NPC (extensão conversa-presencial): escolhe o NPC alvo, valida o texto e monta o
+-- Conversa presencial, jogador -> NPC (capacidade talk): escolhe o NPC alvo, valida o texto e monta o
 -- evento phone.message.inbound com channel "presencial" (mesmo pipeline do agente que o SMS usa).
 -- Lógica pura: posições, jogador e relógio vêm injetados; as natives ficam em server/talk.lua.
 local Number = require 'modules.phone.number'
@@ -21,19 +21,43 @@ end
 ---@param entry_of fun(citizen_id: string): table? entrada { number, citizen_id, display_name } do diretório
 ---@param range_m? number
 ---@return table? target { citizen_id, entry, distance_m }
+---@return boolean unlisted há NPC materializado no alcance, mas sem número no diretório (não dá para conversar)
 function M.pick_target(player_coords, candidates, entry_of, range_m)
     range_m = range_m or M.DEFAULT_RANGE_M
     local best
+    local unlisted = false
     for _, c in ipairs(candidates or {}) do
         if type(c.coords) == 'table' then
             local d = dist(player_coords, c.coords)
             local entry = d <= range_m and entry_of(c.citizen_id) or nil
             if entry and (not best or d < best.distance_m or (d == best.distance_m and c.citizen_id < best.citizen_id)) then
                 best = { citizen_id = c.citizen_id, entry = entry, distance_m = d }
+            elseif d <= range_m and not entry then
+                unlisted = true
             end
         end
     end
-    return best
+    return best, unlisted
+end
+
+---Distância até o NPC da sessão (e a entrada dele), só se ele continua materializado e dentro do alcance.
+---No envio NÃO se escolhe de novo o mais próximo: outro NPC mais perto não invalida a conversa já aberta.
+---@param player_coords table
+---@param candidates { citizen_id: string, coords: table }[]
+---@param entry_of fun(citizen_id: string): table?
+---@param citizen_id string NPC da sessão
+---@param range_m number alcance + folga
+---@return table? target { citizen_id, entry, distance_m }
+function M.session_target(player_coords, candidates, entry_of, citizen_id, range_m)
+    for _, c in ipairs(candidates or {}) do
+        if c.citizen_id == citizen_id and type(c.coords) == 'table' then
+            local d = dist(player_coords, c.coords)
+            local entry = d <= range_m and entry_of(c.citizen_id) or nil
+            if entry then return { citizen_id = c.citizen_id, entry = entry, distance_m = d } end
+            return nil
+        end
+    end
+    return nil
 end
 
 ---Evento phone.message.inbound do canal presencial.

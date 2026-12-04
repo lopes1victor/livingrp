@@ -15,6 +15,8 @@ export function correlationFromPayload(payload: unknown): { citizen_id?: string;
   const p = payload as Record<string, unknown>;
   const out: { citizen_id?: string; task_id?: string; command_id?: string; citizenid?: string } = {};
   if (typeof p.citizen_id === 'string' && UUID.test(p.citizen_id)) out.citizen_id = p.citizen_id;
+  // npc.say usa npc_citizen_id (para não entrar nas consultas de comando físico em voo, que filtram citizen_id).
+  else if (typeof p.npc_citizen_id === 'string' && UUID.test(p.npc_citizen_id)) out.citizen_id = p.npc_citizen_id;
   if (typeof p.task_id === 'string' && UUID.test(p.task_id)) out.task_id = p.task_id;
   if (typeof p.command_id === 'string' && UUID.test(p.command_id)) out.command_id = p.command_id;
   // citizenid do Qbox (jogador): identificador do jogo, não dado pessoal; ajuda a juntar eventos do jogador.

@@ -1,4 +1,4 @@
--- Conversa presencial (extensão conversa-presencial): npc.say (tom -> fala, quebra da legenda) e o evento de entrada.
+-- Conversa presencial (capacidade talk): npc.say (tom -> fala, quebra da legenda) e o evento de entrada.
 local Speech = require 'modules.talk.speech'
 local Talk = require 'modules.talk.service'
 local Directory = require 'modules.phone.directory'
@@ -181,5 +181,100 @@ describe('npc.say no despachante', function()
         assert.are.equal('report', action)
         assert.are.equal('ok', r.status)
         assert.is_true(r.data.shown)
+    end)
+end)
+
+describe('legenda segura (I1)', function()
+    local ok = { npc_citizen_id = NPC, to_citizenid = 'ABC123', tone = 'neutro' }
+    local function plan_of(text, name)
+        local p = {}
+        for k, v in pairs(ok) do p[k] = v end
+        p.text = text
+        return Speech.plan(assert(Speech.parse_say(p)), name)
+    end
+
+    it('remove ~r~, ~n~, ~INPUT_PICKUP~ e as tags <font>/<C> antes de quebrar', function()
+        assert.are.equal('VOCÊ FOI BANIDO', Speech.sanitize('~r~~h~VOCÊ FOI BANIDO~n~~n~~n~'))
+        assert.are.equal('aperta agora', Speech.sanitize('aperta ~INPUT_PICKUP~ agora'))
+        assert.is_nil(Speech.sanitize("<font size='99'>oi<C>"):find('[<>~]'))
+        assert.are.equal('...', Speech.sanitize('~r~ ~ <>'))
+        assert.are.equal(Speech.sanitize(Speech.sanitize('a ~r~ b')), Speech.sanitize('a ~r~ b'))
+    end)
+
+    it('nenhuma parte da legenda tem ~ ou <>, mesmo com código colado em texto longo', function()
+        local text = ('palavra ~r~'):rep(40) .. "~INPUT_PICKUP~ <font size='99'>fim~n~"
+        for _, part in ipairs(plan_of(text).parts) do
+            assert.is_nil(part.text:find('[~<>]'), part.text)
+            assert.is_true(#part.text <= Speech.CAPTION_MAX_BYTES)
+        end
+    end)
+
+    it('o corte de 90 bytes não parte caractere UTF-8', function()
+        for _, part in ipairs(plan_of(('ç'):rep(200)).parts) do
+            assert.is_truthy(utf8.len(part.text), part.text)
+            assert.is_true(#part.text <= Speech.CAPTION_MAX_BYTES)
+        end
+    end)
+
+    it('parse_say já entrega o texto sanitizado', function()
+        local say = assert(Speech.parse_say({ npc_citizen_id = NPC, to_citizenid = 'ABC123', tone = 'neutro', text = 'oi ~r~chefe~s~' }))
+        assert.are.equal('oi chefe', say.text)
+    end)
+end)
+
+describe('nome de quem fala na legenda (B3)', function()
+    local say = { npc_citizen_id = NPC, to_citizenid = 'ABC123', tone = 'neutro' }
+    it('prefixa cada parte com "Nome: " e respeita os 90 bytes', function()
+        say.text = ('frase longa de teste. '):rep(12)
+        local plan = Speech.plan(say, 'Carlos')
+        assert.is_true(#plan.parts > 1)
+        for _, p in ipairs(plan.parts) do
+            assert.are.equal('Carlos: ', p.text:sub(1, 8))
+            assert.is_true(#p.text <= Speech.CAPTION_MAX_BYTES)
+        end
+    end)
+    it('nome com código de formatação, vazio ou enorme não quebra nada', function()
+        say.text = 'oi'
+        assert.are.equal('Carlos: oi', Speech.plan(say, '~r~Carlos').parts[1].text)
+        assert.are.equal('oi', Speech.plan(say, '~~').parts[1].text)
+        local long = Speech.plan(say, ('é'):rep(60)).parts[1].text
+        assert.is_truthy(utf8.len(long))
+        assert.is_true(#long <= Speech.CAPTION_MAX_BYTES)
+    end)
+end)
+
+describe('alvo da conversa: sessão e NPC sem número (M1, M2)', function()
+    local dir = Directory.new()
+    local other = '11111111-1111-4111-8111-111111111111'
+    dir:replace({
+        { number = '5550000001', citizen_id = NPC, display_name = 'Carlos' },
+        { number = '5550000002', citizen_id = other, display_name = 'Marta' },
+    })
+    local entry_of = function(cid) return dir:by_citizen(cid) end
+    local me = { x = 0.0, y = 0.0, z = 30.0 }
+
+    it('no envio vale o NPC da sessão, mesmo com outro NPC mais perto', function()
+        local npcs = {
+            { citizen_id = NPC, coords = { x = 4.0, y = 0.0, z = 30.0 } },
+            { citizen_id = other, coords = { x = 1.5, y = 0.0, z = 30.0 } },
+        }
+        assert.are.equal(other, Talk.pick_target(me, npcs, entry_of, 5.0).citizen_id)
+        local t = Talk.session_target(me, npcs, entry_of, NPC, 5.0 + Talk.SEND_SLACK_M)
+        assert.are.equal(NPC, t.citizen_id)
+    end)
+
+    it('o NPC da sessão que saiu do alcance ou sumiu não é alvo', function()
+        local far = { { citizen_id = NPC, coords = { x = 20.0, y = 0.0, z = 30.0 } } }
+        assert.is_nil(Talk.session_target(me, far, entry_of, NPC, 8.0))
+        assert.is_nil(Talk.session_target(me, {}, entry_of, NPC, 8.0))
+    end)
+
+    it('NPC materializado sem número no alcance é sinalizado (mensagem própria)', function()
+        local ghost = '22222222-2222-4222-8222-222222222222'
+        local t, unlisted = Talk.pick_target(me, { { citizen_id = ghost, coords = { x = 1.0, y = 0.0, z = 30.0 } } }, entry_of, 5.0)
+        assert.is_nil(t)
+        assert.is_true(unlisted)
+        local _, none = Talk.pick_target(me, {}, entry_of, 5.0)
+        assert.is_false(none)
     end)
 end)

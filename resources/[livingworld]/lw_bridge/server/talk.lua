@@ -1,4 +1,4 @@
--- Conversa presencial (extensão conversa-presencial): o jogador, a até lw_talk_range_m de um NPC materializado que
+-- Conversa presencial (capacidade talk): o jogador, a até lw_talk_range_m de um NPC materializado que
 -- tem número (contato), abre uma caixa de texto (/falar ou tecla); o texto entra no MESMO pipeline do
 -- agente que o SMS usa (phone.message.inbound com channel "presencial"). A resposta volta como o
 -- comando npc.say: legenda nativa + fala ambiente do ped (client/talk.lua). Sem áudio (TTS: backlog).
@@ -13,13 +13,15 @@ local uuid = require 'modules.uuid'
 local M = {}
 
 local SESSION_TTL_MS = 60000
+local MIN_RATE_MS = 500
 
 ---@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), directory: table, get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, npcs: fun(): table[], ped_net_of: fun(citizen_id: string): integer? }
 function M.start(deps)
     local enabled = GetConvarInt('lw_talk_enabled', 0) == 1
     local range_m = tonumber(GetConvar('lw_talk_range_m', tostring(Talk.DEFAULT_RANGE_M))) or Talk.DEFAULT_RANGE_M
     if range_m < 1.0 then range_m = 1.0 elseif range_m > 15.0 then range_m = 15.0 end
-    local rate_ms = GetConvarInt('lw_talk_rate_ms', 2000)
+    -- Piso de 500 ms: 0 desligaria o throttle (o R11 do motor e o orçamento de IA ainda seguram o custo).
+    local rate_ms = math.max(MIN_RATE_MS, GetConvarInt('lw_talk_rate_ms', 2000))
 
     -- NPC -> jogador: legenda + fala ambiente. Sempre registrado (o motor só manda se o jogador falou).
     deps.dispatcher:register('npc.say', function(cmd)
@@ -27,9 +29,9 @@ function M.start(deps)
         if not say then return 'rejected', 'invalid_payload:' .. tostring(err) end
         local src = deps.get_source(say.to_citizenid)
         if not src then return 'ok', 'player_offline', { shown = false } end
-        local plan = Speech.plan(say)
         local ped_net = deps.ped_net_of(say.npc_citizen_id)
         local entry = deps.directory:by_citizen(say.npc_citizen_id)
+        local plan = Speech.plan(say, entry and entry.display_name or nil)
         TriggerClientEvent('lw_bridge:talk:say', src, {
             ped_net_id = ped_net,
             name = entry and entry.display_name or nil,
@@ -50,10 +52,12 @@ function M.start(deps)
         return { x = c.x, y = c.y, z = c.z }
     end
 
+    local function entry_of(cid) return deps.directory:by_citizen(cid) end
+
     local function target_for(src, range)
         local me = player_coords(src)
-        if not me then return nil end
-        return Talk.pick_target(me, deps.npcs(), function(cid) return deps.directory:by_citizen(cid) end, range)
+        if not me then return nil, false end
+        return Talk.pick_target(me, deps.npcs(), entry_of, range)
     end
 
     local function notify(src, text)
@@ -65,9 +69,9 @@ function M.start(deps)
         local src = source
         if not enabled or not deps.get_citizenid(src) then return end
         if not open_throttle:allow(src, GetGameTimer()) then return end
-        local target = target_for(src, range_m)
+        local target, unlisted = target_for(src, range_m)
         if not target then
-            notify(src, 'Não tem ninguém por perto para conversar.')
+            notify(src, unlisted and 'Essa pessoa não parece querer conversar.' or 'Não tem ninguém por perto para conversar.')
             return
         end
         local token = sessions:open(src, target.citizen_id, GetGameTimer())
@@ -81,13 +85,16 @@ function M.start(deps)
         local citizen_id, why = sessions:take(token, src, GetGameTimer())
         if not citizen_id then
             deps.log('debug', 'conversa presencial: token recusado (' .. tostring(why) .. ')')
+            if why == 'token_expired' then notify(src, 'A conversa expirou. Fale de novo.') end
             return
         end
         if not send_throttle:allow(src, GetGameTimer()) then return end
         local citizenid = deps.get_citizenid(src)
         if not citizenid then return end
-        local target = target_for(src, range_m + Talk.SEND_SLACK_M)
-        if not target or target.citizen_id ~= citizen_id then
+        -- Só a distância até o NPC da sessão (outro NPC mais perto não invalida a conversa aberta).
+        local me = player_coords(src)
+        local target = me and Talk.session_target(me, deps.npcs(), entry_of, citizen_id, range_m + Talk.SEND_SLACK_M) or nil
+        if not target then
             notify(src, 'Você se afastou, a conversa não foi enviada.')
             return
         end
@@ -109,7 +116,7 @@ function M.start(deps)
         send_throttle:forget(src)
     end)
 
-    deps.log('info', ('conversa presencial: %s (alcance %.1f m)'):format(enabled and 'ligada' or 'desligada', range_m))
+    deps.log('info', ('conversa presencial: %s (alcance %.1f m, intervalo %d ms)'):format(enabled and 'ligada' or 'desligada', range_m, rate_ms))
 end
 
 return M

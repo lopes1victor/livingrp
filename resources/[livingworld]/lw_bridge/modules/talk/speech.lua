@@ -1,4 +1,4 @@
--- Fala presencial do NPC (comando npc.say, extensão conversa-presencial): legenda nativa do GTA + fala ambiente
+-- Fala presencial do NPC (comando npc.say, capacidade talk): legenda nativa do GTA + fala ambiente
 -- do ped escolhida pelo "tom". Lógica pura (as natives ficam em client/talk.lua).
 local Text = require 'modules.phone.text'
 local uuid = require 'modules.uuid'
@@ -64,6 +64,43 @@ local function hard_split(word, max_bytes)
     return out
 end
 
+---Legenda segura: remove os códigos de formatação do GTA (~r~, ~n~, ~INPUT_PICKUP~...) e os sinais < > (tags
+---<font>/<C>) e normaliza os espaços. Sempre ANTES de quebrar a legenda (senão o corte poderia partir um código
+---ao meio e deixar um "~" solto). Idempotente. Nunca devolve vazio.
+---@param text any
+---@return string
+function M.sanitize(text)
+    local t = tostring(text or '')
+    t = t:gsub('~[^~]*~', ' ')
+    t = t:gsub('[~<>]', ' ')
+    t = t:gsub('%s+', ' ')
+    t = t:match('^%s*(.-)%s*$')
+    if t == '' then return '...' end
+    return t
+end
+
+---Nome de quem fala, seguro e curto (máx. max_bytes, sem partir caractere UTF-8).
+---@param name any
+---@param max_bytes? integer
+---@return string? name
+function M.speaker_name(name, max_bytes)
+    if type(name) ~= 'string' then return nil end
+    max_bytes = max_bytes or 24
+    local n = M.sanitize(name)
+    if n == '...' then return nil end
+    if #n > max_bytes then
+        -- recua até o próximo byte ser o início de um caractere (não de continuação 10xxxxxx)
+        local cut = max_bytes
+        while cut > 0 do
+            local b = n:byte(cut + 1) or 0
+            if b < 0x80 or b >= 0xC0 then break end
+            cut = cut - 1
+        end
+        n = n:sub(1, cut)
+    end
+    return n
+end
+
 ---Quebra o texto em partes de no máximo max_bytes, de preferência no fim de frase e sempre entre
 ---palavras (palavra maior que o limite é cortada sem partir caractere UTF-8).
 ---@param text string UTF-8 válido
@@ -110,17 +147,23 @@ function M.parse_say(payload)
     return {
         npc_citizen_id = payload.npc_citizen_id:lower(),
         to_citizenid = payload.to_citizenid,
-        text = Text.trim(text),
+        text = M.sanitize(Text.trim(text)),
         tone = payload.tone,
     }
 end
 
 ---Plano de exibição de um npc.say: partes da legenda com duração e cadeia de fala.
 ---@param say table resultado de parse_say
+---@param name? string nome de quem fala: aparece na legenda ("Carlos: ...") e entra na conta dos bytes
 ---@return { parts: { text: string, ms: integer }[], speech: string[], total_ms: integer }
-function M.plan(say)
+function M.plan(say, name)
     local parts, total = {}, 0
-    for _, p in ipairs(M.split_caption(say.text)) do
+    local who = M.speaker_name(name)
+    local prefix = who and (who .. ': ') or ''
+    local max = M.CAPTION_MAX_BYTES - #prefix
+    if max < 30 then max = 30 end
+    for _, p in ipairs(M.split_caption(M.sanitize(say.text), max)) do
+        p = prefix .. p
         local ms = M.duration_ms(p)
         parts[#parts + 1] = { text = p, ms = ms }
         total = total + ms

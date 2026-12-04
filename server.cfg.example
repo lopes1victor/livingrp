@@ -92,11 +92,11 @@ ensure lw_bootfix
 # Relogio do jogo = hora virtual do motor (desligado por padrao; conflita com qbx_weathersync/vSync):
 # set lw_sync_game_clock 0
 
-# Conversa presencial (contrato v0.11): /falar (ou tecla em Configurações > Teclas > FiveM) abre uma caixa de
+# Conversa presencial (capacidade `talk`; o motor também precisa de talk em LW_BRIDGE_CAPABILITIES): /falar (ou tecla em Configurações > Teclas > FiveM) abre uma caixa de
 # texto para o NPC materializado a até lw_talk_range_m metros; a resposta vem como legenda + fala do ped.
 # set lw_talk_enabled 1
 # set lw_talk_range_m 5.0
-# set lw_talk_rate_ms 2000
+# set lw_talk_rate_ms 2000   # piso de 500 ms
 
 ensure [npwd-apps]
 ensure qbx_npwd

@@ -31,6 +31,21 @@ Responda só com o JSON pedido:
 - "text": a mensagem.
 - "stance": "coming" se a mensagem diz que a pessoa vai até o contato ou está a caminho; "not_coming" se diz que não vai; "neutral" nos outros casos.`;
 
+/**
+ * Conversa presencial (npc.say): a mesma regra de decisão, mas a pessoa fala cara a cara com o contato, que está
+ * na frente dela. Nada de mensagem, celular ou aviso por mensagem (ADR 0013: continua sendo alguém, não um sistema).
+ */
+export const REPLY_SYSTEM_PROMPT_PRESENCIAL = REPLY_SYSTEM_PROMPT.replace(
+  'a próxima mensagem de celular da pessoa descrita em <perfil>',
+  'a próxima fala da pessoa descrita em <perfil>',
+)
+  .replace('para o contato.', 'para o contato, que está na frente dela, conversando cara a cara.')
+  .replace('de mensagem de celular.', 'de conversa em voz alta, frente a frente.')
+  .replace(
+    '- Sem links,',
+    '- Vocês estão frente a frente: fale, não escreva mensagem. Não diga que vai mandar mensagem, ligar ou avisar por celular; o contato está ali.\n- Sem links,',
+  );
+
 export interface RenderedReplyPrompt {
   system: string;
   user: string;
@@ -163,7 +178,7 @@ export function renderReplyPrompt(input: ReplyComposeInput): RenderedReplyPrompt
   const user =
     `<perfil>\n${escapeDelimiters(perfil)}\n</perfil>\n<contato>\n${contato}\n</contato>\n` +
     `<decisao>\n${escapeDelimiters(decisao)}\n</decisao>\n<mensagem_do_contato>\n${message}\n</mensagem_do_contato>`;
-  return { system: REPLY_SYSTEM_PROMPT, user };
+  return { system: input.channel === 'presencial' ? REPLY_SYSTEM_PROMPT_PRESENCIAL : REPLY_SYSTEM_PROMPT, user };
 }
 
 /** Estimativa local barata (mesma do parser): ceil(chars / 3.5). */

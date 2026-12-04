@@ -26,7 +26,7 @@ client_scripts {
     'client/physical/main.lua',
     -- Painel do governador (/governo; ADR 0011 §5): menu do ox_lib a partir do gov.panel.
     'client/gov.lua',
-    -- Conversa presencial (/falar; extensão conversa-presencial): caixa de texto + legenda e fala ambiente do NPC.
+    -- Conversa presencial (/falar; capacidade talk): caixa de texto + legenda e fala ambiente do NPC.
     'client/talk.lua',
     -- Relógio do jogo = hora virtual do motor (opt-in: lw_sync_game_clock 1).
     'client/clock.lua',

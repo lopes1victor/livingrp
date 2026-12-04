@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { commandPayloadSchemas, eventPayloadSchemas } from '../src/bridge/contract.js';
-import { classifyTone, SPEECH_TONES } from '../src/domain/agent/reply/speech.js';
+import { classifyTone, sanitizeCaption, SPEECH_TONES } from '../src/domain/agent/reply/speech.js';
 import { replyCommand } from '../src/agent/DecisionCommitter.js';
 import type { Decision } from '../src/domain/agent/validate/types.js';
 
@@ -69,5 +69,32 @@ describe('replyCommand', () => {
     });
     expect(replyCommand(undefined, 'uuid-npc', addr, 'oi')).toEqual({ type: 'phone.send_message', payload: { ...addr, text: 'oi' } });
     expect(replyCommand('sms', 'uuid-npc', addr, 'oi').type).toBe('phone.send_message');
+  });
+});
+
+describe('legenda segura (I1)', () => {
+  it('remove códigos ~x~, ~INPUT_...~ e tags <...>, e nunca devolve vazio', () => {
+    expect(sanitizeCaption('~r~~h~VOCÊ FOI BANIDO~n~~n~')).toBe('VOCÊ FOI BANIDO');
+    expect(sanitizeCaption('aperta ~INPUT_PICKUP~ agora')).toBe('aperta agora');
+    expect(sanitizeCaption("oi <font size='99'>tudo</font> bem")).toBe("oi font size='99' tudo /font bem");
+    expect(sanitizeCaption('~ ~ <>')).toBe('...');
+    expect(sanitizeCaption('~r~')).toBe('...');
+    expect(sanitizeCaption('sem códigos, ação ok')).toBe('sem códigos, ação ok');
+  });
+
+  it('o npc.say do canal presencial sai sanitizado (também com o nome do jogador)', () => {
+    const addr = { from_number: '5550000001', to_citizenid: 'ABC123', to_number: '5551234' };
+    const r = replyCommand('presencial', 'uuid-npc', addr, 'Fechado, ~r~chefe~s~<b>!', 'concordar');
+    expect((r.payload as { text: string }).text).toBe('Fechado, chefe b !');
+    expect((r.payload as { text: string }).text).not.toMatch(/[~<>]/);
+  });
+});
+
+describe('observabilidade do npc.say (B4)', () => {
+  it('o log correlaciona npc_citizen_id como citizen_id, sem texto', async () => {
+    const { correlationFromPayload } = await import('../src/observability/log-fields.js');
+    const id = '11111111-1111-4111-8111-111111111111';
+    const c = correlationFromPayload({ npc_citizen_id: id, to_citizenid: 'ABC123', text: 'segredo', tone: 'neutro' });
+    expect(c).toEqual({ citizen_id: id, citizenid: 'ABC123' });
   });
 });

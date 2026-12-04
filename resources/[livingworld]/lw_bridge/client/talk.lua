@@ -1,4 +1,4 @@
--- lw_bridge (cliente): conversa presencial (extensão conversa-presencial).
+-- lw_bridge (cliente): conversa presencial (capacidade talk).
 --  * /falar (e tecla configurável em Configurações > Teclas > FiveM): pede ao servidor o NPC por perto,
 --    abre a caixa de texto do ox_lib (lib.inputDialog) e devolve o texto ao servidor.
 --  * lw_bridge:talk:say (resposta do NPC): legenda nativa do GTA (BeginTextCommandPrint) em partes e
@@ -39,25 +39,48 @@ local function speak(ped, chain)
     return false
 end
 
+-- Fila única de falas: uma resposta termina (legenda e fala) antes de a próxima começar; sem isso,
+-- duas respostas seguidas alternariam as partes na mesma legenda.
+local queue = {}
+local running = false
+local MAX_QUEUE = 6
+
+local function play(data)
+    local ped
+    if math.tointeger(data.ped_net_id) and NetworkDoesEntityExistWithNetworkId(data.ped_net_id) then
+        ped = NetworkGetEntityFromNetworkId(data.ped_net_id)
+        if not DoesEntityExist(ped) or #(GetEntityCoords(ped) - GetEntityCoords(PlayerPedId())) > SPEECH_RANGE_M then
+            ped = nil
+        end
+    end
+    if ped and type(data.speech) == 'table' then
+        CreateThread(function() pcall(speak, ped, data.speech) end)
+    end
+    for _, part in ipairs(data.parts) do
+        if type(part) == 'table' and type(part.text) == 'string' then
+            local ms = math.tointeger(part.ms) or 3000
+            show_caption(part.text, ms)
+            Wait(ms)
+        end
+    end
+end
+
+local function pump()
+    if running then return end
+    running = true
+    CreateThread(function()
+        while #queue > 0 do
+            local data = table.remove(queue, 1)
+            pcall(play, data)
+        end
+        running = false
+    end)
+end
+
 RegisterNetEvent('lw_bridge:talk:say', function(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
-    CreateThread(function()
-        local ped
-        if math.tointeger(data.ped_net_id) and NetworkDoesEntityExistWithNetworkId(data.ped_net_id) then
-            ped = NetworkGetEntityFromNetworkId(data.ped_net_id)
-            if not DoesEntityExist(ped) or #(GetEntityCoords(ped) - GetEntityCoords(PlayerPedId())) > SPEECH_RANGE_M then
-                ped = nil
-            end
-        end
-        if ped and type(data.speech) == 'table' then
-            CreateThread(function() pcall(speak, ped, data.speech) end)
-        end
-        for _, part in ipairs(data.parts) do
-            if type(part) == 'table' and type(part.text) == 'string' then
-                local ms = math.tointeger(part.ms) or 3000
-                show_caption(part.text, ms)
-                Wait(ms)
-            end
-        end
-    end)
+    -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
+    if #queue >= MAX_QUEUE then table.remove(queue, 1) end
+    queue[#queue + 1] = data
+    pump()
 end)

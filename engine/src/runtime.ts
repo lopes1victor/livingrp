@@ -326,6 +326,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     config: {
       turnTimeoutMs: turnTimeout.ms,
       inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,
+      // Conversa presencial (npc.say) só com a capacidade `talk` da ponte.
+      talkEnabled: config.LW_BRIDGE_CAPABILITIES.includes('talk'),
       validator: {
         ...DEFAULT_VALIDATOR_CONFIG,
         // Apressar só com a flag E a capacidade `rush` da ponte (a ponte antiga recusa o estilo).

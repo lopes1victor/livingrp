@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { renderIntentPrompt, INTENT_SYSTEM_PROMPT, INTENT_SYSTEM_PROMPT_GOV } from '../src/domain/agent/parser/llm/prompt.js';
 import { checkImmersion, guardedText, isMetaQuestion, safeLabel, splitMeta, type ImmersionSurface } from '../src/domain/agent/reply/ImmersionGuard.js';
 import { checkReply } from '../src/domain/agent/reply/ReplyGuard.js';
-import { REPLY_SYSTEM_PROMPT } from '../src/domain/agent/reply/llm/prompt.js';
+import { REPLY_SYSTEM_PROMPT, REPLY_SYSTEM_PROMPT_PRESENCIAL } from '../src/domain/agent/reply/llm/prompt.js';
 import { allTemplateTexts, notifyText, selectReply, templateReply } from '../src/domain/agent/reply/templates.js';
 import type { Decision, NotifyTopic } from '../src/domain/agent/validate/types.js';
 import { CARLOS_TRAITS, SEED_CITIZENS } from '../src/seed/carlos.js';
@@ -47,7 +47,7 @@ describe('IMM-01: nenhum texto do mundo com termo barrado', () => {
   const surfaces: Record<string, string[]> = {
     'prompt do classificador': [stripCodes(INTENT_SYSTEM_PROMPT)],
     'prompt do classificador (governo ligado)': [stripCodes(INTENT_SYSTEM_PROMPT_GOV)],
-    'prompt da resposta': [stripCodes(REPLY_SYSTEM_PROMPT)],
+    'prompt da resposta': [stripCodes(REPLY_SYSTEM_PROMPT), stripCodes(REPLY_SYSTEM_PROMPT_PRESENCIAL)],
     'templates de resposta, aviso e falha': allTemplateTexts(),
     'avisos de andamento': NOTICE_KINDS.flatMap((k) => [noticeText(k, { requester_label: 'chefe' }), noticeText(k, { requester_label: 'chefe', place_label: 'a prefeitura' })]),
     'avisos a terceiros': TOPICS.flatMap((t) => [notifyText(t, { contact_label: 'Marta', npc_name: 'Carlos', requester_label: 'chefe' }), notifyText(t, { contact_label: 'Marta', npc_name: 'Carlos', requester_label: 'chefe', eta_minutes: 5 })]),
