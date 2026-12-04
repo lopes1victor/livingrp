@@ -20,3 +20,4 @@ export * from './escort.js';
 export * from './standby.js';
 export * from './staff.js';
 export * from './briefing.js';
+export * from './fame.js';

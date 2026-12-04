@@ -283,6 +283,16 @@ No motor: `LW_GOV_ENABLED=true` (seed `--gov`) e `LW_GOV_PRESENCE_ENABLED=true` 
 5. **Offline ou sem celular:** saia do jogo; nenhum aviso é enfileirado. Com `LW_GOV_PRESENCE_ENABLED=false`, nada.
 6. **Banco:** cada aviso é um `phone.send_message` em `bridge_commands` com `idempotency_key` `gov:briefing:<id do governador>:<n>`.
 
+### 3.q Cidadãos reconhecem o governador cara a cara (presença, item b)
+
+No motor: o mesmo de 3.p, com `talk` em `LW_BRIDGE_CAPABILITIES` e a resposta por IA ligada (`LW_LLM_ENABLED`, `LW_LLM_REPLY_ENABLED`); sem IA, a resposta é o template de sempre. Precisa de uma pesquisa semanal (sem ela, ninguém reconhece).
+
+1. **Como governador, `/falar` com vários NPCs comuns** (sem vínculo com você): parte deles (a mesma chance do reconhecimento na rua, maior quanto mais polarizada a aprovação da coorte) responde sabendo que é o governador ("governador" no tratamento).
+2. **Opinião:** com aprovação alta na região, quem reconhece fala com simpatia; neutra, sem opinião formada; baixa, com desconfiança ou cobrança, sem ofensa.
+3. **Sempre a mesma pessoa:** fale de novo com quem não reconheceu: continua sem reconhecer; quem reconheceu continua reconhecendo.
+4. **Por SMS:** mande mensagem para um NPC que reconheceu cara a cara: pelo número, ele não sabe quem é.
+5. **Com mandato ou vínculo:** deputados, vice, secretários, família e funcionários falam como antes (cada um pelo próprio caminho).
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

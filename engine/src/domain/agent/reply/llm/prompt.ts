@@ -110,7 +110,23 @@ function toneView(tone: NonNullable<ReplySpeaker['tone']>, self: Sex, other: Sex
   return { afeto: affection, confianca: trust, raiva: anger, magoa: grudge };
 }
 
+const OPINION_PT: Readonly<Record<NonNullable<ReplySpeaker['public_role']>['opinion'], string>> = {
+  apoia: 'aprova o governo; fala com simpatia',
+  neutra: 'não tem opinião formada sobre o governo',
+  critica: 'desaprova o governo; fala com desconfiança ou cobrança, sem ofender',
+};
+
 function speakerView(s: ReplySpeaker, self: Sex): Record<string, unknown> {
+  if (s.public_role && (s.relation === 'stranger' || s.relation === 'known')) {
+    // Presença do governador (b): reconhece o rosto; não sabe nada além do cargo.
+    const r = s.public_role;
+    return {
+      quem: `${r.title === 'governadora' ? 'a' : 'o'} ${r.title} do estado: a pessoa reconhece o rosto, mas não é próxima${s.relation === 'known' ? '; já conversaram antes' : ''}`,
+      como_chama_o_contato: r.title,
+      opiniao_sobre_o_governo: OPINION_PT[r.opinion],
+      ...(s.tone ? { sentimento: toneView(s.tone, self, s.sex) } : {}),
+    };
+  }
   const quem =
     s.relation === 'family'
       ? `da família: ${s.family_relation ?? 'parente'}${s.name ? ` (${s.name})` : ''}`

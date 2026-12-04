@@ -42,6 +42,7 @@ import {
   templateReply,
   type ComposedReplyRecord,
   type ReplyMetricsSink,
+  type ReplySpeaker,
   type ReplyTextComposer,
 } from '../domain/agent/index.js';
 import type { NpcSnapshot } from '../domain/agent/validate/types.js';
@@ -213,6 +214,11 @@ export interface AgentDeps {
    * governador em exercício promete no máximo o teto real de LW_GOV_DRIVER_MAX_ETA_S.
    */
   standby?: { forRequest(client: PoolClient, executorId: string, requesterId: string): Promise<NpcSnapshot['standby'] | null> };
+  /**
+   * Presença do governador (b): na conversa presencial, se o NPC reconhece quem fala como figura
+   * pública (fama) e o que acha do governo. Ausente (LW_GOV_PRESENCE_ENABLED=false): nada muda.
+   */
+  publicRole?: (client: PoolClient, args: { npcId: string; requesterId: string; at: Date }) => Promise<ReplySpeaker['public_role'] | null>;
 }
 
 /**
@@ -599,6 +605,11 @@ export class AgentService {
           ...(d.reply_facts.tone ? { tone: d.reply_facts.tone } : {}),
           ...(t.voice ? { voice: t.voice } : {}),
         });
+        // Presença do governador (b): cara a cara, quem não tem vínculo pode reconhecê-lo pela fama.
+        if (this.deps.publicRole && t.channel === 'presencial' && (rc.speaker.relation === 'stranger' || rc.speaker.relation === 'known')) {
+          const role = await this.deps.publicRole(client, { npcId: row.citizen_id, requesterId: row.requester_citizen_id, at: row.virtual_time });
+          if (role) rc.speaker.public_role = role;
+        }
         return { ...rc, message: msg.rows[0]?.text ?? '' };
       });
       const candidate = await composer.compose(
