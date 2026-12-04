@@ -267,7 +267,7 @@ export async function collectMetrics(
   return {
     generated_at: new Date().toISOString(),
     window_s: w,
-    process: proc ? { started_at: proc.started_at, uptime_s: proc.uptime_s, ingest: proc.ingest, immersion_guard_rejections_total: proc.immersion_guard_rejections_total } : null,
+    process: proc ? { started_at: proc.started_at, uptime_s: proc.uptime_s, ingest: proc.ingest, immersion_guard_rejections_total: proc.immersion_guard_rejections_total, reply_compose_total: proc.reply_compose_total, reply_guard_rejections_total: proc.reply_guard_rejections_total } : null,
     events: {
       per_s_last_60s: round3(num(rate.last_60s) / 60),
       per_s_last_300s: round3(num(rate.last_300s) / 300),

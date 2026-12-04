@@ -8,6 +8,8 @@
  */
 
 import type { ImmersionSurface } from '../domain/agent/reply/ImmersionGuard.js';
+import type { ReplyFallback } from '../domain/agent/reply/compose.js';
+import type { ReplyViolation } from '../domain/agent/reply/ReplyGuard.js';
 
 export interface TickStats {
   runs: number;
@@ -35,6 +37,8 @@ export class EngineMetrics {
   private readonly ingest: IngestStats = { accepted: 0, duplicates: 0, rejected: 0, batches: 0 };
   private readonly now: () => Date;
   private readonly immersion = new Map<string, number>();
+  private readonly replyGuard = new Map<string, number>();
+  private readonly replyCompose = new Map<string, number>();
 
   constructor(opts: { now?: () => Date } = {}) {
     this.now = opts.now ?? (() => new Date());
@@ -79,6 +83,16 @@ export class EngineMetrics {
     this.immersion.set(surface, (this.immersion.get(surface) ?? 0) + 1);
   }
 
+  /**
+   * LlmReplyComposer (ADR 0004 §6): reply_compose_total{llm | template:<motivo>} e
+   * reply_guard_rejections_total{violação}. Só contagens, nunca o texto.
+   */
+  recordReplyCompose(r: { source: 'llm' | 'template'; fallback?: ReplyFallback; violations: ReplyViolation[] }): void {
+    const key = r.source === 'llm' ? 'llm' : `template:${r.fallback ?? 'none'}`;
+    this.replyCompose.set(key, (this.replyCompose.get(key) ?? 0) + 1);
+    for (const v of r.violations) this.replyGuard.set(v, (this.replyGuard.get(v) ?? 0) + 1);
+  }
+
   recordIngest(accepted: number, duplicates: number, rejected: number): void {
     this.ingest.accepted += accepted;
     this.ingest.duplicates += duplicates;
@@ -86,7 +100,10 @@ export class EngineMetrics {
     this.ingest.batches += 1;
   }
 
-  snapshot(): { started_at: string; uptime_s: number; ticks: Record<string, TickStats>; ingest: IngestStats; immersion_guard_rejections_total: Record<string, number> } {
+  snapshot(): { started_at: string; uptime_s: number; ticks: Record<string, TickStats>; ingest: IngestStats; immersion_guard_rejections_total: Record<string, number>;
+    reply_compose_total: Record<string, number>;
+    reply_guard_rejections_total: Record<string, number>;
+  } {
     const ticks: Record<string, TickStats> = {};
     for (const [kind, { totalMs: _t, ...s }] of this.ticks) ticks[kind] = { ...s };
     return {
@@ -95,6 +112,8 @@ export class EngineMetrics {
       ticks,
       ingest: { ...this.ingest },
       immersion_guard_rejections_total: Object.fromEntries(this.immersion),
+      reply_compose_total: Object.fromEntries(this.replyCompose),
+      reply_guard_rejections_total: Object.fromEntries(this.replyGuard),
     };
   }
 }

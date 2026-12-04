@@ -341,7 +341,8 @@ binário vem do pacote opcional da plataforma e o script não é necessário.
 - `parser/llm/` — `LlmIntentParser` opcional (structured outputs do `@anthropic-ai/sdk`), wire
   schema achatado, prompt, circuit breaker e leitura do env. Recai nas regras em qualquer falha.
 - `validate/` — `validate()` (regras R01–R15 sobre um snapshot tipado), `GistGuard`, ETA.
-- `reply/` — templates pt-BR, `ReplyGuard` e avisos a terceiros por `NotifyTopic`.
+- `reply/` — templates pt-BR, `ReplyGuard` e avisos a terceiros por `NotifyTopic`;
+  `reply/llm/` — `LlmReplyComposer` opcional (ADR 0004 §6), ligado por `LW_LLM_REPLY_ENABLED`.
 - `budget/` — interface `AiBudget` e `InMemoryAiBudget` (a versão persistente vem com as tarefas).
 
 O LLM fica desligado por padrão (`LW_LLM_ENABLED=false`). Para ligar, defina `LW_LLM_MODEL`
@@ -351,6 +352,30 @@ regras. Os testes do agente não usam rede nem chave: o cliente é falso e o tes
 `test/arch/no-llm-side-effects.test.ts` (ARC-01) garante que nenhum módulo que importa o SDK
 alcança `pg`, banco, ledger, ponte ou HTTP. A única exceção são as raízes de composição
 (`runtime.ts`, `main.ts`), que alcançam o SDK só pela `parser/factory.ts` para injetar o parser.
+
+### Resposta pelo LLM (ADR 0004 §6, opcional)
+
+Com `LW_LLM_REPLY_ENABLED=true` (padrão `false`) e o LLM ligado com teto global, a resposta
+deixa de ser só o template: o `LlmReplyComposer` põe em palavras a decisão já gravada, com o
+mesmo cliente, modelo e orçamento do parser (`purpose = 'reply'`). Ele recebe a persona do NPC
+(nome, idade, ocupação, jeito, família da casa), como o NPC conhece quem escreveu (família,
+patrão, alguém que já escreveu ou desconhecido; nunca pelo que o contato diz de si), o tom do par
+(ADR 0010), as últimas trocas do par pelo tempo virtual e a mensagem original delimitada, só como
+tom (sem os sinais `<` e `>`). A saída é `{ text, stance }` (até 280 caracteres; `stance` ∈
+`coming`/`not_coming`/`neutral`). O stance é conferido contra a decisão e o plano: sem ida real
+(tarefa de movimento, ou corrida em andamento relatada) nunca `coming`; aceite com movimento nunca
+`not_coming`. Depois, o `ReplyGuard` (números, em algarismos ou por extenso, só de
+`reply_facts`; sem aceite, inclusive coloquial, em recusa, pergunta, conversa ou contraproposta;
+sem recusa em aceite; tamanho; sem URL nem marcação) e o `ImmersionGuard`. Guarda reprovada, timeout, erro ou orçamento esgotado:
+template, com o motivo em `agent_decisions.reply_target.composed` e as contagens
+`reply_compose_total` e `reply_guard_rejections_total` em `/v1/admin/metrics`.
+
+A chamada acontece fora de transação, antes da 2ª transação (`decision:<id>:reply`). Antes de
+chamar, a decisão é reivindicada (`reply_target.composing_at`, com expiração acima do prazo do
+LLM): outra raia, a varredura de respostas pendentes ou outra instância não chamam o LLM de novo
+nem enviam o template por cima. A varredura roda as respostas pendentes na raia do NPC, sem
+esperar o LLM. O texto fica gravado em `reply_target.composed`: o reprocesso o reaproveita. Pergunta meta, pergunta de confirmação social e limite de mensagens ficam sempre no
+template. O texto nunca altera estado. Desligado, nada muda.
 
 ### Worker de turno (ADR 0004 §4.1/§4.5, PER-04)
 

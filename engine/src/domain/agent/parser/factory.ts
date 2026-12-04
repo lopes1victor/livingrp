@@ -6,9 +6,11 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { AiBudget } from '../budget/AiBudget.js';
 import { silentLogger, type AgentLogger, type IntentParser } from './IntentParser.js';
 import { CircuitBreaker } from './llm/CircuitBreaker.js';
-import { loadLlmEnv } from './llm/config.js';
+import { isReplyLlmEnabled, loadLlmEnv } from './llm/config.js';
 import { LlmIntentParser, type LlmMessagesClient } from './llm/LlmIntentParser.js';
 import { RuleBasedIntentParser } from './rules/RuleBasedIntentParser.js';
+import type { ReplyTextComposer } from '../reply/compose.js';
+import { LlmReplyComposer } from '../reply/llm/LlmReplyComposer.js';
 
 export interface CreateIntentParserOptions {
   /** Env do processo, passado pela raiz de composição (o módulo do agente não lê `process`). */
@@ -55,4 +57,38 @@ export function createIntentParser(opts: CreateIntentParserOptions): IntentParse
   }
   const { settings } = env;
   return new LlmIntentParser(opts.client ?? new Anthropic(), settings.llm, rules, opts.budget, new CircuitBreaker(settings.breaker), log);
+}
+
+/**
+ * Cliente do SDK compartilhado pelo parser e pelo compositor da resposta. undefined com o LLM
+ * desligado (nenhum cliente é criado).
+ */
+export function createLlmClient(env: NodeJS.ProcessEnv): LlmMessagesClient | undefined {
+  return loadLlmEnv(env).enabled ? new Anthropic() : undefined;
+}
+
+export interface CreateReplyComposerOptions {
+  env: NodeJS.ProcessEnv;
+  log?: AgentLogger;
+  /** O mesmo orçamento do parser (purpose 'reply'). Sem ele, só templates. */
+  budget?: AiBudget;
+  /** O mesmo cliente do parser; nos testes, um cliente falso. */
+  client?: LlmMessagesClient;
+}
+
+/**
+ * LlmReplyComposer (ADR 0004 §6) com LW_LLM_ENABLED, LW_LLM_REPLY_ENABLED e teto global efetivo;
+ * senão null (resposta só por template, como antes).
+ */
+export function createReplyComposer(opts: CreateReplyComposerOptions): ReplyTextComposer | null {
+  if (!isReplyLlmEnabled(opts.env)) return null;
+  const env = loadLlmEnv(opts.env);
+  if (!env.enabled) return null;
+  const log = opts.log ?? silentLogger;
+  if (!opts.budget) {
+    log.error({}, 'LW_LLM_REPLY_ENABLED=true sem orçamento persistente injetado; resposta só por template');
+    return null;
+  }
+  const { settings } = env;
+  return new LlmReplyComposer(opts.client ?? new Anthropic(), settings.llm, opts.budget, new CircuitBreaker(settings.breaker), log);
 }
