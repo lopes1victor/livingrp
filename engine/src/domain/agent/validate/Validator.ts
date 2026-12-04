@@ -456,7 +456,8 @@ class TurnValidator {
     const verb = active?.type === 'PICKUP_PLAYER' ? 'indo te buscar' : 'te levando';
     if (active && active.eta_minutes !== undefined && about !== 'location') {
       const eta = Math.max(1, Math.ceil(active.eta_minutes));
-      return { status_text: mine ? `Tô ${verb}, chego em uns ${eta} minutos.` : `Tô a caminho, chego em uns ${eta} minutos.`, eta_minutes: eta };
+      const when = eta === 1 ? 'chego em 1 minuto' : `chego em uns ${eta} minutos`;
+      return { status_text: mine ? `Tô ${verb}, ${when}.` : `Tô a caminho, ${when}.`, eta_minutes: eta };
     }
     if (active) {
       if (mine) return { status_text: `Tô ${verb}${active.type === 'DRIVE_TO' && active.place_label ? ` até ${active.place_label}` : ''}.` };
@@ -642,11 +643,21 @@ class TurnValidator {
     const origin = plannedMovement ? lastCoords(plannedMovement) : snap.logical_position;
     // Pressa: viagem ~20% mais curta. Dormindo: soma o tempo de acordar e sair.
     const speedUp = rush ? 0.8 : 1;
-    const leg1 =
+    let leg1 =
       (plannedMovement || dependsOnExisting || aboard ? driveMinutes(origin, loc.coords, cfg) : etaMinutes(origin, loc.coords, cfg)) * speedUp +
       wakeDelay;
+    // Task F: o staff de prontidão do governador nasce perto dele logo depois do aceite; a busca
+    // promete no máximo o teto real (LW_GOV_DRIVER_MAX_ETA_S), mesmo partindo de longe ou acordando.
+    let standbyEta: ReplyFacts['standby_eta'];
+    if (snap.standby && kind === 'PICKUP_PLAYER' && !plannedMovement && !dependsOnExisting) {
+      leg1 = Math.min(leg1, snap.standby.max_eta_minutes);
+      const near = Math.hypot(origin.x - loc.coords.x, origin.y - loc.coords.y) <= snap.standby.near_m;
+      standbyEta = near && !woke ? 'arriving' : 'one_minute';
+    }
     const leg2 = kind === 'PICKUP_PLAYER' && thenLoc ? driveMinutes(loc.coords, thenLoc.coords, cfg) * speedUp : 0;
-    if (leg1 > cfg.maxEtaMinutes || leg2 > cfg.maxEtaMinutes) return { outcome: 'decline', reason: 'R08_TOO_FAR_OR_LATE' };
+    // Prontidão: o teto da busca é o real (LW_GOV_DRIVER_MAX_ETA_S), não LW_TASK_MAX_ETA_MIN (que, em
+    // minutos virtuais, fica abaixo dele com a escala alta).
+    if ((!standbyEta && leg1 > cfg.maxEtaMinutes) || leg2 > cfg.maxEtaMinutes) return { outcome: 'decline', reason: 'R08_TOO_FAR_OR_LATE' };
 
     let start: StartCondition | null = null;
     let offset = 0;
@@ -729,8 +740,10 @@ class TurnValidator {
       this.lastSeqOf.set(i, seq);
     }
     if (this.facts.eta_minutes === undefined) {
-      this.facts.eta_minutes = Math.max(1, Math.ceil(leg1));
+      // Prontidão: o número dito é o minuto REAL ("chego em 1 minuto"), não os minutos virtuais.
+      this.facts.eta_minutes = standbyEta ? 1 : Math.max(1, Math.ceil(leg1));
       this.facts.place_label = labelOf(loc);
+      if (standbyEta) this.facts.standby_eta = standbyEta;
     }
     return { outcome: 'accept', ...rushV, ...(woke ? { woke: true } : {}), ...(offShift && !woke ? { off_shift: true } : {}) };
   }

@@ -300,6 +300,17 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
+    // Motorista do governador de prontidão (Task F). LIGADO por padrão e só para o staff do governador
+    // (motorista e seguranças da escolta), com o governador em exercício pedindo: no serviço e sem tarefa,
+    // o staff espera a 300–600 m da última posição do governador; a busca dele materializa logo depois
+    // do aceite, escondida o mais perto possível (150–330 m), e promete no máximo LW_GOV_DRIVER_MAX_ETA_S
+    // segundos REAIS ("já estou chegando" / "chego em 1 minuto"). Exige LW_GOV_ENABLED.
+    LW_GOV_DRIVER_STANDBY_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((v) => v === 'true' || v === '1'),
+    // Teto do ETA prometido na busca do governador, em segundos reais (o teto duro é 120 s).
+    LW_GOV_DRIVER_MAX_ETA_S: z.coerce.number().int().min(10).max(120).default(60),
     // Polícia física, Leva 1 (patrulha e abordagem; extensão `patrol`). DESLIGADA por padrão: com ela,
     // N viaturas (pela verba de segurança da semana) patrulham perto de cada jogador online e o
     // admin pode mandar uma abordar um alvo. Exige `patrol` em LW_BRIDGE_CAPABILITIES (sem ela, alerta no boot).

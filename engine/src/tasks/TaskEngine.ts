@@ -44,7 +44,7 @@ import {
   type DeferredMarker,
   type PhysicalPriority,
 } from './density.js';
-import { pushAnchor } from './anchor.js';
+import { nearestAnchor, pushAnchor } from './anchor.js';
 import { noticeText } from './notices.js';
 import {
   TERMINAL,
@@ -246,6 +246,11 @@ export class TaskEngine {
    * o id do membro da comitiva): o npc.entity.state deles não vira task.signal_ignored.
    */
   private readonly signalOwners: Array<(client: PoolClient, taskId: string) => Promise<boolean>> = [];
+  /**
+   * Prontidão (Task F, domain/government/standby.ts): a busca do governador pelo staff dele materializa
+   * logo depois do aceite (sem o raio da viagem abstrata), no ponto mais perto da faixa escondida.
+   */
+  private readonly standbyChecks: Array<(client: PoolClient, task: Pick<TaskRow, 'type' | 'assignee_citizen_id' | 'requester_citizen_id'>) => Promise<boolean>> = [];
 
   constructor(
     private readonly deps: {
@@ -298,6 +303,15 @@ export class TaskEngine {
   /** Registra um dono de task_id fora de `tasks` (ver signalOwners). */
   registerSignalOwner(owner: (client: PoolClient, taskId: string) => Promise<boolean>): void {
     this.signalOwners.push(owner);
+  }
+
+  registerStandby(check: (client: PoolClient, task: Pick<TaskRow, 'type' | 'assignee_citizen_id' | 'requester_citizen_id'>) => Promise<boolean>): void {
+    this.standbyChecks.push(check);
+  }
+
+  private async isStandby(client: PoolClient, task: TaskRow): Promise<boolean> {
+    for (const check of this.standbyChecks) if (await check(client, task)) return true;
+    return false;
   }
 
   async onEntityState(client: PoolClient, eventId: string, p: EventPayload<'npc.entity.state'>): Promise<SignalOutcome | null> {
@@ -852,7 +866,10 @@ export class TaskEngine {
     const lead = this.cfg.travel.carSpeedMps * this.cfg.materializeLeadS * (task.params.rush ? 2 : 1);
     const radius = (this.cfg.materializeRadiusM + lead) * (hold ? this.cfg.rematerializeHysteresis : 1);
     const player = await this.requesterXyz(client, task);
-    return player !== null && distanceM(npc, player) <= radius;
+    if (player === null) return false;
+    // Prontidão (Task F): de qualquer distância, assim que há posição fresca do jogador.
+    if (await this.isStandby(client, task)) return true;
+    return distanceM(npc, player) <= radius;
   }
 
   /**
@@ -915,6 +932,12 @@ export class TaskEngine {
     const carId = await usableCarHere(u.client, { ...citizen, logical_position: current });
     const seconds = travelSeconds(here, targetXyz, carId !== undefined ? 'car' : 'walk', this.cfg.travel);
     const eta = new Date(u.vt.getTime() + seconds * 1000);
+    // Prontidão (Task F) sem posição fresca do jogador: o trajeto abstrato segue, mas a busca continua
+    // prometendo o ETA do aceite (materializa assim que a posição chegar).
+    const promised =
+      task.params.eta_minutes !== undefined && (await this.isStandby(u.client, task))
+        ? new Date(Math.min(eta.getTime(), u.vt.getTime() + Math.round(task.params.eta_minutes * 60_000)))
+        : eta;
     await this.move(u.client, {
       citizenId: citizen.id,
       to: {
@@ -928,7 +951,7 @@ export class TaskEngine {
       causedBy: cause,
       expectedFrom: current,
     });
-    await u.client.query('UPDATE tasks SET eta_virtual = $2 WHERE id = $1', [task.id, eta]);
+    await u.client.query('UPDATE tasks SET eta_virtual = $2 WHERE id = $1', [task.id, promised]);
     return physical;
   }
 
@@ -1152,12 +1175,12 @@ export class TaskEngine {
         if (!logicalAt) throw new Error(`NPC ${task.assignee_citizen_id} sem posição lógica`); // barrado antes, em process()
         // Âncora fora do raio mínimo de spawn (bug 16): empurra ao longo da reta jogador → NPC.
         const playerAt = await this.requesterXyz(u.client, task);
-        const at = playerAt
-          ? pushAnchor(logicalAt, playerAt, {
-              minM: params.rush ? this.cfg.materializeRushMinDistanceM : this.cfg.materializeMinDistanceM,
-              maxM: this.cfg.materializeMaxDistanceM,
-            })
-          : logicalAt;
+        const band = {
+          minM: params.rush ? this.cfg.materializeRushMinDistanceM : this.cfg.materializeMinDistanceM,
+          maxM: this.cfg.materializeMaxDistanceM,
+        };
+        // Prontidão (Task F): o ponto mais perto possível da faixa (o carro chega em segundos).
+        const at = playerAt ? ((await this.isStandby(u.client, task)) ? nearestAnchor(logicalAt, playerAt, band) : pushAnchor(logicalAt, playerAt, band)) : logicalAt;
         // Contrato v0.2: relevant_citizenid = jogador cujo escopo a ponte usa (o solicitante).
         const relevant = await this.qboxId(u.client, task.requester_citizen_id);
         if (!relevant) throw new Error(`tarefa ${task.id}: solicitante sem citizenid (relevant_citizenid)`);

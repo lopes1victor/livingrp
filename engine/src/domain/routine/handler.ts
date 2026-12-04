@@ -1,9 +1,9 @@
 import type { TickContext, TickHandler, TickRegistry } from '../../clock/scheduler.js';
 import type { PoolClient } from '../../db.js';
 import { getCitizen, getVehiclesOf, moveCitizenTx, type Citizen } from '../citizens/repository.js';
-import type { LogicalPosition } from '../citizens/schemas.js';
+import { activityAt, type LogicalPosition } from '../citizens/schemas.js';
 import { DEFAULT_PRESENCE, pgRoutineGuards, recordUnknownPresence, type PresenceRow, type RoutineGuards } from './guards.js';
-import { DEFAULT_TRAVEL, routineTargetAt, travelSeconds, type TravelMode, type TravelParams, type Xyz } from './plan.js';
+import { DEFAULT_TRAVEL, isStandbyCause, routineTargetAt, travelSeconds, type TravelMode, type TravelParams, type Xyz } from './plan.js';
 
 /**
  * Rotina fora de cena (C4 / F2-02), no tick médio.
@@ -131,6 +131,9 @@ async function processCitizen(
     return;
   }
   const now = ctx.virtualTime;
+  // Task F: staff do governador de prontidão (ponto de espera) no horário de trabalho é do tick
+  // gov:standby; a rotina só volta a mandar quando o bloco da agenda deixa de ser 'work'.
+  if (isStandbyCause(citizen.position_caused_by) && citizen.schedule && activityAt(citizen.schedule, now)?.activity === 'work') return;
 
   // 1. Chegada: o ETA passou neste tick (ou antes, se o motor esteve parado).
   if (pos.kind === 'in_transit') {

@@ -250,6 +250,16 @@ Motor: `LW_GOV_ENABLED=true`, `LW_GOV_ESCORT_ENABLED=true`, `LW_GOV_GUARDS_ENABL
 8. **Conversa presencial:** a pé ao lado de um segurança, `/falar` "tá tudo tranquilo?": a resposta vem em legenda, no jeito dele.
 9. **Polícia por perto:** com a patrulha ligada (`LW_POLICE_PATROL_ENABLED`), ande a pé com os seguranças perto de uma viatura: ninguém fica hostil (seguranças no relationship group `LW_GUARDS`, com respeito a jogadores e à polícia). Depois de embarcar, a formação do seu grupo volta ao normal.
 
+### 3.v Motorista do governador de prontidão (ETA de no máximo 1 minuto)
+
+Motor: `LW_GOV_ENABLED=true`; `LW_GOV_DRIVER_STANDBY_ENABLED` já vem `true` e `LW_GOV_DRIVER_MAX_ETA_S` já vem `60` (segundos **reais**, de 10 a 120; acima de 120 o motor não sobe). Vale só para o staff do governador (motorista e seguranças) e só com o governador em exercício pedindo. Não precisa de capacidade nova na ponte. Para desligar: `LW_GOV_DRIVER_STANDBY_ENABLED=false` (volta o "chego em uns N minutos" de antes).
+
+1. **Busca de longe:** em horário de expediente do Carlos (seg–sex, 07:30–12:00 e 13:00–17:30 virtuais), longe do ponto de táxi, mande "me busca aqui" para o chefe (5550100010). A resposta é "Beleza, governador. Chego em 1 minuto." e o carro do Carlos aparece em 1–3 s, fora da vista, a uns 150 m de você, e vem dirigindo até você. Não deve passar de 1 minuto real.
+2. **Ponto de espera:** depois da corrida (ou com o Carlos de serviço e sem tarefa), ele vai virtualmente para 300–600 m da sua última posição e acompanha você quando você se afasta. Banco: `citizens.position_caused_by` começa com `gov_standby:`, e o log de posições (`citizen_position_log`) registra cada trecho com essa causa.
+3. **Busca do ponto de espera:** peça de novo: a resposta é "Já estou chegando, governador." e o carro aparece a uns 150 m.
+4. **Fora do expediente:** à noite (ou dormindo) o Carlos segue o fluxo de sempre ("Tava dormindo, governador, mas já vou." / fora de serviço); se aceitar, o ETA também fica em 1 minuto. No fim do expediente a rotina volta a levar ele para casa, e o ponto de espera para.
+5. **Outro jogador:** pedindo ao chefe, nada muda (a recusa de sempre).
+
 ### 3.z Reconhecimento do governador na rua (recognition)
 
 No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recognition` em `LW_BRIDGE_CAPABILITIES` (sem a capacidade, o boot avisa `gov.recognition_unsupported`). Na ponte: `setr lw_recognition_enabled 1`. Precisa de uma pesquisa semanal já rodada (sem ela, nada acontece: `no_poll`).
