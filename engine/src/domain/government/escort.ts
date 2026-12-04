@@ -18,7 +18,10 @@ type Db = Pool | PoolClient;
  *
  * O governador manda SMS ao chefe da segurança ("me busca na prefeitura"). O turno é delegado
  * (src/agent/delegation.ts): o motorista (o Carlos) recebe as tarefas de sempre (PICKUP_PLAYER,
- * DRIVE_TO) e o fluxo de corrida dele não muda. Na mesma transação, `afterPlan` monta a comitiva:
+ * DRIVE_TO) e o fluxo de corrida dele não muda. O governador também pode falar direto com o motorista
+ * oficial (SMS ou presencial): o motorista sempre vem com a escolta, então o turno direto dele com o
+ * governador em exercício monta a mesma comitiva (um turno, uma decisão: nunca duas comitivas para o
+ * mesmo pedido; com uma ativa, só estende a cadeia). Na mesma transação, `afterPlan` monta a comitiva:
  * quantos carros de escolta a verba de segurança da semana permite (regra inteira em escortCars)
  * e os seguranças que dirigem cada um.
  *
@@ -231,10 +234,23 @@ export class GovEscort implements TurnDelegation {
     ).rows.map((r) => r.id);
     if (moves.length === 0) return;
     const staff = (
-      await client.query<{ principal_office: string; role: string }>(`SELECT principal_office, role FROM gov_staff WHERE citizen_id = $1`, [plan.npcId])
+      await client.query<{ principal_office: string; role: string }>(
+        `SELECT principal_office, role FROM gov_staff WHERE citizen_id = $1 AND valid_to IS NULL ORDER BY slot LIMIT 1`,
+        [plan.npcId],
+      )
     ).rows[0];
     const office = staff?.principal_office;
     if (!staff || !office) return;
+    if (plan.npcId === plan.executorId) {
+      // Chamada direta: só o motorista oficial, e só com o principal em exercício pedindo (outro patrão
+      // do mesmo NPC, ou um segurança/chefe que não delegou, não monta comitiva).
+      if (staff.role !== 'motorista') return;
+      const principal = await client.query(
+        `SELECT 1 FROM mandates WHERE office_code = $1 AND status = 'active' AND holder_citizen_id = $2 LIMIT 1`,
+        [office, plan.requesterId],
+      );
+      if ((principal.rowCount ?? 0) === 0) return;
+    }
     // O id deriva da decisão: reprocessar o mesmo turno não monta outra comitiva.
     const id = stableUuid(`motorcade:${plan.decisionId}`);
     if (((await client.query('SELECT 1 FROM motorcades WHERE id = $1', [id])).rowCount ?? 0) > 0) return;
