@@ -674,10 +674,16 @@
   // Esc no keyup: soltar o foco no keydown deixaria o keyup chegar ao jogo (menu de pausa).
   document.addEventListener('keyup', function (e) {
     if (e.key !== 'Escape') return;
-    if (state.modal) hideModal(); else if (!$('gov-root').classList.contains('gov-hidden')) requestClose();
+    // Fecha sempre (mesmo com a tela escondida): o Lua solta o foco e nunca fica cursor preso.
+    if (state.modal) hideModal(); else requestClose();
   });
 
   // Para a prévia e testes manuais.
   window.LW_GOV_UI = { open: open, close: close, fmtCents: fmtCents, fmtBps: fmtBps };
-  post('ready', {});
+  // Avisa o Lua que carregou; repete até o callback responder (ele pode ainda não existir).
+  (function ready(n) {
+    post('ready', {}).then(function (res) {
+      if ((!res || res.ok !== true) && n < 10) setTimeout(function () { ready(n + 1); }, 500);
+    });
+  })(1);
 })();

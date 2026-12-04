@@ -99,10 +99,17 @@ local function show_nui(panel)
             SetNuiFocus(true, true)
         else
             CreateThread(function()
-                local deadline = GetGameTimer() + 3000
+                -- O app.js repete o ready por até ~5 s (10 x 500 ms).
+                local deadline = GetGameTimer() + 6000
                 while not nui_ready and GetGameTimer() < deadline do Wait(100) end
                 if not screen.open then return end -- fechou enquanto esperava
-                if nui_ready then SetNuiFocus(true, true) else fallback('sem ready em 3 s') end
+                if nui_ready then
+                    -- A mensagem de abrir pode ter se perdido antes de a página carregar: manda de novo.
+                    SendNUIMessage({ type = 'lw_gov:open', vm = View.build(screen.current, screen.serial) })
+                    SetNuiFocus(true, true)
+                else
+                    fallback('sem ready em 6 s')
+                end
             end)
         end
     end
