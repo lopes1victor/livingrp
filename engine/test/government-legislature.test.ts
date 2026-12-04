@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
 import { classifySocial, SOCIAL_PATTERNS_VERSION, socialPatternsVersion } from '../src/domain/agent/social/lexicon.js';
 import { checkSocialObject } from '../src/domain/agent/validate/social.js';
-import { INTENT_SYSTEM_PROMPT, INTENT_SYSTEM_PROMPT_GOV } from '../src/domain/agent/parser/llm/prompt.js';
+import { GOV_PRINCIPAL_RULES, INTENT_SYSTEM_PROMPT, INTENT_SYSTEM_PROMPT_GOV } from '../src/domain/agent/parser/llm/prompt.js';
 import {
   appointSecretary,
   bindPlayerGovernor,
@@ -824,7 +824,7 @@ describe('fala, métricas', () => {
     expect(socialPatternsVersion(true)).toBe('social_patterns_v2');
     expect(INTENT_SYSTEM_PROMPT).not.toMatch(/object_kind vote quando pede o voto/);
     expect(INTENT_SYSTEM_PROMPT_GOV).toMatch(/object_kind vote quando pede o voto/);
-    expect(INTENT_SYSTEM_PROMPT_GOV.replace(' (object_kind appoint; office)', '').replace(' (object_kind vote quando pede o voto num projeto: bill_ref, vote_position)', '')).toBe(INTENT_SYSTEM_PROMPT);
+    expect(INTENT_SYSTEM_PROMPT_GOV.replace(' (object_kind appoint; office)', '').replace(' (object_kind vote quando pede o voto num projeto: bill_ref, vote_position)', '').replace(GOV_PRINCIPAL_RULES, '')).toBe(INTENT_SYSTEM_PROMPT);
     // No motor, sem a porta de política: o ato é gravado e aplicado, sem rejeição, com a versão v1.
     const dep = (await pool.query<{ h: string }>(`SELECT holder_citizen_id AS h FROM mandates WHERE office_code LIKE 'state.deputy.paleto_bay.%' AND status = 'active' ORDER BY office_code LIMIT 1`)).rows[0]!.h;
     const eventId = randomUUID();
