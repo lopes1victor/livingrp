@@ -239,6 +239,9 @@ function M.build(panel, serial)
                 action = o.action,
                 group = GROUPS[o.action] or (math.tointeger(params.bill) and 'bill') or 'other',
                 bill = math.tointeger(params.bill),
+                -- Tipo da proposta (para o texto de confirmação na NUI); nada de regra aqui.
+                kind = type(params.kind) == 'string' and params.kind or nil,
+                tax = type(params.tax) == 'string' and params.tax or nil,
                 danger = o.action == 'bill.veto' or o.action == 'office.dismiss',
                 inputs = {},
             }
@@ -308,6 +311,8 @@ function M.dash(data, options, by_bill)
         return nil
     end
     local out = { view = data.view, blocks = {} }
+    -- Barra do topo: repassada como veio (o servidor já conferiu a forma).
+    if type(data.head) == 'table' then out.head = shallow(data.head) end
     for _, b in ipairs(data.blocks) do
         if type(b) == 'table' and type(b.kind) == 'string' then
             local c = shallow(b)

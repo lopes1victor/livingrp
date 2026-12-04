@@ -5,7 +5,7 @@ import { nextWeek, weekOf } from '../economy/weeks.js';
 import { billsView } from './billsView.js';
 import { LAW_ACTIONS } from './lawActions.js';
 import { AREAS, DEFAULT_GOV_OPTIONS, type Area, type GovOptions } from './options.js';
-import { DEFAULT_GOV_VIEWS, VIEW_ORDER, lastLawFiscal, type GovView, type PanelBody, type PanelOption, type PanelViewContext } from './panel.js';
+import { DEFAULT_GOV_VIEWS, VIEW_ORDER, headOf, lastLawFiscal, type GovView, type PanelBody, type PanelOption, type PanelViewContext } from './panel.js';
 
 /**
  * Despacho do painel do governador (ADR 0011 §5): o evento `gov.action` (v0.5) vira uma ação do
@@ -221,7 +221,7 @@ export function defaultGovRegistry(): GovRegistry {
 
 export async function buildPanel(
   registry: GovRegistry,
-  ctx: { client: PoolClient; virtualTime: Date; actor: GovActor; options: GovPanelOptions },
+  ctx: { client: PoolClient; virtualTime: Date; actor: GovActor; options: GovPanelOptions; causedBy?: string },
   requested: string | undefined,
   notice?: GovPanel['notice'],
 ): Promise<PanelBody> {
@@ -237,6 +237,7 @@ export async function buildPanel(
     inOffice,
     decreeShiftBps: ctx.options.decreeShiftBps,
     law: ctx.options.law ?? DEFAULT_GOV_OPTIONS,
+    governorMandateId: ctx.actor.governorMandateId,
   };
   const def = registry.views.get(view)!;
   const built = await def.build(vctx);
@@ -244,6 +245,19 @@ export async function buildPanel(
     .filter((v) => v !== view)
     .map((v) => ({ label: `Ver: ${registry.views.get(v)!.title}`, action: 'panel.view', params: { view: v } }));
   view = def.title;
+  // Barra do topo (Gabinete v2), em toda visão que já manda `data`.
+  const data = built.data ? { ...built.data, head: await headOf(ctx.client, ctx.virtualTime, inOffice, vctx.law, vctx.decreeShiftBps) } : undefined;
+  const checked = data ? govPanelDataSchema.safeParse(data) : null;
+  if (checked && !checked.success) {
+    // Fora do contrato: o painel segue só com o texto, mas fica registrado (bug do motor, não do jogador).
+    await ctx.client.query(
+      `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.panel_data_invalid', 'warning', $1, $2::jsonb)`,
+      [
+        ctx.causedBy ?? `gov_panel:${def.title}`,
+        JSON.stringify({ view: data!.view, issues: checked.error.issues.slice(0, 5).map((i) => ({ path: i.path.join('.'), message: i.message })) }),
+      ],
+    );
+  }
   return {
     title: inOffice ? `Governo de San Andreas: ${view}` : `Governo de San Andreas: ${view} (leitura)`,
     sections: built.sections.slice(0, 8).map((s) => ({ title: s.title, rows: s.rows.slice(0, 40) })),
@@ -251,7 +265,7 @@ export async function buildPanel(
     options: [...(built.options ?? []).slice(0, Math.max(0, 20 - nav.length)), ...nav].slice(0, 20),
     ...(notice ? { notice } : {}),
     // Gabinete v2: o campo estruturado é opcional; se sair do contrato, o painel segue só com o texto.
-    ...(built.data && govPanelDataSchema.safeParse(built.data).success ? { data: built.data } : {}),
+    ...(data && checked?.success ? { data } : {}),
   };
 }
 
@@ -290,7 +304,7 @@ export async function handleGovAction(
   if (prior.rows[0]) return { kind: 'duplicate', panel: prior.rows[0].panel, ...(prior.rows[0].reason_code ? { reason: prior.rows[0].reason_code } : {}) };
 
   const actor = await resolveActor(client, event.citizenid);
-  const pctx = { client, virtualTime: event.virtualTime, actor, options };
+  const pctx = { client, virtualTime: event.virtualTime, actor, options, causedBy: `event:${event.id}` };
 
   if (event.action === 'panel.view') {
     const view = typeof event.params.view === 'string' ? event.params.view : undefined;
