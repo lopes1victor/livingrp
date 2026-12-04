@@ -311,6 +311,19 @@ No motor: o mesmo de 3.p, mais `LW_GOV_PRESS_ENABLED=true` (padrão). No boot, o
 5. **Fora:** offline, sem celular, fato do seed ou com mais de 48 h virtuais: nada. Com a ponte parada mais de 5 minutos, o pedido expira sem chegar. `LW_GOV_PRESS_ENABLED=false`: nada (a assessoria segue).
 6. **Banco:** `npc_proactive_messages` com `channel = 'gov_press'` e `subject_key` `bill:<projeto>:<status>` ou `decree:<evento>`; `bridge_commands` com `idempotency_key` `gov:press:<id do governador>:<assunto>` e `deadline`.
 
+### 3.t Prólogo "A Posse", parte (a): estacionamento do tribunal até o embarque (capacidade story)
+
+No motor: `LW_GOV_ENABLED=true`, `LW_STORY_PROLOGUE_ENABLED=true` e `story` em `LW_BRIDGE_CAPABILITIES` (com `escort` e `LW_GOV_ESCORT_ENABLED=true`, a comitiva vem junto; com `talk`, o Carlos fala ele mesmo). O seed com `--gov` cria o motorista e a equipe. O prólogo começa para o personagem que vira governador NESTE login (mundo novo, mandato sem titular); quem já era governador fica como legacy. Para testar com o personagem que já é governador: `/lw_prologo reiniciar` (admin, ace `command.lw_prologo`).
+
+1. **Entrada:** crie o personagem (ou `/lw_prologo reiniciar`). Ao fechar a tela de criação/roupa, a tela escurece, você aparece no estacionamento do tribunal (Rockford Hills; coordenada aproximada, ajuste na linha `story:tribunal_estacionamento` de `places`) de terno, com o Roberto ao lado e dois seguranças junto ao meio-fio. Fade-in de 3 s e a legenda: `Roberto: Bom dia, senhor. A posse é às dez. O trânsito lá embaixo já travou.` Objetivo no topo: "Acompanhe o Roberto até o carro", com rota no mapa.
+2. **Roupa:** o terno fica salvo no personagem (reloge e confira). Se o terno não ficar bom no seu modelo, troque com `setr lw_story_outfit_governor_suit_m '[[11,4,0],[4,10,0],[6,10,0],[8,4,0],[3,4,0],[7,12,2]]'` (componente, drawable, textura).
+3. **O carro:** o Roberto anda até o meio-fio e diz `O Carlos já está encostando com o carro. Vamos, senhor?`; um segurança: `Área limpa. Pode vir, governador.` O carro oficial (Carlos) nasce escondido e chega em até 1 minuto, com a escolta se ligada.
+4. **A porta:** com o carro parado, o Carlos diz `Bom dia, governador. O caminho tá aberto.` e o segurança `Cabeça baixa, senhor.` Objetivo: "Entre no carro". Sem entrar, a cada 30 s o Roberto repete `Senhor, precisamos ir. O carro está esperando.` (no máximo 3 vezes).
+5. **Embarque (CP1):** ao entrar, o objetivo vira "A caminho da posse", o carro segue para a Legion Square e os peds de cena somem quando você não está olhando. (A chegada, a multidão e a posse são a parte (b).)
+6. **Reconectar:** saia e entre de novo antes do embarque: a cena recomeça no estacionamento. Depois do embarque: você volta perto da Legion Square (o carro não espera).
+7. **Admin:** `/lw_prologo pular` vai ao próximo checkpoint (perto da posse); `/lw_prologo encerrar` termina a história (o próximo login não refaz); com `setr lw_story_skip_prologue 1` na ponte, a cena nunca roda e a história fecha como pulada.
+8. **Banco:** `story_runs` (passo, checkpoint `CP1`, `attempt`), `story_transitions` (start, arrived, tick, resume, skip...), `bridge_commands` `story.scene` com `idempotency_key` `story:<run>:<seq>`, tarefas `PICKUP_PLAYER`/`DRIVE_TO` do Carlos com `transition_caused_by` `story:<run>`.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

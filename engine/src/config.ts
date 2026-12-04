@@ -330,6 +330,14 @@ export const configFields = z
       .transform((v) => v === 'true' || v === '1'),
     // Teto do ETA prometido na busca do governador, em segundos reais (o teto duro é 120 s).
     LW_GOV_DRIVER_MAX_ETA_S: z.coerce.number().int().min(10).max(120).default(60),
+    // Prólogo jogável "A Posse" (roteiro v1 §4; capacidade `story` da ponte). DESLIGADO por padrão. Com ele,
+    // o personagem que vira governador no primeiro player.loaded entra na cena do estacionamento do
+    // tribunal, de terno, com a segurança, e o carro oficial o leva à posse. Quem já era governador quando a
+    // flag ligou não refaz (fica como legacy). Exige LW_GOV_ENABLED e `story` em LW_BRIDGE_CAPABILITIES.
+    LW_STORY_PROLOGUE_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Polícia física, Leva 1 (patrulha e abordagem; extensão `patrol`). DESLIGADA por padrão: com ela,
     // N viaturas (pela verba de segurança da semana) patrulham perto de cada jogador online e o
     // admin pode mandar uma abordar um alvo. Exige `patrol` em LW_BRIDGE_CAPABILITIES (sem ela, alerta no boot).

@@ -1,0 +1,361 @@
+// Prólogo "A Posse", parte (a) (roteiro v1 §4 P1–P2; LW_STORY_PROLOGUE_ENABLED): o personagem que vira
+// governador no player.loaded entra na cena do estacionamento do tribunal (teleporte, terno, Roberto e
+// seguranças como peds de cena, fala do Roberto); a primeira posição no estacionamento chama o carro
+// oficial (busca do Carlos + ida à Legion Square, com a comitiva); o carro chegando abre a porta (Carlos
+// fala por npc.say); sem embarque, Roberto repete a cada 30 s (até 3); o embarque é o CP1. Reconectar
+// retoma no checkpoint; o admin pula a cena, encerra tudo ou reinicia (teste); quem já era governador
+// fica como legacy e não refaz.
+import { randomUUID } from 'node:crypto';
+import { pino } from 'pino';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { SceneOp } from '../src/bridge/contract.js';
+import { VirtualClock } from '../src/clock/clock.js';
+import { TickRegistry } from '../src/clock/scheduler.js';
+import { PgCommandNotifier } from '../src/commands/notifier.js';
+import { CommandOutbox, enqueueCommand, type EnqueueInput } from '../src/commands/outbox.js';
+import { withTransaction, type Pool } from '../src/db.js';
+import { bindPlayerGovernor, GovDriverStandby, GovEscort, govOptions, seedGovernment, seedGovernorStaff } from '../src/domain/government/index.js';
+import { seedPopulationMvp } from '../src/domain/population/index.js';
+import { stableUuid } from '../src/domain/population/random.js';
+import { ensureProloguePlaces, PROLOGUE_DEF, PROLOGUE_PLACES, StoryRunner } from '../src/domain/story/index.js';
+import { BOARD_REMINDERS_MAX, LINES } from '../src/domain/story/prologue.js';
+import { ingestEvents } from '../src/events/ingest.js';
+import { EventHandlerRegistry } from '../src/events/registry.js';
+import { registerReplayableHandlers } from '../src/events/replay-check.js';
+import { runMigrations } from '../src/migrate.js';
+import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
+import { seedSlicePlaces } from '../src/seed/slice-places.js';
+import { TaskEngine } from '../src/tasks/TaskEngine.js';
+import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 });
+
+const logger = pino({ level: 'silent' });
+const SEED_VT = new Date('2027-01-04T01:00:00.000Z');
+const PLAY_VT = new Date('2027-01-12T10:00:00.000Z');
+const RULES = { thresholdACents: 200_000, thresholdBCents: 800_000, followDistanceM: 12 };
+const CARLOS = SEED_IDS.citizens.carlos;
+const GOVERNOR = 'QBXPROLOGO';
+const OTHER = 'QBXOUTRO1';
+
+interface Xyz {
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface World {
+  db: TestDatabase;
+  pool: Pool;
+  clock: VirtualClock;
+  notifier: PgCommandNotifier;
+  events: EventHandlerRegistry;
+  ticks: TickRegistry;
+}
+
+async function makeWorld(name: string): Promise<World> {
+  const db = await createTestDatabase(name);
+  const pool = db.pool;
+  await runMigrations(pool);
+  await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [SEED_VT]);
+  await seedCarlos(pool);
+  await seedSlicePlaces(pool);
+  await seedPopulationMvp(pool);
+  await seedGovernment(pool, govOptions());
+  await seedGovernorStaff(pool, RULES);
+  await ensureProloguePlaces(pool);
+  await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [PLAY_VT]);
+  const clock = await VirtualClock.resume(pool, { scale: 1 });
+  const notifier = new PgCommandNotifier(pool, logger);
+  const outbox = new CommandOutbox({ pool, notifier, logger });
+  const engine = new TaskEngine({ clock, logger });
+  const events = new EventHandlerRegistry();
+  const ticks = new TickRegistry();
+  // A ordem do runtime: o vínculo do governador primeiro, depois o motor de tarefas e o prólogo.
+  registerReplayableHandlers(events, { gov: { enabled: true } });
+  engine.register({ events, outbox, ticks });
+  new GovDriverStandby({ cfg: { enabled: true, maxEtaS: 60, timeScale: 1 }, logger }).register({ ticks, tasks: engine });
+  const escort = new GovEscort({ clock, logger, capabilities: ['escort'] });
+  new StoryRunner({ def: PROLOGUE_DEF, services: { tasks: engine, escort, talk: true, timeScale: 1 }, logger, positionTtlS: 30 }).register({ events, ticks });
+  return { db, pool, clock, notifier, events, ticks };
+}
+
+let w: World;
+
+async function ingest(type: string, payload: Record<string, unknown>, world = w): Promise<string> {
+  const id = randomUUID();
+  const r = await ingestEvents({ pool: world.pool, registry: world.events, logger, clock: world.clock }, [
+    { id, type, occurred_at: new Date().toISOString(), payload } as never,
+  ]);
+  expect(r.rejected).toEqual([]);
+  return id;
+}
+
+/** Roda o tick rápido do prólogo (só ele), com os comandos gravados no fim, como o agendador. */
+async function tick(world = w): Promise<void> {
+  const h = world.ticks.handlersFor('fast').find((x) => x.name === 'story:prologo')!;
+  await withTransaction(world.pool, async (client) => {
+    const pending: EnqueueInput[] = [];
+    await h.fn({
+      client,
+      kind: 'fast',
+      tickNo: 1n,
+      virtualTime: await world.clock.peek(client),
+      causedBy: `tick:fast:${randomUUID()}`,
+      enqueueCommand: (i) => pending.push(i as EnqueueInput),
+      log: logger,
+    });
+    for (const i of pending) await enqueueCommand(client, i);
+  });
+}
+
+interface RunRow {
+  id: string;
+  status: string;
+  step: string;
+  step_seq: number;
+  checkpoint: string | null;
+  attempt: number;
+  data: Record<string, unknown>;
+}
+
+async function run(qbox = GOVERNOR, world = w): Promise<RunRow | undefined> {
+  return (
+    await world.pool.query<RunRow>(
+      `SELECT r.id, r.status, r.step, r.step_seq, r.checkpoint, r.attempt, r.data FROM story_runs r JOIN citizens c ON c.id = r.citizen_id
+        WHERE c.qbox_citizenid = $1 ORDER BY r.attempt DESC LIMIT 1`,
+      [qbox],
+    )
+  ).rows[0];
+}
+
+async function scenes(runId: string, world = w): Promise<{ step: string; ops: SceneOp[]; key: string }[]> {
+  return (
+    await world.pool.query<{ step: string; ops: SceneOp[]; key: string }>(
+      `SELECT payload->>'step' AS step, payload->'ops' AS ops, idempotency_key AS key FROM bridge_commands
+        WHERE type = 'story.scene' AND payload->>'run_id' = $1 ORDER BY seq`,
+      [runId],
+    )
+  ).rows;
+}
+
+const lines = (ops: SceneOp[]) => ops.flatMap((o) => (o.op === 'line' ? [o.text] : []));
+const opsOf = <K extends SceneOp['op']>(ops: SceneOp[], k: K) => ops.filter((o): o is Extract<SceneOp, { op: K }> => o.op === k);
+
+async function placeXyz(code: string, world = w): Promise<Xyz & { heading: number }> {
+  return (await world.pool.query<Xyz & { heading: number }>('SELECT x, y, z, heading FROM places WHERE code = $1', [code])).rows[0]!;
+}
+
+async function taskStatus(id: string): Promise<string> {
+  return (await w.pool.query<{ status: string }>('SELECT status FROM tasks WHERE id = $1', [id])).rows[0]!.status;
+}
+
+/** Recua a entrada no passo (o relógio real da cena), sem mudar o passo. */
+async function age(runId: string, seconds: number): Promise<void> {
+  await w.pool.query(`UPDATE story_runs SET step_entered_at = now() - make_interval(secs => $2) WHERE id = $1`, [runId, seconds]);
+}
+
+beforeAll(async () => {
+  w = await makeWorld('prologo');
+});
+
+afterAll(async () => {
+  await w?.notifier.close();
+  await w?.db.drop();
+});
+
+describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () => {
+  let runId = '';
+  let pickup = '';
+  let drive = '';
+
+  it('personagem que vira governador no login começa no estacionamento: teleporte, terno, Roberto e seguranças, fade de 3 s', async () => {
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 });
+    const r = (await run())!;
+    expect(r).toMatchObject({ status: 'active', step: 'p1_estacionamento', step_seq: 0, checkpoint: null, attempt: 1 });
+    runId = r.id;
+    const s = await scenes(runId);
+    expect(s).toHaveLength(1);
+    expect(s[0]!.key).toBe(`story:${runId}:0`);
+    const ops = s[0]!.ops;
+    const parking = await placeXyz(PROLOGUE_PLACES.parking);
+    expect(opsOf(ops, 'teleport')[0]!.coords).toEqual({ x: parking.x, y: parking.y, z: parking.z });
+    expect(opsOf(ops, 'outfit')[0]!.preset).toBe('governor_suit');
+    expect(opsOf(ops, 'actors')[0]!.actors.map((a) => a.id)).toEqual(['roberto', 'seg_1', 'seg_2']);
+    // a tela escurece ANTES de os peds nascerem e clareia depois (3 s, roteiro P1)
+    const order = ops.map((o) => o.op);
+    expect(order.indexOf('fade')).toBeLessThan(order.indexOf('actors'));
+    expect(opsOf(ops, 'fade').at(-1)).toEqual({ op: 'fade', dir: 'in', ms: 3000 });
+    expect(lines(ops)).toEqual([LINES.robertoBomDia]);
+    const tr = (await w.pool.query('SELECT step_seq, from_step, to_step, trigger FROM story_transitions WHERE run_id = $1', [runId])).rows;
+    expect(tr).toEqual([{ step_seq: 0, from_step: null, to_step: 'p1_estacionamento', trigger: 'start' }]);
+  });
+
+  it('outro jogador (não governador) não entra na história', async () => {
+    await ingest('player.loaded', { citizenid: OTHER, name: 'Outro', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 });
+    expect(await run(OTHER)).toBeUndefined();
+  });
+
+  it('posição longe não avança; a primeira posição no estacionamento chama o carro oficial (busca do Carlos + Legion Square + comitiva)', async () => {
+    await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0 });
+    expect((await run())!.step).toBe('p1_estacionamento');
+    const parking = await placeXyz(PROLOGUE_PLACES.parking);
+    await ingest('player.position', { citizenid: GOVERNOR, coords: { x: parking.x + 1, y: parking.y, z: parking.z }, heading: 0 });
+    const r = (await run())!;
+    expect(r.step).toBe('p1_carro');
+    pickup = r.data['pickup_task_id'] as string;
+    drive = r.data['drive_task_id'] as string;
+    const tasks = (
+      await w.pool.query<{ id: string; type: string; status: string; assignee_citizen_id: string; dest: string | null }>(
+        `SELECT t.id, t.type, t.status, t.assignee_citizen_id, coalesce(t.params->'pickup'->>'code', t.params->'destination'->>'code') AS dest
+           FROM tasks t WHERE t.id = ANY($1::uuid[]) ORDER BY t.chain_seq`,
+        [[pickup, drive]],
+      )
+    ).rows;
+    expect(tasks.map((t) => [t.type, t.assignee_citizen_id, t.dest])).toEqual([
+      ['PICKUP_PLAYER', CARLOS, PROLOGUE_PLACES.parking],
+      ['DRIVE_TO', CARLOS, PROLOGUE_PLACES.posse],
+    ]);
+    expect(tasks[1]!.status).toBe('pending');
+    // a comitiva da chamada direta (decisão derivada do passo da história)
+    const mc = await w.pool.query('SELECT 1 FROM motorcades WHERE decision_id = $1', [stableUuid(`story:${runId}:${r.step_seq}`)]);
+    expect(mc.rowCount).toBe(1);
+    const s = await scenes(runId);
+    expect(s.at(-1)!.step).toBe('p1_carro');
+    expect(lines(s.at(-1)!.ops)).toEqual([LINES.robertoCarro, LINES.segArea]);
+  });
+
+  it('o carro chega: o Carlos fala pelo npc.say e o segurança pede para entrar', async () => {
+    await ingest('player.position', { citizenid: GOVERNOR, coords: await placeXyz(PROLOGUE_PLACES.parking), heading: 0 });
+    await tick();
+    expect((await run())!.step).toBe('p1_carro');
+    await w.pool.query(`UPDATE tasks SET status = 'arrived', updated_at = now() WHERE id = $1`, [pickup]);
+    await tick();
+    const r = (await run())!;
+    expect(r.step).toBe('p2_porta');
+    const say = (await w.pool.query<{ payload: Record<string, unknown> }>(`SELECT payload FROM bridge_commands WHERE type = 'npc.say' AND idempotency_key LIKE $1`, [`story:${runId}:%`])).rows;
+    expect(say.map((x) => x.payload)).toEqual([
+      { npc_citizen_id: CARLOS, to_citizenid: GOVERNOR, text: LINES.carlosBomDia, tone: 'saudacao', speaker_name: 'Carlos' },
+    ]);
+    const last = (await scenes(runId)).at(-1)!;
+    expect(lines(last.ops)).toEqual([LINES.segCabeca]);
+    expect(opsOf(last.ops, 'objective')[0]!.text).toBe('Entre no carro');
+  });
+
+  it('sem embarque, Roberto repete o pedido a cada 30 s, no máximo 3 vezes', async () => {
+    const before = (await scenes(runId)).length;
+    await tick();
+    expect(await scenes(runId)).toHaveLength(before);
+    for (let i = 1; i <= BOARD_REMINDERS_MAX + 1; i++) {
+      await age(runId, 31 * i);
+      await tick();
+    }
+    const after = await scenes(runId);
+    expect(after.slice(before).map((s) => lines(s.ops))).toEqual(Array(BOARD_REMINDERS_MAX).fill([LINES.robertoRepete]));
+    // cada repetição tem chave própria (reprocessar o tick não duplica)
+    expect(new Set(after.map((s) => s.key)).size).toBe(after.length);
+    expect((await run())!.step).toBe('p2_porta');
+  });
+
+  it('o embarque (busca concluída) é o CP1: os peds de cena somem fora da vista e a ida à posse segue', async () => {
+    await w.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [pickup]);
+    await tick();
+    const r = (await run())!;
+    expect(r).toMatchObject({ step: 'p2_embarcado', checkpoint: 'CP1' });
+    const last = (await scenes(runId)).at(-1)!;
+    expect(last.ops[0]).toEqual({ op: 'clear', mode: 'when_hidden' });
+    expect(opsOf(last.ops, 'teleport')).toEqual([]);
+    expect(opsOf(last.ops, 'objective')[0]!.text).toBe('A caminho da posse');
+  });
+
+  it('reconectar retoma no CP1: perto da posse, sem o carro (a ida é cancelada)', async () => {
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 });
+    const r = (await run())!;
+    expect(r).toMatchObject({ status: 'active', step: 'p2_embarcado', checkpoint: 'CP1', attempt: 1 });
+    expect(await taskStatus(drive)).toBe('cancelled');
+    const last = (await scenes(runId)).at(-1)!;
+    const posse = await placeXyz(PROLOGUE_PLACES.posse);
+    const tp = opsOf(last.ops, 'teleport')[0]!;
+    expect(Math.hypot(tp.coords.x - posse.x, tp.coords.y - posse.y)).toBeCloseTo(18, 0);
+    const tr = (await w.pool.query<{ trigger: string }>('SELECT trigger FROM story_transitions WHERE run_id = $1 ORDER BY step_seq DESC LIMIT 1', [runId])).rows[0]!;
+    expect(tr.trigger).toBe('resume');
+  });
+
+  it('sinal de outra tentativa é ignorado; encerrar (skip_all) fecha a história, e o próximo login não refaz', async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: randomUUID(), kind: 'skip_all' });
+    expect((await run())!.status).toBe('active');
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip_all' });
+    const r = (await run())!;
+    expect(r.status).toBe('skipped');
+    const last = (await scenes(runId)).at(-1)!;
+    expect(last.ops).toEqual([
+      { op: 'clear', mode: 'now' },
+      { op: 'objective', text: null },
+      { op: 'fade', dir: 'in', ms: 500 },
+    ]);
+    const n = (await scenes(runId)).length;
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 });
+    expect(await scenes(runId)).toHaveLength(n);
+    expect((await run())!.attempt).toBe(1);
+    // a linha encerrada não muda mais (guarda da 0049)
+    await expect(w.pool.query(`UPDATE story_runs SET step = 'p1_carro' WHERE id = $1`, [runId])).rejects.toMatchObject({ code: '23001' });
+  });
+
+  it('reiniciar (admin, teste) abre outra tentativa do zero; pular a cena vai ao CP1 perto da posse', async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' });
+    const r = (await run())!;
+    expect(r).toMatchObject({ status: 'active', step: 'p1_estacionamento', attempt: 2 });
+    expect(r.id).not.toBe(runId);
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
+    const s = (await run())!;
+    expect(s).toMatchObject({ step: 'p2_embarcado', checkpoint: 'CP1' });
+    const last = (await scenes(r.id)).at(-1)!;
+    expect(opsOf(last.ops, 'teleport')).toHaveLength(1);
+    // no CP1 a parte (a) não tem pulo: o sinal é ignorado
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
+    expect((await run())!.step_seq).toBe(s.step_seq);
+    // reiniciar de novo encerra a tentativa em curso como pulada
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' });
+    const statuses = (
+      await w.pool.query<{ attempt: number; status: string }>(
+        `SELECT r.attempt, r.status FROM story_runs r JOIN citizens c ON c.id = r.citizen_id WHERE c.qbox_citizenid = $1 ORDER BY r.attempt`,
+        [GOVERNOR],
+      )
+    ).rows;
+    expect(statuses).toEqual([
+      { attempt: 1, status: 'skipped' },
+      { attempt: 2, status: 'skipped' },
+      { attempt: 3, status: 'active' },
+    ]);
+  });
+
+  it('reiniciar pedido por quem não é governador é ignorado', async () => {
+    await ingest('story.signal', { citizenid: OTHER, story: 'prologo', kind: 'restart' });
+    expect(await run(OTHER)).toBeUndefined();
+  });
+});
+
+describe('prólogo A Posse (a): governador que já existia', () => {
+  let legacy: World;
+
+  beforeAll(async () => {
+    legacy = await makeWorld('prologo_legacy');
+  });
+
+  afterAll(async () => {
+    await legacy?.notifier.close();
+    await legacy?.db.drop();
+  });
+
+  it('vinculado antes (fora deste login) fica como legacy: não refaz o prólogo, nenhuma cena', async () => {
+    await legacy.pool.query(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Jogador', $1)`, [GOVERNOR]);
+    const bound = await withTransaction(legacy.pool, (c) => bindPlayerGovernor(c, { citizenid: GOVERNOR, eventId: randomUUID(), virtualTime: PLAY_VT }));
+    expect(bound.outcome).toBe('bound');
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, legacy);
+    const r = (await run(GOVERNOR, legacy))!;
+    expect(r).toMatchObject({ status: 'legacy', attempt: 1 });
+    expect(await scenes(r.id, legacy)).toEqual([]);
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, legacy);
+    expect((await legacy.pool.query('SELECT count(*)::int AS n FROM story_runs')).rows[0].n).toBe(1);
+  });
+});

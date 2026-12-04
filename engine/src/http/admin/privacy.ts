@@ -104,6 +104,7 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
   },
   // params pode trazer texto digitado no painel (parte 2: ementa de projeto): sempre mascarado.
   'gov.action': { show: ['citizenid', 'action'], hide: ['params'] },
+  'story.signal': { show: ['citizenid', 'story', 'run_id', 'kind', 'prompt_id', 'option'], hide: [] },
 };
 
 export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
@@ -143,6 +144,8 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
       'lose_sight_s', 'timeout_s'],
     hide: [],
   },
+  // As operações levam falas e posições da cena: ficam no jogo.
+  'story.scene': { show: ['to_citizenid', 'story', 'run_id', 'step'], hide: ['ops'] },
 };
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */
@@ -160,6 +163,7 @@ export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
   'npc.escort_follow': { show: ['coords', 'heading', 'distance_m'], hide: [] },
   'npc.patrol': { show: ['coords', 'heading', 'laps'], hide: [] },
   'npc.stop_target': { show: ['outcome', 'coords', 'heading', 'distance_m'], hide: [] },
+  'story.scene': { show: ['shown', 'skipped'], hide: [] },
 };
 
 /** Envelope do resultado gravado (StoredResult). `detail` aparece só se for código conhecido. */

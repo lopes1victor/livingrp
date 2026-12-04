@@ -53,7 +53,10 @@ local running = false
 
 local function play(data)
     local ped
-    if math.tointeger(data.ped_net_id) and NetworkDoesEntityExistWithNetworkId(data.ped_net_id) then
+    -- Ped de cena (client/story.lua): local deste cliente, sem net id.
+    if math.tointeger(data.ped_local) and DoesEntityExist(data.ped_local) then
+        ped = data.ped_local
+    elseif math.tointeger(data.ped_net_id) and NetworkDoesEntityExistWithNetworkId(data.ped_net_id) then
         ped = NetworkGetEntityFromNetworkId(data.ped_net_id)
         if not DoesEntityExist(ped) or #(GetEntityCoords(ped) - GetEntityCoords(PlayerPedId())) > SPEECH_RANGE_M then
             ped = nil
@@ -86,9 +89,15 @@ local function pump()
     end)
 end
 
-RegisterNetEvent('lw_bridge:talk:say', function(data)
+local function enqueue(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
     if not queue:push(data, GetGameTimer(), Expression.parts_ms(data.parts) + Expression.LINE_GAP_MS) then return end -- fila cheia: a fala nova cai
     pump()
-end)
+end
+
+RegisterNetEvent('lw_bridge:talk:say', enqueue)
+
+-- Fala de cena da história (client/story.lua): a MESMA fila (uma fala por vez), com o ped local da cena.
+-- Evento local (AddEventHandler): o servidor não dispara este.
+AddEventHandler('lw_bridge:talk:say_local', enqueue)
