@@ -44,7 +44,7 @@ Vários PRs andam em paralelo. Antes de criar uma migração, reserve o número 
 | 0038 | Catálogo de leis, Leva 1 (ADR 0014 §8): `policy_params` (só acréscimo; parâmetro de política vigente por semana e por escopo), `lw_gov_effect_ok` recriada com o efeito `set_policy_param`, `lw_gov_party_term` apagada e recriada com o parâmetro novo `p_policy jsonb` (conta de `P` em SQL para os efeitos de política, igual à do TypeScript), CHECK de `bills` sobre `enacted_fiscal_id` afrouxado (só com `enacted`, sem ser obrigatório). Depende de a 0036 dar nome a esse CHECK (`bills_enacted_fiscal_ck`, pedido ao #88). Só objetos novos e duas funções recriadas; não insere NPC | docs/adr-0013-catalogo-leis (reserva do ADR 0014; implementação no F5-30) | 0033, 0036 | reservada |
 | 0039 | Painel do governador (ADR 0011 §5, contrato v0.5): `gov_actions` (só acréscimo, índice por `created_at` para a janela da métrica, `event_id` PK = idempotência do `gov.action`; resultado `ok`/`rejected`, código da recusa e o `gov.panel` devolvido; base do limite de taxa do motor e de `gov_actions_total{result}`) e `gov.panel` no CHECK `bridge_commands_known_type` (lista da 0013 + `gov.panel`: outra migração pendente que reescreva esse CHECK, ex.: v0.3/v0.4 do ADR 0009, precisa incluir `gov.panel`) | feat/F5-02-painel-governo | 0001, 0002/0013, 0017, 0033 | em revisão |
 
-Próximo livre: 0040 (0038 reservada para a Leva 1 do ADR 0014; 0036 é do governo, parte 2, PR #88; 0039 é do #86, já no main).
+Próximo livre: 0042 (0038 reservada para a Leva 1 do ADR 0014; 0040 e 0041 reservadas por outra frente; 0036 é do governo, parte 2, PR #88; 0039 é do #86, já no main).
 
 ## Regras
 
