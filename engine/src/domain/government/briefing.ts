@@ -7,6 +7,7 @@ import { getBalance } from '../ledger/index.js';
 import { AREAS, type Area } from './options.js';
 import { readPoll } from './panel.js';
 import { treasuryAccountId } from './seed.js';
+import { currentHolder } from './principal.js';
 import { isolated, lastProactiveAt, PROACTIVE_DEADLINE_S, recordProactive, sentSubjects } from './proactive.js';
 import { fiscalParamsFor, spendOf } from './treasury.js';
 
@@ -116,14 +117,9 @@ const NPC_NUMBER = /^5550\d{6}$/;
  * npwd é o do último player.loaded (a ponte manda o do Qbox) ou, sem ele, o do último SMS que ele mandou.
  */
 export async function governorContact(client: Db): Promise<GovernorContact | null> {
-  const { rows } = await client.query<{ id: string; q: string | null; sex: 'f' | 'm' | null }>(
-    `SELECT c.id, c.qbox_citizenid AS q, c.sex
-       FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id
-      WHERE m.office_code = 'state.governor' AND m.status = 'active' AND c.kind = 'player'
-      ORDER BY m.started_virtual DESC LIMIT 1`,
-  );
-  const g = rows[0];
-  if (!g?.q) return null;
+  const h = await currentHolder(client);
+  if (!h || h.kind !== 'player' || !h.qbox_citizenid) return null;
+  const g = { id: h.citizen_id, q: h.qbox_citizenid, sex: h.sex };
   const presence = await client.query<{ type: string; phone: string | null }>(
     `SELECT type, payload->>'phone_number' AS phone FROM world_events
       WHERE type IN ('player.loaded', 'player.dropped') AND payload->>'citizenid' = $1
