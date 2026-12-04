@@ -39,7 +39,7 @@ describe('porta do carro oficial: escolha e ponto', function()
 end)
 
 describe('porta do carro oficial: gatilho', function()
-    local base = { now = 100000, gov_on_foot = true, gov_dist_veh = 5.0, veh_speed = 0.0, guard_dist_veh = 8.0 }
+    local base = { now = 100000, waiting = true, gov_on_foot = true, gov_dist_veh = 5.0, veh_speed = 0.0, guard_dist_veh = 8.0 }
     local function with(over)
         local s = {}
         for k, v in pairs(base) do s[k] = v end
@@ -149,5 +149,86 @@ describe('porta do carro oficial: máquina', function()
             assert.are.equal('gave_up', out[1].reason)
             assert.is_true(m:needs_close())
         end
+    end)
+end)
+
+describe('porta do carro oficial: intenção de embarcar e histerese', function()
+    local base = { now = 100000, waiting = true, gov_on_foot = true, gov_dist_veh = 5.0, veh_speed = 0.0, guard_dist_veh = 8.0 }
+    local function with(over)
+        local s = {}
+        for k, v in pairs(base) do s[k] = v end
+        for k, v in pairs(over) do s[k] = v end
+        return s
+    end
+
+    it('sem lw:waiting para o governador (chegada, carro trancado) não começa', function()
+        assert.is_true(Door.should_start(with({})))
+        assert.is_false(Door.should_start(with({ waiting = false })))
+        assert.is_false(Door.should_start(with({ waiting = 0 })))
+    end)
+
+    it('governador já entrando no carro, ou modelo sem porta traseira: não começa', function()
+        assert.is_false(Door.should_start(with({ gov_entering = true })))
+        assert.is_false(Door.should_start(with({ bad_model = true })))
+    end)
+
+    it('histerese: depois da cerimônia só rearma com o governador a mais de 10 m', function()
+        local armed = nil
+        assert.is_true(Door.next_armed(armed, 3.0)) -- nunca rodou: armado
+        armed = false -- fim de uma cerimônia
+        for _, d in ipairs({ 2.0, 6.0, 10.0 }) do armed = Door.next_armed(armed, d) end
+        assert.is_false(armed) -- ficou parado perto: sem ciclo
+        assert.is_false(Door.should_start(with({ armed = armed })))
+        armed = Door.next_armed(armed, 10.5)
+        assert.is_true(armed)
+        assert.is_true(Door.should_start(with({ armed = armed })))
+        assert.is_true(Door.next_armed(armed, 3.0)) -- armado continua armado perto
+    end)
+end)
+
+describe('porta do carro oficial: banco do ox_target e aproximação', function()
+    local all_free = function() return true end
+    local function opens(...)
+        local set = {}
+        for _, d in ipairs({ ... }) do set[d] = true end
+        return function(d) return set[d] == true end
+    end
+
+    it('prefere o banco livre cuja porta está aberta (calçada: porta 3 = banco 2)', function()
+        assert.are.equal(2, Door.pick_seat(nil, all_free, opens(3)))
+        assert.are.equal(1, Door.pick_seat(nil, all_free, opens(2)))
+        assert.are.equal(1, Door.pick_seat(nil, all_free, opens())) -- nenhuma aberta: o primeiro livre (padrão)
+        -- banco da porta aberta ocupado: cai no primeiro livre
+        assert.are.equal(1, Door.pick_seat(nil, function(s) return s ~= 2 end, opens(3)))
+        assert.is_nil(Door.pick_seat(nil, function() return false end, opens(3)))
+        -- w.seats do motor é respeitado
+        assert.are.equal(0, Door.pick_seat({ 0 }, all_free, opens(3)))
+    end)
+
+    it('a porta escolhida pelo lado do governador é a do banco que será usado', function()
+        local right = Door.choose({ x = 0, y = 0 }, 0.0, { x = 3, y = 0 }) -- calçada à direita
+        assert.are.equal(2, Door.pick_seat(nil, all_free, opens(right.index)))
+        local left = Door.choose({ x = 0, y = 0 }, 0.0, { x = -3, y = 0 })
+        assert.are.equal(1, Door.pick_seat(nil, all_free, opens(left.index)))
+    end)
+
+    it('timeout da aproximação cresce com a distância (mínimo 6 s, máximo 14 s)', function()
+        assert.are.equal(6000, Door.approach_timeout(nil))
+        assert.are.equal(6000, Door.approach_timeout(2.0))
+        assert.are.equal(3000 + 10 * 700, Door.approach_timeout(10.0))
+        assert.are.equal(14000, Door.approach_timeout(40.0))
+        local m = Door.new(0, true, 10.0)
+        m:step(sense(0))
+        assert.are.same({}, m:step(sense(9000))) -- 6 s fixos não valem mais
+        assert.are.same({ 'release' }, kinds(m:step(sense(10000))))
+    end)
+
+    it('governador entrando (TaskEnterVehicle): não fecha a porta no timeout; fecha quando para de entrar', function()
+        local m = Door.new(0, true)
+        m:step(sense(0)); m:step(sense(1000, { guard_dist_stand = 1.0 })); m:step(sense(2000))
+        assert.are.equal(S.WAITING, m.state)
+        assert.are.same({}, m:step(sense(20000, { gov_entering = true })))
+        assert.are.equal(S.WAITING, m.state)
+        assert.are.same({ 'close', 'release' }, kinds(m:step(sense(21000, { gov_entering = false }))))
     end)
 end)

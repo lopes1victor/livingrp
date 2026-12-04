@@ -161,9 +161,13 @@ end
 ---Como o cliente dono aplica o op bodyguard.
 ---@param governor_is_local boolean o governador é o jogador deste cliente
 ---@param side any 1 = direita (1º carro), 2 = esquerda (2º carro)
----@return { mode: 'group'|'offset', x: number, y: number }
-function M.follow_plan(governor_is_local, side)
+---@param governor_seated? boolean o governador (jogador local) já está/entrando num veículo: nada de grupo
+---@return { mode: 'group'|'offset'|'hold', x: number, y: number }
+function M.follow_plan(governor_is_local, side, governor_seated)
     local sign = (tonumber(side) == 2) and -1.0 or 1.0
+    if governor_is_local and governor_seated then
+        return { mode = 'hold', x = sign * M.FOLLOW_OFFSET.x, y = M.FOLLOW_OFFSET.y }
+    end
     return {
         mode = governor_is_local and 'group' or 'offset',
         x = sign * M.FOLLOW_OFFSET.x,

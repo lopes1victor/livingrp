@@ -106,6 +106,7 @@ function M.apply(C, entry, p, actions, s)
             C.set_drive(entry, {
                 op = 'bodyguard', target = NetworkGetNetworkIdFromEntity(s.gov_ped),
                 side = first and 1 or 2,
+                gov_cid = p.protect_citizenid, -- o cliente compara com o citizenid de lw:waiting do carro
                 -- carro oficial (líder do comboio): só o segurança do 1º carro abre a porta dele
                 door_veh = (first and leader and Spawn.exists(leader.veh)) and NetworkGetNetworkIdFromEntity(leader.veh) or nil,
             })
