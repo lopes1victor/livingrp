@@ -101,9 +101,14 @@ function M.apply(C, entry, p, actions, s)
             C.set_drive(entry, { op = 'exit' })
         elseif k == 'bodyguard' and s.gov_ped then
             entry.on_foot = true
+            local first = p.follow_citizen_id == p.leader_citizen_id
+            local leader = C.entry_of and C.entry_of(p.leader_citizen_id) or nil
             C.set_drive(entry, {
                 op = 'bodyguard', target = NetworkGetNetworkIdFromEntity(s.gov_ped),
-                side = (p.follow_citizen_id == p.leader_citizen_id) and 1 or 2,
+                side = first and 1 or 2,
+                gov_cid = p.protect_citizenid, -- o cliente compara com o citizenid de lw:waiting do carro
+                -- carro oficial (líder do comboio): só o segurança do 1º carro abre a porta dele
+                door_veh = (first and leader and Spawn.exists(leader.veh)) and NetworkGetNetworkIdFromEntity(leader.veh) or nil,
             })
         elseif k == 'enter' then
             entry.on_foot = true
