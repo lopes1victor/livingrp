@@ -1,0 +1,227 @@
+// Gabinete v2: o campo estruturado `data` do gov.panel (contrato v0.5, opcional). Cada visão manda
+// os números reais do mundo (semanas fechadas pelo gov_treasury, bases gravadas, pesquisas, projetos,
+// mandatos) e nada inventado: os testes conferem os números contra o ledger e as tabelas.
+import { randomUUID } from 'node:crypto';
+import pino from 'pino';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { govPanelSchema, type GovPanel, type GovPanelBlock } from '../src/bridge/contract.js';
+import { withTransaction, type Pool } from '../src/db.js';
+import { closeCohortWeek, economyOptions } from '../src/domain/economy/index.js';
+import {
+  bindPlayerGovernor,
+  closeTreasuryWeek,
+  FORECAST_BASIS,
+  govOptions,
+  registerGovPanel,
+  seedGovernment,
+  treasuryAccountId,
+} from '../src/domain/government/index.js';
+import { getBalance } from '../src/domain/ledger/index.js';
+import { seedPopulationMvp } from '../src/domain/population/index.js';
+import { ingestEvents } from '../src/events/ingest.js';
+import { EventHandlerRegistry } from '../src/events/registry.js';
+import { runMigrations } from '../src/migrate.js';
+import { createTestDatabase, type TestDatabase } from './helpers/db.js';
+
+vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 });
+
+const logger = pino({ level: 'silent' });
+const DAY = 86_400_000;
+/** Segunda-feira de 2027-W01 (como o government.test.ts). */
+const W0 = new Date('2027-01-04T00:00:00.000Z');
+const SEED_VT = new Date(W0.getTime() + 3_600_000);
+const NOW = new Date(W0.getTime() + 21 * DAY + 3_600_000); // 2027-W04, segunda: W02 e W03 fechadas
+const GOVERNOR = 'QBXGOV2';
+const OPTIONS = { decreeShiftBps: 500, actionRate: { max: 1000, windowS: 10 } };
+
+let db: TestDatabase;
+let pool: Pool;
+let registry: EventHandlerRegistry;
+
+async function act(citizenid: string, action: string, params: Record<string, unknown> = {}): Promise<GovPanel> {
+  const id = randomUUID();
+  const r = await ingestEvents({ pool, registry, logger }, [{ id, type: 'gov.action', occurred_at: new Date().toISOString(), payload: { citizenid, action, params } }]);
+  expect(r.rejected).toEqual([]);
+  const cmd = await pool.query<{ payload: GovPanel }>(`SELECT payload FROM bridge_commands WHERE idempotency_key = $1`, [`gov:panel:${id}`]);
+  const panel = cmd.rows[0]!.payload;
+  expect(govPanelSchema.safeParse(panel).success).toBe(true);
+  return panel;
+}
+const view = (v: string) => act(GOVERNOR, 'panel.view', { view: v });
+function block<K extends GovPanelBlock['kind']>(p: GovPanel, kind: K, title?: string): Extract<GovPanelBlock, { kind: K }> {
+  const b = p.data!.blocks.find((x) => x.kind === kind && (title === undefined || x.title === title));
+  expect(b, `bloco ${kind} ${title ?? ''}`).toBeDefined();
+  return b as Extract<GovPanelBlock, { kind: K }>;
+}
+const num = async (sql: string, params: unknown[] = []) => Number((await pool.query<{ n: string }>(sql, params)).rows[0]!.n);
+
+beforeAll(async () => {
+  db = await createTestDatabase('govdash');
+  pool = db.pool;
+  await runMigrations(pool);
+  await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [SEED_VT]);
+  await seedPopulationMvp(pool);
+  await seedGovernment(pool, govOptions());
+  const bound = await withTransaction(pool, (c) => bindPlayerGovernor(c, { citizenid: GOVERNOR, eventId: randomUUID(), virtualTime: SEED_VT }));
+  expect(bound.outcome).toBe('bound');
+  // Duas semanas fechadas de verdade: consumo das coortes e o job do tesouro (receita e gasto).
+  const econ = economyOptions();
+  for (const r of ['los_santos', 'paleto_bay', 'sandy_shores']) while (await withTransaction(pool, (c) => closeCohortWeek(c, r, NOW, econ)));
+  while (await withTransaction(pool, (c) => closeTreasuryWeek(c, NOW, govOptions())));
+  expect(await num('SELECT count(*) AS n FROM gov_treasury_weeks')).toBe(2);
+  await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [NOW]);
+  registry = new EventHandlerRegistry();
+  registerGovPanel(registry, { ...OPTIONS, contractVersion: '0.5' });
+});
+
+afterAll(async () => {
+  await db?.drop();
+});
+
+describe('Gabinete v2: data estruturado por visão', () => {
+  it('abas: Resumo, Receita, Orçamento, Projetos, Opinião e Pessoas, todas com data válido', async () => {
+    const summary = await act(GOVERNOR, 'panel.view');
+    expect(summary.options.filter((o) => o.action === 'panel.view').map((o) => o.params.view)).toEqual(['revenue', 'fiscal', 'bills', 'poll', 'people']);
+    for (const v of ['summary', 'revenue', 'fiscal', 'bills', 'poll', 'people']) {
+      const p = await view(v);
+      expect(p.data?.view).toBe(v);
+      expect(p.sections.length).toBeGreaterThan(0); // o texto continua (menu do ox_lib)
+    }
+  });
+
+  it('Receita: cada imposto com a alíquota atual, a arrecadação da última semana (bate com o ledger) e a participação', async () => {
+    const p = await view('revenue');
+    const taxes = block(p, 'taxes');
+    expect(taxes.week).toBe('2027-W03');
+    expect(taxes.items.map((i) => [i.key, i.rate_bps])).toEqual([
+      ['income', 1000],
+      ['consumption', 800],
+    ]);
+    const treasury = await treasuryAccountId(pool);
+    const ledger = await num(
+      `SELECT sum(e.amount_cents) AS n FROM ledger_entries e JOIN ledger_transactions t ON t.id = e.transaction_id
+        WHERE e.account_id = $1 AND starts_with(t.idempotency_key, 'gov:cohort_tax:2027-W03:')`,
+      [treasury],
+    );
+    expect(ledger).toBeGreaterThan(0);
+    expect(taxes.items.reduce((s, i) => s + i.revenue_cents!, 0)).toBe(ledger);
+    expect(taxes.total_cents).toBe(ledger);
+    const shares = taxes.items.map((i) => i.share_bps!);
+    expect(shares.reduce((s, v) => s + v, 0)).toBeGreaterThanOrEqual(9998);
+    for (const i of taxes.items) {
+      expect(i.base_cents).toBeGreaterThan(0);
+      expect(i.trend!.map((t) => t.x)).toEqual(['W02', 'W03']);
+    }
+    // O texto também mostra a alíquota atual, e o governador recebe o projeto para mudar cada uma.
+    expect(p.sections[0]!.rows).toEqual([
+      { label: 'Imposto de renda', value: '10,00%' },
+      { label: 'Imposto de consumo', value: '8,00%' },
+    ]);
+    const props = p.options.filter((o) => o.action === 'bill.propose');
+    expect(props.map((o) => [o.params.tax, o.inputs!.find((i) => i.name === 'rate_bps')!.default])).toEqual([
+      ['income', 1000],
+      ['consumption', 800],
+    ]);
+  });
+
+  it('Orçamento: área por área, lei vigente contra o gasto lançado na semana anterior, com o saldo por semana', async () => {
+    const p = await view('fiscal');
+    const budget = block(p, 'budget');
+    expect(budget.items.map((i) => [i.key, i.share_bps])).toEqual([
+      ['security', 3000],
+      ['health', 2500],
+      ['education', 2500],
+      ['infrastructure', 2000],
+    ]);
+    const treasury = await treasuryAccountId(pool);
+    for (const i of budget.items) {
+      const spent = await num(
+        `SELECT -sum(e.amount_cents) AS n FROM ledger_entries e JOIN ledger_transactions t ON t.id = e.transaction_id
+          WHERE e.account_id = $1 AND t.idempotency_key = $2`,
+        [treasury, `gov:spend:2027-W03:${i.key}`],
+      );
+      expect(i.prev_cents).toBe(spent);
+      expect(i.cents).toBe(spent); // a lei não mudou: o gasto lançado é o da lei
+    }
+    expect(budget.prev_label).toBe('Gasto em 2027-W03');
+    const bal = block(p, 'series', 'Saldo do tesouro no fim da semana').lines[0]!.points;
+    expect(bal).toHaveLength(2);
+    expect(bal[1]!.v).toBe((await getBalance(pool, { account_id: treasury })).balance_cents);
+    expect(p.options.map((o) => o.action)).toContain('budget.decree');
+  });
+
+  it('Resumo: indicadores com tendência semanal real (saldo, receita, desemprego das coortes)', async () => {
+    const p = await view('summary');
+    const kpis = block(p, 'kpis').items;
+    const k = (key: string) => kpis.find((x) => x.key === key)!;
+    const treasury = await treasuryAccountId(pool);
+    expect(k('balance').value).toBe((await getBalance(pool, { account_id: treasury })).balance_cents);
+    expect(k('balance').trend).toHaveLength(2);
+    expect(k('revenue').trend!.map((t) => t.x)).toEqual(['W02', 'W03']);
+    expect(k('revenue').prev).toBe(k('revenue').trend![0]!.v);
+    const employed = await num(`SELECT sum(size) AS n FROM population_cohorts WHERE work_status = 'employed'`);
+    const unemployed = await num(`SELECT sum(size) AS n FROM population_cohorts WHERE work_status = 'unemployed'`);
+    expect(k('unemployment').value).toBe(Math.trunc((unemployed * 10_000) / (employed + unemployed)));
+    expect(k('approval').value).toBeTypeOf('number');
+    expect(block(p, 'facts').items.some((i) => i.label === 'Próxima eleição')).toBe(true);
+  });
+
+  it('Opinião: geral, por região e por faixa de renda, com os termos da pesquisa e o aviso de que só há a pesquisa de abertura', async () => {
+    const a = block(await view('poll'), 'approval');
+    expect(a.regions.map((r) => r.key)).toEqual(['los_santos', 'sandy_shores', 'paleto_bay']);
+    expect(a.groups.map((g) => g.key)).toEqual(['low', 'mid', 'high']);
+    expect(a.cells).toHaveLength(9);
+    expect(a.drivers!.map((d) => d.key)).toContain('base');
+    expect(a.trend).toHaveLength(1);
+    expect(a.note).toMatch(/abertura/);
+  });
+
+  it('Projetos: autor com nome e partido, previsão por partido que soma as cadeiras, data da votação', async () => {
+    let bills = block(await view('bills'), 'bills');
+    // Os 2 projetos da oposição do seed: autor é a bancada.
+    expect(bills.items.length).toBeGreaterThanOrEqual(2);
+    for (const b of bills.items) {
+      expect(b.author.party).toBeDefined();
+      expect(b.author.name).toMatch(/^Bancada /);
+      expect(b.vote_by).toMatch(/^\d{2}\/\d{2}\/\d{4}$/);
+      expect(b.forecast!.basis).toBe(FORECAST_BASIS);
+      expect(b.forecast!.yes + b.forecast!.no + b.forecast!.abstain).toBe(15);
+      for (const f of b.forecast!.parties) expect(f.yes + f.no + f.abstain).toBe(f.seats);
+    }
+    // Projeto do governador: autor é o governador (nome do personagem e partido).
+    const ok = await act(GOVERNOR, 'bill.propose', { title: 'Consumo menor', kind: 'set_tax_rate', tax: 'consumption', rate_bps: 700 });
+    expect(ok.notice?.code).toBe('ok');
+    bills = block(ok, 'bills');
+    const mine = bills.items.find((b) => b.title === 'Consumo menor')!;
+    expect(mine.author.role).toBe('Governador');
+    const gov = (
+      await pool.query<{ name: string; party: string }>(
+        `SELECT btrim(c.first_name || ' ' || c.last_name) AS name, p.name AS party FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id
+           JOIN parties p ON p.code = m.party_code WHERE m.office_code = 'state.governor' AND m.status = 'active'`,
+      )
+    ).rows[0]!;
+    expect(mine.author.name).toBe(gov.name);
+    expect(mine.author.party).toBe(gov.party);
+    expect(mine.gov_position).toBe(1);
+    expect(mine.effects).toEqual(['Imposto de consumo para 7,00%']);
+    expect(ok.sections.some((s) => s.rows.some((r) => r.label === 'Autor' && r.value.startsWith(gov.name)))).toBe(true);
+  });
+
+  it('Pessoas: gabinete com governador e as 4 secretarias (pasta e orçamento), assembleia com 15 cadeiras', async () => {
+    const p = await view('people');
+    const cab = block(p, 'people', 'Gabinete').items;
+    expect(cab[0]!.role).toBe('Governador');
+    const secs = cab.filter((c) => c.portfolio);
+    expect(secs.map((s) => s.portfolio)).toEqual(['security', 'health', 'education', 'infrastructure']);
+    for (const s of secs) expect(s.budget_cents).toBeGreaterThan(0);
+    expect(block(p, 'seats').total).toBe(15);
+    expect(block(p, 'people', 'Deputados').items).toHaveLength(15);
+  });
+
+  it('quem não governa: só as visões públicas, sem os números do governo', async () => {
+    const p = await act('QBXOUTRO', 'panel.view', { view: 'revenue' });
+    expect(p.notice?.code).toBe('not_governor');
+    expect(p.data?.view).toBe('bills');
+    expect(p.options.some((o) => o.action === 'bill.propose')).toBe(false);
+  });
+});

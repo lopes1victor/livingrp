@@ -1,6 +1,6 @@
 import type { EventHandlerRegistry, StoredEvent } from '../../events/registry.js';
 import type { PoolClient } from '../../db.js';
-import type { GovPanel } from '../../bridge/contract.js';
+import { govPanelDataSchema, type GovPanel } from '../../bridge/contract.js';
 import { nextWeek, weekOf } from '../economy/weeks.js';
 import { billsView } from './billsView.js';
 import { LAW_ACTIONS } from './lawActions.js';
@@ -231,7 +231,13 @@ export async function buildPanel(
   // Quem não governa e pede uma visão do governo: a primeira pública, com not_governor (§5.2).
   if (!inOffice && !notice) notice = { code: 'not_governor', text: REJECT_TEXT.not_governor };
   if (requested && !registry.views.has(requested)) notice ??= { code: 'out_of_range', text: 'Visão desconhecida.' };
-  const vctx: PanelViewContext = { client: ctx.client, virtualTime: ctx.virtualTime, inOffice, decreeShiftBps: ctx.options.decreeShiftBps };
+  const vctx: PanelViewContext = {
+    client: ctx.client,
+    virtualTime: ctx.virtualTime,
+    inOffice,
+    decreeShiftBps: ctx.options.decreeShiftBps,
+    law: ctx.options.law ?? DEFAULT_GOV_OPTIONS,
+  };
   const def = registry.views.get(view)!;
   const built = await def.build(vctx);
   const nav: PanelOption[] = allowed
@@ -241,8 +247,11 @@ export async function buildPanel(
   return {
     title: inOffice ? `Governo de San Andreas: ${view}` : `Governo de San Andreas: ${view} (leitura)`,
     sections: built.sections.slice(0, 8).map((s) => ({ title: s.title, rows: s.rows.slice(0, 40) })),
-    options: [...(built.options ?? []), ...nav].slice(0, 20),
+    // As abas nunca saem pelo limite de 20 opções: o corte é nas ações.
+    options: [...(built.options ?? []).slice(0, Math.max(0, 20 - nav.length)), ...nav].slice(0, 20),
     ...(notice ? { notice } : {}),
+    // Gabinete v2: o campo estruturado é opcional; se sair do contrato, o painel segue só com o texto.
+    ...(built.data && govPanelDataSchema.safeParse(built.data).success ? { data: built.data } : {}),
   };
 }
 

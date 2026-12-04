@@ -102,7 +102,7 @@ describe('painel do governador (§5.2)', () => {
     expect(rows).toContain(`Saldo: ${fmtMoney(0)}`);
     expect(rows.some((r) => r.startsWith('Próxima eleição: '))).toBe(true);
     // Navegação para as outras visões, todas como panel.view.
-    expect(p.options.filter((o) => o.action === 'panel.view').map((o) => o.params.view)).toEqual(['fiscal', 'bills', 'people', 'poll']);
+    expect(p.options.filter((o) => o.action === 'panel.view').map((o) => o.params.view)).toEqual(['revenue', 'fiscal', 'bills', 'poll', 'people']);
 
     const fiscal = (await act(GOVERNOR, 'panel.view', { view: 'fiscal' })).panel!;
     const frows = rowsOf(fiscal);

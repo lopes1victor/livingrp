@@ -1,0 +1,185 @@
+-- Gabinete v2: o campo opcional `data` do gov.panel (números estruturados pelo motor) no modelo da
+-- NUI. A ponte não calcula nada: confere a forma (service.validate_data), repassa os blocos e liga
+-- cada número à opção do painel que age sobre ele, SEMPRE por índice da opção.
+local View = require 'modules.gov.view'
+local GovService = require 'modules.gov.service'
+local P = require 'tests.fixtures.gov_panels_v2'
+local Legacy = require 'tests.fixtures.gov_panels'
+
+local function tab_keys(vm)
+    local out = {}
+    for _, t in ipairs(vm.tabs) do out[#out + 1] = t.key end
+    return out
+end
+
+local function block(vm, kind, title)
+    for _, b in ipairs(vm.dash.blocks) do
+        if b.kind == kind and (title == nil or b.title == title) then return b end
+    end
+end
+
+local function deep_copy(t)
+    if type(t) ~= 'table' then return t end
+    local c = {}
+    for k, v in pairs(t) do c[k] = deep_copy(v) end
+    return c
+end
+
+describe('gov dash: validação do servidor', function()
+    it('as amostras v2 (mesmo formato do motor, validadas pelo zod) passam com o data intacto', function()
+        for _, k in ipairs(P.ORDER) do
+            local p = deep_copy(P[k])
+            local ok, err = GovService.validate_panel(p)
+            assert.is_true(ok, k .. ': ' .. tostring(err))
+            assert.is_table(p.data, k)
+        end
+    end)
+
+    it('data fora do formato é descartado sem recusar o painel (o texto continua)', function()
+        local bad = {
+            { view = 'summary', blocks = { { kind = 'kpis', title = 'x', items = { { label = 'linha\nquebrada' } } } } },
+            { view = 'Resumo', blocks = {} },
+            { view = 'summary', blocks = { { kind = 'kpis', ['Chave'] = 1 } } },
+            { view = 'summary', blocks = { { kind = 'kpis', value = 1.5 } } },
+            { view = 'summary', blocks = { { kind = 'kpis', f = function() end } } },
+            'texto',
+        }
+        for i, d in ipairs(bad) do
+            local p = deep_copy(P.summary)
+            p.data = d
+            local ok, err = GovService.validate_panel(p)
+            assert.is_true(ok, i .. ': ' .. tostring(err))
+            assert.is_nil(p.data, 'caso ' .. i)
+        end
+        -- Profundidade e tamanho limitados.
+        local deep = {}
+        local cur = deep
+        for _ = 1, 12 do cur.a = {} cur = cur.a end
+        assert.is_false(GovService.validate_data({ view = 'summary', blocks = { deep } }))
+        local big = {}
+        for i = 1, 5000 do big[i] = i end
+        assert.is_false(GovService.validate_data({ view = 'summary', blocks = { { kind = 'series', lines = big } } }))
+    end)
+
+    it('o panel_command avisa no log quando descarta o data, e mostra o painel', function()
+        local logs, shown = {}, nil
+        local svc = GovService.new({
+            cfg = { enabled = true, action_rate = { max = 5, window_ms = 10000 }, view_rate = { max = 30, window_ms = 10000 } },
+            emit = function() end,
+            get_citizenid = function() return 'ABC123' end,
+            get_source = function() return 7 end,
+            now_ms = function() return 0 end,
+            show = function(_, panel) shown = panel end,
+            log = function(level, msg) logs[#logs + 1] = level .. ':' .. msg end,
+        })
+        local p = deep_copy(P.summary)
+        p.data = { view = 'summary', blocks = { { kind = 'kpis', title = 'a\tb' } } }
+        local status = svc:panel_command({ payload = p }, function() return true end)
+        assert.is_nil(status)
+        assert.is_table(shown)
+        assert.is_nil(shown.data)
+        assert.matches('campo data', logs[1])
+    end)
+end)
+
+describe('gov dash: modelo da tela', function()
+    it('abas novas na ordem: Resumo, Receita, Orçamento, Projetos, Opinião, Pessoas', function()
+        local vm = View.build(P.summary, 3)
+        assert.are.same({ 'summary', 'revenue', 'fiscal', 'bills', 'poll', 'people' }, tab_keys(vm))
+        assert.are.equal('Receita', vm.tabs[2].label)
+        assert.are.equal('Opinião', vm.tabs[5].label)
+        assert.are.equal('summary', vm.view)
+        assert.are.equal('summary', vm.dash.view)
+        -- Os números passam como o motor mandou (nada recalculado na ponte).
+        local kpis = block(vm, 'kpis')
+        assert.are.same(P.summary.data.blocks[1].items[2], kpis.items[2])
+        assert.are.equal(8, #kpis.items)
+    end)
+
+    it('a visão vem do data mesmo com título desconhecido; motor antigo (Pesquisa) ainda é poll', function()
+        local p = deep_copy(P.poll)
+        p.title = 'Governo de San Andreas: Outro nome'
+        assert.are.equal('poll', View.build(p).view)
+        local vm = View.build(Legacy.poll)
+        assert.are.equal('poll', vm.view)
+        assert.is_nil(vm.dash)
+    end)
+
+    it('Receita: cada imposto ligado à proposta que muda a SUA alíquota (por índice)', function()
+        local vm = View.build(P.revenue)
+        local taxes = block(vm, 'taxes')
+        assert.are.equal(2, #taxes.items)
+        for _, it in ipairs(taxes.items) do
+            local opt = P.revenue.options[it.propose]
+            assert.are.equal('bill.propose', opt.action)
+            assert.are.equal('set_tax_rate', opt.params.kind)
+            assert.are.equal(it.key, opt.params.tax)
+            -- A ação da NUI resolve pelo mesmo índice.
+            local a
+            for _, x in ipairs(vm.actions) do if x.index == it.propose then a = x end end
+            assert.are.equal('propose', a.group)
+        end
+        assert.are.equal(1000, taxes.items[1].rate_bps)
+        assert.are.equal(700, taxes.items[2].next_rate_bps)
+    end)
+
+    it('Orçamento: o bloco liga o decreto e as propostas de gasto total e de fatias', function()
+        local vm = View.build(P.fiscal)
+        local b = block(vm, 'budget')
+        assert.are.equal('budget.decree', P.fiscal.options[b.decree].action)
+        assert.are.equal('set_spending_total', P.fiscal.options[b.propose_total].params.kind)
+        assert.are.equal('set_budget_shares', P.fiscal.options[b.propose_shares].params.kind)
+        assert.are.equal(4, #b.items)
+        assert.are.equal('Camila Rocha', b.items[2].holder)
+    end)
+
+    it('Projetos: autor com partido, previsão por partido e as ações de cada projeto por índice', function()
+        local vm = View.build(P.bills)
+        local bills = block(vm, 'bills')
+        local by = {}
+        for _, it in ipairs(bills.items) do by[it.number] = it end
+        assert.are.equal('Rafael Monteiro', by[7].author.name)
+        assert.are.equal('Governador', by[7].author.role)
+        assert.are.equal('Renova San Andreas', by[7].author.party)
+        assert.are.equal(15, by[7].forecast.yes + by[7].forecast.no + by[7].forecast.abstain)
+        local actions = {}
+        for _, i in ipairs(by[5].actions) do actions[#actions + 1] = P.bills.options[i].action end
+        assert.are.same({ 'bill.sanction', 'bill.veto' }, actions)
+        assert.are.equal('bill.position', P.bills.options[by[7].actions[1]].action)
+        assert.are.same({}, by[4].actions) -- rejeitado: nada a fazer
+        assert.are.equal(15, #by[5].votes)
+    end)
+
+    it('Pessoas: telefone canônico para copiar; pasta e orçamento dos secretários', function()
+        local vm = View.build(P.people)
+        local cab = block(vm, 'people', 'Gabinete')
+        assert.are.equal('Governador', cab.items[1].role)
+        assert.are.equal('5550104420', cab.items[3].phone_digits)
+        assert.are.equal('security', cab.items[3].portfolio)
+        local deps = block(vm, 'people', 'Deputados')
+        assert.are.equal(15, #deps.items)
+        assert.is_nil(deps.items[15].phone_digits)
+        assert.are.equal(15, block(vm, 'seats').total)
+    end)
+
+    it('não governador: leitura, só abas públicas e nenhuma ação ligada', function()
+        local vm = View.build(P.bills_readonly)
+        assert.is_true(vm.readonly)
+        assert.are.same({ 'bills', 'people' }, tab_keys(vm))
+        for _, it in ipairs(block(vm, 'bills').items) do assert.are.same({}, it.actions) end
+    end)
+
+    it('o clique continua só por índice + serial (o data não muda o caminho de volta)', function()
+        local screen = View.Screen.new()
+        screen:request()
+        local what, vm = screen:panel(P.revenue)
+        assert.are.equal('open', what)
+        local idx = block(vm, 'taxes').items[1].propose
+        local opt = screen:resolve({ serial = vm.serial, index = idx, values = { title = 'Renda', rate_bps = '1100' } })
+        assert.are.equal('bill.propose', opt.action)
+        screen:panel(P.fiscal)
+        local stale, err = screen:resolve({ serial = vm.serial, index = idx })
+        assert.is_nil(stale)
+        assert.are.equal(View.STALE_TEXT, err)
+    end)
+end)
