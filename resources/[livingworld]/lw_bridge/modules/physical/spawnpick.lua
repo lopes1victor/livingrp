@@ -14,8 +14,19 @@ M.DEFAULTS = {
     max_spawn_m = 350.0,
     max_snap_m = 250.0,
     cone_margin_deg = 20.0,
-    max_candidates = 30,
-    wrong_way_penalty_m = 50.0,
+    max_candidates = 60, -- o cliente devolve no máximo 60 nós (segunda tentativa)
+    wrong_way_penalty_m = 80.0,
+    -- Desnível em relação ao jogador (bug do Carlos, 04/12: nasceu na via elevada, 6 m acima): acima de
+    -- dz_free_m cada metro pesa dz_weight na nota; acima de max_dz_m o nó é recusado (outro nível).
+    dz_free_m = 4.0,
+    dz_weight = 5.0,
+    max_dz_m = 20.0,
+    -- Rota pela malha viária (CalculateTravelDistanceBetweenPoints do nó até o jogador, medida no
+    -- cliente): volta maior que max(detour_factor x linha reta, linha reta + detour_extra_m) é recusada;
+    -- abaixo disso, o desvio pesa detour_weight na nota.
+    detour_factor = 3.0,
+    detour_extra_m = 500.0,
+    detour_weight = 0.5,
 }
 
 ---Empurra a âncora para a faixa [min_m, max_m] do jogador, ao longo da reta jogador -> âncora
@@ -95,18 +106,30 @@ function M.pick(candidates, ctx)
                 no('perto_de_outro_jogador')
             elseif c.occupied == true then
                 no('ocupado')
+            elseif c.highway == true then
+                -- via expressa/rodovia: o carro sai a 17 m/s para longe e deixa o escopo (bug do Carlos)
+                no('rodovia')
+            elseif math.abs(coords.z - (ctx.player.z or coords.z)) > (ctx.max_dz_m or d.max_dz_m) then
+                no('desnivel')
+            elseif geo.finite(c.route_m) and c.route_m > math.max(dp * d.detour_factor, dp + d.detour_extra_m) then
+                no('rota_longa')
             elseif not M.hidden(c, margin) then
                 no('visivel')
             else
                 local heading = geo.normalize_heading(c.heading)
                 local fwd = geo.heading_vector(heading)
                 local toward = fwd.x * (ctx.player.x - coords.x) + fwd.y * (ctx.player.y - coords.y) > 0
+                local dz = math.abs(coords.z - (ctx.player.z or coords.z))
+                local score = snapped + (toward and 0 or d.wrong_way_penalty_m)
+                    + math.max(0, dz - d.dz_free_m) * d.dz_weight
+                -- volta pela malha (rota conhecida): prefere o nó que chega ao jogador pelo caminho mais curto
+                if geo.finite(c.route_m) then score = score + math.max(0, c.route_m - dp) * d.detour_weight end
                 picks[#picks + 1] = {
                     coords = coords,
                     heading = heading,
                     snapped_m = geo.round(snapped, 1),
                     dist_player_m = geo.round(dp, 1),
-                    score = snapped + (toward and 0 or d.wrong_way_penalty_m),
+                    score = score,
                 }
             end
         end

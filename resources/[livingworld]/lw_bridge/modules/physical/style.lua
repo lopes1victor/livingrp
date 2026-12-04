@@ -12,6 +12,16 @@ M.PRESET = 786603
 -- rush (apressar): mais rápido e agressivo, sem a margem de segurança do preset; aumenta o risco de
 -- infração e batida (custo do pedido de pressa). 786468 = DrivingMode_AvoidCars_Reckless.
 M.PRESET_RUSH = 786468
+-- eVehicleDrivingFlags TryToAvoidHighways (docs.fivem.net, TASK/SetDriveTaskDrivingStyle): na busca
+-- do jogador (destino na rua, perto), a rota não sobe na via expressa (bug do Carlos, 04/12).
+M.AVOID_HIGHWAYS = 536870912
+
+---Flags com "evitar rodovias" (idempotente).
+---@param flags integer
+---@return integer
+function M.avoid_highways(flags)
+    return math.floor(flags) | M.AVOID_HIGHWAYS
+end
 
 local STYLES = {
     normal = { speed = 17.0, ability = 1.0, aggressiveness = 0.25, stop_extra = 0.0, stuck_window_ms = 20000 },

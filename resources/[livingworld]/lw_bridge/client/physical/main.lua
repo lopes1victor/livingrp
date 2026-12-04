@@ -8,6 +8,32 @@ local MAX_NODES = 60 -- a ponte pede 30 e, ao ampliar o raio antes de desistir, 
 -- (trilhas, vias fechadas) ficam de fora (revisão do ADR: 1 = INCLUDE_SWITCHED_OFF_NODES).
 local NODE_FLAGS = 4
 local LOS_FLAGS = 1 | 16 | 256 -- mundo + objetos + vegetação
+local NO_ROUTE = 100000.0 -- CalculateTravelDistanceBetweenPoints: sem rota (ou nós não carregados)
+local DEST_NODES = 8      -- nós mais próximos examinados para o destino (pula rodovia e outro nível)
+
+local RoadNode = require 'modules.physical.roadnode'
+
+---Flags do nó de estrada mais próximo do ponto (GET_VEHICLE_NODE_PROPERTIES; nil = não carregado).
+local function node_flags(pos)
+    local found, _, flags = GetVehicleNodeProperties(pos.x + 0.0, pos.y + 0.0, pos.z + 0.0)
+    if not found then return nil end
+    return flags
+end
+
+---Nó de estrada para um destino: entre os DEST_NODES mais próximos, o primeiro que não é via
+---expressa nem está em outro nível (viaduto) — RoadNode.pick_dest. nil se não há nó carregado.
+local function dest_node(x, y, z)
+    local nodes = {}
+    for i = 1, DEST_NODES do
+        local found, pos, heading = GetNthClosestVehicleNodeWithHeading(x + 0.0, y + 0.0, z + 0.0, i, NODE_FLAGS, 3.0, 0.0)
+        if found and pos then
+            nodes[#nodes + 1] = { x = pos.x, y = pos.y, z = pos.z, heading = heading, flags = node_flags(pos) }
+        end
+    end
+    local n = RoadNode.pick_dest(nodes, { x = x, y = y, z = z })
+    if not n then return nil end
+    return { x = n.x, y = n.y, z = n.z, heading = n.heading }
+end
 
 local function cam_forward()
     local r = GetGameplayCamRot(2)
@@ -52,6 +78,7 @@ lib.callback.register('lw_bridge:physical:probe', function(req)
     local a = req.anchor
     local n = math.min(tonumber(req.n) or MAX_NODES, MAX_NODES)
     local out, seen = {}, {}
+    local me = GetEntityCoords(cache.ped)
     for i = 1, n do
         local found, pos, heading = GetNthClosestVehicleNodeWithHeading(a.x + 0.0, a.y + 0.0, a.z + 0.0, i, NODE_FLAGS, 3.0, 0.0)
         if found and pos then
@@ -61,6 +88,11 @@ lib.callback.register('lw_bridge:physical:probe', function(req)
                 local m = measure(pos)
                 m.x, m.y, m.z, m.heading = pos.x, pos.y, pos.z, heading
                 m.occupied = IsPositionOccupied(pos.x, pos.y, pos.z, 6.0, false, true, true, false, false, 0, false)
+                -- via expressa (flag HIGHWAY) e a volta pela malha do nó até este jogador: o servidor
+                -- recusa rodovia e rota longa demais (bug do Carlos, 04/12)
+                m.highway = RoadNode.is_highway(node_flags(pos))
+                local route = CalculateTravelDistanceBetweenPoints(pos.x, pos.y, pos.z, me.x, me.y, me.z)
+                if route and route < NO_ROUTE then m.route_m = route end
                 out[#out + 1] = m
             end
         end
@@ -269,12 +301,13 @@ end)
 ---------------------------------------------------------------------------
 -- Nós de estrada pedidos pelo servidor (estacionar e salto anti-stuck); o servidor valida
 ---------------------------------------------------------------------------
--- Nó mais próximo do destino (com heading), para encostar.
+-- Nó de rua para o destino (com heading), para dirigir até ele e encostar. Não é a via expressa
+-- que passa por cima nem outro nível: o GTA levaria o carro pela rodovia para longe (bug do Carlos).
 lib.callback.register('lw_bridge:physical:park_node', function(dest)
-    if type(dest) ~= 'table' then return nil end
-    local found, pos, heading = GetClosestVehicleNodeWithHeading(dest.x + 0.0, dest.y + 0.0, dest.z + 0.0, NODE_FLAGS, 3.0, 0)
-    if not found or not pos then return nil end
-    return { x = pos.x, y = pos.y, z = pos.z, heading = heading }
+    if type(dest) ~= 'table' or type(dest.x) ~= 'number' or type(dest.y) ~= 'number' or type(dest.z) ~= 'number' then
+        return nil
+    end
+    return dest_node(dest.x, dest.y, dest.z)
 end)
 
 -- Nó de estrada 40–80 m à frente (na direção do destino), para o salto sem testemunha.
