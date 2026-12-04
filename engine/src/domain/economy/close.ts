@@ -109,7 +109,7 @@ export interface WeekSummary {
     endowment: number;
     /** Renda mínima paga na semana (F4-01, econ:wage:floor:); ausente nos marcadores antigos. */
     min_income?: number;
-    /** Unidade solo: créditos de fora da economia abstrata na semana (salary:, acertos do bridge etc.). */
+    /** Unidade solo: créditos de fora da economia abstrata contados na semana (cumulativo; salary:, money_request:, bridge). */
     external?: number;
   };
   due: Record<string, number>;
@@ -530,15 +530,32 @@ function weekEarned(summary: WeekSummary): number {
   return i.transfers + i.wages + i.arrears_paid + (i.external ?? 0);
 }
 
-/** Créditos na conta em [início, fim) da semana com chave fora da família econ: (unidade solo). */
-async function externalCredits(client: PoolClient, accountId: string, w: { start: Date; end: Date }): Promise<number> {
+/**
+ * Renda de fora da economia abstrata da unidade solo, de forma cumulativa (como o repasse do domicílio):
+ * créditos na conta com chave fora da família econ: e hora virtual antes do fim da semana, a partir do
+ * início da primeira semana da unidade, menos o que os marcadores anteriores já contaram. Assim o crédito
+ * liquidado depois que a semana do vencimento fechou (folha atrasada, pedido retryable, jogador offline;
+ * chave money_request:<id> com hora virtual do vencimento) entra na semana seguinte, uma só vez. Idempotente:
+ * o já contado vem dos marcadores gravados; reprocessar a mesma semana dá o mesmo valor.
+ */
+async function externalCredits(client: PoolClient, unit: EconomyUnit, accountId: string, w: Week): Promise<number> {
+  const first = (
+    await client.query<{ p: string | null }>('SELECT min(period) AS p FROM economy_household_weeks WHERE household_id = $1', [unit.key])
+  ).rows[0]?.p;
+  const from = first && first < w.period ? weekByPeriod(first).start : w.start;
+  const counted = (
+    await client.query<{ s: string }>(
+      `SELECT coalesce(sum((summary->'income'->>'external')::bigint), 0) AS s FROM economy_household_weeks WHERE household_id = $1 AND period < $2`,
+      [unit.key, w.period],
+    )
+  ).rows[0]!.s;
   const { rows } = await client.query<{ s: string }>(
     `SELECT coalesce(sum(e.amount_cents), 0) AS s FROM ledger_entries e JOIN ledger_transactions x ON x.id = e.transaction_id
       WHERE e.account_id = $1 AND e.amount_cents > 0 AND x.virtual_time >= $2 AND x.virtual_time < $3
         AND x.idempotency_key NOT LIKE 'econ:%'`,
-    [accountId, w.start, w.end],
+    [accountId, from, w.end],
   );
-  return Number(rows[0]!.s);
+  return Math.max(0, Number(rows[0]!.s) - Number(counted));
 }
 
 /** Saldo com as transações até o instante t, limitado ao disponível agora (reservas). */
@@ -790,9 +807,10 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   const floorIncome =
     floorBase > 0 ? floorBase + live.filter((m) => m !== reference).reduce((a, m) => a + foodFor(ageAt(m.birth_date, w.end), p), 0) : 0;
   // Unidade solo: a conta é a pessoal e não há repasse; a renda vinda de fora da economia abstrata
-  // (salário de emprego real, acertos do bridge) são os créditos na conta dentro da semana com chave
-  // fora da família econ:. O mesmo valor entra no piso e no gasto discricionário (passo 4c).
-  if (unit.kind === 'solo') summary.income.external = await externalCredits(client, account, w);
+  // (salário de emprego real, acertos do bridge, chave salary: ou money_request:<id>) são os créditos na
+  // conta com chave fora da família econ: e hora virtual até o fim da semana, ainda não contados nas
+  // semanas anteriores (cumulativo: o crédito liquidado atrasado entra na semana seguinte). O mesmo valor entra no piso e no gasto discricionário (passo 4c).
+  if (unit.kind === 'solo') summary.income.external = await externalCredits(client, unit, account, w);
   const earned = weekEarned(summary);
   const topUp = floor100(Math.max(0, floorIncome - earned));
   if (topUp > 0) {

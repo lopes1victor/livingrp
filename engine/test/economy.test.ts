@@ -1105,7 +1105,7 @@ describe('ECO-15: recuperação de 8 semanas igual ao tempo real', () => {
     const f = fixedIds();
     const g = { hh: randomUUID(), people: [randomUUID(), randomUUID()], occ: [randomUUID()], place: randomUUID() };
     // Cenário do ECO-15 mais um domicílio cuja segunda pessoa sai em vida (unidade solo em Sandy
-    // Shores) e recebe salário real (chave salary:) na P(4) e na P(7).
+    // Shores) e recebe salário real na P(4) e na P(7) (chave salary:, fora de econ:; o caminho da liquidação real, money_request:<id>, está no CAL-05 e no CAL-06).
     const build = async (p: Pool): Promise<EconomyUnit[]> => {
       const units = await buildScenario(p, f);
       const h = await mkHousehold(p, { people: [{ salary: 15_000 }, {}], ids: g });
@@ -1171,6 +1171,13 @@ describe('ECO-15: recuperação de 8 semanas igual ao tempo real', () => {
 // Calibração F4-01: renda mínima e consumo discricionário, com a tabela padrão (prices.ts).
 // ---------------------------------------------------------------------------
 
+/** Salário pelo caminho real: pedido de cobrança com hora virtual do vencimento e liquidação da ponte (chave money_request:<id>). */
+async function settleSalary(p: Pool, citizen: string, account: string, cents: number, due: Date): Promise<void> {
+  const key = `salary:cal:${randomUUID()}`;
+  await requestChargePlayer(p, { idempotency_key: key, citizenid: `QB-${citizen.slice(0, 8)}`, account: { account_id: account }, amount_cents: cents, reason: 'Salário', caused_by: 'task:cal', virtual_time: due });
+  await applyBridgeMoneyResult(p, { idempotency_key: key, status: 'ok' });
+}
+
 describe('CAL: renda mínima e consumo discricionário (F4-01)', () => {
   const CAL = economyOptions({ endowmentWeeks: 0 });
   const check = async (n: number) => withTransaction(pool, (c) => computeEconomyCheck(c, P(n), CAL));
@@ -1234,7 +1241,7 @@ describe('CAL: renda mínima e consumo discricionário (F4-01)', () => {
     expect((await check(2)).detail.e2).toContainEqual({ key: forged, paid: 1_000, arrears: 0, salary: 0 });
   });
 
-  it('CAL-05: unidade solo conta como renda os créditos de fora da família econ: (salary:, bridge) no piso e no discricionário', async () => {
+  it('CAL-05: unidade solo conta como renda os créditos de fora da família econ: (salary:, money_request:<id>, bridge) no piso e no discricionário', async () => {
     // A segunda pessoa sai em vida na quarta da P(2) e vira unidade solo (conta pessoal) em Sandy Shores.
     const h = await mkHousehold(pool, { people: [{}, {}] });
     const who = h.ids[1]!;
@@ -1243,8 +1250,9 @@ describe('CAL: renda mínima e consumo discricionário (F4-01)', () => {
     );
     const solo: EconomyUnit = { key: who, kind: 'solo' };
     const acc = (await ensureCitizenAccount(pool, who)).id;
-    // US$ 500 de salário real creditados na P(3), com chave fora da família econ:.
-    await issueFromWorld(pool, { idempotency_key: `salary:cal05:${who}`, description: 'salário', caused_by: 'seed:cal05', virtual_time: at(2, 1), account: { account_id: acc }, amount_cents: 50_000 });
+    // US$ 500 de salário real creditados na P(3) pela liquidação real (chave money_request:<id>,
+    // contrapartida ext:qbox), fora da família econ:.
+    await settleSalary(pool, who, acc, 50_000, at(2, 1));
     await pass(pool, at(3), [solo], CAL);
     const byPeriod = new Map((await markers(pool, who)).map((m) => [m.period, m.summary]));
     // P(2), sem renda: piso de Sandy Shores (12.000 + 8.000).
@@ -1261,6 +1269,32 @@ describe('CAL: renda mínima e consumo discricionário (F4-01)', () => {
     expect(await txByKey(pool, `econ:expense:${who}:other:${P(3)}`)).toMatchObject({ caused_by: cause(3), amount: other });
     expect(w3.paid.other).toBe(other);
     expect(await debts(pool, who)).toEqual([]);
+  });
+
+  it('CAL-06: crédito liquidado atrasado (money_request:<id>, hora virtual de semana já fechada) entra na semana seguinte, uma só vez', async () => {
+    const h = await mkHousehold(pool, { people: [{}, {}] });
+    const who = h.ids[1]!;
+    await withTransaction(pool, (c) =>
+      migrateIndividuals(c, { citizenIds: [who], toRegion: 'sandy_shores', idempotencyKey: `cal06:mig:${h.hh}`, causedBy: 'tick:cal06', virtualTime: at(1, 2) }),
+    );
+    const solo: EconomyUnit = { key: who, kind: 'solo' };
+    const acc = (await ensureCitizenAccount(pool, who)).id;
+    // As semanas P(2) e P(3) fecham sem renda de fora: piso inteiro nas duas.
+    await pass(pool, at(3), [solo], CAL);
+    let byPeriod = new Map((await markers(pool, who)).map((m) => [m.period, m.summary]));
+    expect(byPeriod.get(P(3))!.income.external).toBe(0);
+    expect(byPeriod.get(P(3))!.income.min_income).toBe(20_000);
+    // A confirmação chega depois: US$ 500 com a chave real da liquidação e hora virtual do vencimento (P(3)).
+    await settleSalary(pool, who, acc, 50_000, at(2, 1));
+    await pass(pool, at(5), [solo], CAL);
+    byPeriod = new Map((await markers(pool, who)).map((m) => [m.period, m.summary]));
+    // P(4) conta o crédito (cobre o piso); P(5) não conta de novo e volta ao piso.
+    expect(byPeriod.get(P(4))!.income.external).toBe(50_000);
+    expect(byPeriod.get(P(4))!.income.min_income).toBe(0);
+    expect(byPeriod.get(P(5))!.income.external).toBe(0);
+    expect(byPeriod.get(P(5))!.income.min_income).toBe(20_000);
+    // Marcadores antigos intactos.
+    expect(byPeriod.get(P(3))!.income.external).toBe(0);
   });
 });
 

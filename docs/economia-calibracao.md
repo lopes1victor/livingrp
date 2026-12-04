@@ -5,6 +5,10 @@ servidor de teste. Os números são padrões do código (`engine/src/domain/econ
 `engine/src/config.ts`) e estão também no `engine/.env.example`. Tudo continua em centavos de USD
 por semana virtual, múltiplos de 100, com regras inteiras e determinísticas.
 
+**Unidade solo (renda de fora).** A unidade solo (conta pessoal, sem repasse) conta como renda os créditos de fora da família `econ:` (salário real, acertos do bridge), de forma cumulativa: tudo com hora virtual antes do fim da semana, menos o que as semanas anteriores já contaram. O salário liquidado depois que a semana do vencimento fechou (chave `money_request:<id>`) reduz o piso na semana seguinte, uma só vez. Cobertura: CAL-05, CAL-06 e ECO-15.
+
+**Seed do governo com a economia desligada.** A tabela de aluguel nova (`cohorts.ts`) muda o `spending_weekly_cents` que `seedGovernment` grava em `fiscal_params`, mesmo com `LW_ECON_ENABLED=false`; um `npm run seed -- --gov` novo sai com outro gasto semanal. O tesouro só roda com a economia ligada, então não há efeito em execução.
+
 ## 1. Números escolhidos
 
 | O quê | Antes (ilustrativo) | Calibrado | Por quê |
@@ -17,7 +21,7 @@ por semana virtual, múltiplos de 100, com regras inteiras e determinísticas.
 | **Renda mínima** (novo) | não havia | **Los Santos US$ 280, Sandy Shores US$ 200, Paleto Bay US$ 220** por semana, mais a comida dos demais membros | decisão do guardião: moderada, cobre os gastos básicos de um domicílio de 1 adulto (aluguel de 1 pessoa + comida de 1 adulto), sem luxo |
 | **Consumo discricionário** (novo) | não havia | **60% da sobra de renda da semana** | sem ele, quem ganha acima do básico acumula sem fim (o risco "inflação de saldo" do ADR 0008 §13) |
 | Salários abstratos do gerador (baixa, média, alta) | 450 / 900 / 2.000 | **iguais** | os domicílios já semeados guardam o salário na ocupação; mudar a tabela só valeria para quem nascer depois. O consumo discricionário faz o papel do ajuste |
-| Faixa da E5 (`LW_ECON_NET_ISSUE_BAND`) | −200 a +200 (o ECO-12 precisou de +300) | **−100 a +200** por pessoa e semana | simulação: +75 a +85 sem o governo e +135 a +160 com ele (o seed varia entre execuções); abaixo de −100 é colapso, acima de +200 é inflação |
+| Faixa da E5 (`LW_ECON_NET_ISSUE_BAND`) | −200 a +200 (o ECO-12 precisou de +300) | **−100 a +200** por pessoa e semana | simulação: +75 a +85 sem o governo e +120 a +160 com ele (faixa observada, 128 a 159; o seed não é determinístico); abaixo de −100 é colapso, acima de +200 é inflação |
 | Dote, despejo, aperto, teto de salário | 4 sem., 4 sem., 6 sem., US$ 2.500 | iguais | — |
 
 ### 1.1 Renda mínima
@@ -68,7 +72,7 @@ Sandy Shores):
 
 **Com o governo** (`--gov`: Paleto Bay e os eleitos; 68 unidades): a dívida vai de 0% a 4% (3
 unidades). A renda mínima vai para 16 unidades (US$ 5.190 por semana). O Gini vai de 0,28 a 0,45, a
-emissão líquida fica entre US$ 135 e US$ 160 por pessoa (a revisão mediu 138–159 em outras execuções: o seed não é determinístico), e E1–E5 e E6 dão ok nas 8 semanas, sem alertas.
+emissão líquida fica entre US$ 120 e US$ 160 por pessoa (faixa observada: 128–159 em várias execuções, porque o seed não é determinístico), e E1–E5 e E6 dão ok nas 8 semanas, sem alertas.
 
 **Leitura:**
 

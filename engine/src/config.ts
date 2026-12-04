@@ -163,7 +163,8 @@ export const configFields = z
       }),
     LW_ECON_WAGE_CAP_PER_WORKER_WEEK: z.coerce.number().int().min(0).max(100_000_000).default(250_000),
     // Faixa da emissão líquida por pessoa e semana (centavos), "mín,máx". Calibração F4-01: a
-    // simulação de 8 semanas dá +US$ 75–85 sem o governo e +US$ 135–160 com ele (o seed varia).
+    // simulação de 8 semanas dá +US$ 75–85 sem o governo e +US$ 120–160 com ele (faixa observada em várias
+    // execuções, 128–159; o seed não é determinístico).
     LW_ECON_NET_ISSUE_BAND: z
       .string()
       .default('-10000,20000')
@@ -180,11 +181,11 @@ export const configFields = z
     LW_ECON_HARDSHIP_WEEKS: z.coerce.number().int().min(1).max(52).default(6),
     LW_ECON_ROUTE_FACTOR: z.coerce.number().min(1).max(5).default(1.3),
     LW_ECON_MAX_WEEKS_PER_RUN: z.coerce.number().int().min(1).max(520).default(8),
-    // Domicílio com slice_protagonist: fecha a semana, mas sem despejo, perdão de dívida,
-    // indicador de aperto nem memórias (ADR 0008 §6.3).
     // Intervalo (ms reais) entre as passadas da economia e do tesouro. Cada passada só fecha semanas
     // virtuais que já terminaram; baixar só faz a semana aparecer mais cedo depois de terminar.
     LW_ECON_PASS_INTERVAL_MS: z.coerce.number().int().min(100).max(3_600_000).default(10_000),
+    // Domicílio com slice_protagonist: fecha a semana, mas sem despejo, perdão de dívida,
+    // indicador de aperto nem memórias (ADR 0008 §6.3).
     LW_ECON_PROTECT_SLICE: z
       .enum(['true', 'false', '1', '0'])
       .default('true')
