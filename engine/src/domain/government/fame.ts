@@ -55,8 +55,10 @@ export async function approvalOfCitizen(client: Db, citizenId: string, at: Date)
     const cell = await currentCellOf(client, citizenId, at);
     region = cell.region_code;
     band = cell.income_band === 'none' ? null : cell.income_band;
-  } catch {
-    // Célula inválida (cadastro incompleto): fica a região do cadastro.
+  } catch (err) {
+    // Célula inválida (cadastro incompleto, erro de JS): fica a região do cadastro. Erro do banco
+    // (tem `code`) sobe: a transação está abortada e não pode seguir em silêncio.
+    if ((err as { code?: unknown }).code !== undefined) throw err;
   }
   if (!region) return null;
   const v = (band ? poll.cells[region]?.[band] : undefined) ?? poll.byRegion[region];
