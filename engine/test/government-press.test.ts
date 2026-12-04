@@ -23,6 +23,7 @@ import {
   PRESS_KEY_PREFIX,
   PRESS_TICK,
   pressFacts,
+  publicRoleOf,
   PROACTIVE_DEADLINE_S,
   seedGovernment,
 } from '../src/domain/government/index.js';
@@ -153,12 +154,18 @@ describe('imprensa (presença do governador, c)', () => {
     expect(await sent()).toHaveLength(1);
   });
 
-  it('o pedido entra no histórico da conversa da repórter com o governador (ela sabe o que perguntou)', async () => {
+  it('o pedido entra no histórico da conversa da repórter e ela sabe com quem fala', async () => {
     const text = (await sent())[0]!.payload.text;
     const dialogue = await withTransaction(pool, async (c) => readRecentDialogue(c, JOURNALIST.id, governorId, await clock.peek(c)));
     expect(dialogue).toEqual([expect.objectContaining({ from: 'npc', text })]);
     const rows = (await pool.query<{ channel: string; npc: string }>(`SELECT channel, npc_citizen_id::text AS npc FROM npc_proactive_messages WHERE channel = $1`, [PRESS_CHANNEL])).rows;
     expect(rows).toEqual([{ channel: PRESS_CHANNEL, npc: JOURNALIST.id }]);
+    // quando o governador responde por SMS, ela sabe com quem fala (papel público via contato)
+    expect(await withTransaction(pool, (c) => publicRoleOf(c, { npcId: JOURNALIST.id, requesterId: governorId, at: PLAY_VT, channel: 'sms' }))).toEqual({
+      title: 'governador',
+      opinion: 'neutra',
+      via: 'contato',
+    });
   });
 
   it('sanção e decreto: um pedido por fato, o mais antigo primeiro', async () => {

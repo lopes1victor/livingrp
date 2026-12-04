@@ -120,6 +120,11 @@ export interface RequesterSnapshot {
   known_contact: boolean;
   /** Contrato vigente requester ↔ NPC. */
   has_active_contract: boolean;
+  /**
+   * O NPC serve o contato no governo (equipe pessoal, secretário ou vice do governador em exercício),
+   * sem vínculo de emprego. Só reconhecimento (rótulo, parser e resposta): não vale como contrato.
+   */
+  relation?: 'governor';
   /** player.loaded ativo. */
   online: boolean;
   /** Turnos do mesmo contato no último minuto, incluindo este. */

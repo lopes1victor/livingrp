@@ -118,10 +118,16 @@ const OPINION_PT: Readonly<Record<NonNullable<ReplySpeaker['public_role']>['opin
 
 function speakerView(s: ReplySpeaker, self: Sex): Record<string, unknown> {
   if (s.public_role && (s.relation === 'stranger' || s.relation === 'known')) {
-    // Presença do governador (b): reconhece o rosto; não sabe nada além do cargo.
+    // Presença do governador (b): sabe quem é (rosto, política ou porque escreveu); nada além do cargo.
     const r = s.public_role;
+    const how =
+      r.via === 'cargo'
+        ? 'a pessoa conhece da política (tem mandato), mas não é próxima'
+        : r.via === 'contato'
+          ? 'foi a pessoa quem escreveu primeiro (está no histórico), sabe com quem fala, mas não é próxima'
+          : 'a pessoa reconhece o rosto, mas não é próxima';
     return {
-      quem: `${r.title === 'governadora' ? 'a' : 'o'} ${r.title} do estado: a pessoa reconhece o rosto, mas não é próxima${s.relation === 'known' ? '; já conversaram antes' : ''}`,
+      quem: `${r.title === 'governadora' ? 'a' : 'o'} ${r.title} do estado: ${how}${s.relation === 'known' ? '; já conversaram antes' : ''}`,
       como_chama_o_contato: r.title,
       opiniao_sobre_o_governo: OPINION_PT[r.opinion],
       ...(s.tone ? { sentimento: toneView(s.tone, self, s.sex) } : {}),
@@ -134,7 +140,9 @@ function speakerView(s: ReplySpeaker, self: Sex): Record<string, unknown> {
         ? `${g(s.sex, 'patrão', 'patroa')}${s.name ? ` (${s.name})` : ''}`
         : s.relation === 'principal'
           ? `${g(s.sex, 'o', 'a')} ${s.label}: quem a pessoa protege no trabalho; ela sabe bem quem é`
-          : s.relation === 'known'
+          : s.relation === 'governor'
+            ? `${g(s.sex, 'o', 'a')} ${s.label} em exercício, a quem a pessoa serve no trabalho: ${g(s.sex, 'o chefe', 'a chefe')} dela; ela sabe bem quem é e não pergunta`
+            : s.relation === 'known'
             ? 'alguém que já mandou mensagem antes; a pessoa não sabe o nome nem quem é'
             : 'desconhecido: número que a pessoa não tem salvo';
   return {

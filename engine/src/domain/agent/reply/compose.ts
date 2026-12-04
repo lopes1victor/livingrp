@@ -30,8 +30,11 @@ export interface ReplyPersona {
   duty?: DutyCard;
 }
 
-/** O que a pessoa sabe de quem escreveu. 'principal': quem ela protege no trabalho (Task E). */
-export type SpeakerRelation = 'family' | 'employer' | 'principal' | 'known' | 'stranger';
+/**
+ * O que a pessoa sabe de quem escreveu. 'principal': quem ela protege no trabalho (Task E, com voz);
+ * 'governor': o governador em exercício a quem ela serve no governo (equipe, secretário, vice), sem emprego.
+ */
+export type SpeakerRelation = 'family' | 'employer' | 'principal' | 'governor' | 'known' | 'stranger';
 
 export interface ReplySpeaker {
   relation: SpeakerRelation;
@@ -45,10 +48,11 @@ export interface ReplySpeaker {
   label: string;
   tone?: Tone;
   /**
-   * Presença do governador (b): a pessoa reconhece o contato como figura pública (cara a cara, pela
-   * fama) e tem opinião sobre o governo dele. Só para desconhecido ou alguém que já falou.
+   * Presença do governador (b): a pessoa reconhece o contato como figura pública e tem opinião sobre o
+   * governo dele: pelo rosto (fama, cara a cara), pela política (cargo) ou porque escreveu para ele
+   * antes (contato). Só para desconhecido ou alguém que já falou.
    */
-  public_role?: { title: string; opinion: 'apoia' | 'neutra' | 'critica' };
+  public_role?: { title: string; opinion: 'apoia' | 'neutra' | 'critica'; via?: 'fama' | 'cargo' | 'contato' };
 }
 
 export interface ReplyComposeInput {

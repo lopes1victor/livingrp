@@ -3,6 +3,7 @@
 // par. Só leitura; nada aqui muda estado.
 import type { PoolClient } from '../db.js';
 import { dutyCard, type DialogueTurn, type ReplyPersona, type ReplySpeaker, type ReplyVoice, type Tone } from '../domain/agent/index.js';
+import { servedPrincipal, type ServedPrincipal } from '../domain/government/principal.js';
 import { readRecentDialogue } from './ContextAssembler.js';
 
 type Role = 'head' | 'spouse' | 'child' | 'parent' | 'relative' | 'other';
@@ -119,10 +120,11 @@ export async function readReplyContext(
     ...(args.voice ? { duty: dutyCard(args.voice, npc.sex) } : {}),
   };
 
-  // Quem escreveu, do jeito que o NPC sabe: família da casa, patrão, alguém com quem já falou ou
-  // desconhecido. Nunca pelo que o contato diz de si.
+  // Quem escreveu, do jeito que o NPC sabe: família da casa, patrão, o governador que ele serve,
+  // alguém com quem já falou ou desconhecido. Nunca pelo que o contato diz de si.
   const member = family.find((m) => m.id === requesterId);
   let speaker: ReplySpeaker;
+  let principal: ServedPrincipal | null = null;
   if (args.voice?.principal) {
     // Task E: o segurança reconhece o governador que protege (decidido pela delegação, não pelo texto).
     const who = await client.query<{ sex: 'f' | 'm' | null }>('SELECT sex FROM citizens WHERE id = $1', [requesterId]);
@@ -135,6 +137,10 @@ export async function readReplyContext(
     const boss = await client.query<{ sex: 'f' | 'm' | null }>('SELECT sex FROM citizens WHERE id = $1', [requesterId]);
     const sex = boss.rows[0]?.sex;
     speaker = { relation: 'employer', label: args.label, ...(sex ? { sex } : {}) };
+  } else if ((principal = await servedPrincipal(client, npcId, requesterId))) {
+    // Equipe do governo (gov_staff, secretário, vice): o Estado paga, mas a pessoa sabe que quem
+    // escreveu é o governador em exercício a quem ela serve (titular do mandato ativo, lido agora).
+    speaker = { relation: 'governor', label: principal.label, ...(principal.sex ? { sex: principal.sex } : {}) };
   } else {
     const rel = await client.query<{ interactions: number }>(
       'SELECT interactions FROM relationship_state WHERE subject_id = $1 AND object_id = $2',

@@ -46,6 +46,7 @@ import {
   type ReplyTextComposer,
 } from '../domain/agent/index.js';
 import type { NpcSnapshot } from '../domain/agent/validate/types.js';
+import { publicRelationship } from '../domain/government/fame.js';
 import type { ReplyVoice } from '../domain/agent/reply/voice.js';
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
@@ -215,10 +216,14 @@ export interface AgentDeps {
    */
   standby?: { forRequest(client: PoolClient, executorId: string, requesterId: string): Promise<NpcSnapshot['standby'] | null> };
   /**
-   * Presença do governador (b): na conversa presencial, se o NPC reconhece quem fala como figura
-   * pública (fama) e o que acha do governo. Ausente (LW_GOV_PRESENCE_ENABLED=false): nada muda.
+   * Presença do governador (b): se o NPC reconhece quem fala como o governador (fama cara a cara,
+   * mandato ou porque escreveu para ele) e o que acha do governo. Vai para a resposta e para o
+   * contexto do parser. Ausente (LW_GOV_PRESENCE_ENABLED=false): nada muda.
    */
-  publicRole?: (client: PoolClient, args: { npcId: string; requesterId: string; at: Date }) => Promise<ReplySpeaker['public_role'] | null>;
+  publicRole?: (
+    client: PoolClient,
+    args: { npcId: string; requesterId: string; at: Date; channel: 'presencial' | 'sms' },
+  ) => Promise<NonNullable<ReplySpeaker['public_role']> | null>;
 }
 
 /**
@@ -250,6 +255,11 @@ function replyCtxOf(decisionId: string, t: Pick<ReplyTarget, 'requester_label' |
  */
 function withPrincipal<R extends { has_active_contract: boolean; label: string }>(req: R, d: TurnDelegate | null): R {
   return d?.principal ? { ...req, has_active_contract: true, label: d.principalLabel ?? req.label } : req;
+}
+
+/** Vínculo do principal no contexto do parser: a pessoa sabe quem é e trabalha para ele. */
+export function principalRelationship(label: string): string {
+  return `${label} em exercício, a quem a pessoa serve no trabalho (chefe dela; ela sabe bem quem é)`;
 }
 
 /** Endereço e rótulos da resposta, gravados com a decisão (a recomposição não relê nada). */
@@ -618,9 +628,14 @@ export class AgentService {
           ...(d.reply_facts.tone ? { tone: d.reply_facts.tone } : {}),
           ...(t.voice ? { voice: t.voice } : {}),
         });
-        // Presença do governador (b): cara a cara, quem não tem vínculo pode reconhecê-lo pela fama.
-        if (this.deps.publicRole && t.channel === 'presencial' && (rc.speaker.relation === 'stranger' || rc.speaker.relation === 'known')) {
-          const role = await this.deps.publicRole(client, { npcId: row.citizen_id, requesterId: row.requester_citizen_id, at: row.virtual_time });
+        // Presença do governador (b): quem não tem vínculo pode reconhecê-lo (fama cara a cara, cargo, contato).
+        if (this.deps.publicRole && (rc.speaker.relation === 'stranger' || rc.speaker.relation === 'known')) {
+          const role = await this.deps.publicRole(client, {
+            npcId: row.citizen_id,
+            requesterId: row.requester_citizen_id,
+            at: row.virtual_time,
+            channel: t.channel === 'presencial' ? 'presencial' : 'sms',
+          });
           if (role) rc.speaker.public_role = role;
         }
         return { ...rc, message: msg.rows[0]?.text ?? '' };
@@ -786,10 +801,22 @@ export class AgentService {
       : snapshot;
     // Proposta viva (só para o parser entender o rumo da conversa; quem a resolve é o Validator).
     const live = (await loadPendingOffers(client, npcId, requesterId)).find((o) => Date.parse(o.expires_at) > vt.getTime());
+    // Presença do governador (b): sem vínculo de trabalho, o NPC pode saber que fala com o governador.
+    const served = req.relation === 'governor' || delegate?.principal;
+    const role =
+      !served && !req.has_active_contract && this.deps.publicRole
+        ? await this.deps.publicRole(client, { npcId, requesterId, at: vt, channel: this.channelOf(msg) === 'presencial' ? 'presencial' : 'sms' })
+        : null;
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_label: req.label,
+      // Equipe do governo: o parser sabe que quem escreve é o governador que a pessoa serve.
+      ...(served
+        ? { requester_relationship: principalRelationship(req.label) }
+        : role
+          ? { requester_relationship: publicRelationship(role) }
+          : {}),
       message_text: msg.text,
       received_at: route.receivedAt.toISOString(),
       now_virtual: vt.toISOString(),

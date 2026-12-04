@@ -61,11 +61,27 @@ Regras:
 /** O prompt da versão sem governo (LW_GOV_ENABLED=false): idêntico ao do main. */
 export const INTENT_SYSTEM_PROMPT = INTENT_BASE_PROMPT;
 
-/** Com o governo ligado: o pedido de voto num projeto vira ask_support com objeto vote (ADR 0011 §4.3). */
-export const INTENT_SYSTEM_PROMPT_GOV = INTENT_BASE_PROMPT.replace(
-  "- offer_appointment, offer_amendment, ask_support, ask_favor: propostas políticas e pedidos.",
-  "- offer_appointment (object_kind appoint; office), offer_amendment, ask_support (object_kind vote quando pede o voto num projeto: bill_ref, vote_position), ask_favor: propostas políticas e pedidos.",
-);
+/**
+ * Governo ligado: quem serve o governador (equipe pessoal, secretários, vice) o reconhece pelo
+ * contato.relationship, mesmo sem emprego.
+ */
+export const GOV_PRINCIPAL_RULES = `
+
+Governador que a pessoa serve:
+- Se contato.relationship disser que o contato é o governador (ou a governadora) em exercício a quem a pessoa serve,
+  ele é o chefe dela no trabalho e ela sabe quem é: nunca use ASK_CLARIFICATION para perguntar quem ele é.
+- Pedido dele por segurança, escolta, equipe ou carro sem lugar dito ("preciso de segurança", "manda a equipe") é
+  PICKUP_PLAYER com place requester_position.`;
+
+/**
+ * Com o governo ligado: o pedido de voto num projeto vira ask_support com objeto vote (ADR 0011 §4.3)
+ * e o governador é reconhecido por quem o serve.
+ */
+export const INTENT_SYSTEM_PROMPT_GOV =
+  INTENT_BASE_PROMPT.replace(
+    "- offer_appointment, offer_amendment, ask_support, ask_favor: propostas políticas e pedidos.",
+    "- offer_appointment (object_kind appoint; office), offer_amendment, ask_support (object_kind vote quando pede o voto num projeto: bill_ref, vote_position), ask_favor: propostas políticas e pedidos.",
+  ) + GOV_PRINCIPAL_RULES;
 
 export interface RenderedPrompt {
   system: string;

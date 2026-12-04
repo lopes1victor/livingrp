@@ -2,6 +2,7 @@
 // lido na transação do turno (com a linha do NPC travada FOR UPDATE).
 import type { PoolClient } from '../db.js';
 import { activityAt, minutesOf, weeklyScheduleSchema } from '../domain/citizens/schemas.js';
+import { servedPrincipal } from '../domain/government/principal.js';
 import type { ActiveTaskSnapshot, NpcSnapshot, RequesterSnapshot, TaskStatus, Vec3 } from '../domain/agent/index.js';
 
 export interface SnapshotConfig {
@@ -162,7 +163,9 @@ export async function readNpcSnapshot(client: PoolClient, npcId: string, now: Da
  * - contrato vigente = ocupação vigente do NPC com employer_citizen_id = solicitante;
  * - contato conhecido = é jogador registrado (escreveu para o número do NPC);
  * - online = último player.loaded sem player.dropped depois;
- * - rótulo = "chefe" para o empregador, senão "amigo" (nunca o nome Qbox).
+ * - rótulo = "chefe" para o empregador, senão "amigo" (nunca o nome Qbox);
+ * - quem serve o governo (equipe pessoal, secretário, vice) reconhece o governador em exercício:
+ *   relation 'governor' e o rótulo do cargo ("governador"/"governadora"), sem contrato.
  */
 export async function readRequesterSnapshot(
   client: PoolClient,
@@ -195,6 +198,7 @@ export async function readRequesterSnapshot(
     [npc.citizen_id, requesterId, now],
   );
   const isEmployer = (contract.rowCount ?? 0) > 0;
+  const principal = isEmployer ? null : await servedPrincipal(client, npc.citizen_id, requesterId);
   // Teto do apressar: PEDIDOS concedidos (uma decisão, mesmo com busca + corrida encadeadas) deste
   // solicitante a este NPC no dia virtual (UTC), não tarefas.
   const rush = await client.query<{ n: number }>(
@@ -205,7 +209,8 @@ export async function readRequesterSnapshot(
   );
   return {
     citizen_id: requesterId,
-    label: isEmployer ? 'chefe' : 'amigo',
+    label: isEmployer ? 'chefe' : (principal?.label ?? 'amigo'),
+    ...(principal ? { relation: 'governor' as const } : {}),
     known_contact: r?.kind === 'player',
     has_active_contract: isEmployer,
     online: presence.rows[0]?.type === 'player.loaded',

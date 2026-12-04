@@ -23,3 +23,4 @@ export * from './briefing.js';
 export * from './proactive.js';
 export * from './fame.js';
 export * from './press.js';
+export * from './principal.js';
