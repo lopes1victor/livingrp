@@ -273,6 +273,18 @@ No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recogni
 4. **No carro:** nada acontece (só a pé).
 5. **Banco:** cada reação vira uma linha em `world_events` com `type = 'street.recognition'` e `caused_by` `bridge:recognition:<citizenid>:<janela>`; `opinion_snapshots` não muda.
 
+### 3.s Estado quebrado: caixa, dívida e nota de crédito (LW_GOV_FISCAL_CRISIS)
+
+No motor: `LW_GOV_ENABLED=true`, `LW_ECON_ENABLED=true` e `LW_GOV_FISCAL_CRISIS=true`, com o governo semeado (`npm run seed -- --gov`). Não precisa de nada novo na ponte: o painel só ganha seções e uma ação.
+
+1. **Boot:** o log mostra `governo: estado inicial da crise fiscal semeado` com `first_week` (a semana seguinte). Reiniciar o motor não semeia de novo.
+2. **/governo, Resumo:** além de "Tesouro do estado", aparece "Contas do estado": Caixa negativo, Dívida pública, Juros por semana, `Nota de crédito: B-, perspectiva negativa`, `Saúde fiscal: 22 de 100`, Atrasados, `Folha atrasada: $ … (9 dias)` e `Fornecedores vencidos: $ … (até 15 dias)`. Os valores seguem a proporção do roteiro sobre a receita semanal do modelo (caixa = 18/9,3 da receita, dívida = 620/9,3).
+3. **/governo, Fiscal:** seção "Dívida e nota" (estoque, taxa média, juros, próxima revisão, `Taxa de títulos novos: 0,60% por semana`, limite do cheque especial) e a opção "Emitir títulos". Emita um valor pequeno: aviso de sucesso com a taxa e a semana em que o dinheiro entra. Um valor acima do teto volta com `out_of_range`.
+4. **Fechamento da semana:** no banco, `gov_crisis_weeks` ganha a linha da semana (receita, juros, pagamentos, atrasos, saúde). No ledger da conta do tesouro aparecem `gov:interest:`, `gov:pay:` (folha antes de fornecedor) e, se houve emissão, `gov:bond:`; nenhum `gov:spend:`. O saldo nunca passa do limite do cheque especial.
+5. **Nota:** 12 dias depois do seed, a primeira revisão grava `gov_credit_ratings` (`review_no = 1`); depois, a cada 14 dias. Com os fornecedores acumulando, a nota cai (B- → C) e a taxa de títulos novos sobe.
+6. **Penalidade:** quando a folha sai paga com 7 dias ou mais de atraso, `opinion_snapshots` ganha a pesquisa da semana com a aprovação 1 a 3 pontos abaixo da anterior.
+7. **Conferência:** `gov_treasury_checks` das semanas da crise com `ok = true`.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

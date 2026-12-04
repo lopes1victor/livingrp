@@ -311,6 +311,14 @@ export const configFields = z
       .transform((v) => v === 'true' || v === '1'),
     // Teto do ETA prometido na busca do governador, em segundos reais (o teto duro é 120 s).
     LW_GOV_DRIVER_MAX_ETA_S: z.coerce.number().int().min(10).max(120).default(60),
+    // Estado quebrado (roteiro v1, §2 e §10.1 itens 1 a 3). DESLIGADO por padrão; exige LW_GOV_ENABLED.
+    // No boot, semeia uma vez o estado inicial (caixa negativo, dívida, atrasados, nota B- negativa) e,
+    // a partir da semana seguinte, o tesouro fecha com juros, contas a pagar, atrasos e revisão da nota.
+    // O painel ganha "Contas do estado", "Dívida e nota" e a emissão de títulos (debt.issue).
+    LW_GOV_FISCAL_CRISIS: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Polícia física, Leva 1 (patrulha e abordagem; extensão `patrol`). DESLIGADA por padrão: com ela,
     // N viaturas (pela verba de segurança da semana) patrulham perto de cada jogador online e o
     // admin pode mandar uma abordar um alvo. Exige `patrol` em LW_BRIDGE_CAPABILITIES (sem ela, alerta no boot).

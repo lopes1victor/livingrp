@@ -4,6 +4,7 @@ import { nextWeek, weekByPeriod, weekInstant, type Week } from '../economy/weeks
 import { issueFromWorld, sinkToWorld } from '../ledger/index.js';
 import { applyBps } from './math.js';
 import { AREAS, type Area, type GovOptions } from './options.js';
+import { closeCrisisWeek, crisisMarker, type CrisisWeekSummary } from './crisis.js';
 import { cohortBases, treasuryAccountId } from './seed.js';
 
 /**
@@ -18,6 +19,11 @@ import { cohortBases, treasuryAccountId } from './seed.js';
  *     sem receita (uma lei que zera as alíquotas), e o tesouro pode ficar negativo: dívida pública
  *     (decisão do guardião na revisão do #80, BACKLOG);
  *  3. o marcador da semana.
+ *
+ * Estado quebrado (LW_GOV_FISCAL_CRISIS, crisis.ts): com o marcador gov_fiscal_crisis e W a partir
+ * da primeira semana da crise, o passo 2 muda: o gasto vira contas a pagar (folha e fornecedores)
+ * e o tesouro paga juros (gov:interest:), recebe títulos novos (gov:bond:) e paga as contas na
+ * ordem da fila (gov:pay:) dentro do limite do cheque especial; depois, penalidades e revisão da nota.
  *
  * A primeira semana do tesouro é a da primeira linha de `fiscal_params`, que o seed grava como a
  * semana SEGUINTE à do seed (como as coortes, que pulam a semana parcial: closeCohortWeek). A
@@ -151,6 +157,8 @@ export interface TreasuryWeekSummary {
   cohort_tax: Record<string, number>;
   spend: Record<Area, number>;
   cap_exceeded: Array<{ region: string; part: 'consumption' | 'income' }>;
+  /** Só nas semanas em modo crise. */
+  crisis?: CrisisWeekSummary;
 }
 
 /** Fecha a próxima semana devida do tesouro (null se nenhuma está devida). */
@@ -213,7 +221,11 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
   // 2. Gasto por área (tesouro → mundo). O tesouro pode ficar negativo (dívida pública); só a
   //    semana inicial sem receita não gasta.
   summary.spend = spendFor(fiscal, revenue, w.period === (await initialTreasuryWeek(client)));
-  for (const a of AREAS) {
+  const marker = o.fiscalCrisis ? await crisisMarker(client) : null;
+  if (marker && w.period >= marker.first_week) {
+    summary.crisis = await closeCrisisWeek(client, { w, vt, cause, treasury, revenue, spend: summary.spend, marker });
+  }
+  for (const a of summary.crisis ? [] : AREAS) {
     const amount = summary.spend[a];
     if (amount <= 0) continue;
     await sinkToWorld(client, {

@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { GovDriverStandby, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
+import { GovDriverStandby, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -326,7 +326,17 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     openBillsMax: config.LW_GOV_OPEN_BILLS_MAX,
     worldSeed: config.LW_GOV_WORLD_SEED,
     commitmentDeadlineH: relations.commitmentDefaultDeadlineH,
+    fiscalCrisis: config.LW_GOV_ENABLED && config.LW_GOV_FISCAL_CRISIS,
   });
+  // Estado quebrado (roteiro v1, §10.1): semeia uma vez o estado inicial da crise (idempotente).
+  if (config.LW_GOV_FISCAL_CRISIS && !config.LW_GOV_ENABLED) {
+    logger.warn('governo: LW_GOV_FISCAL_CRISIS exige LW_GOV_ENABLED; crise fiscal desligada');
+  }
+  if (govOpts.fiscalCrisis) {
+    const crisis = await seedFiscalCrisis(pool, govOpts);
+    if (crisis.skipped) logger.warn({ alert: 'gov.fiscal_crisis_unseeded' }, 'governo: crise fiscal sem o governo semeado (npm run seed -- --gov)');
+    else if (!crisis.already) logger.info({ first_week: crisis.first_week, revenue_ref_cents: crisis.revenue_ref_cents }, 'governo: estado inicial da crise fiscal semeado');
+  }
   // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
   // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
   if (config.LW_GOV_ENABLED) {
@@ -335,6 +345,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       actionRate: config.LW_GOV_ACTION_RATE,
       contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
       law: govOpts,
+      ...(govOpts.fiscalCrisis ? { gov: withFiscalCrisis(defaultGovRegistry()) } : {}),
     });
     if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
       logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
