@@ -548,10 +548,11 @@ describe('tesouro: gov_treasury e conferências (§6.3, §6.4)', () => {
     expect(Object.values(closed[0]!.spend).every((v) => v > 0)).toBe(true);
     expect(await count(`SELECT count(*) AS n FROM ledger_transactions WHERE idempotency_key LIKE $1`, [`gov:spend:${P(6)}:%`])).toBe(4);
     expect(await count(`SELECT count(*) AS n FROM gov_treasury_weeks WHERE week = $1`, [P(6)])).toBe(1);
-    // Sem receita, o gasto sai do saldo: a dívida pública aparece no tesouro.
+    // Sem receita, o gasto sai do saldo (com a economia calibrada do #87 o saldo anterior pode ser alto, então
+    // o teste confere a baixa exata e não o sinal; a dívida pública aparece quando o saldo é menor que o gasto).
     const after = Number((await getBalance(pool, { account_id: treasury })).balance_cents);
     expect(after).toBe(before - Object.values(spendOf(law)).reduce((a, b) => a + b, 0));
-    expect(after).toBeLessThan(0);
+    expect(after).toBeLessThan(before);
     const e6 = await withTransaction(pool, (c) => computeTreasuryCheck(c, P(6)));
     expect(e6.detail, JSON.stringify(e6.detail)).toMatchObject({ cohort_tax: [], spend: [] });
   });
