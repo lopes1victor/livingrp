@@ -208,6 +208,11 @@ export interface AgentDeps {
    * delega ao motorista do governador). Ausente (LW_GOV_ESCORT_ENABLED=false): turno de sempre.
    */
   delegation?: TurnDelegation;
+  /**
+   * Task F (LW_GOV_DRIVER_STANDBY_ENABLED): prontidão do staff do governador. A busca pedida pelo
+   * governador em exercício promete no máximo o teto real de LW_GOV_DRIVER_MAX_ETA_S.
+   */
+  standby?: { forRequest(client: PoolClient, executorId: string, requesterId: string): Promise<NpcSnapshot['standby'] | null> };
 }
 
 /**
@@ -837,6 +842,8 @@ export class AgentService {
     }
     if (delegate?.duty) validationSnap = { ...validationSnap, duty: delegate.duty };
     const executorId = delegate?.executorId ?? npcId;
+    const standby = this.deps.standby ? await this.deps.standby.forRequest(client, executorId, requesterId) : null;
+    if (standby) validationSnap = { ...validationSnap, standby };
     const resolved = await this.resolver.resolve(client, turn.intents, {
       npc_citizen_id: executorId,
       requester_citizen_id: requesterId,

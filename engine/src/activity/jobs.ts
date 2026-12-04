@@ -123,7 +123,7 @@ export async function runLayerA(ctx: JobContext): Promise<void> {
     client,
     job.citizen_id,
     { virtualTime: now, causedBy: `job:${job.id}`, log: ctx.log },
-    { guards: guardsFor(ctx.cfg) },
+    { guards: guardsFor(ctx.cfg), standbyHold: ctx.cfg.standbyHold === true },
   );
   const citizen = await getCitizen(client, job.citizen_id);
   let next: Date | null = null;

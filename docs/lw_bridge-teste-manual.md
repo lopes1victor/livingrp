@@ -231,12 +231,13 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 
 ### 3.y Expressividade do NPC (boca, rosto, olhar e gesto)
 
-Liga sozinha (`lw_expression_enabled` padrão 1). Para desligar no servidor e nos clientes: `setr lw_expression_enabled 0` (com a ponte desligada, a conversa volta ao comportamento antigo: só a fala ambiente).
+Liga sozinha (`lw_expression_enabled` padrão 1). Para desligar no servidor e nos clientes: `setr lw_expression_enabled 0` (desligada, o NPC não mexe boca, rosto nem corpo e não toca a fala ambiente: a conversa fica só na legenda).
+A fala ambiente do GTA (clipe curto em inglês) é opcional e vem desligada: `setr lw_talk_ambient_speech 1` toca uma vez no início de cada fala, como dica vocal (precisa ser `setr`; padrão 0).
 
 1. **Enquanto digita:** no passo 2 da conversa presencial, com o NPC a pé e parado, ele vira para você e fica olhando enquanto a caixa está aberta (até 15 s). No carro, só olha.
-2. **Na resposta, a pé:** durante a legenda inteira a boca mexe (mesmo sem fala do jogo para aquele modelo), o rosto acompanha o tom (`saudacao` sorri, `reclamar`/`xingar` fecha a cara, `recusar` fica sério), ele olha para você e faz um gesto (aceno no "oi", não com a cabeça no "não", "por quê?" na reclamação). Sério ou irritado e parado, cruza os braços depois do gesto. Ao terminar, o rosto volta ao normal e ele para de encarar.
-3. **Na resposta, no carro (motorista dirigindo):** só boca, rosto e olhar. O carro não freia, não desvia e a corrida segue.
-4. **Outro jogador perto:** vê a boca e o rosto do NPC mexendo; a fala ambiente toca só para quem conversa (como antes).
+2. **Na resposta, a pé:** a boca e os gestos leves mexem exatamente pelo tempo de cada legenda, começando e acabando junto com ela (com pausa curta entre falas seguidas, sem sobrepor), o rosto acompanha o tom (`saudacao` sorri, `reclamar`/`xingar` fecha a cara, `recusar` fica sério), ele olha para você e faz um gesto (aceno no "oi", não com a cabeça no "não", "por quê?" na reclamação). Sério ou irritado não cruza os braços durante a fala (só os gestos dela). Ao terminar, o rosto volta ao normal e ele para de encarar.
+3. **Na resposta, no carro (motorista dirigindo):** só boca, rosto e olhar (sem gestos). O carro não freia, não desvia e a corrida segue.
+4. **Outro jogador perto:** vê a boca e o rosto do NPC mexendo; a fala ambiente (se ligada) toca só para quem conversa.
 5. **API de reação** (`setr lw_expression_debug 1`): perto de um pedestre do GTA, `/lw_expr greet`, `stare`, `scowl`, `insult` e `guard_alert`. Ele para, vira, reage e depois volta a andar sozinho (nada de ped travado). Repetir no mesmo ped em menos de 10 s não faz nada (cooldown; o console do F8 mostra `cooldown`). Em outro recurso: `exports.lw_bridge:react(ped, 'greet', PlayerPedId())` devolve `true` ou `false, motivo`.
 
 ### 3.w Seguranças do governador como personagens (capacidade guards)
@@ -252,6 +253,17 @@ Motor: `LW_GOV_ENABLED=true`, `LW_GOV_ESCORT_ENABLED=true`, `LW_GOV_GUARDS_ENABL
 7. **Embarcar:** entre no carro do Carlos. Os seguranças não tentam entrar no seu carro: cada um volta ao próprio e a escolta segue o comboio de novo.
 8. **Conversa presencial:** a pé ao lado de um segurança, `/falar` "tá tudo tranquilo?": a resposta vem em legenda, no jeito dele.
 9. **Polícia por perto:** com a patrulha ligada (`LW_POLICE_PATROL_ENABLED`), ande a pé com os seguranças perto de uma viatura: ninguém fica hostil (seguranças no relationship group `LW_GUARDS`, com respeito a jogadores e à polícia). Depois de embarcar, a formação do seu grupo volta ao normal.
+
+### 3.v Motorista do governador de prontidão (ETA de no máximo 1 minuto)
+
+Motor: `LW_GOV_ENABLED=true`; `LW_GOV_DRIVER_STANDBY_ENABLED` já vem `true` e `LW_GOV_DRIVER_MAX_ETA_S` já vem `60` (segundos **reais**, de 10 a 120; acima de 120 o motor não sobe). Vale só para o motorista do governador (os seguranças não), só com o governador em exercício pedindo e só para busca a até 600 m da posição dele (onde ele está). Com `LW_GOV_DRIVER_MAX_ETA_S=120` a resposta vira "Chego em 2 minutos". Não precisa de capacidade nova na ponte. Para desligar: `LW_GOV_DRIVER_STANDBY_ENABLED=false` (volta o "chego em uns N minutos" de antes).
+
+1. **Busca de longe:** em horário de expediente do Carlos (seg–sex, 07:30–12:00 e 13:00–17:30 virtuais), longe do ponto de táxi, mande "me busca aqui" para o chefe (5550100010). A resposta é "Beleza, governador. Chego em 1 minuto." e o carro do Carlos aparece em 1–3 s, fora da vista, a uns 150 m de você, e vem dirigindo até você. Não deve passar de 1 minuto real.
+2. **Ponto de espera:** depois da corrida (ou com o Carlos de serviço e sem tarefa), ele vai virtualmente para 300–600 m da sua última posição e acompanha você quando você se afasta. Banco: `citizens.position_caused_by` começa com `gov_standby:`, e o log de posições (`citizen_position_log`) registra cada trecho com essa causa.
+3. **Busca do ponto de espera:** peça de novo: a resposta é "Já estou chegando, governador." e o carro aparece a uns 150 m.
+4. **Fora do expediente:** à noite (ou dormindo) o Carlos segue o fluxo de sempre ("Tava dormindo, governador, mas já vou." / fora de serviço); se aceitar, o ETA também fica em 1 minuto. No fim do expediente a rotina volta a levar ele para casa, e o ponto de espera para.
+5. **Outro jogador:** pedindo ao chefe, nada muda (a recusa de sempre).
+6. **Busca longe de você:** "me busca no aeroporto" (você longe do aeroporto): fluxo de sempre, "chego em uns N minutos" com a viagem inteira, e nenhum carro aparecendo perto de você.
 
 ### 3.z Reconhecimento do governador na rua (recognition)
 

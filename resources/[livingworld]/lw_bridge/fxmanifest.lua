@@ -48,6 +48,7 @@ files {
     'modules/talk/expression.lua',
     'modules/talk/recognition.lua',
     'modules/physical/guard.lua', -- segurança a pé ao lado do governador (client/physical/main.lua)
+    'modules/physical/door.lua', -- segurança abre a porta do carro oficial (client/physical/main.lua)
     'html/index.html',
     'html/style.css',
     'html/app.js',

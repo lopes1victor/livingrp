@@ -77,10 +77,11 @@ function M.warn(C, entry, s)
     local net = ped_net(entry)
     local expressed = net ~= nil and M.express(net, {
         tone = 'neutro', mood = 'serio', context = 'guarda', speech = plan.speech,
-        target_src = s.gov_src, duration_ms = plan.total_ms + Expression.TAIL_MS, talking = true,
+        target_src = s.gov_src, duration_ms = plan.total_ms + Expression.TAIL_MS, talking = true, captioned = 'target',
     }) or false
     TriggerClientEvent('lw_bridge:talk:say', s.gov_src, {
-        ped_net_id = net, name = name, parts = plan.parts, speech = plan.speech, expressed = expressed == true,
+        ped_net_id = net, name = name, parts = plan.parts, speech = plan.speech, tone = 'neutro', context = 'guarda',
+        mood = 'serio', expressed = expressed == true,
     })
 end
 
@@ -101,9 +102,14 @@ function M.apply(C, entry, p, actions, s)
             C.set_drive(entry, { op = 'exit' })
         elseif k == 'bodyguard' and s.gov_ped then
             entry.on_foot = true
+            local first = p.follow_citizen_id == p.leader_citizen_id
+            local leader = C.entry_of and C.entry_of(p.leader_citizen_id) or nil
             C.set_drive(entry, {
                 op = 'bodyguard', target = NetworkGetNetworkIdFromEntity(s.gov_ped),
-                side = (p.follow_citizen_id == p.leader_citizen_id) and 1 or 2,
+                side = first and 1 or 2,
+                gov_cid = p.protect_citizenid, -- o cliente compara com o citizenid de lw:waiting do carro
+                -- carro oficial (líder do comboio): só o segurança do 1º carro abre a porta dele
+                door_veh = (first and leader and Spawn.exists(leader.veh)) and NetworkGetNetworkIdFromEntity(leader.veh) or nil,
             })
         elseif k == 'enter' then
             entry.on_foot = true

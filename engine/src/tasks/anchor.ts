@@ -10,6 +10,19 @@ export interface AnchorBand {
   maxM: number;
 }
 
+/**
+ * Prontidão (Task F): o ponto mais perto possível do jogador dentro da faixa escondida, ou seja, a
+ * `band.minM` na reta jogador → NPC (a ponte escolhe o nó de rua fora da vista perto dele).
+ */
+export function nearestAnchor(npc: Xyz, player: Xyz, band: AnchorBand): Xyz {
+  const dx = npc.x - player.x;
+  const dy = npc.y - player.y;
+  const d = Math.hypot(dx, dy);
+  const ux = d < 1e-6 ? 1 : dx / d;
+  const uy = d < 1e-6 ? 0 : dy / d;
+  return { x: player.x + ux * band.minM, y: player.y + uy * band.minM, z: npc.z };
+}
+
 export function pushAnchor(npc: Xyz, player: Xyz, band: AnchorBand): Xyz {
   const dx = npc.x - player.x;
   const dy = npc.y - player.y;

@@ -465,6 +465,9 @@ describe('segurança a pé: laço do servidor', function()
         assert.is_nil(calls.finish)
         assert.is_true(me.on_foot)
         assert.are.same({ 'escort', 'exit', 'bodyguard' }, ops(calls.drives))
+        assert.are.equal(1, calls.drives[3].side)
+        assert.are.equal(502, calls.drives[3].door_veh) -- carro do líder (ent 2 + 500 no fake)
+        assert.are.equal(GOV, calls.drives[3].gov_cid)
     end)
 
     it('2º carro: lado 2; sem protect_citizenid o segurança nunca desce', function()
@@ -481,6 +484,7 @@ describe('segurança a pé: laço do servidor', function()
             leader_citizen_id = LEADER, follow_citizen_id = FRONT, protect_citizenid = GOV })))
         assert.are.equal('bodyguard', calls.drives[3].op)
         assert.are.equal(2, calls.drives[3].side)
+        assert.is_nil(calls.drives[3].door_veh) -- só o 1º carro abre a porta
 
         clock.now = 0
         state.in_veh[1001], state.driver[1] = 1, 1001
@@ -506,5 +510,14 @@ describe('segurança a pé: laço do servidor', function()
         Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
             leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV })))
         assert.are.same({ 'bodyguard' }, ops(calls.drives))
+    end)
+end)
+
+describe('segurança a pé: governador sentado não volta ao grupo (porta do carro oficial)', function()
+    it('follow_plan: jogador local sentado/entrando = hold; a pé = group; remoto = offset', function()
+        assert.are.equal('hold', Guard.follow_plan(true, 1, true).mode)
+        assert.are.equal('group', Guard.follow_plan(true, 1, false).mode)
+        assert.are.equal('group', Guard.follow_plan(true, 1).mode)
+        assert.are.equal('offset', Guard.follow_plan(false, 2, true).mode)
     end)
 end)

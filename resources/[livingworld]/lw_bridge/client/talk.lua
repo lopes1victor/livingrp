@@ -2,13 +2,17 @@
 --  * /falar (e tecla configurável em Configurações > Teclas > FiveM): pede ao servidor o NPC por perto,
 --    abre a caixa de texto do ox_lib (lib.inputDialog) e devolve o texto ao servidor.
 --  * lw_bridge:talk:say (resposta do NPC): legenda nativa do GTA (BeginTextCommandPrint) em partes e
---    fala ambiente do ped (PlayPedAmbientSpeechNative) escolhida pelo tom, com fallback silencioso.
---    Com `expressed`, a fala, a boca, o rosto, o olhar e o gesto vêm do client/expression.lua (state bag).
+--    boca e gestos do ped pelo mesmo tempo da legenda (evento local lw_bridge:expr:speak, aplicado por
+--    client/expression.lua). A fala ambiente em inglês (PlayPedAmbientSpeechNative, escolhida pelo tom) é só
+--    uma dica vocal no início, e só com a convar lw_talk_ambient_speech 1 (padrão 0). Rosto, olhar e virada
+--    vêm do state bag (client/expression.lua).
 -- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve. Ele só manda para onde a câmera
 -- aponta (x, y), que o servidor usa para desempatar entre os NPCs que ele mesmo achou no alcance.
 
-local SPEECH_PARAM = 'SPEECH_PARAMS_FORCE_NORMAL'
-local SPEECH_RANGE_M = 40.0
+local Expression = require 'modules.talk.expression'
+
+-- Igual ao alcance do state bag (client/expression.lua): o ped que recebe o rosto também recebe a boca.
+local SPEECH_RANGE_M = 60.0
 
 ---Direção horizontal da câmera do jogo (x, y).
 local function camera_facing()
@@ -38,21 +42,14 @@ local function show_caption(text, ms)
     EndTextCommandPrint(ms, true)
 end
 
----Tenta cada fala da cadeia até o ped começar a falar; sem fala disponível, fica em silêncio.
-local function speak(ped, chain)
-    for _, name in ipairs(chain) do
-        PlayPedAmbientSpeechNative(ped, name, SPEECH_PARAM)
-        Wait(200)
-        if IsAmbientSpeechPlaying(ped) then return true end
-    end
-    return false
-end
-
--- Fila única de falas: uma resposta termina (legenda e fala) antes de a próxima começar; sem isso,
--- duas respostas seguidas alternariam as partes na mesma legenda.
-local queue = {}
+-- Fila única de falas: uma resposta termina (legenda, boca e gesto) antes de a próxima começar, com uma
+-- pausa curta entre elas; sem isso, duas respostas seguidas alternariam as partes na mesma legenda.
+-- A boca e o corpo do ped falam exatamente pelo tempo da legenda da fala (client/expression.lua,
+-- speak_line); a fala ambiente em inglês é só uma dica vocal opcional (convar lw_talk_ambient_speech).
+-- Este é o único relógio do ritmo das falas (o servidor manda tudo de uma vez, sem SetTimeout por linha).
+-- Cheia, descarta a fala nova; parada na fila além de TALK_STALE_MS, é pulada.
+local queue = Expression.Lines.new(Expression.TALK_QUEUE_MAX, Expression.TALK_STALE_MS)
 local running = false
-local MAX_QUEUE = 6
 
 local function play(data)
     local ped
@@ -62,9 +59,10 @@ local function play(data)
             ped = nil
         end
     end
-    if ped and type(data.speech) == 'table' and data.expressed ~= true then
-        CreateThread(function() pcall(speak, ped, data.speech) end)
-    end
+    -- Começa junto com a primeira parte da legenda e dura a soma das partes.
+    if ped then TriggerEvent('lw_bridge:expr:speak', ped, Expression.parts_ms(data.parts), {
+            speech = data.speech, tone = data.tone, mood = data.mood, context = data.context,
+        }) end
     for _, part in ipairs(data.parts) do
         if type(part) == 'table' and type(part.text) == 'string' then
             local ms = math.tointeger(part.ms) or 3000
@@ -78,9 +76,11 @@ local function pump()
     if running then return end
     running = true
     CreateThread(function()
-        while #queue > 0 do
-            local data = table.remove(queue, 1)
+        while queue:size() > 0 do
+            local data = queue:pop(GetGameTimer())
+            if not data then break end
             pcall(play, data)
+            Wait(Expression.LINE_GAP_MS)
         end
         running = false
     end)
@@ -89,7 +89,6 @@ end
 RegisterNetEvent('lw_bridge:talk:say', function(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
-    if #queue >= MAX_QUEUE then table.remove(queue, 1) end
-    queue[#queue + 1] = data
+    if not queue:push(data, GetGameTimer(), Expression.parts_ms(data.parts) + Expression.LINE_GAP_MS) then return end -- fila cheia: a fala nova cai
     pump()
 end)
