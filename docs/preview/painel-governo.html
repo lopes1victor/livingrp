@@ -50,6 +50,7 @@
       window.LW_GOV_UI.open(vm);
     }
     window.LW_GOV_PREVIEW = function (name, data) {
+      if (name === 'ready') return { ok: true };
       if (name === 'close') { log.textContent = 'NUI: close (SetNuiFocus false)'; return { ok: true }; }
       var tab = (current.tabs || []).filter(function (t) { return t.index === data.index; })[0];
       if (tab) {

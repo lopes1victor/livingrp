@@ -191,10 +191,11 @@ local GROUPS = { ['budget.decree'] = 'decree', ['bill.propose'] = 'propose' }
 
 ---Modelo da tela.
 ---@param panel table gov.panel já validado pelo servidor
+---@param serial integer? número do painel mostrado (a NUI devolve junto de cada clique)
 ---@return table
-function M.build(panel)
+function M.build(panel, serial)
     local head, view_title, readonly = M.parse_title(panel.title)
-    local vm = { title = panel.title, head = head, view_title = view_title, readonly = readonly, tabs = {}, sections = {}, actions = {} }
+    local vm = { serial = serial, title = panel.title, head = head, view_title = view_title, readonly = readonly, tabs = {}, sections = {}, actions = {} }
 
     local current
     for _, v in ipairs(M.VIEWS) do if v.title == view_title then current = v.key end end
@@ -298,6 +299,58 @@ function M.values_from_form(inputs, form)
     if type(form) ~= 'table' then return values end
     for i, inp in ipairs(inputs or {}) do values[i] = form[inp.name] end
     return values
+end
+
+-----------------------------------------------------------------------------
+-- Estado da tela no cliente (puro: o client/gov.lua só executa o que isto decide)
+-----------------------------------------------------------------------------
+
+M.STALE_TEXT = 'O painel mudou. Confira e confirme de novo.'
+M.UNAVAILABLE_TEXT = 'Opção indisponível. Abra o painel de novo.'
+
+local Screen = {}
+Screen.__index = Screen
+M.Screen = Screen
+
+---@return table
+function Screen.new()
+    -- serial: sobe a cada gov.panel recebido; um clique só vale contra o painel que estava na tela.
+    -- wanted: o jogador pediu o painel (/governo) e não fechou desde então.
+    return setmetatable({ serial = 0, current = nil, open = false, wanted = false }, Screen)
+end
+
+---/governo: o próximo painel que chegar abre a tela.
+function Screen:request() self.wanted = true end
+
+---Jogador fechou (Esc ou botão) ou a tela falhou: respostas seguintes só avisam.
+function Screen:close()
+    self.open = false
+    self.wanted = false
+end
+
+---Chegou um gov.panel.
+---@param panel table
+---@return string what 'open' | 'update' | 'notify', table? vm
+function Screen:panel(panel)
+    self.serial = self.serial + 1
+    self.current = panel
+    if self.open then return 'update', M.build(panel, self.serial) end
+    if self.wanted then
+        self.open = true
+        return 'open', M.build(panel, self.serial)
+    end
+    return 'notify'
+end
+
+---Clique da NUI ({ serial, index, values? }) -> opção do painel atual, ou recusa.
+---@param data any
+---@return table? option, string? err
+function Screen:resolve(data)
+    if type(data) ~= 'table' or not self.open then return nil, M.UNAVAILABLE_TEXT end
+    if math.tointeger(tonumber(data.serial)) ~= self.serial then return nil, M.STALE_TEXT end
+    local option = M.option_at(self.current, data.index)
+    if not option then return nil, M.UNAVAILABLE_TEXT end
+    return option
 end
 
 return M

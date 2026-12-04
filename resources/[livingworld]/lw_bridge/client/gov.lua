@@ -58,32 +58,73 @@ end
 -- Tela própria (NUI)
 -----------------------------------------------------------------------------
 
--- Último painel recebido: a fonte das ações e params (a NUI nunca manda ação por conta própria).
-local current = nil
-local open = false
+-- Estado puro (modules/gov/view.lua): painel atual, serial, aberta/pedida. A ação e os params saem
+-- sempre do painel atual; um clique com serial velho é recusado.
+local screen = View.Screen.new()
+local nui_ready = false  -- o app.js avisou que carregou
+local nui_failed = false -- a página não carregou ou o desenho falhou: daqui em diante, o menu
 
-local function close_nui()
-    open = false
+local function release()
     SetNuiFocus(false, false)
     SendNUIMessage({ type = 'lw_gov:close' })
 end
 
-local function show_nui(panel)
-    local vm = View.build(panel)
-    current = panel
-    SendNUIMessage({ type = 'lw_gov:open', vm = vm })
-    if not open then
-        open = true
-        SetNuiFocus(true, true)
-    end
+local function notify(text, kind)
+    lib.notify({ title = 'Governo', description = text, type = kind or 'inform' })
 end
 
--- Clique numa aba ou ação: { index, values? } -> gov.action com a ação/params da opção.
+-- Cai no menu do ox_lib com o painel atual (sem foco preso na NUI).
+local function fallback(reason)
+    nui_failed = true
+    local panel = screen.current
+    screen:close()
+    release()
+    print(('[lw_bridge] painel do governo: NUI indisponível (%s); usando o menu do ox_lib'):format(reason))
+    if panel then show_menu(panel) end
+end
+
+---@return boolean shown
+local function show_nui(panel)
+    local what, vm = screen:panel(panel)
+    if what == 'notify' then
+        -- O jogador fechou a tela: a resposta só avisa (não rouba o foco).
+        if type(panel.notice) == 'table' then
+            notify(panel.notice.text, panel.notice.code == 'ok' and 'success' or 'error')
+        end
+        return false
+    end
+    SendNUIMessage({ type = 'lw_gov:open', vm = vm })
+    if what == 'open' then
+        if nui_ready then
+            SetNuiFocus(true, true)
+        else
+            CreateThread(function()
+                local deadline = GetGameTimer() + 3000
+                while not nui_ready and GetGameTimer() < deadline do Wait(100) end
+                if not screen.open then return end -- fechou enquanto esperava
+                if nui_ready then SetNuiFocus(true, true) else fallback('sem ready em 3 s') end
+            end)
+        end
+    end
+    return true
+end
+
+RegisterNUICallback('ready', function(_, cb)
+    nui_ready = true
+    cb({ ok = true })
+end)
+
+-- O app.js não conseguiu desenhar o painel.
+RegisterNUICallback('fail', function(data, cb)
+    cb({ ok = true })
+    fallback(type(data) == 'table' and tostring(data.error) or 'erro no desenho')
+end)
+
+-- Clique numa aba ou ação: { serial, index, values? } -> gov.action com a ação/params da opção.
 RegisterNUICallback('action', function(data, cb)
-    data = type(data) == 'table' and data or {}
-    local option = View.option_at(current, data.index)
+    local option, err = screen:resolve(data)
     if not option then
-        cb({ ok = false, error = 'Opção indisponível. Abra o painel de novo.' })
+        cb({ ok = false, error = err })
         return
     end
     local params = {}
@@ -101,22 +142,39 @@ RegisterNUICallback('action', function(data, cb)
 end)
 
 RegisterNUICallback('close', function(_, cb)
-    close_nui()
+    screen:close()
+    release()
     cb({ ok = true })
 end)
 
 AddEventHandler('onResourceStop', function(name)
-    if name == GetCurrentResourceName() and open then SetNuiFocus(false, false) end
+    if name == GetCurrentResourceName() and screen.open then SetNuiFocus(false, false) end
 end)
 
 -----------------------------------------------------------------------------
 -- Entrada
 -----------------------------------------------------------------------------
 
+local function nui_on() return use_nui() and not nui_failed end
+
 RegisterNetEvent('lw_bridge:gov:panel', function(token, panel)
-    local ok = type(panel) == 'table' and pcall(use_nui() and show_nui or show_menu, panel)
-    TriggerServerEvent('lw_bridge:gov:panelAck', token, ok == true)
+    local ok, shown = false, false
+    if type(panel) == 'table' then ok, shown = pcall(nui_on() and show_nui or show_menu, panel) end
+    TriggerServerEvent('lw_bridge:gov:panelAck', token, ok == true and shown ~= false)
 end)
 
-RegisterCommand('governo', function() send('panel.view') end, false)
+-- Aviso do servidor (painel desligado, limite de taxa): dentro da tela, se ela estiver aberta.
+RegisterNetEvent('lw_bridge:gov:notice', function(text)
+    if type(text) ~= 'string' then return end
+    if nui_on() and screen.open then
+        SendNUIMessage({ type = 'lw_gov:notice', text = text })
+    else
+        notify(text, 'error')
+    end
+end)
+
+RegisterCommand('governo', function()
+    screen:request()
+    send('panel.view')
+end, false)
 RegisterKeyMapping('governo', 'Abrir o painel do governo', 'keyboard', '')

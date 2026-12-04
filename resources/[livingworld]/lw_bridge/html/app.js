@@ -470,10 +470,12 @@
   function confirmAction(a, form) {
     var values = {};
     (a.inputs || []).forEach(function (inp) { values[inp.name] = form[inp.name]; });
+    // Serial do painel em que o jogador decidiu: se outro chegar antes do Confirmar, o cliente recusa.
+    var serial = state.vm && state.vm.serial;
     var s = sharesSum(a, form);
     var warn = s && s.sum !== 10000 ? h('p', { class: 'gov-modal-error', text: 'Atenção: a soma das áreas não é 100,00%. O governo vai recusar o pedido.' }) : null;
     showModal(a.label, h('div', {}, [warn].concat(summaryOf(a, form))), function () {
-      return post('action', { index: a.index, values: values });
+      return post('action', { serial: serial, index: a.index, values: values });
     }, a.danger);
   }
 
@@ -613,7 +615,7 @@
     (vm.tabs || []).forEach(function (x) {
       tabs.appendChild(h('button', { class: 'gov-tab' + (x.active ? ' active' : ''), onclick: function () {
         if (x.active || !x.index) return;
-        post('action', { index: x.index }).then(function (res) { if (res && res.ok === false) toast(res.error || 'Não foi possível abrir.'); else setPending(true); });
+        post('action', { serial: vm.serial, index: x.index }).then(function (res) { if (res && res.ok === false) toast(res.error || 'Não foi possível abrir.'); else setPending(true); });
       } }, [h('span', { class: 'gov-tab-dot' }), x.label]));
     });
 
@@ -630,6 +632,8 @@
 
   function open(vm) {
     var changedView = !state.vm || state.vm.title !== vm.title;
+    // Painel novo: um diálogo aberto apontava para o painel anterior. Fecha e pede para conferir.
+    if (state.modal && state.vm) { hideModal(); toast('O painel foi atualizado. Confira e confirme de novo.'); }
     state.vm = vm;
     if (changedView) state.forms = {};
     // O aviso de leitura (not_governor) vem em toda visão: não é atividade.
@@ -641,7 +645,14 @@
     setPending(false);
     $('gov-root').classList.remove('gov-hidden');
     $('gov-root').setAttribute('aria-hidden', 'false');
-    render();
+    try {
+      render();
+    } catch (err) {
+      // Nada de tela quebrada com o foco preso: fecha e o cliente cai no menu do ox_lib.
+      close();
+      post('fail', { error: String((err && err.message) || err).slice(0, 200) });
+      return;
+    }
     if (changedView) $('gov-content').scrollTop = 0;
   }
 
@@ -655,15 +666,18 @@
     var m = e.data || {};
     if (m.type === 'lw_gov:open' && m.vm) open(m.vm);
     else if (m.type === 'lw_gov:close') close();
+    else if (m.type === 'lw_gov:notice' && typeof m.text === 'string') { setPending(false); toast(m.text); }
   });
 
   function requestClose() { close(); post('close', {}); }
   $('gov-close').addEventListener('click', requestClose);
-  document.addEventListener('keydown', function (e) {
+  // Esc no keyup: soltar o foco no keydown deixaria o keyup chegar ao jogo (menu de pausa).
+  document.addEventListener('keyup', function (e) {
     if (e.key !== 'Escape') return;
     if (state.modal) hideModal(); else if (!$('gov-root').classList.contains('gov-hidden')) requestClose();
   });
 
   // Para a prévia e testes manuais.
   window.LW_GOV_UI = { open: open, close: close, fmtCents: fmtCents, fmtBps: fmtBps };
+  post('ready', {});
 })();
