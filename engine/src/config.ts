@@ -309,6 +309,8 @@ export const configFields = z
     // marcos do contrato). `rush` = a ponte entende driving_style "rush" (docs/CONTRACT.md, extensões).
     // `escort` = npc.escort_follow (escolta do governador); `patrol` = npc.patrol e npc.stop_target
     // (polícia física). Vazio = nenhuma; ponte antiga recusaria o estilo com invalid_driving_style.
+    // `escort` = npc.escort_follow (escolta do governador). `talk` = conversa presencial (npc.say). Vazio = nenhuma; ponte antiga recusaria o
+    // estilo com invalid_driving_style.
     LW_BRIDGE_CAPABILITIES: z
       .string()
       .default('')
