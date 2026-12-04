@@ -315,6 +315,8 @@ describe('runner de migrações', () => {
       const no40 = '0040_governo_escolta.sql';
       // A 0044 (patrulha) usa a 0033 (lw_gov_append_only) e regrava a lista de tipos da 0034.
       const no44 = '0044_policia_patrulha.sql';
+      // A 0045 (seguranças) acrescenta uma coluna em gov_staff, da 0040.
+      const no45 = '0045_governo_segurancas.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
@@ -323,9 +325,9 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');

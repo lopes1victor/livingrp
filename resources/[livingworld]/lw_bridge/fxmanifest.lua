@@ -47,6 +47,7 @@ files {
     'modules/gov/view.lua',
     'modules/talk/expression.lua',
     'modules/talk/recognition.lua',
+    'modules/physical/guard.lua', -- segurança a pé ao lado do governador (client/physical/main.lua)
     'html/index.html',
     'html/style.css',
     'html/app.js',

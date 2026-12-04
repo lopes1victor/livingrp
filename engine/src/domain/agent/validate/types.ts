@@ -72,6 +72,8 @@ export interface NpcSnapshot {
    * destino vira só DRIVE_TO sobre a entidade existente, sem novo materialize.
    */
   aboard?: { task_id: string; requester_citizen_id: string };
+  /** Task E: o NPC endereçado é da equipe de segurança do principal (não abandona o posto, R18). */
+  duty?: 'guard';
 }
 
 /**
@@ -199,7 +201,9 @@ export type ReasonCode =
   /** R-REL-01 (ADR 0010 §8.1): com raiva `furious`, o NPC recusa pedidos não urgentes. */
   | 'R16_UPSET'
   /** ADR 0009 §3.6: ordem de prisão sem mandado vigente, flagrante na janela nem ordem de recaptura. */
-  | 'R17_NO_LEGAL_BASIS';
+  | 'R17_NO_LEGAL_BASIS'
+  /** Task E: a equipe de segurança não abandona o posto (pedido de demissão/dispensa do serviço). */
+  | 'R18_STAY_ON_POST';
 
 /** Categoria fechada de aviso a terceiros (§7.4). O `gist` nunca sai daqui. */
 export type NotifyTopic = 'arriving_home' | 'on_the_way' | 'running_late' | 'arrived' | 'generic_heads_up';

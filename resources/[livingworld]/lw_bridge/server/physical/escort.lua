@@ -8,12 +8,17 @@
 --   * timeout_s / deadline                           -> failed deadline
 --   * morte/destruição, jogador caiu, supersede      -> como nos outros comandos físicos
 -- Desfazer a comitiva fora de vista é o npc.dematerialize de sempre (when_hidden), mandado pelo motor.
+-- Capacidade guards (Task E): com protect_citizenid, o segurança desce quando o governador anda a pé
+-- perto do carro, segue ao lado dele e volta ao volante quando ele embarca (server/physical/guards.lua).
+-- Fora do carro, o comboio não é observado (nem escort_lost).
 -- Recebe do orquestrador o contexto C (ver drive.lua) mais C.entry_of(citizen_id).
 local Convoy = require 'modules.physical.convoy'
 local Style = require 'modules.physical.style'
 local Fsm = require 'modules.physical.fsm'
 local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
+local Guard = require 'modules.physical.guard'
+local Guards = require 'server.physical.guards'
 
 local M = {}
 
@@ -68,7 +73,9 @@ function M.run_escort(C, entry, job, p)
         return C.finish(entry, job, 'ok', 'leader_gone', result_data(entry))
     end
     local convoy = Convoy.new(nil, GetGameTimer())
-    publish(C, entry, target, p, convoy:speed())
+    -- escolta renovada com o segurança a pé: ele continua ao lado do governador (sem republicar o comboio)
+    local guard = p.protect_citizenid and Guard.new(GetGameTimer(), entry.on_foot == true) or nil
+    if not (guard and guard:busy()) then publish(C, entry, target, p, convoy:speed()) end
     local timeout_at = GetGameTimer() + p.timeout_s * 1000
     local last_emit, last_dist = -math.huge, nil
 
@@ -84,7 +91,13 @@ function M.run_escort(C, entry, job, p)
             C.apply_event(entry, 'escort_ended')
             return C.finish(entry, job, 'ok', 'leader_gone', result_data(entry, last_dist))
         end
-        local me = Spawn.snapshot(entry.ped, entry.veh)
+        if guard and Guards.tick(C, entry, p, guard, now) then
+            -- de volta ao volante: comboio do zero atrás do carro de agora
+            target, convoy = t, Convoy.new(nil, now)
+            publish(C, entry, target, p, convoy:speed())
+        end
+        local on_foot = guard ~= nil and guard:busy()
+        local me = (not on_foot) and Spawn.snapshot(entry.ped, entry.veh) or nil
         local them = Spawn.snapshot(t.ped, t.veh)
         local verdict
         if me and them then
@@ -97,11 +110,11 @@ function M.run_escort(C, entry, job, p)
             return C.finish(entry, job, 'failed', 'escort_lost')
         end
         -- carro da frente mudou (saiu do comboio -> líder) ou reagrupar/voltou: republica (rev++)
-        if t ~= target or verdict == 'regroup' or verdict == 'regrouped' then
+        if not on_foot and (t ~= target or verdict == 'regroup' or verdict == 'regrouped') then
             target = t
             publish(C, entry, target, p, convoy:speed())
         end
-        if last_dist and now - last_emit >= C.position_interval_ms then
+        if not on_foot and last_dist and now - last_emit >= C.position_interval_ms then
             last_emit = now
             C.emit_state(entry, 'en_route', nil, { distance_remaining_m = geo.round(last_dist, 1) })
         end

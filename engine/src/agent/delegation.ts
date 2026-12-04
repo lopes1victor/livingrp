@@ -1,4 +1,5 @@
 import type { PoolClient } from '../db.js';
+import type { ReplyVoice } from '../domain/agent/reply/voice.js';
 
 /**
  * Delegação do turno (F5-18, etapa 2): o NPC endereçado pelo SMS responde, mas a tarefa física é
@@ -17,6 +18,10 @@ export interface TurnDelegate {
   principal: boolean;
   /** Como a equipe chama o principal (ex.: 'governador'); rótulo da resposta e das tarefas. */
   principalLabel?: string;
+  /** Task E: o NPC endereçado é segurança do principal (não abandona o posto, R18). */
+  duty?: 'guard';
+  /** Task E: voz da equipe de segurança (banco de frases e cartão da função), gravada na decisão. */
+  voice?: ReplyVoice;
 }
 
 export interface DelegatedPlan {

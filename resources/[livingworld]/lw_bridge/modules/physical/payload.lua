@@ -143,7 +143,8 @@ end
 M.ESCORT_DEFAULT_DISTANCE_M = 12.0
 M.ESCORT_DEFAULT_TIMEOUT_S = 3600
 
----npc.escort_follow (extensão escort) { citizen_id, task_id, leader_citizen_id, follow_citizen_id, distance_m?, timeout_s? }
+---npc.escort_follow (extensão escort) { citizen_id, task_id, leader_citizen_id, follow_citizen_id, distance_m?, timeout_s?, protect_citizenid? }
+---`protect_citizenid` (capacidade guards): citizenid do Qbox do governador que o segurança protege a pé.
 ---`follow_citizen_id` é o carro logo à frente (o líder, ou o carro de escolta anterior); ninguém
 ---segue a si mesmo.
 ---@return table? normalized, string? err
@@ -160,6 +161,10 @@ function M.escort_follow(p)
     out.distance_m = (p.distance_m or M.ESCORT_DEFAULT_DISTANCE_M) + 0.0
     if p.timeout_s ~= nil and not num(p.timeout_s, 30, 7200) then return nil, 'invalid_timeout_s' end
     out.timeout_s = p.timeout_s or M.ESCORT_DEFAULT_TIMEOUT_S
+    if p.protect_citizenid ~= nil then
+        if not citizenid(p.protect_citizenid) then return nil, 'invalid_protect_citizenid' end
+        out.protect_citizenid = p.protect_citizenid
+    end
     return out
 end
 

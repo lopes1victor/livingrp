@@ -9,6 +9,7 @@ import type { Xyz } from '../citizens/index.js';
 import { stableUuid } from '../population/random.js';
 import { securityBudget } from './security-budget.js';
 import { GOVERNOR_OFFICE, GUARD_PED_MODEL } from './staff.js';
+import { isGuardTemperament, type ReplyVoice } from '../agent/reply/voice.js';
 
 type Db = Pool | PoolClient;
 
@@ -54,6 +55,8 @@ type Db = Pool | PoolClient;
 
 /** Capacidade da ponte (LW_BRIDGE_CAPABILITIES) que traz o npc.escort_follow. */
 export const ESCORT_CAPABILITY = 'escort';
+/** Task E: seguranças a pé ao lado do governador (protect_citizenid no npc.escort_follow). */
+export const GUARDS_CAPABILITY = 'guards';
 /** Comitivas que acompanham uma cadeia (uma por líder). */
 export const ESCORT_ACTIVE = ['planned', 'forming', 'following'] as const;
 /** Comitivas que o tick ainda avança (as ativas e a que está sumindo). */
@@ -153,15 +156,23 @@ export interface GovEscortDeps {
   logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
   /** LW_BRIDGE_CAPABILITIES: a escolta só sai com `escort` na lista. */
   capabilities: readonly string[];
+  /**
+   * LW_GOV_GUARDS_ENABLED (Task E): os seguranças atendem o governador (delegam a corrida ao motorista
+   * como o chefe), falam pelo cartão da função e, com a capacidade `guards`, protegem a pé.
+   */
+  guards?: boolean;
   /** Teto físico por região do motor (TaskEngine.density). Sem ele, materializa direto (testes). */
   density?: { admit(client: PoolClient, req: AdmitRequest, causedBy: string): Promise<AdmitResult> };
 }
 
 export class GovEscort implements TurnDelegation {
   private readonly supported: boolean;
+  /** Seguranças a pé: flag ligada e a ponte com `guards`. */
+  private readonly onFoot: boolean;
 
   constructor(private readonly deps: GovEscortDeps) {
     this.supported = deps.capabilities.includes(ESCORT_CAPABILITY);
+    this.onFoot = deps.guards === true && deps.capabilities.includes(GUARDS_CAPABILITY);
   }
 
   // -------------------------------------------------------------------------
@@ -169,12 +180,16 @@ export class GovEscort implements TurnDelegation {
   // -------------------------------------------------------------------------
 
   async resolve(client: PoolClient, input: { npcId: string; requesterId: string; at: Date }): Promise<TurnDelegate | null> {
-    const chief = await client.query<{ principal_office: string }>(
-      `SELECT principal_office FROM gov_staff WHERE citizen_id = $1 AND role = 'chefe_seguranca' AND valid_to IS NULL`,
-      [input.npcId],
+    // Com LW_GOV_GUARDS_ENABLED (Task E), os seguranças também atendem: a corrida vai para o motorista
+    // como pelo chefe (o segurança nunca abre uma corrida própria com outro carro).
+    const roles = this.deps.guards ? ['chefe_seguranca', 'seguranca'] : ['chefe_seguranca'];
+    const staff = await client.query<{ principal_office: string; role: 'chefe_seguranca' | 'seguranca'; temperament: string | null }>(
+      `SELECT principal_office, role, temperament FROM gov_staff WHERE citizen_id = $1 AND role = ANY($2::text[]) AND valid_to IS NULL`,
+      [input.npcId, roles],
     );
-    const office = chief.rows[0]?.principal_office;
-    if (!office) return null;
+    const me = staff.rows[0];
+    const office = me?.principal_office;
+    if (!me || !office) return null;
     const driver = await client.query<{ citizen_id: string }>(
       `SELECT citizen_id FROM gov_staff WHERE principal_office = $1 AND role = 'motorista' AND valid_to IS NULL ORDER BY slot LIMIT 1`,
       [office],
@@ -185,7 +200,16 @@ export class GovEscort implements TurnDelegation {
       `SELECT 1 FROM mandates WHERE office_code = $1 AND status = 'active' AND holder_citizen_id = $2 LIMIT 1`,
       [office, input.requesterId],
     );
-    return { executorId, principal: (principal.rowCount ?? 0) > 0, principalLabel: PRINCIPAL_LABEL[office] ?? 'chefe' };
+    const isPrincipal = (principal.rowCount ?? 0) > 0;
+    const principalLabel = PRINCIPAL_LABEL[office] ?? 'chefe';
+    if (!this.deps.guards) return { executorId, principal: isPrincipal, principalLabel };
+    const voice: ReplyVoice = {
+      role: me.role,
+      ...(isGuardTemperament(me.temperament) ? { temperament: me.temperament } : {}),
+      principal: isPrincipal,
+      principal_label: principalLabel,
+    };
+    return { executorId, principal: isPrincipal, principalLabel, voice, ...(me.role === 'seguranca' ? { duty: 'guard' as const } : {}) };
   }
 
   /** Monta a comitiva do pedido aceito (mesma transação do turno). */
@@ -197,10 +221,11 @@ export class GovEscort implements TurnDelegation {
       )
     ).rows.map((r) => r.id);
     if (moves.length === 0) return;
-    const office = (
-      await client.query<{ principal_office: string }>(`SELECT principal_office FROM gov_staff WHERE citizen_id = $1`, [plan.npcId])
-    ).rows[0]?.principal_office;
-    if (!office) return;
+    const staff = (
+      await client.query<{ principal_office: string; role: string }>(`SELECT principal_office, role FROM gov_staff WHERE citizen_id = $1`, [plan.npcId])
+    ).rows[0];
+    const office = staff?.principal_office;
+    if (!staff || !office) return;
     // O id deriva da decisão: reprocessar o mesmo turno não monta outra comitiva.
     const id = stableUuid(`motorcade:${plan.decisionId}`);
     if (((await client.query('SELECT 1 FROM motorcades WHERE id = $1', [id])).rowCount ?? 0) > 0) return;
@@ -257,11 +282,21 @@ export class GovEscort implements TurnDelegation {
       }
     }
     const state = cars > 0 ? 'planned' : 'cancelled';
+    // Task E: pedido feito a um segurança: a comitiva fica no nome do chefe do cargo.
+    const chiefId =
+      staff.role === 'chefe_seguranca'
+        ? plan.npcId
+        : ((
+            await client.query<{ citizen_id: string }>(
+              `SELECT citizen_id FROM gov_staff WHERE principal_office = $1 AND role = 'chefe_seguranca' AND valid_to IS NULL ORDER BY slot LIMIT 1`,
+              [office],
+            )
+          ).rows[0]?.citizen_id ?? null);
     await client.query(
       `INSERT INTO motorcades (id, principal_office, leader_citizen_id, requester_citizen_id, chief_citizen_id, decision_id, chain_task_ids,
                                week, rules_id, budget_cents, cars, state, end_reason, caused_by, created_virtual, ended_virtual)
        VALUES ($1, $2, $3, $4, $5, $6, $7::uuid[], $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-      [id, office, plan.executorId, plan.requesterId, plan.npcId, plan.decisionId, moves, budget.week, rule.id, budget.weekly_cents,
+      [id, office, plan.executorId, plan.requesterId, chiefId, plan.decisionId, moves, budget.week, rule.id, budget.weekly_cents,
         cars, state, reason, plan.causedBy, plan.at, state === 'cancelled' ? plan.at : null],
     );
     await this.transition(client, id, null, null, state, reason ?? `cars:${cars}`, plan.causedBy, plan.at);
@@ -366,6 +401,11 @@ export class GovEscort implements TurnDelegation {
               distance_m: rule.follow_distance_m,
               timeout_s: ESCORT_FOLLOW_TIMEOUT_S,
             };
+            // Task E: com a flag e a capacidade `guards`, o segurança desce e protege o governador a pé.
+            if (this.onFoot) {
+              const protect = await this.protectCitizenid(client, m);
+              if (protect) payload.protect_citizenid = protect;
+            }
             await this.send(client, m.id, mem, 'follow_sent', { type: 'npc.escort_follow', payload, causedBy: `motorcade:${m.id}` }, enqueue, causedBy, vt);
             if (state === 'forming') state = await this.setState(client, m.id, state, 'following', null, causedBy, vt);
           } else if (mem.status === 'follow_ended') {
@@ -533,6 +573,12 @@ export class GovEscort implements TurnDelegation {
     const q = (await client.query<{ q: string | null }>('SELECT qbox_citizenid AS q FROM citizens WHERE id = $1', [m.requester_citizen_id])).rows[0]?.q;
     if (!q) return 'requester_unknown';
     return CITIZENID_RE.test(q) ? 'ok' : 'requester_invalid';
+  }
+
+  /** citizenid do Qbox do principal protegido a pé (o solicitante da comitiva); null se inválido. */
+  private async protectCitizenid(client: PoolClient, m: MotorcadeRow): Promise<string | null> {
+    const q = (await client.query<{ q: string | null }>('SELECT qbox_citizenid AS q FROM citizens WHERE id = $1', [m.requester_citizen_id])).rows[0]?.q;
+    return q && CITIZENID_RE.test(q) ? q : null;
   }
 
   /** Âncora (posição do líder) e jogador relevante para materializar; null se ainda não dá. */
@@ -767,6 +813,19 @@ export class EscortOccupants implements PhysicalAmbient {
 }
 
 /** Portão do boot: com a escolta ligada e a ponte sem a capacidade `escort`, um alerta por boot. */
+/**
+ * Boot com LW_GOV_GUARDS_ENABLED (Task E): sem `guards` na ponte, os seguranças conversam e reconhecem o
+ * governador, mas não descem do carro; grava o alerta gov.guards_unsupported.
+ */
+export async function ensureGuardsSupport(client: Db, capabilities: readonly string[], bootId: string): Promise<boolean> {
+  if (capabilities.includes(GUARDS_CAPABILITY)) return true;
+  await client.query(
+    `INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.guards_unsupported', 'warning', $1, $2::jsonb)`,
+    [`boot:${bootId}`, JSON.stringify({ capabilities, required: GUARDS_CAPABILITY })],
+  );
+  return false;
+}
+
 export async function ensureEscortSupport(client: Db, capabilities: readonly string[], bootId: string): Promise<boolean> {
   if (capabilities.includes(ESCORT_CAPABILITY)) return true;
   await client.query(

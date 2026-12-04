@@ -12,6 +12,7 @@ local NO_ROUTE = 100000.0 -- CalculateTravelDistanceBetweenPoints: sem rota (ou 
 local DEST_NODES = 8      -- nós mais próximos examinados para o destino (pula rodovia e outro nível)
 
 local RoadNode = require 'modules.physical.roadnode'
+local Guard = require 'modules.physical.guard'
 
 ---Flags do nó de estrada mais próximo do ponto (GET_VEHICLE_NODE_PROPERTIES; nil = não carregado).
 local function node_flags(pos)
@@ -160,9 +161,37 @@ end
 
 local radio_off = {} -- net id do veículo -> true (já forçado a OFF por este cliente)
 
+-- Segurança a pé (capacidade guards, Task E): peds que este cliente pôs no grupo do próprio jogador.
+local grouped = {} -- handle do ped -> true
+
+local function ungroup(ped)
+    if not grouped[ped] then return end
+    grouped[ped] = nil
+    if DoesEntityExist(ped) then RemovePedFromGroup(ped) end
+end
+
+---Segurança ao lado do governador: no grupo do jogador quando o governador é este jogador (formação
+---em volta dele); senão, segue a entidade dele com deslocamento (lado pelo carro da escolta).
+local function bodyguard(ped, target, side)
+    local plan = Guard.follow_plan(target == cache.ped, side)
+    if plan.mode == 'group' then
+        local group = GetPedGroupIndex(cache.ped)
+        SetPedAsGroupMember(ped, group)
+        SetPedNeverLeavesGroup(ped, true)
+        SetPedCanTeleportToGroupLeader(ped, group, false)
+        SetGroupFormation(group, 1)            -- em volta do líder
+        SetGroupSeparationRange(group, 100.0)  -- só a ponte tira do grupo
+        grouped[ped] = true
+    else
+        ungroup(ped)
+        TaskFollowToOffsetOfEntity(ped, target, plan.x, plan.y, 0.0, 2.0, -1, 1.0, true)
+    end
+end
+
 ---Aplica a intenção. Devolve false quando ainda não dá (alvo da escolta fora do escopo deste
 ---cliente): a mesma rev é tentada de novo no próximo ciclo.
 local function apply(ped, st)
+    if st.op ~= 'bodyguard' then ungroup(ped) end
     local veh = entity_from_net(st.veh)
     if veh == 0 then veh = GetVehiclePedIsIn(ped, false) end
     SetBlockingOfNonTemporaryEvents(ped, true)
@@ -235,6 +264,11 @@ local function apply(ped, st)
         end
     elseif st.op == 'enter' then
         TaskEnterVehicle(ped, veh, 20000, -1, 1.0, 1, 0)
+    elseif st.op == 'bodyguard' then
+        -- capacidade guards: ao lado do governador (st.target = ped dele; st.side = 1 ou 2)
+        local target = entity_from_net(st.target)
+        if target == 0 or not DoesEntityExist(target) then return false end
+        bodyguard(ped, target, st.side)
     end
     -- 'hold': só o perfil do ped (recém-materializado, parado)
 end
@@ -295,6 +329,17 @@ CreateThread(function()
                     tracked[NetworkGetNetworkIdFromEntity(ped)] = true
                 end
             end
+        end
+        -- governador (este jogador) entrando num veículo: os seguranças saem do grupo na hora, senão
+        -- entrariam no carro dele antes de a ponte mandar cada um voltar ao próprio carro
+        if next(grouped) ~= nil and Guard.should_ungroup(IsPedInAnyVehicle(cache.ped, false), GetVehiclePedIsTryingToEnter(cache.ped) ~= 0) then
+            for ped in pairs(grouped) do
+                ungroup(ped)
+                if DoesEntityExist(ped) and NetworkGetEntityOwner(ped) == PlayerId() then TaskStandStill(ped, 2000) end
+            end
+        end
+        for ped in pairs(grouped) do
+            if not DoesEntityExist(ped) then grouped[ped] = nil end
         end
         for net in pairs(tracked) do
             local ped = entity_from_net(net)

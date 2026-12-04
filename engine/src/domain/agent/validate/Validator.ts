@@ -342,6 +342,8 @@ class TurnValidator {
       case 'CANCEL_TASK':
         return this.evaluateCancel(it.scope);
       case 'QUIT_JOB':
+        // Task E: o segurança não sai do posto, nem dispensado nem por conta própria.
+        if (snap.duty === 'guard') return { outcome: 'decline', reason: 'R18_STAY_ON_POST' };
         if (it.initiated_by === 'employer') {
           if (snap.employer_citizen_id !== req.citizen_id) return { outcome: 'decline', reason: 'R13_NOT_EMPLOYER' };
           return { outcome: 'accept', job: { kind: 'end_contract', initiated_by: 'employer' } };

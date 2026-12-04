@@ -39,6 +39,8 @@ export interface SeedWorldOptions {
    * então o mundo deles é o do main (sem os 3 NPCs, os 2 carros e o número do chefe).
    */
   govStaff?: EscortRulesInput;
+  /** Task E (LW_GOV_GUARDS_ENABLED): seguranças com número, jeito e temperamento. Só com `govStaff`. */
+  govGuards?: boolean;
   /** Patrulha (polícia física, Leva 1): com ela, 4 PMs com viatura em Mission Row e a regra de viaturas. */
   police?: PatrolRuleInput;
 }
@@ -73,7 +75,7 @@ export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = s
     );
     logger.info(gov, 'governo do estado semeado');
     if (o.govStaff) {
-      logger.info(await seedGovernorStaff(pool, o.govStaff), 'equipe do governador e regra da escolta semeadas');
+      logger.info(await seedGovernorStaff(pool, o.govStaff, { guards: o.govGuards === true }), 'equipe do governador e regra da escolta semeadas');
     }
   } else {
     logger.info('governo não semeado (LW_GOV_ENABLED=false e sem --gov)');

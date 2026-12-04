@@ -28,6 +28,7 @@ const seedConfig = configFields.pick({
   LW_GOV_ESCORT_THRESHOLD_A_CENTS: true,
   LW_GOV_ESCORT_THRESHOLD_B_CENTS: true,
   LW_GOV_ESCORT_FOLLOW_DISTANCE_M: true,
+  LW_GOV_GUARDS_ENABLED: true,
   LW_POLICE_PATROL_ENABLED: true,
   LW_POLICE_PATROL_CENTS_PER_CAR: true,
   LW_POLICE_PATROL_MIN_CARS: true,
@@ -77,6 +78,7 @@ async function main(): Promise<void> {
                 thresholdBCents: c.LW_GOV_ESCORT_THRESHOLD_B_CENTS,
                 followDistanceM: c.LW_GOV_ESCORT_FOLLOW_DISTANCE_M,
               },
+              govGuards: c.LW_GOV_GUARDS_ENABLED,
             }
           : {}),
         // Patrulha (polícia física, Leva 1): só com LW_POLICE_PATROL_ENABLED ou `--police`.

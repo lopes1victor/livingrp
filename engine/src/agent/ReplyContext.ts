@@ -2,7 +2,7 @@
 // quem ele é, a família que mora com ele, como ele conhece quem escreveu e as últimas trocas do
 // par. Só leitura; nada aqui muda estado.
 import type { PoolClient } from '../db.js';
-import type { DialogueTurn, ReplyPersona, ReplySpeaker, Tone } from '../domain/agent/index.js';
+import { dutyCard, type DialogueTurn, type ReplyPersona, type ReplySpeaker, type ReplyVoice, type Tone } from '../domain/agent/index.js';
 import { readRecentDialogue } from './ContextAssembler.js';
 
 type Role = 'head' | 'spouse' | 'child' | 'parent' | 'relative' | 'other';
@@ -73,7 +73,7 @@ export interface ReplyContextData {
 
 export async function readReplyContext(
   client: PoolClient,
-  args: { npcId: string; requesterId: string; decisionId: string; virtualTime: Date; label: string; tone?: Tone },
+  args: { npcId: string; requesterId: string; decisionId: string; virtualTime: Date; label: string; tone?: Tone; voice?: ReplyVoice },
 ): Promise<ReplyContextData> {
   const { npcId, requesterId, virtualTime } = args;
   const { rows } = await client.query<{ first_name: string; last_name: string; birth_date: Date | null; sex: 'f' | 'm' | null; traits: TraitsJson | null }>(
@@ -115,13 +115,20 @@ export async function readReplyContext(
     ...(t.dislikes ? { dislikes: t.dislikes } : {}),
     ...(t.speech_style ? { speech_style: t.speech_style } : {}),
     family: family.map(({ relation, name }) => ({ relation, name })),
+    // Task E: a equipe de segurança fala pelo cartão da função (gravado na decisão).
+    ...(args.voice ? { duty: dutyCard(args.voice) } : {}),
   };
 
   // Quem escreveu, do jeito que o NPC sabe: família da casa, patrão, alguém com quem já falou ou
   // desconhecido. Nunca pelo que o contato diz de si.
   const member = family.find((m) => m.id === requesterId);
   let speaker: ReplySpeaker;
-  if (member) {
+  if (args.voice?.principal) {
+    // Task E: o segurança reconhece o governador que protege (decidido pela delegação, não pelo texto).
+    const who = await client.query<{ sex: 'f' | 'm' | null }>('SELECT sex FROM citizens WHERE id = $1', [requesterId]);
+    const sex = who.rows[0]?.sex;
+    speaker = { relation: 'principal', label: args.label, ...(sex ? { sex } : {}) };
+  } else if (member) {
     speaker = { relation: 'family', family_relation: member.relation, name: member.name, label: args.label, ...(member.sex ? { sex: member.sex } : {}) };
   } else if (occ.rows[0]?.employer_citizen_id === requesterId) {
     // Patrão: a pessoa sabe quem é (concordância pelo sexo do cadastro, se houver).

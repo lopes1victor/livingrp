@@ -291,6 +291,15 @@ export const configFields = z
     LW_GOV_ESCORT_THRESHOLD_A_CENTS: z.coerce.number().int().min(0).max(1_000_000_000_000).default(200_000),
     LW_GOV_ESCORT_THRESHOLD_B_CENTS: z.coerce.number().int().min(0).max(1_000_000_000_000).default(800_000),
     LW_GOV_ESCORT_FOLLOW_DISTANCE_M: z.coerce.number().int().min(5).max(40).default(12),
+    // Seguranças como personagens (Task E): cada segurança da escolta tem nome, temperamento e número
+    // (conversa por SMS e presencial), reconhece o governador, fala pelo cartão da função (proteger o
+    // governador; não abandona o posto) e, com a capacidade `guards` na ponte, desce do carro e segue o
+    // governador a pé. DESLIGADO por padrão; exige LW_GOV_ENABLED e LW_GOV_ESCORT_ENABLED. O seed (`--gov`)
+    // só dá número, jeito e temperamento aos seguranças com esta flag ligada.
+    LW_GOV_GUARDS_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Polícia física, Leva 1 (patrulha e abordagem; extensão `patrol`). DESLIGADA por padrão: com ela,
     // N viaturas (pela verba de segurança da semana) patrulham perto de cada jogador online e o
     // admin pode mandar uma abordar um alvo. Exige `patrol` em LW_BRIDGE_CAPABILITIES (sem ela, alerta no boot).

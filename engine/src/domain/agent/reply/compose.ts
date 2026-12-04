@@ -10,6 +10,7 @@ import type { Decision } from '../validate/types.js';
 import type { ImmersionMetricsSink } from './ImmersionGuard.js';
 import { checkStance, type ReplyStance, type ReplyViolation } from './ReplyGuard.js';
 import { selectReply, templateReply, type ReplyContext } from './templates.js';
+import type { DutyCard } from './voice.js';
 
 /** Quem é a pessoa que responde (só dados dela). */
 export interface ReplyPersona {
@@ -25,10 +26,12 @@ export interface ReplyPersona {
   speech_style?: string;
   /** Família que mora com ela (vínculo em pt-BR e primeiro nome). */
   family: Array<{ relation: string; name: string }>;
+  /** Task E: cartão da função de quem trabalha protegendo alguém (segurança do governador). */
+  duty?: DutyCard;
 }
 
-/** O que a pessoa sabe de quem escreveu. */
-export type SpeakerRelation = 'family' | 'employer' | 'known' | 'stranger';
+/** O que a pessoa sabe de quem escreveu. 'principal': quem ela protege no trabalho (Task E). */
+export type SpeakerRelation = 'family' | 'employer' | 'principal' | 'known' | 'stranger';
 
 export interface ReplySpeaker {
   relation: SpeakerRelation;
