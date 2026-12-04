@@ -300,6 +300,17 @@ No motor: o mesmo de 3.p, com `talk` em `LW_BRIDGE_CAPABILITIES` e a resposta po
 7. **Com vínculo:** vice, secretários, equipe, família e funcionários falam como antes (cada um pelo próprio caminho).
 8. **Parser:** com IA, o contexto do parser traz o vínculo (`requester.relationship`) de quem reconheceu.
 
+### 3.r Imprensa pede declaração (presença, item c)
+
+No motor: o mesmo de 3.p, mais `LW_GOV_PRESS_ENABLED=true` (padrão). No boot, o log avisa "repórter de política criada" na primeira vez; se o número 5550100300 estiver com outro cidadão, avisa a cada boot que a imprensa não manda SMS. Para testar rápido, `LW_GOV_PRESS_INTERVAL_S=60`.
+
+1. **Diretório:** no npwd, o contato da Lívia Prado (5550100300) aparece.
+2. **Fato do governo:** sancione ou vete um projeto aprovado pelo painel, ou assine um decreto de verba. Em até um minuto (tick rápido), chega um SMS da Lívia (ou `Governadora, ...`): `Governador, aqui é Lívia Prado, do Diário de San Andreas.` e a pergunta sobre o fato ("virou lei", "foi vetado", "assinou um decreto..."). Projeto aprovado pela Assembleia também gera pergunta ("vai sancionar ou vetar?"), mas só enquanto ele espera a decisão: sancionado ou vetado antes do pedido, a pergunta é sobre a lei ou o veto.
+3. **Um por fato e por intervalo:** dois fatos seguidos geram dois pedidos, o mais antigo primeiro, com o intervalo entre eles; o mesmo fato nunca é perguntado de novo.
+4. **Responder:** responda o SMS: a repórter sabe o que perguntou (o pedido entra no histórico da conversa) e que fala com o governador (papel público "contato", também no parser), e a conversa segue como com qualquer NPC.
+5. **Fora:** offline, sem celular, fato do seed ou com mais de 48 h virtuais: nada. Com a ponte parada mais de 5 minutos, o pedido expira sem chegar. `LW_GOV_PRESS_ENABLED=false`: nada (a assessoria segue).
+6. **Banco:** `npc_proactive_messages` com `channel = 'gov_press'` e `subject_key` `bill:<projeto>:<status>` ou `decree:<evento>`; `bridge_commands` com `idempotency_key` `gov:press:<id do governador>:<assunto>` e `deadline`.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do
