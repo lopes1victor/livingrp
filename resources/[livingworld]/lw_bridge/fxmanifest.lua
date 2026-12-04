@@ -3,8 +3,8 @@ game 'gta5'
 lua54 'yes'
 
 name 'lw_bridge'
-description 'Living World: ponte entre o FiveM/Qbox e o motor (docs/CONTRACT.md v0)'
-version '0.1.0'
+description 'Living World: ponte entre o FiveM/Qbox e o motor (docs/CONTRACT.md v0.5)'
+version '0.5.0'
 
 dependencies {
     'ox_lib',
@@ -24,4 +24,11 @@ client_scripts {
     '@ox_lib/init.lua',
     'client/phone.lua',
     'client/physical/main.lua',
+    -- Painel do governador (/governo; ADR 0011 §5): menu do ox_lib a partir do gov.panel.
+    'client/gov.lua',
+}
+
+-- Módulos puros que o cliente carrega pelo require do ox_lib.
+files {
+    'modules/gov/menu.lua',
 }

@@ -136,6 +136,13 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('true')
       .transform((v) => v === 'true' || v === '1'),
+    // Justiça (ADR 0009, etapa 2): tick que enfileira captura, custódia e expiração de mandados, e o
+    // worker que executa os jobs. DESLIGADA por padrão até a etapa 3 (presença física) e a
+    // calibração das regras (LW_CAPTURE_*, LW_CUSTODY_*, LW_PRISON_*, lidas em domain/justice/rules).
+    LW_JUSTICE_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Economia dos NPCs (ADR 0008 §10). DESLIGADA por padrão até a calibração de preços, salários
     // e renda mínima (decisão de produto no #58): sem ela, os domicílios sem renda são despejados
     // em poucas semanas. Valores ilustrativos; tabela de preços em JSON parcial.
@@ -226,6 +233,27 @@ export const configFields = z
     LW_GOV_OPEN_BILLS_MAX: z.coerce.number().int().min(1).max(50).default(3),
     // Semente do desempate ε do voto (§4.3): texto fixo, o mesmo em qualquer banco.
     LW_GOV_WORLD_SEED: z.string().min(1).max(64).default('livingworld'),
+    // Painel do governador (ADR 0011 §5.3, §10): remanejamento por decreto contra a última lei
+    // vigente, em bps por área, e o limite de ações de mudança por jogador (defesa do motor; a
+    // ponte corta antes com lw_gov_action_rate), no formato "<n>/<s>s".
+    LW_GOV_DECREE_SHIFT_BPS: z.coerce.number().int().min(0).max(10_000).default(500),
+    LW_GOV_ACTION_RATE: z
+      .string()
+      .default('5/10s')
+      .transform((value, ctx) => {
+        const m = /^(\d{1,3})\/(\d{1,4})s$/.exec(value.trim());
+        if (!m || Number(m[1]) < 1 || Number(m[2]) < 1) {
+          ctx.addIssue({ code: 'custom', message: 'LW_GOV_ACTION_RATE: use "<ações>/<segundos>s", ex.: 5/10s' });
+          return z.NEVER;
+        }
+        return { max: Number(m[1]), windowS: Number(m[2]) };
+      }),
+    // Versão do contrato da ponte instalada (docs/CONTRACT.md). O motor só emite comandos de uma
+    // versão que a ponte entende: o painel do governo (gov.panel) exige 0.5 (ADR 0011 §5.1).
+    LW_BRIDGE_CONTRACT_VERSION: z
+      .string()
+      .regex(/^\d{1,3}\.\d{1,3}$/, 'LW_BRIDGE_CONTRACT_VERSION: <maior>.<menor>, ex.: 0.5')
+      .default('0.2'),
     LW_LOG_LEVEL: z.enum(LOG_LEVELS).default('info'),
   });
 

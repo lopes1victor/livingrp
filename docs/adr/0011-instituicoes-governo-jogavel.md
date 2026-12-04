@@ -280,7 +280,7 @@ voto = yes se S ≥ θ;  no se S ≤ −θ;  abstain no meio
 | `budget.decree` | governador em exercício; remaneja entre áreas até `LW_GOV_DECREE_SHIFT_BPS` (500) por área em relação à **última lei vigente** (§6.2), sem mudar o total; 1 decreto por semana fiscal | nova linha de `fiscal_params` valendo da semana seguinte, `caused_by = decree:<id>` |
 | `office.appoint` / `office.dismiss` | governador em exercício; `state.secretary.*` sem nomeação `pending`; nomeado NPC individualizado e apto, sem outro mandato `active` exceto o de deputado (que vai para `on_leave` na posse, §3.3) | posse na hora, ou mandato `pending` até o fim da sessão quando o nomeado tem voto prometido em projeto `voting` (§4.4); `recomputeOfficeLock`; evento `office.appointed` (ou `office.appointment_scheduled`) / `office.dismissed` |
 
-Recusa volta como `gov.panel` com `notice` e um código da lista fechada: `not_governor`, `out_of_range`, `wrong_phase`, `deadline_passed`, `decree_limit`, `invalid_appointee`, `too_many_bills`, `rate_limited`. Nenhuma recusa grava efeito.
+Recusa volta como `gov.panel` com `notice` e um código da lista fechada: `not_governor`, `out_of_range`, `wrong_phase`, `deadline_passed`, `decree_limit`, `invalid_appointee`, `too_many_bills`, `rate_limited`, mais `unsupported_action` (emenda do F5-02: a ação existe no contrato, mas o motor ainda não a implementa, como as `bill.*` e `office.*` até a parte 2; a quem não é governador ela volta `not_governor`, §5.2). Nenhuma recusa grava efeito.
 
 ## 6. Orçamento e impostos
 

@@ -235,6 +235,14 @@ export async function collectMetrics(
       `SELECT (SELECT max(id) FROM social_acts) AS acts, (SELECT max(seq) FROM relationship_entries) AS entries`,
     ),
   ]);
+  // Governo (ADR 0011 §9): só a contagem global das ações de mudança do painel por resultado, sem
+  // pessoa nem tipo de ação. A tabela PODE crescer: as recusas de quem não governa também são
+  // auditadas (até 5 por 10 s por jogador). Por isso a contagem é só da janela `window_s`, pelo
+  // índice gov_actions_created_idx, e não uma varredura da tabela inteira a cada scrape.
+  const govActions = await q<{ result: string; n: string }>(
+    `SELECT result, count(*) AS n FROM gov_actions WHERE ${win} GROUP BY 1 ORDER BY 1`,
+    [w],
+  );
 
   // Governo (ADR 0011 §9): só contagens globais, sem id, nome, voto nominal nem valor. As tabelas
   // são pequenas (projetos por semana, um voto por deputado e projeto). gov_actions_total{result}
@@ -276,7 +284,7 @@ export async function collectMetrics(
   return {
     generated_at: new Date().toISOString(),
     window_s: w,
-    process: proc ? { started_at: proc.started_at, uptime_s: proc.uptime_s, ingest: proc.ingest, immersion_guard_rejections_total: proc.immersion_guard_rejections_total } : null,
+    process: proc ? { started_at: proc.started_at, uptime_s: proc.uptime_s, ingest: proc.ingest, immersion_guard_rejections_total: proc.immersion_guard_rejections_total, reply_compose_total: proc.reply_compose_total, reply_guard_rejections_total: proc.reply_guard_rejections_total } : null,
     events: {
       per_s_last_60s: round3(num(rate.last_60s) / 60),
       per_s_last_300s: round3(num(rate.last_300s) / 300),
@@ -363,6 +371,11 @@ export async function collectMetrics(
       relationship_entries_total_approx: num(totals[0]?.entries),
     },
     government: {
+      window_s: w,
+      gov_actions_total: {
+        ok: num(govActions.find((r) => r.result === 'ok')?.n),
+        rejected: num(govActions.find((r) => r.result === 'rejected')?.n),
+      },
       gov_bills_total: Object.fromEntries(govBills.map((r) => [r.status, num(r.n)])),
       gov_votes_total: Object.fromEntries(govVotes.map((r) => [r.vote, num(r.n)])),
       gov_cohort_tax_cap_exceeded_total: num(govCap[0]?.n),

@@ -19,7 +19,7 @@ interface PlaceRow {
   id: string;
   code: string;
   name: string;
-  kind: 'government' | 'landmark' | 'parking' | 'commercial' | 'other';
+  kind: 'government' | 'landmark' | 'parking' | 'commercial' | 'other' | 'police_station';
   x: number;
   y: number;
   z: number;
@@ -43,7 +43,7 @@ export const SLICE_PLACES: PlaceRow[] = [
     id: SLICE_PLACE_IDS.policeStation,
     code: 'police:mission_row',
     name: 'Delegacia de Mission Row',
-    kind: 'government',
+    kind: 'police_station',
     x: 434.0,
     y: -983.0,
     z: 30.7,

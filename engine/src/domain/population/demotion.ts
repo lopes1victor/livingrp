@@ -47,6 +47,8 @@ export type DemotionLock =
   | 'promotion_pending'
   | 'recent_promotion'
   | 'locked_reason'
+  /** Preso, foragido, sendo conduzido ou alvo de operação policial aberta (ADR 0009 etapa 2). */
+  | 'in_custody'
   | 'office_mandate'
   | 'player_in_household'
   | 'household_has_other_members';
@@ -119,6 +121,10 @@ export async function demotionLocks(
         CASE WHEN EXISTS (SELECT 1 FROM promotion_requests p WHERE p.citizen_id = c.id AND p.status = 'promoted'
                              AND p.virtual_time >= $2::timestamptz - make_interval(days => $3)) THEN 'recent_promotion' END,
         CASE WHEN c.demotion_locked_reason IS NOT NULL THEN 'locked_reason' END,
+        CASE WHEN EXISTS (SELECT 1 FROM custody k WHERE k.citizen_id = c.id AND k.status IN ('booking', 'remand', 'serving', 'escaped'))
+               OR EXISTS (SELECT 1 FROM custody_arrests a WHERE a.citizen_id = c.id AND a.custody_id IS NULL)
+               OR EXISTS (SELECT 1 FROM police_operations o WHERE o.target_citizen_id = c.id AND o.state <> 'closed')
+             THEN 'in_custody' END,
         -- ADR 0011 §3.3: quem tem mandato vivo não é rebaixado, lendo mandates (a trava office: é
         -- só informação e pode ter sido sobrescrita ou limpa).
         CASE WHEN EXISTS (SELECT 1 FROM mandates md WHERE md.holder_citizen_id = c.id

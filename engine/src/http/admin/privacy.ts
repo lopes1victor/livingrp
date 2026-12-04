@@ -50,6 +50,8 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   'npwd_unavailable', 'npwd_error', 'unknown_number', 'invalid_display_name', 'invalid_avatar_url', 'client_timeout',
   // justiça (ADR 0009, etapa 1)
   'no_legal_basis', 'target_is_player', 'target_absent', 'below_request_min', 'case_not_open',
+  // justiça (ADR 0009, etapa 2)
+  'target_lost', 'recipient_in_custody', 'basis_expired', 'in_custody',
 ]);
 
 /** Sufixos `:<sub>` conhecidos (spawn_error:vehicle, recover:3:skipped) além de dígitos. */
@@ -94,6 +96,8 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
     // detail aparece só se for código conhecido (KNOWN_DETAIL_CODES).
     hide: ['detail'],
   },
+  // params pode trazer texto digitado no painel (parte 2: ementa de projeto): sempre mascarado.
+  'gov.action': { show: ['citizenid', 'action'], hide: ['params'] },
 };
 
 export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
@@ -123,6 +127,8 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   // reason é texto (ex.: "salário de Fulano"): sempre mascarado.
   'money.charge_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
+  // O conteúdo do painel (números do governo, contatos) fica no jogo, não no admin.
+  'gov.panel': { show: ['citizenid', 'reply_to', 'title'], hide: ['sections', 'options', 'notice'] },
 };
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */
@@ -135,6 +141,7 @@ export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
   'phone.suggest_contact': { show: ['shown'], hide: [] },
   'money.charge_player': { show: ['charged', 'uncertain'], hide: [] },
   'money.pay_player': { show: ['paid', 'uncertain'], hide: [] },
+  'gov.panel': { show: ['shown'], hide: [] },
 };
 
 /** Envelope do resultado gravado (StoredResult). `detail` aparece só se for código conhecido. */

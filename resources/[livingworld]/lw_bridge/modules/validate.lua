@@ -15,6 +15,8 @@ M.COMMAND_TYPES = {
     ['phone.send_message'] = true,
     ['money.charge_player'] = true,
     ['money.pay_player'] = true,
+    -- v0.5 (ADR 0011 §5.1): painel do governador; sem lw_gov_enabled fica sem handler (not_implemented).
+    ['gov.panel'] = true,
 }
 
 local function is_short_string(v, max)

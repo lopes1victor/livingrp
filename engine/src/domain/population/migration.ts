@@ -139,6 +139,18 @@ export async function migrateIndividuals(
   // Chave já usada: nada a fazer (reprocesso), mesmo que alguém esteja na viagem da migração.
   const done = await client.query('SELECT 1 FROM demographic_events WHERE idempotency_key = $1', [input.idempotencyKey]);
   if ((done.rowCount ?? 0) > 0) return result;
+  // Preso, foragido ou alvo de operação aberta não migra (ADR 0009 etapa 2): a justiça segura a pessoa.
+  const held = await client.query<{ id: string }>(
+    `SELECT c.id FROM unnest($1::uuid[]) AS c(id)
+      WHERE EXISTS (SELECT 1 FROM custody k WHERE k.citizen_id = c.id AND k.status IN ('booking', 'remand', 'serving', 'escaped'))
+         OR EXISTS (SELECT 1 FROM custody_arrests a WHERE a.citizen_id = c.id AND a.custody_id IS NULL)
+         OR EXISTS (SELECT 1 FROM police_operations o WHERE o.target_citizen_id = c.id AND o.state <> 'closed')
+      ORDER BY c.id`,
+    [moving.map((r) => r.id)],
+  );
+  if (held.rows.length > 0) {
+    throw new Error(`migração: cidadão sob custódia ou procurado (${held.rows.map((r) => r.id).join(', ')}); a justiça precisa liberar antes`);
+  }
   // Antes de abrir o evento: membro em deslocamento recusa a migração (sem salto por cima do trajeto).
   const inTransit = moving.filter((r) => r.transit).map((r) => r.id);
   if (inTransit.length > 0) throw new Error(`migração: cidadão em deslocamento (${inTransit.join(', ')}); conclua antes de migrar`);

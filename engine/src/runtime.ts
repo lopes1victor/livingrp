@@ -8,7 +8,9 @@ import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
-import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, govOptions, resolveCohortWage, resolveVoteWeights } from './domain/government/index.js';
+import { randomUUID } from 'node:crypto';
+import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
+import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, ensureGovPanelSupport, govOptions, registerGovPanel, resolveCohortWage, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -33,7 +35,7 @@ import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createIntentParser, createLlmClient, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
@@ -108,6 +110,18 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Inclui o governo (ADR 0011 §3.5): vínculo do jogador ao mandato reservado no primeiro
   // player.loaded, só com LW_GOV_ENABLED.
   registerReplayableHandlers(eventRegistry, { gov: { enabled: config.LW_GOV_ENABLED, playerCitizenId: config.LW_GOV_PLAYER_CITIZENID } });
+  // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
+  // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
+  if (config.LW_GOV_ENABLED) {
+    registerGovPanel(eventRegistry, {
+      decreeShiftBps: config.LW_GOV_DECREE_SHIFT_BPS,
+      actionRate: config.LW_GOV_ACTION_RATE,
+      contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
+    });
+    if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
+      logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
+    }
+  }
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
   const activityCfg = loadActivityConfig(process.env);
@@ -140,6 +154,13 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       protectSlice: config.LW_POP_PROTECT_SLICE,
     },
   });
+
+  // Justiça (ADR 0009, etapa 2): o tick médio só enfileira; o JusticeWorker executa. Só com
+  // LW_JUSTICE_ENABLED (desligada por padrão). Regras lidas do ambiente; semente do mundo = LW_POP_SEED.
+  const justiceOpts: JusticeOptions | null = config.LW_JUSTICE_ENABLED
+    ? { rules: loadJusticeRules(process.env), worldSeed: config.LW_POP_SEED }
+    : null;
+  if (justiceOpts) registerJusticeTicks(tickRegistry, justiceOpts);
 
   // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
   // reserva e o commit) fecham pelo estimado no tick lento. Quem chamar a IA usa esta instância.
@@ -204,7 +225,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
   // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que
   // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
-  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger });
+  // Um cliente do SDK para o parser e para a resposta (mesmo modelo e orçamento).
+  const llmClient = createLlmClient(process.env);
+  const parser = createIntentParser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
+  // Resposta em linguagem natural (ADR 0004 §6): com LW_LLM_REPLY_ENABLED=true e o LLM ligado, o
+  // LlmReplyComposer, sempre sob o ReplyGuard e o ImmersionGuard; senão, só templates.
+  const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' } });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -248,12 +274,14 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     parser,
     rulesParser,
     metrics,
+    replyComposer,
+    replyMetrics: metrics,
     relations,
     ...(config.LW_GOV_ENABLED ? { politics: new GovernmentPolitics(relations, govOpts) } : {}),
     ...(provocation ? { provocation } : {}),
     config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });
-  logger.info({ parser: agent.parserName }, 'agente: parser do turno');
+  logger.info({ parser: agent.parserName, reply: replyComposer ? 'llm' : 'template' }, 'agente: parser do turno');
   const agentWorker = new AgentTurnWorker(
     { pool, agent, logger },
     { pollMs: config.LW_AGENT_WORKER_POLL_MS, concurrency: config.LW_AGENT_WORKER_CONCURRENCY },
@@ -312,6 +340,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       )
     : null;
   economy?.start();
+  const justice = justiceOpts ? new JusticeWorker(pool, justiceOpts, logger) : null;
+  justice?.start();
   // Governo (ADR 0011): job do tesouro e vínculo do jogador. Só com LW_GOV_ENABLED (desligado por
   // padrão); o tesouro precisa do consumo das coortes, que vem da economia (LW_ECON_ENABLED).
   if (config.LW_GOV_ENABLED && !config.LW_ECON_ENABLED) {
@@ -367,6 +397,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
       await economy?.stop();
+      await justice?.stop();
       await govTreasury?.stop();
       await govLegislature?.stop();
       await promotions.stop();

@@ -36,6 +36,12 @@ import {
   type IntentParser,
   type ParsedTurn,
   type ValidatorConfig,
+  finalizeReply,
+  templateOnly,
+  templateReply,
+  type ComposedReplyRecord,
+  type ReplyMetricsSink,
+  type ReplyTextComposer,
 } from '../domain/agent/index.js';
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
@@ -44,6 +50,7 @@ import { SocialActRules, type ProvocationHook } from '../domain/relations/Social
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
+import { readReplyContext } from './ReplyContext.js';
 import { applyOfferEffects, loadPendingOffers } from './offers.js';
 import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
 
@@ -175,6 +182,13 @@ export interface AgentDeps {
   politics?: PoliticsPort;
   /** Contador de rejeições do ImmersionGuard (immersion_guard_rejections_total). */
   metrics?: ImmersionMetricsSink;
+  /**
+   * LlmReplyComposer (ADR 0004 §6), construído por createReplyComposer só com LW_LLM_ENABLED,
+   * LW_LLM_REPLY_ENABLED e teto global. Ausente: a resposta é só o template, como antes.
+   */
+  replyComposer?: ReplyTextComposer | null;
+  /** reply_guard_rejections_total e reply_compose_total. */
+  replyMetrics?: ReplyMetricsSink;
   /** Gatilho de provocação da agressão autônoma (ADR 0013 §4.2). Sem ele (agressão desligada), nada acontece. */
   provocation?: ProvocationHook;
 }
@@ -186,6 +200,13 @@ interface ReplyTarget {
   to_number: string;
   requester_label: string;
   npc_name: string;
+  /**
+   * Texto já composto pelo LlmReplyComposer (ou o template, com o motivo do fallback), gravado
+   * antes da 2ª transação: o reprocesso da resposta não chama o LLM de novo.
+   */
+  composed?: ComposedReplyRecord;
+  /** Composição em andamento (instante do banco): reivindicação com expiração (composeClaimS). */
+  composing_at?: string;
 }
 
 type InboundMsg = EventPayload<'phone.message.inbound'>;
@@ -325,6 +346,9 @@ export class AgentService {
    * Ordem de locks: agent_decisions → world_clock → seq.
    */
   async deliverReply(decisionId: string): Promise<boolean> {
+    // Outra raia (ou instância) está compondo esta resposta: não envia o template por cima nem paga
+    // o LLM de novo. Quem compõe envia; se cair, a reivindicação expira e a resposta volta à fila.
+    if (this.deps.replyComposer && (await this.composeReply(decisionId, this.deps.replyComposer)) === 'busy') return false;
     try {
       return await this.enqueueReply(decisionId);
     } catch (err) {
@@ -379,7 +403,9 @@ export class AgentService {
       if (!row || row.replied_at) return false;
       if (row.decision && row.reply_target) {
         const t = row.reply_target;
-        const reply = selectReply(row.decision, { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name });
+        const ctx = { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name };
+        // Texto do LLM gravado: confere de novo (função pura, mesmo resultado); senão, template.
+        const reply = selectReply(row.decision, ctx, t.composed?.source === 'llm' ? t.composed.text : undefined);
         await this.send(client, {
           type: 'phone.send_message',
           // Contrato v0.2: to_number = número npwd de quem escreveu (responde no mesmo fio).
@@ -395,6 +421,120 @@ export class AgentService {
       );
       return true;
     });
+  }
+
+  /**
+   * LlmReplyComposer (ADR 0004 §6), FORA de transação: lê a decisão gravada e o contexto (só do
+   * NPC), pede o texto ao LLM, passa o candidato pelo ReplyGuard/ImmersionGuard e pelo contrato e
+   * grava o resultado em reply_target.composed (texto do LLM ou template com o motivo). Com texto
+   * já gravado, ou resposta já enviada, não faz nada: o reprocesso nunca chama o LLM duas vezes.
+   * O texto nunca altera estado: só a resposta da 2ª transação muda.
+   */
+  private async composeReply(decisionId: string, composer: ReplyTextComposer): Promise<'done' | 'busy'> {
+    const { rows } = await this.deps.pool.query<{
+      decision: Decision | null;
+      reply_target: ReplyTarget | null;
+      replied_at: Date | null;
+      citizen_id: string;
+      requester_citizen_id: string;
+      inbound_event_id: string;
+      virtual_time: Date;
+    }>(
+      `SELECT decision, reply_target, replied_at, citizen_id, requester_citizen_id, inbound_event_id, virtual_time
+         FROM agent_decisions WHERE id = $1`,
+      [decisionId],
+    );
+    const row = rows[0];
+    if (!row || row.replied_at || !row.decision || !row.reply_target || row.reply_target.composed) return 'done';
+    const d = row.decision;
+    if (templateOnly(d)) return 'done';
+    const t = row.reply_target;
+
+    // Reivindica a composição ANTES de pagar o LLM (composing_at, com expiração): duas raias, a
+    // varredura de respostas pendentes ou outra instância nunca chamam o LLM duas vezes.
+    const claim = await this.deps.pool.query(
+      `UPDATE agent_decisions SET reply_target = reply_target || jsonb_build_object('composing_at', now())
+        WHERE id = $1 AND replied_at IS NULL AND NOT (reply_target ? 'composed')
+          AND (NOT (reply_target ? 'composing_at')
+               OR (reply_target->>'composing_at')::timestamptz < now() - make_interval(secs => $2))`,
+      [decisionId, this.composeClaimS],
+    );
+    if (!claim.rowCount) {
+      const again = await this.deps.pool.query<{ busy: boolean }>(
+        `SELECT (replied_at IS NULL AND NOT (reply_target ? 'composed')) AS busy FROM agent_decisions WHERE id = $1`,
+        [decisionId],
+      );
+      return again.rows[0]?.busy ? 'busy' : 'done';
+    }
+    const ctx = { decision_id: decisionId, requester_label: t.requester_label, npc_name: t.npc_name };
+
+    let composed: ComposedReplyRecord;
+    try {
+      const data = await withTransaction(this.deps.pool, async (client) => {
+        await client.query('SET TRANSACTION READ ONLY');
+        const msg = await client.query<{ text: string | null }>(`SELECT payload->>'text' AS text FROM world_events WHERE id = $1`, [row.inbound_event_id]);
+        const rc = await readReplyContext(client, {
+          npcId: row.citizen_id,
+          requesterId: row.requester_citizen_id,
+          decisionId,
+          virtualTime: row.virtual_time,
+          label: t.requester_label,
+          ...(d.reply_facts.tone ? { tone: d.reply_facts.tone } : {}),
+        });
+        return { ...rc, message: msg.rows[0]?.text ?? '' };
+      });
+      const candidate = await composer.compose(
+        {
+          decision_id: decisionId,
+          inbound_event_id: row.inbound_event_id,
+          npc_citizen_id: row.citizen_id,
+          now_virtual: row.virtual_time.toISOString(),
+          decision: d,
+          template: templateReply(d, ctx),
+          persona: data.persona,
+          speaker: data.speaker,
+          dialogue: data.dialogue,
+          message: data.message,
+        },
+        AbortSignal.timeout(this.cfg.turnTimeoutMs),
+      );
+      const sendable = (text: string) =>
+        commandPayloadSchemas['phone.send_message'].safeParse({ from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number, text }).success;
+      composed = finalizeReply(d, ctx, candidate, sendable, this.deps.metrics);
+    } catch (err) {
+      // SQLSTATE/rede: solta a reivindicação (melhor esforço; senão ela expira), a resposta fica
+      // pendente e o worker repete. Outro erro: template.
+      if (isTransientError(err)) {
+        await this.deps.pool
+          .query(`UPDATE agent_decisions SET reply_target = reply_target - 'composing_at' WHERE id = $1 AND NOT (reply_target ? 'composed')`, [decisionId])
+          .catch(() => undefined);
+        throw err;
+      }
+      this.deps.logger.warn({ err, decision_id: decisionId, caused_by: `decision:${decisionId}` }, 'agente: composição da resposta falhou; usando template');
+      composed = { text: templateReply(d, ctx), source: 'template', fallback: 'api_error' };
+    }
+    const upd = await this.deps.pool.query(
+      `UPDATE agent_decisions SET reply_target = (reply_target - 'composing_at') || jsonb_build_object('composed', $2::jsonb)
+        WHERE id = $1 AND replied_at IS NULL AND NOT (reply_target ? 'composed')`,
+      [decisionId, JSON.stringify(composed)],
+    );
+    if (upd.rowCount) {
+      this.deps.replyMetrics?.recordReplyCompose({ source: composed.source, ...(composed.fallback ? { fallback: composed.fallback } : {}), violations: composed.violations ?? [] });
+      this.deps.logger.info(
+        { decision_id: decisionId, citizen_id: row.citizen_id, caused_by: `decision:${decisionId}`, source: composed.source, fallback: composed.fallback, violations: composed.violations },
+        'agente: resposta composta',
+      );
+    }
+    return 'done';
+  }
+
+  /**
+   * Validade da reivindicação de composição (s): acima do prazo do LLM (turnTimeoutMs já é elevado
+   * acima do pior caso do SDK quando ele está ligado), com folga. Depois disso outra raia pode
+   * compor (a instância que reivindicou caiu).
+   */
+  get composeClaimS(): number {
+    return Math.ceil(this.cfg.turnTimeoutMs / 1000) * 2 + 5;
   }
 
   /** Fase 1a: roteamento, deduplicação, destinatário e ordem por NPC (transação curta). */
@@ -439,6 +579,17 @@ export class AgentService {
           idempotencyKey: `event:${eventId}:npc_aggregated`,
         });
       }
+      return { kind: 'done', result: { status: 'ignored' } };
+    }
+    // Preso (ADR 0009 §6.4, etapa 2): o celular ficou retido na custódia. Sem turno, sem resposta
+    // e sem tarefa; a mensagem fica só no registro (idempotente pela chave do evento).
+    const held = await client.query(
+      `SELECT 1 FROM custody WHERE citizen_id = $1 AND status IN ('booking', 'remand', 'serving')
+       UNION ALL SELECT 1 FROM custody_arrests WHERE citizen_id = $1 AND custody_id IS NULL LIMIT 1`,
+      [npcId],
+    );
+    if (held.rows.length > 0) {
+      await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { citizen_id: npcId, reason: 'recipient_in_custody' }, null);
       return { kind: 'done', result: { status: 'ignored' } };
     }
     // Destinatário que a ponte não aceita (número com letras, citizenid fora do contrato): sem

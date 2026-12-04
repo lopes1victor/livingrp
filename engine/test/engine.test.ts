@@ -11,8 +11,9 @@ const TOKEN = 'token-de-teste-com-mais-de-32-caracteres-0123456789';
 // Porta 1 em loopback: nada escuta ali → Redis "fora do ar".
 const DEAD_REDIS = 'redis://127.0.0.1:1/0';
 
-function configFor(db: TestDatabase, redisUrl: string) {
+function configFor(db: TestDatabase, redisUrl: string, extra: Record<string, string> = {}) {
   return loadConfig({
+    ...extra,
     LW_DATABASE_URL: db.url,
     LW_REDIS_URL: redisUrl,
     LW_BRIDGE_TOKEN: TOKEN,
@@ -81,5 +82,37 @@ describe('motor completo (startEngine)', () => {
       .toBeGreaterThan(vb);
     await a.stop();
     await b.stop();
+  });
+
+  it('governo ligado com a ponte na v0.4: registra o painel e grava gov.panel_unsupported uma vez por boot (GOV-12)', async () => {
+    const engine = await startEngine(
+      configFor(worldB, DEAD_REDIS, { LW_GOV_ENABLED: 'true', LW_BRIDGE_CONTRACT_VERSION: '0.4' }),
+      logger,
+      { listen: false },
+    );
+    engines.push(engine);
+    expect(engine.eventRegistry.handlersFor('gov.action').map((h) => h.name)).toEqual(['log', 'government.panel']);
+    // O painel não roda no replay (responde ao jogador e grava auditoria em hora real).
+    expect(engine.eventRegistry.handlersFor('gov.action', 'replay')).toEqual([]);
+    const alerts = await worldB.pool.query(`SELECT severity, detail FROM system_alerts WHERE kind = 'gov.panel_unsupported'`);
+    expect(alerts.rows).toEqual([{ severity: 'warning', detail: { contract_version: '0.4', required: '0.5' } }]);
+    await engine.stop();
+  });
+
+  it('governo desligado (padrão): o gov.action fica só com o handler log, sem painel e sem alerta', async () => {
+    const world = await createTestDatabase('engine_gov_off');
+    try {
+      await runMigrations(world.pool);
+      const engine = await startEngine(configFor(world, DEAD_REDIS, { LW_GOV_ENABLED: 'false', LW_BRIDGE_CONTRACT_VERSION: '0.5' }), logger, {
+        listen: false,
+      });
+      engines.push(engine);
+      expect(engine.eventRegistry.handlersFor('gov.action').map((h) => h.name)).toEqual(['log']);
+      const alerts = await world.pool.query(`SELECT 1 FROM system_alerts WHERE kind = 'gov.panel_unsupported'`);
+      expect(alerts.rows).toEqual([]);
+      await engine.stop();
+    } finally {
+      await world.drop();
+    }
   });
 });
