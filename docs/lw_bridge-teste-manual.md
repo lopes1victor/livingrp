@@ -287,6 +287,19 @@ No motor: `LW_GOV_ENABLED=true` (seed `--gov`) e `LW_GOV_PRESENCE_ENABLED=true` 
 5. **Offline ou sem celular:** saia do jogo; nenhum aviso é enfileirado. Com `LW_GOV_PRESENCE_ENABLED=false`, nada. **Ponte fora:** pare o recurso por mais de 5 min com o governador marcado online; ao voltar, nenhum aviso velho chega (o comando expira).
 6. **Banco:** cada aviso é um `phone.send_message` em `bridge_commands` com `idempotency_key` `gov:briefing:<id do governador>:<assunto>` (ex.: `poll:2027-W02`) e `deadline` de 5 min, e uma linha em `npc_proactive_messages` (canal `gov_briefing`).
 
+### 3.q Cidadãos reconhecem o governador cara a cara (presença, item b)
+
+No motor: o mesmo de 3.p, com `talk` em `LW_BRIDGE_CAPABILITIES` e a resposta por IA ligada (`LW_LLM_ENABLED`, `LW_LLM_REPLY_ENABLED`); sem IA, a resposta é o template de sempre. Precisa de uma pesquisa semanal (sem ela, ninguém reconhece).
+
+1. **Como governador, `/falar` com vários NPCs comuns** (sem vínculo com você): parte deles (a mesma chance do reconhecimento na rua, maior quanto mais polarizada a aprovação da coorte) responde sabendo que é o governador ("governador" no tratamento).
+2. **Opinião:** com aprovação alta na região, quem reconhece fala com simpatia; neutra, sem opinião formada; baixa, com desconfiança ou cobrança, sem ofensa.
+3. **Sempre a mesma pessoa:** fale de novo com quem não reconheceu: continua sem reconhecer; quem reconheceu continua reconhecendo.
+4. **Por SMS:** mande mensagem para um NPC que reconheceu cara a cara: pelo número, ele não sabe quem é.
+5. **Deputados:** `/falar` (ou SMS) com um deputado: ele sempre sabe que é o governador, pela política; do partido do governador, apoia; senão, a opinião da coorte.
+6. **Quem escreveu antes:** responda um SMS que um NPC mandou por iniciativa própria (a repórter, item c): ele sabe com quem fala, com fala neutra.
+7. **Com vínculo:** vice, secretários, equipe, família e funcionários falam como antes (cada um pelo próprio caminho).
+8. **Parser:** com IA, o contexto do parser traz o vínculo (`requester.relationship`) de quem reconheceu.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

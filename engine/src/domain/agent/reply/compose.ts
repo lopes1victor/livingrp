@@ -47,6 +47,12 @@ export interface ReplySpeaker {
   /** Como a pessoa chama o contato (rótulo do motor). */
   label: string;
   tone?: Tone;
+  /**
+   * Presença do governador (b): a pessoa reconhece o contato como figura pública e tem opinião sobre o
+   * governo dele: pelo rosto (fama, cara a cara), pela política (cargo) ou porque escreveu para ele
+   * antes (contato). Só para desconhecido ou alguém que já falou.
+   */
+  public_role?: { title: string; opinion: 'apoia' | 'neutra' | 'critica'; via?: 'fama' | 'cargo' | 'contato' };
 }
 
 export interface ReplyComposeInput {
