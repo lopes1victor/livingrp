@@ -15,7 +15,7 @@ end, false)
 RegisterKeyMapping('falar', 'Falar com o NPC por perto', 'keyboard', '')
 
 RegisterNetEvent('lw_bridge:talk:prompt', function(token, name)
-    local title = ('Falar com %s'):format(type(name) == 'string' and name or 'o NPC')
+    local title = ('Falar com %s'):format(type(name) == 'string' and name or 'alguém')
     local values = lib.inputDialog(title, {
         { type = 'input', label = 'O que você diz?', required = true, max = 300 },
     })

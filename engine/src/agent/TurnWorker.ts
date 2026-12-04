@@ -6,7 +6,8 @@
 // meio de um turno) não perde mensagem. A ingestão só acorda o worker depois do COMMIT do
 // evento (ctx.afterCommit); a varredura periódica cobre outras instâncias e acordar perdido.
 //
-// Ordem por cidadão: os eventos são agrupados por número do NPC (to_number, 1:1 com o NPC) na
+// Ordem por cidadão: os eventos são agrupados por número do NPC (to_number, 1:1 com o NPC; a ingestão
+// o completa nas conversas presenciais por to_citizen_id, e o NPC sem número fica na raia do UUID) na
 // ordem de ingest_seq; cada grupo roda em série e para no primeiro que não andar (erro
 // transitório ou deferred), para nenhuma mensagem posterior passar à frente. Entre instâncias,
 // o AgentService confere de novo dentro do lock do NPC (mensagem anterior pendente ⇒ deferred).
@@ -196,7 +197,7 @@ export class AgentTurnWorker {
     //    varredura enquanto o LLM responde. Respostas com composição reivindicada e válida ficam de
     //    fora (outra raia ou instância está compondo).
     const replies = await this.deps.pool.query<{ id: string; lane: string }>(
-      `SELECT id, reply_target->>'from_number' AS lane FROM agent_decisions
+      `SELECT id, COALESCE(NULLIF(reply_target->>'from_number', ''), citizen_id::text) AS lane FROM agent_decisions
         WHERE replied_at IS NULL AND reply_target IS NOT NULL
           AND NOT (reply_target ? 'composing_at'
                    AND (reply_target->>'composing_at')::timestamptz >= now() - make_interval(secs => $2))
@@ -222,7 +223,7 @@ export class AgentTurnWorker {
 
     // 2) Mensagens sem turno, agrupadas por NPC na ordem de ingestão.
     const { rows } = await this.deps.pool.query<{ id: string; lane: string }>(
-      `SELECT e.id, e.payload->>'to_number' AS lane
+      `SELECT e.id, COALESCE(e.payload->>'to_number', e.payload->>'to_citizen_id') AS lane
          FROM world_events e
         WHERE e.type = 'phone.message.inbound' AND e.received_at >= now() - make_interval(secs => $1)
           AND ${PENDING_INBOUND_SQL}

@@ -112,14 +112,23 @@ describe('conversa presencial: jogador -> NPC', function()
     local entry_of = function(cid) return dir:by_citizen(cid) end
     local me = { x = 0.0, y = 0.0, z = 30.0 }
 
-    it('escolhe o NPC mais próximo com contato dentro do alcance', function()
+    it('escolhe o NPC materializado mais próximo dentro do alcance, com ou sem número', function()
         local other = '11111111-1111-4111-8111-111111111111'
         local t = Talk.pick_target(me, {
-            { citizen_id = other, coords = { x = 1.0, y = 0.0, z = 30.0 } }, -- sem número: ignorado
             { citizen_id = NPC, coords = { x = 3.0, y = 0.0, z = 30.0 } },
+            { citizen_id = other, coords = { x = 4.0, y = 0.0, z = 30.0 } },
         }, entry_of, 5.0)
         assert.are.equal(NPC, t.citizen_id)
         assert.are.equal('Carlos', t.entry.display_name)
+        -- fora do diretório, mais perto: é ele o alvo (sem nome nem número)
+        local u = Talk.pick_target(me, {
+            { citizen_id = other, coords = { x = 1.0, y = 0.0, z = 30.0 } },
+            { citizen_id = NPC, coords = { x = 3.0, y = 0.0, z = 30.0 } },
+        }, entry_of, 5.0)
+        assert.are.equal(other, u.citizen_id)
+        assert.is_nil(u.entry)
+        -- id que não é UUID (não é NPC do motor) nunca é alvo
+        assert.is_nil(Talk.pick_target(me, { { citizen_id = 'ped-ambiente', coords = { x = 1.0, y = 0.0, z = 30.0 } } }, entry_of, 5.0))
     end)
 
     it('NPC fora do alcance não é alvo', function()
@@ -127,19 +136,30 @@ describe('conversa presencial: jogador -> NPC', function()
         assert.is_nil(Talk.pick_target(me, {}, entry_of))
     end)
 
-    it('monta phone.message.inbound com channel presencial e número do Qbox', function()
-        local p = assert(Talk.message_event({ citizenid = 'ABC123', phone_number = '555-1234' }, entries[1], '  oi Carlos  '))
+    local carlos = { citizen_id = NPC, entry = entries[1] }
+
+    it('monta phone.message.inbound com channel presencial, o NPC por to_citizen_id e os números que existem', function()
+        local p = assert(Talk.message_event({ citizenid = 'ABC123', phone_number = '555-1234' }, carlos, '  oi Carlos  '))
         assert.are.same({
-            from_citizenid = 'ABC123', from_number = '5551234', to_number = '5550000001',
+            from_citizenid = 'ABC123', from_number = '5551234', to_citizen_id = NPC, to_number = '5550000001',
             text = 'oi Carlos', has_embed = false, channel = 'presencial',
         }, p)
     end)
 
-    it('recusa jogador sem celular, texto vazio e texto longo', function()
-        assert.are.equal('player_without_phone', select(2, Talk.message_event({ citizenid = 'ABC123' }, entries[1], 'oi')))
-        assert.are.equal('invalid_text:text_empty', select(2, Talk.message_event({ citizenid = 'ABC123', phone_number = '5551234' }, entries[1], '  ')))
+    it('sem número: NPC fora do diretório e jogador sem celular conversam (só os ids)', function()
+        local p = assert(Talk.message_event({ citizenid = 'ABC123' }, { citizen_id = NPC }, 'oi'))
+        assert.are.same({ from_citizenid = 'ABC123', to_citizen_id = NPC, text = 'oi', has_embed = false, channel = 'presencial' }, p)
+        assert.is_nil(p.from_number)
+        assert.is_nil(p.to_number)
+    end)
+
+    it('recusa NPC sem UUID, texto vazio e texto longo', function()
+        assert.are.equal('npc_unresolved', select(2, Talk.message_event({ citizenid = 'ABC123' }, { citizen_id = 'x' }, 'oi')))
+        assert.are.equal('npc_unresolved', select(2, Talk.message_event({ citizenid = 'ABC123' }, nil, 'oi')))
+        assert.are.equal('player_unresolved', select(2, Talk.message_event(nil, carlos, 'oi')))
+        assert.are.equal('invalid_text:text_empty', select(2, Talk.message_event({ citizenid = 'ABC123', phone_number = '5551234' }, carlos, '  ')))
         assert.are.equal('invalid_text:text_too_long',
-            select(2, Talk.message_event({ citizenid = 'ABC123', phone_number = '5551234' }, entries[1], ('x'):rep(301))))
+            select(2, Talk.message_event({ citizenid = 'ABC123', phone_number = '5551234' }, carlos, ('x'):rep(301))))
     end)
 
     it('sessão: token vale uma vez, só para o mesmo source e dentro do prazo', function()
@@ -271,12 +291,14 @@ describe('alvo da conversa: sessão e NPC sem número (M1, M2)', function()
         assert.is_nil(Talk.session_target(me, {}, entry_of, NPC, 8.0))
     end)
 
-    it('NPC materializado sem número no alcance é sinalizado (mensagem própria)', function()
+    it('NPC materializado sem número no alcance também conversa (sessão e envio)', function()
         local ghost = '22222222-2222-4222-8222-222222222222'
-        local t, unlisted = Talk.pick_target(me, { { citizen_id = ghost, coords = { x = 1.0, y = 0.0, z = 30.0 } } }, entry_of, 5.0)
-        assert.is_nil(t)
-        assert.is_true(unlisted)
-        local _, none = Talk.pick_target(me, {}, entry_of, 5.0)
-        assert.is_false(none)
+        local npcs = { { citizen_id = ghost, coords = { x = 1.0, y = 0.0, z = 30.0 } } }
+        local t = assert(Talk.pick_target(me, npcs, entry_of, 5.0))
+        assert.are.equal(ghost, t.citizen_id)
+        assert.is_nil(t.entry)
+        local s = assert(Talk.session_target(me, npcs, entry_of, ghost, 5.0 + Talk.SEND_SLACK_M))
+        assert.are.equal(ghost, s.citizen_id)
+        assert.are.equal(ghost, Talk.message_event({ citizenid = 'ABC123' }, s, 'oi').to_citizen_id)
     end)
 end)

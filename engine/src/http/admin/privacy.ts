@@ -80,7 +80,7 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
   'player.dropped': { show: ['citizenid'], hide: ['reason'] },
   'player.position': { show: ['citizenid', 'coords', 'heading', 'in_vehicle_net_id'], hide: [] },
   'phone.message.inbound': {
-    show: ['from_citizenid', 'has_embed', 'channel', 'npwd_conversation_id', 'npwd_message_id'],
+    show: ['from_citizenid', 'to_citizen_id', 'has_embed', 'channel', 'npwd_conversation_id', 'npwd_message_id'],
     hide: ['from_number', 'to_number', 'text'],
   },
   'phone.call.inbound': { show: ['from_citizenid', 'outcome'], hide: ['from_number', 'to_number'] },

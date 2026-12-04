@@ -323,18 +323,53 @@ type SendAddress = { from_number: string; to_citizenid: string; to_number: strin
  * (to_number só dígitos, citizenid alfanumérico). Devolve null se não dá para responder.
  */
 export function replyAddress(fromNumber: string | null | undefined, toCitizenid: string | null | undefined, toNumber: string | null | undefined): SendAddress | null {
-  const addr: SendAddress = {
+  const addr = normalizedAddress(fromNumber, toCitizenid, toNumber);
+  return commandPayloadSchemas['phone.send_message'].safeParse({ ...addr, text: 'ok' }).success ? addr : null;
+}
+
+function normalizedAddress(fromNumber: string | null | undefined, toCitizenid: string | null | undefined, toNumber: string | null | undefined): SendAddress {
+  return {
     from_number: String(fromNumber ?? '').replace(/[\s\-().+]/g, ''),
     to_citizenid: String(toCitizenid ?? '').trim(),
     to_number: String(toNumber ?? '').replace(/[\s\-().+]/g, ''),
   };
-  return commandPayloadSchemas['phone.send_message'].safeParse({ ...addr, text: 'ok' }).success ? addr : null;
 }
 
-/** Garante que a resposta composta passa no contrato antes de gravar a decisão. */
-function assertSendable(payload: SendAddress & { text: string }): void {
-  const r = commandPayloadSchemas['phone.send_message'].safeParse(payload);
-  if (!r.success) throw new Error(`reply payload rejected by contract: ${r.error.issues.map((i) => i.path.join('.')).join(',')}`);
+/** UUID qualquer para conferir o endereço do npc.say (o NPC real entra no comando). */
+const PROBE_NPC_ID = '00000000-0000-4000-8000-000000000000';
+
+/**
+ * Endereço da resposta pelo canal efetivo. Presencial (npc.say): basta o citizenid de quem falou; os
+ * números ficam como vieram e podem faltar (NPC fora do diretório da ponte, jogador sem celular). SMS:
+ * o contrato inteiro de phone.send_message (replyAddress).
+ */
+export function replyAddressFor(
+  channel: ReplyChannel | undefined,
+  fromNumber: string | null | undefined,
+  toCitizenid: string | null | undefined,
+  toNumber: string | null | undefined,
+): SendAddress | null {
+  if (channel !== 'presencial') return replyAddress(fromNumber, toCitizenid, toNumber);
+  const addr = normalizedAddress(fromNumber, toCitizenid, toNumber);
+  return isSendable('presencial', PROBE_NPC_ID, addr, 'ok') ? addr : null;
+}
+
+/** O comando de resposta (do canal) passa no contrato? */
+function sendableErrors(channel: ReplyChannel | undefined, npcId: string, addr: SendAddress, text: string): string[] {
+  const cmd = replyCommand(channel, npcId, addr, text);
+  const schema = commandPayloadSchemas[cmd.type as 'npc.say' | 'phone.send_message'];
+  const r = schema.safeParse(cmd.payload);
+  return r.success ? [] : r.error.issues.map((i) => i.path.join('.'));
+}
+
+function isSendable(channel: ReplyChannel | undefined, npcId: string, addr: SendAddress, text: string): boolean {
+  return sendableErrors(channel, npcId, addr, text).length === 0;
+}
+
+/** Garante que a resposta composta passa no contrato (do canal) antes de gravar a decisão. */
+function assertSendable(channel: ReplyChannel | undefined, npcId: string, addr: SendAddress, text: string): void {
+  const errors = sendableErrors(channel, npcId, addr, text);
+  if (errors.length > 0) throw new Error(`reply payload rejected by contract: ${errors.join(',')}`);
 }
 
 export class AgentService {
@@ -578,7 +613,7 @@ export class AgentService {
         AbortSignal.timeout(this.cfg.turnTimeoutMs),
       );
       const sendable = (text: string) =>
-        commandPayloadSchemas['phone.send_message'].safeParse({ from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number, text }).success;
+        isSendable(t.channel, row.citizen_id, { from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number }, text);
       composed = finalizeReply(d, ctx, candidate, sendable, this.deps.metrics);
     } catch (err) {
       // SQLSTATE/rede: solta a reivindicação (melhor esforço; senão ela expira), a resposta fica
@@ -630,15 +665,27 @@ export class AgentService {
       return { kind: 'done', result: { status: 'ignored' } };
     }
 
-    const npc = await client.query<{ id: string; population_tier: string | null }>(
-      `SELECT id, population_tier FROM citizens WHERE kind = 'npc' AND phone_number = $1`,
-      [msg.to_number],
+    // NPC da conversa: pelo UUID (presencial sem número; o motor já completou to_number na ingestão)
+    // ou pelo número (SMS).
+    const npc = await client.query<{ id: string; population_tier: string | null; phone_number: string | null }>(
+      msg.to_citizen_id
+        ? `SELECT id, population_tier, phone_number FROM citizens WHERE kind = 'npc' AND id = $1`
+        : `SELECT id, population_tier, phone_number FROM citizens WHERE kind = 'npc' AND phone_number = $1`,
+      [msg.to_citizen_id ?? msg.to_number],
     );
     const npcId = npc.rows[0]?.id;
     if (!npcId) {
-      await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { to_number: msg.to_number, reason: 'not_npc_number' }, null);
+      await this.event(
+        client,
+        'agent.inbound_ignored',
+        `event:${eventId}`,
+        { ...(msg.to_number ? { to_number: msg.to_number } : {}), ...(msg.to_citizen_id ? { to_citizen_id: msg.to_citizen_id } : {}), reason: 'not_npc_number' },
+        null,
+      );
       return { kind: 'done', result: { status: 'ignored' } };
     }
+    const npcPhone = npc.rows[0]!.phone_number;
+    const channel = this.channelOf(msg);
     if (npc.rows[0]!.population_tier !== 'individual') {
       // Rebaixado (ADR 0006 §8): fora das camadas de atividade. Sem turno, sem decisão e sem
       // tarefa; recusa R04 (indisponível), uma vez por evento (idempotente pela chave).
@@ -646,13 +693,13 @@ export class AgentService {
         client,
         'agent.inbound_ignored',
         `event:${eventId}`,
-        { to_number: msg.to_number, citizen_id: npcId, reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE' },
+        { ...(msg.to_number ? { to_number: msg.to_number } : {}), citizen_id: npcId, reason: 'npc_aggregated', decline: 'R04_NPC_UNAVAILABLE' },
         null,
       );
-      const addr = replyAddress(msg.to_number, msg.from_citizenid, msg.from_number);
+      const addr = replyAddressFor(channel, npcPhone, msg.from_citizenid, msg.from_number);
       if (addr) {
         await this.send(client, {
-          ...replyCommand(this.channelOf(msg), npcId, addr, AGGREGATED_REPLY, 'recusar'),
+          ...replyCommand(channel, npcId, addr, AGGREGATED_REPLY, 'recusar'),
           causedBy: `event:${eventId}`,
           idempotencyKey: `event:${eventId}:npc_aggregated`,
         });
@@ -672,7 +719,7 @@ export class AgentService {
     }
     // Destinatário que a ponte não aceita (número com letras, citizenid fora do contrato): sem
     // como responder, sem turno e sem tarefa (antes de qualquer parse ou custo de IA).
-    if (!replyAddress(msg.to_number, msg.from_citizenid, msg.from_number)) {
+    if (!replyAddressFor(channel, npcPhone, msg.from_citizenid, msg.from_number)) {
       await this.event(
         client,
         'agent.inbound_ignored',
@@ -683,7 +730,7 @@ export class AgentService {
       this.deps.logger.warn({ event_id: eventId, citizen_id: npcId, caused_by: `event:${eventId}` }, 'agente: remetente sem endereço de resposta válido; sem turno');
       return { kind: 'done', result: { status: 'ignored' } };
     }
-    if (await this.earlierPending(client, msg.to_number, ev.ingest_seq)) return { kind: 'done', result: { status: 'deferred' } };
+    if (await this.earlierPending(client, npcId, npcPhone, ev.ingest_seq)) return { kind: 'done', result: { status: 'deferred' } };
     return { kind: 'turn', msg, npcId, ingestSeq: ev.ingest_seq, receivedAt: ev.received_at };
   }
 
@@ -757,13 +804,12 @@ export class AgentService {
     await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [NPC_LOCK_CLASS, npcId]);
     const processed = await this.processed(client, eventId);
     if (processed) return processed;
-    if (await this.earlierPending(client, msg.to_number, prep.ingestSeq)) return { status: 'deferred' };
-
     const requesterId = await this.requester(client, msg.from_citizenid);
     const vt = await this.deps.clock.peek(client);
     const { snapshot, phone_number: npcPhone } = await readNpcSnapshot(client, npcId, vt, {
       defaultReservationWageCents: this.cfg.defaultReservationWageCents,
     });
+    if (await this.earlierPending(client, npcId, npcPhone, prep.ingestSeq)) return { status: 'deferred' };
     const delegate = this.deps.delegation ? await this.deps.delegation.resolve(client, { npcId, requesterId, at: vt }) : null;
     const req = withPrincipal(await readRequesterSnapshot(client, snapshot, requesterId, vt), delegate);
     // Oferta pendente gravada (só a mais recente do par vale): o "sim" responde a ela.
@@ -790,7 +836,8 @@ export class AgentService {
 
     // Destinatário validado e normalizado NESTA transação, antes de qualquer tarefa: sem endereço
     // que a ponte aceite, recusa o turno (sem decisão, sem tarefa, sem comando).
-    const addr = replyAddress(npcPhone, req.qbox_citizenid ?? '', msg.from_number);
+    const channel = this.channelOf(msg);
+    const addr = replyAddressFor(channel, npcPhone, req.qbox_citizenid ?? '', msg.from_number);
     if (!addr) {
       await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { citizen_id: npcId, reason: 'reply_target_invalid' }, null);
       return { status: 'ignored' };
@@ -816,7 +863,7 @@ export class AgentService {
       decision: validated,
       at: vt,
       ingestSeq: prep.ingestSeq,
-      npcPhone: msg.to_number,
+      npcPhone,
       speakerQboxId: msg.from_citizenid ?? null,
       // Oferta viva DESTE NPC a ESTE jogador: o "sim" é dela, não da pergunta social.
       liveOffer: (snapshot.pending_offers ?? []).some(
@@ -840,9 +887,9 @@ export class AgentService {
     // A resposta (template + ReplyGuard) já é composta e conferida contra o contrato aqui: um
     // payload que o outbox recusaria derruba o turno antes de criar tarefa (vira turno falho).
     const reply = selectReply(decision, replyCtxOf(decisionId, replyTarget), undefined, this.deps.metrics);
-    assertSendable({ ...addr, text: reply.text });
+    assertSendable(channel, npcId, addr, reply.text);
     // Canal e tom da resposta (regra): gravados com a decisão, a recomposição não relê nada.
-    if (this.channelOf(msg) === 'presencial') {
+    if (channel === 'presencial') {
       replyTarget.channel = 'presencial';
       replyTarget.tone = classifyTone(decision, spokenText(msg.text));
     }
@@ -983,10 +1030,11 @@ export class AgentService {
       // jogador): só o código/classe e um hash para casar com o log, que tem o texto.
       await this.event(client, 'agent.turn_failed', `event:${eventId}`, { citizen_id: npcId, ...errorFingerprint(err) }, null);
       // Contrato v0.2: to_number = número npwd de quem escreveu. Sem endereço válido, só o marcador.
-      const addr = replyAddress(msg.to_number, msg.from_citizenid, msg.from_number);
+      const channel = this.channelOf(msg);
+      const addr = replyAddressFor(channel, msg.to_number, msg.from_citizenid, msg.from_number);
       if (addr) {
         await this.send(client, {
-          ...replyCommand(this.channelOf(msg), npcId, addr, TURN_FAILED_REPLY, 'neutro'),
+          ...replyCommand(channel, npcId, addr, TURN_FAILED_REPLY, 'neutro'),
           causedBy: `event:${eventId}`,
           idempotencyKey: `event:${eventId}:turn_failed`,
         });
@@ -1025,15 +1073,19 @@ export class AgentService {
     return m.rowCount ? { status: 'duplicate' } : null;
   }
 
-  /** Há mensagem anterior para o mesmo número de NPC ainda sem turno (dentro da janela)? */
-  private async earlierPending(client: PoolClient, toNumber: string, ingestSeq: string): Promise<boolean> {
+  /**
+   * Há mensagem anterior para o mesmo NPC ainda sem turno (dentro da janela)? Pelo número do NPC
+   * (a ingestão completa to_number das conversas presenciais); NPC sem número: pelo UUID.
+   */
+  private async earlierPending(client: PoolClient, npcId: string, npcPhone: string | null, ingestSeq: string): Promise<boolean> {
+    const key = npcPhone ? 'to_number' : 'to_citizen_id';
     const { rowCount } = await client.query(
       `SELECT 1 FROM world_events e
-        WHERE e.type = 'phone.message.inbound' AND e.payload->>'to_number' = $1 AND e.ingest_seq < $2
+        WHERE e.type = 'phone.message.inbound' AND e.payload->>'${key}' = $1 AND e.ingest_seq < $2
           AND e.received_at >= now() - make_interval(secs => $3)
           AND ${PENDING_INBOUND_SQL}
         LIMIT 1`,
-      [toNumber, ingestSeq, this.cfg.inboundMaxAgeS],
+      [npcPhone ?? npcId, ingestSeq, this.cfg.inboundMaxAgeS],
     );
     return (rowCount ?? 0) > 0;
   }

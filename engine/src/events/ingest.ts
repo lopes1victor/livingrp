@@ -4,11 +4,12 @@ import {
   eventEnvelopeSchema,
   eventPayloadSchemas,
   isEventType,
+  type EventPayload,
   type EventType,
 } from '../bridge/contract.js';
 import { DeferredCommands } from '../commands/outbox.js';
 import type { VirtualClock } from '../clock/clock.js';
-import { withTransaction, type Pool } from '../db.js';
+import { withTransaction, type Pool, type PoolClient } from '../db.js';
 import { correlationFromPayload } from '../observability/log-fields.js';
 import type { EngineMetrics } from '../observability/metrics.js';
 import type { EventHandlerRegistry, StoredEvent } from './registry.js';
@@ -63,6 +64,27 @@ export function validateEvent(raw: unknown): Validated {
   return { ok: true, event: { id, type, occurred_at, payload: parsed.data as StoredEvent['payload'] } };
 }
 
+type Accepted = Omit<StoredEvent, 'ingest_seq' | 'virtual_time'>;
+
+/**
+ * Conversa sem número (presencial): com to_citizen_id, o número que o motor tem para esse NPC vira o
+ * to_number gravado (o UUID manda; a ponte pode não ter o NPC no diretório). Filas por NPC, janelas
+ * da conversa e relevância seguem pelo número, como no SMS. NPC desconhecido ou sem número: o
+ * payload fica como veio (o agente resolve pelo UUID ou ignora).
+ */
+export async function completeInboundNpc(client: PoolClient, event: Accepted): Promise<Accepted> {
+  if (event.type !== 'phone.message.inbound') return event;
+  const p = event.payload as EventPayload<'phone.message.inbound'>;
+  if (!p.to_citizen_id) return event;
+  const { rows } = await client.query<{ phone_number: string | null }>(
+    `SELECT phone_number FROM citizens WHERE id = $1 AND kind = 'npc'`,
+    [p.to_citizen_id],
+  );
+  const phone = rows[0]?.phone_number;
+  if (!phone || phone === p.to_number) return event;
+  return { ...event, payload: { ...p, to_number: phone } as StoredEvent['payload'] };
+}
+
 /**
  * Ingestão idempotente de eventos da ponte (contrato §1).
  *
@@ -88,7 +110,7 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
       );
       continue;
     }
-    const event = v.event;
+    let event = v.event;
     const log = deps.logger.child({
       event_id: event.id,
       event_type: event.type,
@@ -98,6 +120,7 @@ export async function ingestEvents(deps: IngestDeps, rawEvents: readonly unknown
     let afterCommit: (() => void)[] = [];
     const inserted = await withTransaction(deps.pool, async (client) => {
       afterCommit = []; // withTransaction pode refazer a transação (40P01/40001)
+      event = await completeInboundNpc(client, v.event);
       const virtualTime = deps.clock ? await deps.clock.peek(client) : null;
       const { rows } = await client.query<{ ingest_seq: string }>(
         `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time)

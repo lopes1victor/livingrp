@@ -116,11 +116,16 @@ export const eventPayloadSchemas = {
     in_vehicle_net_id: z.number().int().optional(),
   }),
   // v0.1: npwd_conversation_id e has_embed (texto vazio só com anexo). v0: npwd_message_id.
+  // Conversa sem número (presencial): o NPC vai por to_citizen_id (UUID do motor) e os números ficam
+  // opcionais (NPC fora do diretório da ponte, jogador sem celular). O motor completa to_number com o
+  // número do NPC na ingestão (events/ingest.ts), então filas e janelas seguem pelo número. No SMS os
+  // dois números continuam obrigatórios.
   'phone.message.inbound': z
     .object({
       from_citizenid: citizenid,
-      from_number: z.string().min(1).max(32),
-      to_number: z.string().min(1).max(32),
+      from_number: z.string().min(1).max(32).optional(),
+      to_number: z.string().min(1).max(32).optional(),
+      to_citizen_id: z.uuid().optional(),
       text: z.string().max(2000),
       has_embed: z.boolean().default(false),
       // conversa-presencial: 'presencial' = o jogador falou com o NPC materializado (caixa de texto na ponte). Ausente = 'sms'.
@@ -128,7 +133,12 @@ export const eventPayloadSchemas = {
       npwd_conversation_id: z.union([z.string().max(64), z.number().int()]).optional(),
       npwd_message_id: z.union([z.string().max(64), z.number().int()]).optional(),
     })
-    .refine((p) => p.text.length > 0 || p.has_embed, { message: 'text vazio só com has_embed', path: ['text'] }),
+    .refine((p) => p.text.length > 0 || p.has_embed, { message: 'text vazio só com has_embed', path: ['text'] })
+    .refine((p) => p.channel === 'presencial' || p.from_number !== undefined, { message: 'from_number obrigatório fora do presencial', path: ['from_number'] })
+    .refine((p) => (p.channel === 'presencial' ? p.to_number !== undefined || p.to_citizen_id !== undefined : p.to_number !== undefined), {
+      message: 'to_number obrigatório (no presencial, to_number ou to_citizen_id)',
+      path: ['to_number'],
+    }),
   // v0.1 / ADR 0005: jogador ligou para um número de NPC.
   'phone.call.inbound': z.object({
     from_citizenid: citizenid,
