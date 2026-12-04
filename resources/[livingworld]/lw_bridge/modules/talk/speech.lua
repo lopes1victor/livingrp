@@ -6,6 +6,8 @@ local uuid = require 'modules.uuid'
 local M = {}
 
 M.MAX_TEXT_CHARS = 500
+-- npc.say.speaker_name (nome do NPC no motor, para a legenda de quem não está no diretório)
+M.MAX_SPEAKER_CHARS = 64
 -- AddTextComponentSubstringPlayerName aceita no máximo 99 bytes por componente; sobra margem para UTF-8.
 M.CAPTION_MAX_BYTES = 90
 M.MIN_MS, M.MAX_MS, M.BASE_MS, M.PER_CHAR_MS = 2000, 7000, 1200, 55
@@ -134,7 +136,8 @@ end
 
 ---Valida o payload de npc.say. Dado não confiável (vem do motor).
 ---@param payload any
----@return table? say { npc_citizen_id, to_citizenid, text, tone }, string? err
+---speaker_name (opcional) inválido é descartado: a fala sai sem esse nome, nunca é recusada por ele.
+---@return table? say { npc_citizen_id, to_citizenid, text, tone, speaker_name? }, string? err
 function M.parse_say(payload)
     if type(payload) ~= 'table' then return nil, 'payload_invalid' end
     if not uuid.is_valid(payload.npc_citizen_id) then return nil, 'npc_citizen_id_invalid' end
@@ -144,11 +147,13 @@ function M.parse_say(payload)
     if not M.is_tone(payload.tone) then return nil, 'tone_invalid' end
     local text, err = Text.check(payload.text, M.MAX_TEXT_CHARS)
     if not text then return nil, err end
+    local speaker = Text.check(payload.speaker_name, M.MAX_SPEAKER_CHARS, { single_line = true })
     return {
         npc_citizen_id = payload.npc_citizen_id:lower(),
         to_citizenid = payload.to_citizenid,
         text = M.sanitize(Text.trim(text)),
         tone = payload.tone,
+        speaker_name = speaker and M.speaker_name(Text.trim(speaker)) or nil,
     }
 end
 

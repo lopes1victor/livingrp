@@ -6,15 +6,23 @@
 --    client/expression.lua). A fala ambiente em inglês (PlayPedAmbientSpeechNative, escolhida pelo tom) é só
 --    uma dica vocal no início, e só com a convar lw_talk_ambient_speech 1 (padrão 0). Rosto, olhar e virada
 --    vêm do state bag (client/expression.lua).
--- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve.
+-- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve. Ele só manda para onde a câmera
+-- aponta (x, y), que o servidor usa para desempatar entre os NPCs que ele mesmo achou no alcance.
 
 local Expression = require 'modules.talk.expression'
 
 -- Igual ao alcance do state bag (client/expression.lua): o ped que recebe o rosto também recebe a boca.
 local SPEECH_RANGE_M = 60.0
 
+---Direção horizontal da câmera do jogo (x, y).
+local function camera_facing()
+    local rot = GetGameplayCamRot(2)
+    local yaw = math.rad(rot.z)
+    return { x = -math.sin(yaw), y = math.cos(yaw) }
+end
+
 RegisterCommand('falar', function()
-    TriggerServerEvent('lw_bridge:talk:open')
+    TriggerServerEvent('lw_bridge:talk:open', camera_facing())
 end, false)
 RegisterKeyMapping('falar', 'Falar com o NPC por perto', 'keyboard', '')
 

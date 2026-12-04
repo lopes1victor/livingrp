@@ -68,9 +68,10 @@ type Accepted = Omit<StoredEvent, 'ingest_seq' | 'virtual_time'>;
 
 /**
  * Conversa sem número (presencial): com to_citizen_id, o número que o motor tem para esse NPC vira o
- * to_number gravado (o UUID manda; a ponte pode não ter o NPC no diretório). Filas por NPC, janelas
- * da conversa e relevância seguem pelo número, como no SMS. NPC desconhecido ou sem número: o
- * payload fica como veio (o agente resolve pelo UUID ou ignora).
+ * to_number gravado (o UUID manda; a ponte pode não ter o NPC no diretório, ou ter um número velho).
+ * Filas por NPC, janelas da conversa e relevância seguem pelo número, como no SMS. NPC sem número
+ * (ou UUID desconhecido): o to_number da ponte SAI do payload, para um número velho não cair na fila
+ * de outro NPC; o agente resolve pelo UUID (raia do UUID) ou ignora.
  */
 export async function completeInboundNpc(client: PoolClient, event: Accepted): Promise<Accepted> {
   if (event.type !== 'phone.message.inbound') return event;
@@ -81,8 +82,10 @@ export async function completeInboundNpc(client: PoolClient, event: Accepted): P
     [p.to_citizen_id],
   );
   const phone = rows[0]?.phone_number;
-  if (!phone || phone === p.to_number) return event;
-  return { ...event, payload: { ...p, to_number: phone } as StoredEvent['payload'] };
+  if (phone === p.to_number || (!phone && p.to_number === undefined)) return event;
+  if (phone) return { ...event, payload: { ...p, to_number: phone } as StoredEvent['payload'] };
+  const { to_number: _stale, ...rest } = p;
+  return { ...event, payload: rest as StoredEvent['payload'] };
 }
 
 /**

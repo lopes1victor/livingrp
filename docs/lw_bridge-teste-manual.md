@@ -226,6 +226,8 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 4. Com o passageiro a bordo: "para aqui", "cancela", "anda logo" e "quanto falta?" funcionam como no SMS; a resposta vem em legenda, não em SMS.
 5. Resposta longa quebra em várias legendas em sequência.
 6. **Sem número:** com um personagem sem celular (ou um NPC que não está no diretório, ex.: um segurança da escolta), `/falar` "oi" perto dele: a resposta vem em legenda igual. No banco, o `phone.message.inbound` traz `to_citizen_id` (e `to_number` preenchido pelo motor quando o NPC tem número).
+7. **Nome na legenda:** com um NPC fora do diretório da ponte (ex.: um segurança da escolta), a legenda sai "Nome: ..." com o primeiro nome do NPC no motor (o `npc.say` traz `speaker_name`).
+8. **Quem responde:** dentro do carro do Carlos, com um segurança a pé colado na janela, `/falar`: a caixa é "Falar com Carlos" (o NPC do seu carro ganha). A pé, entre dois NPCs no alcance, vire a câmera para um deles e `/falar`: a conversa abre com o que está na frente da câmera, mesmo que o outro esteja mais perto.
 
 ### 3.y Expressividade do NPC (boca, rosto, olhar e gesto)
 
@@ -262,6 +264,7 @@ Motor: `LW_GOV_ENABLED=true`; `LW_GOV_DRIVER_STANDBY_ENABLED` já vem `true` e `
 4. **Fora do expediente:** à noite (ou dormindo) o Carlos segue o fluxo de sempre ("Tava dormindo, governador, mas já vou." / fora de serviço); se aceitar, o ETA também fica em 1 minuto. No fim do expediente a rotina volta a levar ele para casa, e o ponto de espera para.
 5. **Outro jogador:** pedindo ao chefe, nada muda (a recusa de sempre).
 6. **Busca longe de você:** "me busca no aeroporto" (você longe do aeroporto): fluxo de sempre, "chego em uns N minutos" com a viagem inteira, e nenhum carro aparecendo perto de você.
+7. **Escolta na chamada direta** (`LW_GOV_ESCORT_ENABLED=true` e `escort` na ponte): mande "me busca aqui" direto para o Carlos (por SMS ou `/falar` ao lado dele; o Carlos precisa ter aceitado o seu contrato, como sempre). As viaturas da escolta (1 ou 2, pela verba de segurança) aparecem escondidas perto do carro do Carlos logo que ele surge e seguem em comboio, como no pedido pelo chefe. Banco: `motorcades` ganha uma linha com o `decision_id` da conversa com o Carlos. Pedindo pelo chefe, continua uma comitiva só por pedido.
 
 ### 3.z Reconhecimento do governador na rua (recognition)
 
