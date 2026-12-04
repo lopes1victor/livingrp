@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { GovDriverStandby, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
+import { GovDriverStandby, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -254,6 +254,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   }
   if (config.LW_GOV_GUARDS_ENABLED && !escortOn) {
     logger.warn('seguranças: LW_GOV_GUARDS_ENABLED exige LW_GOV_ENABLED e LW_GOV_ESCORT_ENABLED; seguranças desligados');
+  }
+  // Presença do governador (LW_GOV_PRESENCE_ENABLED, ligado por padrão com o governo): assessoria ativa.
+  if (config.LW_GOV_ENABLED && config.LW_GOV_PRESENCE_ENABLED) {
+    const phones = await ensureAdvisorPhones(pool);
+    if (phones > 0) logger.info({ phones }, 'governo: assessoria ganhou números no diretório');
+    new GovBriefing({ cfg: { enabled: true, intervalS: config.LW_GOV_BRIEFING_INTERVAL_S }, logger }).register(tickRegistry);
   }
   // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
   // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade

@@ -272,6 +272,17 @@ No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recogni
 4. **No carro:** nada acontece (só a pé).
 5. **Banco:** cada reação vira uma linha em `world_events` com `type = 'street.recognition'` e `caused_by` `bridge:recognition:<citizenid>:<janela>`; `opinion_snapshots` não muda.
 
+### 3.p Assessoria do governador (presença, item a)
+
+No motor: `LW_GOV_ENABLED=true` (seed `--gov`) e `LW_GOV_PRESENCE_ENABLED=true` (padrão). Para testar rápido, `LW_GOV_BRIEFING_INTERVAL_S=60`. No boot, o log diz quantos assessores ganharam número.
+
+1. **Diretório:** no npwd, os contatos do vice (5550100200) e dos secretários (5550100201 a 5550100204) aparecem com o nome de cada um.
+2. **Online como governador:** em até um tick lento depois do intervalo, chega um SMS do vice ou de um secretário começando por `Governador, aqui é <nome>, <cargo>.` e com um assunto real: o PL em votação que fecha primeiro, um projeto esperando sanção, o pedido de um deputado autor, o caixa da semana, a pesquisa ou a verba da área do secretário.
+3. **Intervalo:** depois de um aviso, nada novo antes de `LW_GOV_BRIEFING_INTERVAL_S`; o próximo é outro assunto do rodízio.
+4. **Responder:** responda o SMS: a conversa segue com o assessor, como com qualquer NPC.
+5. **Offline ou sem celular:** saia do jogo; nenhum aviso é enfileirado. Com `LW_GOV_PRESENCE_ENABLED=false`, nada.
+6. **Banco:** cada aviso é um `phone.send_message` em `bridge_commands` com `idempotency_key` `gov:briefing:<id do governador>:<n>`.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do
