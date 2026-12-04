@@ -9,6 +9,7 @@ import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
 import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
 import { randomUUID } from 'node:crypto';
+import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { GovTreasuryWorker, ensureGovPanelSupport, govOptions, registerGovPanel, resolveCohortWage } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
@@ -29,6 +30,7 @@ import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
 import { AgentTurnWorker } from './agent/TurnWorker.js';
+import { provocationHook } from './domain/aggression/triggers.js';
 import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
@@ -153,6 +155,13 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     },
   });
 
+  // Justiça (ADR 0009, etapa 2): o tick médio só enfileira; o JusticeWorker executa. Só com
+  // LW_JUSTICE_ENABLED (desligada por padrão). Regras lidas do ambiente; semente do mundo = LW_POP_SEED.
+  const justiceOpts: JusticeOptions | null = config.LW_JUSTICE_ENABLED
+    ? { rules: loadJusticeRules(process.env), worldSeed: config.LW_POP_SEED }
+    : null;
+  if (justiceOpts) registerJusticeTicks(tickRegistry, justiceOpts);
+
   // Orçamento de IA (#27): instância única do motor; reservas órfãs (processo morreu entre a
   // reserva e o commit) fecham pelo estimado no tick lento. Quem chamar a IA usa esta instância.
   const aiBudgetCfg = loadAiBudgetEnv(process.env);
@@ -167,7 +176,15 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // cidadão, fora da transação do tick. O plano da camada B reserva no MESMO orçamento (plan:global).
   let activity: ActivityService | null = null;
   if (activityCfg.enabled) {
-    activity = new ActivityService({ pool, clock, cfg: activityCfg, logger, budget: aiBudget });
+    // Agressão autônoma (ADR 0013): o motor de tarefas nasce depois; o fechamento ajuda por referência.
+    activity = new ActivityService({
+      pool,
+      clock,
+      cfg: activityCfg,
+      logger,
+      budget: aiBudget,
+      agr: { tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) } },
+    });
     if (activityCfg.bUseLlm) {
       logger.warn('LW_ACTIVITY_B_USE_LLM ignorado: ainda não há planner com LLM (o plano da camada B usa regras)');
     }
@@ -223,6 +240,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const relations = loadRelConfig(process.env);
   // A versão das regras do replay nasce no boot, numa transação própria (nenhum turno a cria).
   await warmRulesVersion(pool, relations.rules);
+  // Provocação da agressão autônoma (insulto/ameaça confirmados): só com LW_AGR_ENABLED.
+  const provocation = activityCfg.enabled ? provocationHook(activityCfg.agr, logger) : undefined;
   const agent = new AgentService({
     pool,
     clock,
@@ -232,6 +251,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     rulesParser,
     metrics,
     relations,
+    ...(provocation ? { provocation } : {}),
     config: { turnTimeoutMs: turnTimeout.ms, inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S },
   });
   logger.info({ parser: agent.parserName }, 'agente: parser do turno');
@@ -293,6 +313,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       )
     : null;
   economy?.start();
+  const justice = justiceOpts ? new JusticeWorker(pool, justiceOpts, logger) : null;
+  justice?.start();
   // Governo (ADR 0011): job do tesouro e vínculo do jogador. Só com LW_GOV_ENABLED (desligado por
   // padrão); o tesouro precisa do consumo das coortes, que vem da economia (LW_ECON_ENABLED).
   if (config.LW_GOV_ENABLED && !config.LW_ECON_ENABLED) {
@@ -357,6 +379,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await scheduler.stop(); // grava o checkpoint final do relógio
       await reconciliations.stop();
       await economy?.stop();
+      await justice?.stop();
       await govTreasury?.stop();
       await promotions.stop();
       await relationsConsumer.stop();

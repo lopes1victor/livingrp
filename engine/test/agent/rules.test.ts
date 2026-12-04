@@ -13,7 +13,10 @@ describe('RUL-01 corpus de regras pt-BR', () => {
   });
 
   it.each(RULE_CASES.map((c) => [c.text, c] as const))('%s', async (_text, c) => {
-    const turn = await parser.parse({ context: makeContext(c.text), inbound_event_id: 'evt-1' });
+    const ctx = c.jobOfferLive
+      ? makeContext(c.text, { pending_offer: { kind: 'job_wage', amount_cents: 15_000, unit: 'day', expires_at: '2026-12-03T14:30:00.000Z' } })
+      : makeContext(c.text);
+    const turn = await parser.parse({ context: ctx, inbound_event_id: 'evt-1' });
     expect(ParsedTurn.safeParse(turn).success).toBe(true);
     expect(turn.parser).toBe('rules');
     expect(turn.intents).toHaveLength(c.intents.length);

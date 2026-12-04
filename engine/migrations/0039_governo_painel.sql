@@ -30,6 +30,8 @@ CREATE TABLE gov_actions (
 );
 -- Limite de taxa do motor: ações do jogador na janela recente (hora real).
 CREATE INDEX gov_actions_citizenid_idx ON gov_actions (citizenid, created_at);
+-- Contagem por janela da métrica gov_actions_total (sem varrer a tabela inteira).
+CREATE INDEX gov_actions_created_idx ON gov_actions (created_at);
 CREATE TRIGGER gov_actions_append_only BEFORE UPDATE OR DELETE ON gov_actions
   FOR EACH ROW EXECUTE FUNCTION lw_gov_append_only();
 

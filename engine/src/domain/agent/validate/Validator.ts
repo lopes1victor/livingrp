@@ -126,6 +126,12 @@ export function validate(
   const confirm = intents.find((r) => r.intent.kind === 'CONFIRM_OFFER');
   const others = intents.filter((r) => r.intent.kind !== 'CONFIRM_OFFER');
   if (confirm && others.some((r) => r.intent.kind !== 'SMALL_TALK')) {
+    if (live?.kind === 'job_wage' && confirm.intent.kind === 'CONFIRM_OFFER' && confirm.intent.answer === 'yes') {
+      // ADR §4.6, regra 5 (exceção do emprego): "sim, vem me buscar" fecha o contrato e avalia o
+      // resto do turno DEPOIS dele, como se o contrato já valesse (o motor aplica o contrato
+      // antes das tarefas, na mesma transação).
+      return confirmJobThen(confirm, others, { snap, req, clock, cfg, turn });
+    }
     if (live) {
       // ADR §4.6, regra 5: com oferta VIVA, confirmação junto com outro pedido (fora conversa
       // fiada) não resolve a oferta nem executa o pedido: pede uma coisa de cada vez.
@@ -173,6 +179,46 @@ export function validate(
     }
   }
   return new TurnValidator({ intents, snap, req, clock, cfg, turn }).run();
+}
+
+/**
+ * "Sim" à oferta de emprego viva + outro pedido no mesmo turno. Primeiro a confirmação sozinha
+ * (mesmas regras de "fechado"); se ela não contrata, vale só ela. Se contrata, o resto do turno é
+ * avaliado com o estado de DEPOIS do contrato (vínculo com o solicitante, NPC empregado por ele,
+ * sem oferta pendente). Pedido aceito: um só aceite com o contrato e o plano. Pedido recusado ou
+ * com pergunta: o contrato fecha do mesmo jeito e o motivo do pedido vai em `followup`.
+ */
+function confirmJobThen(
+  confirm: ResolvedIntent,
+  others: ResolvedIntent[],
+  a: Omit<ValidateArgs, 'intents'>,
+): Decision {
+  const hire = new TurnValidator({ ...a, intents: [confirm] }).run();
+  if (hire.outcome !== 'accept' || hire.job_action?.kind !== 'accept_job') return hire;
+  const rest = new TurnValidator({
+    ...a,
+    intents: others,
+    snap: { ...a.snap, employer_citizen_id: a.req.citizen_id, pending_offers: [] },
+    req: { ...a.req, has_active_contract: true },
+  }).run();
+  const hired = {
+    job_action: hire.job_action,
+    ...(hire.offer_resolution ? { offer_resolution: hire.offer_resolution } : {}),
+    ...(hire.offer_acceptance ? { offer_acceptance: hire.offer_acceptance } : {}),
+  };
+  if (rest.outcome === 'accept') {
+    const { pending_offer: _p, counter_offer: _c, ...accepted } = rest;
+    return { ...accepted, ...hired, primary_intent: 'CONFIRM_OFFER' };
+  }
+  if (rest.outcome === 'reply_only') return hire; // conversa/consulta: a contratação responde
+  const followup: NonNullable<Decision['followup']> = { outcome: rest.outcome, reasons: rest.reasons };
+  if (rest.clarify) followup.clarify = rest.clarify;
+  return {
+    ...hire,
+    reasons: rest.reasons,
+    reply_facts: { ...hire.reply_facts, ...(rest.reply_facts.shift_ends_at ? { shift_ends_at: rest.reply_facts.shift_ends_at } : {}) },
+    followup,
+  };
 }
 
 class TurnValidator {
@@ -313,11 +359,13 @@ class TurnValidator {
     const { snap, cfg } = this.a;
     if (snap.employer_citizen_id !== null) return { outcome: 'decline', reason: 'R14_JOB_RULES' };
     const ex = extractWageOffer(this.a.turn.message_text ?? '', cfg.wageRules);
-    if (ex.status === 'ok' && ex.cents_per_day < snap.reservation_wage_cents_per_day) {
+    // Diária em reais inteiros (a cobrança ao Qbox é em reais; job_offers exige múltiplo de 100).
+    const perDay = ex.status === 'ok' ? Math.floor(ex.cents_per_day / 100) * 100 : undefined;
+    if (perDay !== undefined && perDay < snap.reservation_wage_cents_per_day) {
       return { outcome: 'decline', reason: 'R14_JOB_RULES' };
     }
-    const usePlayerValue = ex.status === 'ok' && ex.cents_per_day <= cfg.maxWageCentsPerDay;
-    const amount = usePlayerValue ? ex.cents_per_day : snap.reservation_wage_cents_per_day;
+    const usePlayerValue = perDay !== undefined && perDay <= cfg.maxWageCentsPerDay;
+    const amount = usePlayerValue ? perDay : snap.reservation_wage_cents_per_day;
     return {
       outcome: 'negotiate',
       ...(usePlayerValue ? {} : { reason: 'R14_JOB_RULES' as const }),

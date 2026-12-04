@@ -3,7 +3,8 @@
 // o TaskEngine deve aplicar, ou `ignored`. Nunca lança e nunca "ressuscita" tarefa terminal.
 import { classifyNpcStateDetail, type NPC_ENTITY_STATES } from '../bridge/contract.js';
 
-export type TaskType = 'PICKUP_PLAYER' | 'DRIVE_TO' | 'NOTIFY_CONTACT';
+// CONFRONT (ADR 0013, AGR-02): a cena de briga do NPC contra o jogador; não é deslocamento.
+export type TaskType = 'PICKUP_PLAYER' | 'DRIVE_TO' | 'NOTIFY_CONTACT' | 'CONFRONT';
 export type TaskStatus = 'pending' | 'accepted' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
 export type EntityState = (typeof NPC_ENTITY_STATES)[number];
 
@@ -45,7 +46,9 @@ export type FailureReason =
   | 'requester_cancel'
   | 'contract_ended'
   | 'bridge_restart'
-  | 'no_logical_position';
+  | 'no_logical_position'
+  // ADR 0013 §4.5: a cena de briga encerrou o deslocamento do NPC (a camada A recria depois).
+  | 'interrupted_by_confront';
 
 export type CommandResultSignal = {
   kind: 'command_result';
@@ -69,6 +72,10 @@ export type Signal =
   | { kind: 'npc_unavailable' }
   | { kind: 'cancel'; reason: 'predecessor_failed' | 'requester_cancel' | 'contract_ended' }
   | { kind: 'deadline' }
+  /** A cena de briga assumiu o NPC: encerra o deslocamento em curso (sem desmaterializar). */
+  | { kind: 'interrupt'; reason: 'interrupted_by_confront' }
+  /** A cena de briga terminou: conclui o CONFRONT e manda o NPC embora fora da visão. */
+  | { kind: 'scene_end' }
   /** O comando físico em voo do cidadão terminou: a materialização enfileirada pode sair. */
   | { kind: 'physical_free' };
 
@@ -84,7 +91,7 @@ export type Effect =
   | { kind: 'materialize' }
   | { kind: 'drive_to'; careful: boolean }
   | { kind: 'wait_for_player' }
-  | { kind: 'dematerialize' }
+  | { kind: 'dematerialize'; mode?: 'when_hidden' | 'now' }
   | { kind: 'notice'; notice: NoticeKind }
   | { kind: 'notify_player' }
   | { kind: 'notify_npc' }
@@ -140,6 +147,8 @@ function start(t: TaskView): TransitionResult {
         ? { steps: ['en_route'], effects: [{ kind: 'drive_to', careful: false }, { kind: 'set_eta' }] }
         : { steps: ['en_route'], effects: [{ kind: 'materialize' }, { kind: 'set_eta' }] };
     }
+    case 'CONFRONT':
+      return { ignored: 'CONFRONT não tem partida: nasce em andamento' };
     case 'NOTIFY_CONTACT':
       return t.contactKind === 'npc'
         ? { steps: ['in_progress', 'completed'], effects: [{ kind: 'notify_npc' }] }
@@ -396,6 +405,13 @@ export function transition(t: TaskView, s: Signal, cfg: StateMachineConfig): Tra
     }
     case 'deadline':
       return fail(t, 'timeout');
+    case 'interrupt':
+      // Só o deslocamento em curso. A entidade fica no mundo para a cena (nada de dematerialize).
+      return isMovement(t) ? { steps: ['failed'], failure: s.reason, effects: [{ kind: 'cancel_successors' }] } : { ignored: `interrupt em ${t.type}` };
+    case 'scene_end':
+      return t.type === 'CONFRONT' && t.status === 'in_progress'
+        ? { steps: ['completed'], effects: [{ kind: 'dematerialize', mode: 'when_hidden' }] }
+        : { ignored: `scene_end em ${t.type}/${t.status}` };
     case 'physical_free':
       return t.physical === 'queued' && isMovement(t) && t.status === 'en_route'
         ? { steps: [], effects: [{ kind: 'materialize' }] }

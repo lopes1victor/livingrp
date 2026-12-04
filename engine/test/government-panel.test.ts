@@ -256,7 +256,7 @@ describe('/metrics (§9)', () => {
     const m = await collectMetrics(pool, { windowS: 3600, virtualDays: 1 });
     const total = await pool.query<{ result: string; n: string }>('SELECT result, count(*) AS n FROM gov_actions GROUP BY 1');
     const by = Object.fromEntries(total.rows.map((r) => [r.result, Number(r.n)]));
-    expect(m.government).toEqual({ gov_actions_total: { ok: by.ok ?? 0, rejected: by.rejected ?? 0 } });
+    expect(m.government).toEqual({ window_s: 3600, gov_actions_total: { ok: by.ok ?? 0, rejected: by.rejected ?? 0 } });
     expect(m.government.gov_actions_total.ok).toBeGreaterThan(0);
     expect(m.government.gov_actions_total.rejected).toBeGreaterThan(0);
     const text = JSON.stringify(m.government);

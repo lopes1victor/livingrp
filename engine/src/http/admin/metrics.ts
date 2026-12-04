@@ -236,8 +236,29 @@ export async function collectMetrics(
     ),
   ]);
   // Governo (ADR 0011 §9): só a contagem global das ações de mudança do painel por resultado, sem
-  // pessoa nem tipo de ação. gov_actions só cresce por clique do governador (tabela pequena).
-  const govActions = await q<{ result: string; n: string }>(`SELECT result, count(*) AS n FROM gov_actions GROUP BY 1 ORDER BY 1`);
+  // pessoa nem tipo de ação. A tabela PODE crescer: as recusas de quem não governa também são
+  // auditadas (até 5 por 10 s por jogador). Por isso a contagem é só da janela `window_s`, pelo
+  // índice gov_actions_created_idx, e não uma varredura da tabela inteira a cada scrape.
+  const govActions = await q<{ result: string; n: string }>(
+    `SELECT result, count(*) AS n FROM gov_actions WHERE ${win} GROUP BY 1 ORDER BY 1`,
+    [w],
+  );
+
+  // Agressão (ADR 0013 §8): só contagens globais, sem pessoa, região nem degrau por pessoa. Com um
+  // único jogador, um rótulo de degrau por cena diria o que aconteceu com ele: o rótulo é só
+  // `contact` (D2 ou mais). Nenhum eixo, valor de impulso ou texto de fala.
+  const [agrEvals, agrActive] = await Promise.all([
+    q<{ result: string; n: string }>(
+      `SELECT CASE WHEN action = 'blocked' AND blocked_reason IN ('protected_state', 'not_near', 'unknown_target') THEN 'blocked_state'
+                   WHEN action = 'blocked' THEN 'blocked_limit'
+                   WHEN decided_step >= 2 THEN 'contact'
+                   WHEN decided_step = 1 THEN 'verbal'
+                   ELSE 'none' END AS result, count(*) AS n
+         FROM aggression_evaluations WHERE ${win} GROUP BY 1 ORDER BY 1`,
+      [w],
+    ),
+    q<{ n: string }>(`SELECT count(*) AS n FROM aggression_scenes WHERE status IN ('active', 'closing')`),
+  ]);
 
   const rate = eventRates[0]!;
   const proc = opts.metrics?.snapshot();
@@ -341,10 +362,16 @@ export async function collectMetrics(
       relationship_entries_total_approx: num(totals[0]?.entries),
     },
     government: {
+      window_s: w,
       gov_actions_total: {
         ok: num(govActions.find((r) => r.result === 'ok')?.n),
         rejected: num(govActions.find((r) => r.result === 'rejected')?.n),
       },
+    },
+    aggression: {
+      window_s: w,
+      agr_evaluations_total: Object.fromEntries(agrEvals.map((r) => [r.result, num(r.n)])),
+      agr_scenes_active: num(agrActive[0]?.n),
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {

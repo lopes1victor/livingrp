@@ -98,4 +98,21 @@ describe('motor completo (startEngine)', () => {
     expect(alerts.rows).toEqual([{ severity: 'warning', detail: { contract_version: '0.4', required: '0.5' } }]);
     await engine.stop();
   });
+
+  it('governo desligado (padrão): o gov.action fica só com o handler log, sem painel e sem alerta', async () => {
+    const world = await createTestDatabase('engine_gov_off');
+    try {
+      await runMigrations(world.pool);
+      const engine = await startEngine(configFor(world, DEAD_REDIS, { LW_GOV_ENABLED: 'false', LW_BRIDGE_CONTRACT_VERSION: '0.5' }), logger, {
+        listen: false,
+      });
+      engines.push(engine);
+      expect(engine.eventRegistry.handlersFor('gov.action').map((h) => h.name)).toEqual(['log']);
+      const alerts = await world.pool.query(`SELECT 1 FROM system_alerts WHERE kind = 'gov.panel_unsupported'`);
+      expect(alerts.rows).toEqual([]);
+      await engine.stop();
+    } finally {
+      await world.drop();
+    }
+  });
 });

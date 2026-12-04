@@ -1,4 +1,5 @@
 // Configuração das camadas de atividade (ADR 0007), por env. Padrões do ADR.
+import { loadAggressionConfig, type AggressionConfig } from '../domain/aggression/config.js';
 import type { PresenceConfig } from '../domain/routine/guards.js';
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -112,6 +113,8 @@ export interface ActivityConfig {
   presence: PresenceConfig;
   weights: ActivityWeights;
   instanceId: string;
+  /** Agressão autônoma (ADR 0013, LW_AGR_*): desligada por padrão. */
+  agr: AggressionConfig;
 }
 
 const MIN = 60_000;
@@ -144,5 +147,6 @@ export function loadActivityConfig(env: NodeJS.ProcessEnv = process.env): Activi
     presence: { timeoutMs: e.LW_NPC_PRESENCE_TIMEOUT_MIN * MIN, nearRadiusM: e.LW_MATERIALIZE_RADIUS_M },
     weights: e.LW_ACTIVITY_WEIGHTS,
     instanceId: e.LW_INSTANCE_ID ?? `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`,
+    agr: loadAggressionConfig(env),
   };
 }

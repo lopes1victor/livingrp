@@ -50,6 +50,8 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   'npwd_unavailable', 'npwd_error', 'unknown_number', 'invalid_display_name', 'invalid_avatar_url', 'client_timeout',
   // justiça (ADR 0009, etapa 1)
   'no_legal_basis', 'target_is_player', 'target_absent', 'below_request_min', 'case_not_open',
+  // justiça (ADR 0009, etapa 2)
+  'target_lost', 'recipient_in_custody', 'basis_expired', 'in_custody',
 ]);
 
 /** Sufixos `:<sub>` conhecidos (spawn_error:vehicle, recover:3:skipped) além de dígitos. */

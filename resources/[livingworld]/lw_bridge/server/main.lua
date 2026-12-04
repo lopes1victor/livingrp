@@ -130,12 +130,16 @@ local function on_player_loaded(player)
     end)
 end
 
+-- Serviço do painel do governo (criado mais abaixo): a saída do jogador esquece as janelas do limite.
+local gov_service
+
 local function on_player_gone(src, reason)
     src = tonumber(src)
     local citizenid = src and online[src]
     if not citizenid then return end
     online[src] = nil
     position_throttle:forget(citizenid)
+    if gov_service then gov_service:forget(citizenid) end
     if pending_loaded[src] then
         -- O player.loaded nem chegou a ser emitido: não emite um dropped órfão.
         pending_loaded[src] = nil
@@ -267,7 +271,7 @@ require('server.physical.main').start({
 -- npc.wait_for_player responde 'rejected' / 'não implementado' até a F2-09.
 -- Painel do governador (/governo; ADR 0011 §5, contrato v0.5), só com lw_gov_enabled. O citizenid
 -- de quem clica vem do mapa da própria ponte (source -> citizenid), nunca do cliente.
-require('server.gov').start({
+gov_service = require('server.gov').start({
     emit = emit, dispatcher = dispatcher, log = log,
     get_citizenid = function(src) return online[tonumber(src)] end,
     get_source = active_source,

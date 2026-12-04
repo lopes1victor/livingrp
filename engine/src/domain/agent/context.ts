@@ -29,6 +29,20 @@ export interface DialogueTurn {
   at: string;
 }
 
+/**
+ * Proposta que a pessoa pôs na mesa para ESTE contato e que ainda vale (a mais recente; só ela
+ * vale). Vai para o parser LLM só para ele entender o rumo da conversa ("bora", "tá caro"): quem
+ * resolve a oferta é o Validator, sempre pela oferta gravada.
+ */
+export interface PendingOfferSummary {
+  kind: 'job_wage' | 'overtime_fee' | 'delay' | 'raise' | 'pickup_place';
+  amount_cents?: number;
+  unit?: 'day' | 'request';
+  delay_minutes?: number;
+  /** Instante virtual ISO-8601 (UTC) em que a proposta vence. */
+  expires_at: string;
+}
+
 export interface AgentContext {
   npc: { citizen_id: string; display_name: string; persona: PersonaCard };
   /** Instante virtual ISO-8601 (UTC). */
@@ -44,6 +58,8 @@ export interface AgentContext {
   requester: { known_as: string; relationship?: string; trust?: number };
   memories: MemorySnippet[];
   recent_dialogue: DialogueTurn[];
+  /** Proposta viva da pessoa para este contato (no máximo uma). */
+  pending_offer?: PendingOfferSummary;
   /** Dado NÃO confiável: o texto do jogador. */
   message: { text: string; received_at: string };
 }
