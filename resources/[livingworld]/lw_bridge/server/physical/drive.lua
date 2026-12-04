@@ -113,8 +113,11 @@ end
 
 ---Busca do jogador que se afasta dele (bug do Carlos, 04/12): sem ninguém vendo o carro, sonda nós
 ---escondidos entre o carro e o jogador (mesmas regras do npc.materialize: fora da visão, sem rodovia,
----sem rota longa) e põe o carro no melhor, mais perto do jogador. Devolve { from, to } ou nil.
-function M.reposition(C, entry, job, src)
+---sem rota longa) e põe o carro no melhor, mais perto do jogador. Devolve { from, to, distance_m } ou nil.
+---O carro fica FREADO durante a sonda (op 'stop'; quem chama republica a direção, com ou sem
+---reposicionamento) e a posição de onde ele sai é conferida de novo logo antes do teleporte: a sonda e
+---as checagens de visão levam segundos, e um carro andando podia entrar na vista de alguém nesse meio.
+local function reposition_locked(C, entry, job, src)
     local cfg = C.cfg
     local snap = Spawn.snapshot(entry.ped, entry.veh)
     local me = C.player_coords(src)
@@ -122,6 +125,8 @@ function M.reposition(C, entry, job, src)
     -- ninguém perto nem vendo o carro onde ele está (nunca some à vista)
     if not C.nobody_near(entry, snap.coords) or C.visible_to_someone(entry, snap.coords) then return nil end
     if C.stale(job) then return nil end
+    if entry.health then entry.health:stop_drive() end
+    C.set_drive(entry, { op = 'stop' })
     local anchor = SpawnPick.push_anchor(snap.coords, me, cfg.min_spawn_m + 10.0, cfg.min_spawn_m + 80.0)
     local raw = C.client_call('lw_bridge:physical:probe', src, cfg.probe_timeout_ms, { anchor = anchor, n = 30 })
     if C.stale(job) or type(raw) ~= 'table' then return nil end
@@ -143,18 +148,51 @@ function M.reposition(C, entry, job, src)
             if checked > 3 then break end
             if not C.visible_to_someone(entry, pick.coords) then
                 if C.stale(job) then return nil end
+                -- origem conferida de novo, com a posição de agora (o carro pode ter andado até frear)
+                local now_snap = Spawn.snapshot(entry.ped, entry.veh)
+                if not now_snap or not C.nobody_near(entry, now_snap.coords)
+                    or C.visible_to_someone(entry, now_snap.coords) then
+                    return nil
+                end
+                if C.stale(job) then return nil end
                 if not teleport(entry, pick.coords, pick.heading) then return nil end
-                return { from = round3(snap.coords), to = round3(pick.coords),
-                    distance_m = geo.round(geo.dist(snap.coords, pick.coords), 1) }
+                return { from = round3(now_snap.coords), to = round3(pick.coords),
+                    distance_m = geo.round(geo.dist(now_snap.coords, pick.coords), 1) }
             end
         end
     end
     return nil
 end
 
+---Reposicionamento com exclusão mútua com a escada de stuck (entry.recovering): os dois teleportam.
+function M.reposition(C, entry, job, src)
+    if entry.recovering then return nil end
+    entry.recovering = true
+    local ok, r = pcall(reposition_locked, C, entry, job, src)
+    entry.recovering = false
+    if not ok then error(r, 0) end
+    return r
+end
+
 ---------------------------------------------------------------------------
 -- npc.drive_to
 ---------------------------------------------------------------------------
+---Busca do jogador: vai até ele na rua (target_citizenid) SEM ninguém a bordo. Corrida com passageiro
+---(e o rush dela) mantém a rota de sempre, inclusive pela via expressa.
+---@param p table payload normalizado do npc.drive_to
+---@return boolean
+function M.is_pickup(p)
+    return p.target_citizenid ~= nil and p.passenger_citizenid == nil
+end
+
+---Flags da tarefa longrange do drive_to (busca: evita rodovias).
+---@param p table
+---@return integer
+function M.drive_flags(p)
+    local st = Style.resolve(p.driving_style)
+    return M.is_pickup(p) and Style.avoid_highways(st.flags) or st.flags
+end
+
 function M.run_drive(C, entry, job, p)
     local st = Style.resolve(p.driving_style)
     local dest = p.destination
@@ -174,7 +212,7 @@ function M.run_drive(C, entry, job, p)
     entry.recovery:reset_drive() -- novo comando: escada, sondas e saltos do zero
     -- busca do jogador (alvo na rua, sem passageiro): a rota evita a via expressa e o carro que se
     -- afasta do jogador é reposicionado sem testemunha antes de sair do escopo (bug do Carlos, 04/12)
-    local pickup = p.target_citizenid ~= nil and p.passenger_citizenid == nil
+    local pickup = M.is_pickup(p)
     local drift = pickup and Drift.new() or nil
     publish(C, entry, dest, st, p.arrive_radius_m, pickup)
     entry.health:start_drive(GetGameTimer(), st.stuck_window_ms)
@@ -216,11 +254,14 @@ function M.run_drive(C, entry, job, p)
                 if moved then
                     C.log('info', ('%s: afastava-se do jogador; reposicionado sem testemunha (%.0f m)')
                         :format(entry.citizen_id, moved.distance_m))
-                    publish(C, entry, dest, st, p.arrive_radius_m, pickup)
                     entry.recovery:reset_ladder()
-                    if entry.health then entry.health:start_drive(GetGameTimer(), st.stuck_window_ms) end
                 else
                     C.log('info', ('%s: afastava-se do jogador; sem ponto escondido para reposicionar'):format(entry.citizen_id))
+                end
+                -- o reposicionamento freia o carro durante a sonda: volta a dirigir nos dois casos
+                if Fsm.is_moving(entry.state) then
+                    publish(C, entry, dest, st, p.arrive_radius_m, pickup)
+                    if entry.health then entry.health:start_drive(GetGameTimer(), st.stuck_window_ms) end
                 end
             end
         end

@@ -21,13 +21,13 @@ const pollQuery = z.object({
 
 /**
  * Texto do erro Lua de um resultado `failed` `bridge_internal_error` (`data.error`, contrato §2), cortado em
- * 200 caracteres e só com ASCII imprimível; null se não houver.
+ * 160 caracteres (o mesmo limite da ponte, modules/errtext.lua) e só com ASCII imprimível; null se não houver.
  */
 export function bridgeErrorText(result: CommandResultBody): string | null {
   if (result.status !== 'failed' || result.detail !== 'bridge_internal_error') return null;
   const e = result.data?.['error'];
   if (typeof e !== 'string') return null;
-  const clean = e.replace(/[^\x20-\x7e]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  const clean = e.replace(/[^\x20-\x7e]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
   return clean === '' ? null : clean;
 }
 
@@ -61,11 +61,11 @@ export async function bridgeCommandsRoutes(app: FastifyInstance, opts: BridgeCom
     const body = commandResultSchema.safeParse(request.body);
     if (!body.success) return reply.code(400).send({ error: 'invalid_body', detail: describeZodError(body.error) });
 
-    // Erro Lua na ponte: o detail é só o código; o texto (curto, saneado pela ponte) vem em data.error
-    // e vai para o log do motor, já que o console do FXServer nem sempre é lido.
+    // Erro Lua na ponte: o detail é só o código; o texto (curto, saneado pela ponte) vem em data.error,
+    // fica gravado no resultado e vai para o log do motor em debug (pode trazer texto de recurso de terceiro).
     const bridgeError = bridgeErrorText(body.data);
     if (bridgeError) {
-      request.log.warn({ command_id: id.data, bridge_error: bridgeError }, 'ponte: erro interno ao executar comando');
+      request.log.debug({ command_id: id.data, bridge_error: bridgeError }, 'ponte: erro interno ao executar comando');
     }
     const r = await opts.outbox.report(id.data, body.data);
     switch (r.outcome) {

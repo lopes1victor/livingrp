@@ -20,9 +20,9 @@ describe('bridgeErrorText', () => {
     expect(bridgeErrorText({ status: 'failed', detail: 'bridge_internal_error', data: { error: 42 } })).toBeNull();
   });
 
-  it('corta em 200 caracteres e troca controle/não ASCII por espaço', () => {
+  it('corta em 160 caracteres e troca controle/não ASCII por espaço', () => {
     const t = bridgeErrorText({ status: 'failed', detail: 'bridge_internal_error', data: { error: `a\nb\tç${'x'.repeat(400)}` } });
-    expect(t!.length).toBe(200);
+    expect(t!.length).toBe(160);
     expect(t!.startsWith('a b x')).toBe(true);
   });
 });

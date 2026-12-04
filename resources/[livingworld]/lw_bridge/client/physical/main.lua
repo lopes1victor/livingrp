@@ -72,6 +72,12 @@ local function measure(pt)
     }
 end
 
+-- Mesmo critério de SpawnPick.hidden (margem 20°): só nó que pode ser aceito paga a consulta de rota.
+local function maybe_hidden(m)
+    if m.cam_angle_deg > m.fov_deg / 2 + 20.0 then return true end
+    return m.los_blocked == true and m.sphere_visible == false
+end
+
 -- Candidatos de spawn ao redor da âncora (o servidor filtra com modules/physical/spawnpick.lua).
 lib.callback.register('lw_bridge:physical:probe', function(req)
     if type(req) ~= 'table' or type(req.anchor) ~= 'table' then return {} end
@@ -79,6 +85,10 @@ lib.callback.register('lw_bridge:physical:probe', function(req)
     local n = math.min(tonumber(req.n) or MAX_NODES, MAX_NODES)
     local out, seen = {}, {}
     local me = GetEntityCoords(cache.ped)
+    -- altura de referência para o desnível: nó de rua do jogador (não o ped: interior, morro, viaduto)
+    local ref = dest_node(me.x, me.y, me.z)
+    local ref_z = ref and ref.z or nil
+    local routed = 0
     for i = 1, n do
         local found, pos, heading = GetNthClosestVehicleNodeWithHeading(a.x + 0.0, a.y + 0.0, a.z + 0.0, i, NODE_FLAGS, 3.0, 0.0)
         if found and pos then
@@ -88,11 +98,18 @@ lib.callback.register('lw_bridge:physical:probe', function(req)
                 local m = measure(pos)
                 m.x, m.y, m.z, m.heading = pos.x, pos.y, pos.z, heading
                 m.occupied = IsPositionOccupied(pos.x, pos.y, pos.z, 6.0, false, true, true, false, false, 0, false)
+                m.ref_z = ref_z
                 -- via expressa (flag HIGHWAY) e a volta pela malha do nó até este jogador: o servidor
                 -- recusa rodovia e rota longa demais (bug do Carlos, 04/12)
                 m.highway = RoadNode.is_highway(node_flags(pos))
-                local route = CalculateTravelDistanceBetweenPoints(pos.x, pos.y, pos.z, me.x, me.y, me.z)
-                if route and route < NO_ROUTE then m.route_m = route end
+                -- CalculateTravelDistanceBetweenPoints é pathfinding síncrono: só para nó escondido e livre,
+                -- e um frame de folga a cada 4 consultas (não travar o frame do jogador)
+                if not m.occupied and maybe_hidden(m) then
+                    local route = CalculateTravelDistanceBetweenPoints(pos.x, pos.y, pos.z, me.x, me.y, me.z)
+                    if route and route < NO_ROUTE then m.route_m = route end
+                    routed = routed + 1
+                    if routed % 4 == 0 then Wait(0) end
+                end
                 out[#out + 1] = m
             end
         end
