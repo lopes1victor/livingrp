@@ -19,4 +19,6 @@ export * from './billsView.js';
 export * from './escort.js';
 export * from './standby.js';
 export * from './staff.js';
+export * from './briefing.js';
+export * from './proactive.js';
 export * from './principal.js';

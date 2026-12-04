@@ -276,6 +276,17 @@ No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recogni
 4. **No carro:** nada acontece (só a pé).
 5. **Banco:** cada reação vira uma linha em `world_events` com `type = 'street.recognition'` e `caused_by` `bridge:recognition:<citizenid>:<janela>`; `opinion_snapshots` não muda.
 
+### 3.p Assessoria do governador (presença, item a)
+
+No motor: `LW_GOV_ENABLED=true` (seed `--gov`) e `LW_GOV_PRESENCE_ENABLED=true` (padrão). Para testar rápido, `LW_GOV_BRIEFING_INTERVAL_S=60`. No boot, o log diz quantos assessores ganharam número.
+
+1. **Diretório:** no npwd, os contatos do vice (5550100200) e dos secretários (5550100201 a 5550100204) aparecem com o nome de cada um.
+2. **Online como governador:** em até 1 minuto (tick rápido) depois do intervalo, chega um SMS do vice ou de um secretário começando por `Governador, aqui é <nome>, <cargo>.` (`Governadora,` para personagem feminina) e com um assunto real: o pedido de um deputado autor ou o PL em votação que fecha primeiro, um projeto esperando sanção, o caixa do estado (com a última semana fechada), a pesquisa ou a verba da área do secretário.
+3. **Intervalo e repetição:** depois de um aviso, nada novo antes de `LW_GOV_BRIEFING_INTERVAL_S`. O mesmo assunto não volta enquanto o dado não muda (outra semana, outra pesquisa, outro projeto). Esgotados os assuntos, a assessoria fica quieta.
+4. **Responder:** responda o SMS ("pode orientar contra"): o assessor sabe do que falou, porque o aviso entra no histórico da conversa.
+5. **Offline ou sem celular:** saia do jogo; nenhum aviso é enfileirado. Com `LW_GOV_PRESENCE_ENABLED=false`, nada. **Ponte fora:** pare o recurso por mais de 5 min com o governador marcado online; ao voltar, nenhum aviso velho chega (o comando expira).
+6. **Banco:** cada aviso é um `phone.send_message` em `bridge_commands` com `idempotency_key` `gov:briefing:<id do governador>:<assunto>` (ex.: `poll:2027-W02`) e `deadline` de 5 min, e uma linha em `npc_proactive_messages` (canal `gov_briefing`).
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

@@ -22,6 +22,37 @@ export interface ServedPrincipal {
   sex?: 'f' | 'm';
 }
 
+/** Titular de um cargo, lido do mandato ativo. */
+export interface OfficeHolder {
+  citizen_id: string;
+  kind: 'player' | 'npc';
+  /** citizenid do Qbox (só jogador). */
+  qbox_citizenid: string | null;
+  sex?: 'f' | 'm';
+}
+
+/**
+ * Quem ocupa o cargo agora: o titular do mandato ATIVO mais recente. É a única leitura de "quem é o
+ * governador em exercício" (equipe, assessoria, imprensa e fama passam por aqui).
+ */
+export async function currentHolder(client: Pick<PoolClient, 'query'>, office: string = GOVERNOR_OFFICE): Promise<OfficeHolder | null> {
+  const { rows } = await client.query<{ id: string; kind: 'player' | 'npc'; q: string | null; sex: 'f' | 'm' | null }>(
+    `SELECT c.id, c.kind, c.qbox_citizenid AS q, c.sex
+       FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id
+      WHERE m.office_code = $1 AND m.status = 'active'
+      ORDER BY m.started_virtual DESC LIMIT 1`,
+    [office],
+  );
+  const h = rows[0];
+  return h ? { citizen_id: h.id, kind: h.kind, qbox_citizenid: h.q, ...(h.sex ? { sex: h.sex } : {}) } : null;
+}
+
+/** O titular atual do cargo, se for `citizenId`; senão null. */
+export async function heldBy(client: Pick<PoolClient, 'query'>, office: string, citizenId: string): Promise<OfficeHolder | null> {
+  const h = await currentHolder(client, office);
+  return h?.citizen_id === citizenId ? h : null;
+}
+
 /** Rótulo-base do principal por cargo servido. */
 export const PRINCIPAL_BASE_LABEL: Record<string, string> = { [GOVERNOR_OFFICE]: 'governador' };
 
@@ -41,13 +72,9 @@ export async function servedPrincipal(client: Pick<PoolClient, 'query'>, npcId: 
   );
   const served = rows[0];
   if (!served) return null;
-  const holder = await client.query<{ sex: 'f' | 'm' | null }>(
-    `SELECT c.sex FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id
-      WHERE m.office_code = $1 AND m.status = 'active' AND m.holder_citizen_id = $2 LIMIT 1`,
-    [served.office, requesterId],
-  );
-  if (!holder.rows[0]) return null;
-  const sex = holder.rows[0].sex ?? undefined;
+  const holder = await heldBy(client, served.office, requesterId);
+  if (!holder) return null;
+  const sex = holder.sex;
   return {
     office: served.office,
     role: served.role,
