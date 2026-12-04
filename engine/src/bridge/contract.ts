@@ -354,11 +354,41 @@ export const commandPayloadSchemas = {
     distance_m: z.number().min(5).max(40).optional(),
     timeout_s: z.number().int().min(30).max(7200).optional(),
   }),
+  // extensão patrol (polícia física, Leva 1): viatura que patrulha uma rota em volta do jogador...
+  'npc.patrol': z.object({
+    citizen_id: z.uuid(),
+    task_id: z.uuid(),
+    waypoints: z.array(coordsSchema).min(2).max(8),
+    driving_style: z.enum(['normal', 'careful']).optional(),
+    timeout_s: z.number().int().min(30).max(7200).optional(),
+  }),
+  // ...e que aborda um alvo: um cidadão materializado, um jogador ou uma posição (exatamente um).
+  'npc.stop_target': z
+    .object({
+      citizen_id: z.uuid(),
+      task_id: z.uuid(),
+      target_citizen_id: z.uuid().optional(),
+      target_citizenid: cmdCitizenid.optional(),
+      coords: coordsSchema.optional(),
+      stop_distance_m: z.number().min(1).max(10).optional(),
+      siren: z.boolean().optional(),
+      flee_distance_m: z.number().min(20).max(200).optional(),
+      lose_sight_s: z.number().int().min(5).max(120).optional(),
+      timeout_s: z.number().int().min(30).max(900).optional(),
+    })
+    .refine(
+      (p) => [p.target_citizen_id, p.target_citizenid, p.coords].filter((v) => v !== undefined).length === 1,
+      'npc.stop_target: informe exatamente um alvo (target_citizen_id, target_citizenid ou coords)',
+    ),
 } as const;
 
 export type CommandType = keyof typeof commandPayloadSchemas;
 export type CommandPayload<T extends CommandType> = z.infer<(typeof commandPayloadSchemas)[T]>;
 export const COMMAND_TYPES = Object.keys(commandPayloadSchemas) as CommandType[];
+
+/** Desfecho físico de npc.stop_target (extensão patrol): os três são `ok`; falha física é `failed`. */
+export const STOP_OUTCOMES = ['stopped', 'target_fled', 'lost_sight'] as const;
+export type StopOutcome = (typeof STOP_OUTCOMES)[number];
 
 export const COMMAND_RESULT_STATUSES = ['ok', 'failed', 'rejected'] as const;
 export type CommandResultStatus = (typeof COMMAND_RESULT_STATUSES)[number];
@@ -406,6 +436,17 @@ export const commandResultDataSchemas = {
   'money.pay_player': z.looseObject({ paid: z.boolean(), ...uncertainFlag }),
   'gov.panel': z.looseObject({ shown: z.boolean() }),
   'npc.escort_follow': z.looseObject({
+    coords: coordsSchema.optional(),
+    heading: heading.optional(),
+    distance_m: z.number().nonnegative().optional(),
+  }),
+  'npc.patrol': z.looseObject({
+    coords: coordsSchema.optional(),
+    heading: heading.optional(),
+    laps: z.number().int().nonnegative().optional(),
+  }),
+  'npc.stop_target': z.looseObject({
+    outcome: z.enum(STOP_OUTCOMES),
     coords: coordsSchema.optional(),
     heading: heading.optional(),
     distance_m: z.number().nonnegative().optional(),

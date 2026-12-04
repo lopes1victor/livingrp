@@ -10,6 +10,8 @@ import type { EngineMetrics } from '../observability/metrics.js';
 import type { DensityWatch, PhysicalDensity } from '../tasks/density.js';
 import { adminMetrics } from './admin/metrics.js';
 import { populationAdmin } from './admin/population.js';
+import { policeAdmin } from './admin/police.js';
+import { PATROL_CAPABILITY } from '../domain/police/patrol.js';
 import { worldListings } from './admin/world-listings.js';
 import type { AdminRateLimitOptions } from './plugins/admin-auth.js';
 import { adminRoutes } from './routes/admin.js';
@@ -20,7 +22,7 @@ import { bridgeRoutes } from './routes/bridge.js';
 import { healthRoutes } from './routes/health.js';
 
 export interface AppDeps {
-  config: Pick<Config, 'LW_BRIDGE_TOKEN' | 'LW_ADMIN_TOKEN'>;
+  config: Pick<Config, 'LW_BRIDGE_TOKEN' | 'LW_ADMIN_TOKEN'> & Partial<Pick<Config, 'LW_POLICE_PATROL_ENABLED' | 'LW_BRIDGE_CAPABILITIES'>>;
   pool: Pool;
   logger: Logger;
   /** Relógio virtual (health e carimbo dos eventos). Sem ele, health lê world_clock. */
@@ -101,7 +103,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       token: deps.config.LW_ADMIN_TOKEN,
       pool: deps.pool,
       // Leitura de eventos, tarefas e comandos (#10, #26) pelo gancho de extensões.
-      extensions: [worldListings, adminMetrics(deps.metrics, deps.physical ? { physical: deps.physical } : {}), populationAdmin],
+      // A abordagem só existe com a patrulha ligada e a ponte com `patrol` (senão ninguém avança a ordem: 404).
+      extensions: [
+        worldListings,
+        adminMetrics(deps.metrics, deps.physical ? { physical: deps.physical } : {}),
+        populationAdmin,
+        ...(deps.config.LW_POLICE_PATROL_ENABLED && deps.config.LW_BRIDGE_CAPABILITIES?.includes(PATROL_CAPABILITY) ? [policeAdmin] : []),
+      ],
       ...(deps.adminRateLimit ? { rateLimit: deps.adminRateLimit } : {}),
     });
   }

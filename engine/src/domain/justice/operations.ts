@@ -22,6 +22,7 @@ import { writeMemory } from '../memory/repository.js';
 import { stableUuid } from '../population/random.js';
 import { publicRoleOf } from '../relations/SocialActRules.js';
 import { effectiveTemperament } from '../relations/temperament.js';
+import { officerFreeSql } from '../police/availability.js';
 import { pgRoutineGuards } from '../routine/guards.js';
 import { DEFAULT_TRAVEL, travelSeconds, type TravelParams } from '../routine/plan.js';
 import {
@@ -133,13 +134,16 @@ async function stationFor(client: PoolClient, region: string | null): Promise<st
   return rows[0]?.id ?? null;
 }
 
-/** Policiais disponíveis (ocupação policial vigente, vivos, individuais, soltos), por id. */
+/**
+ * Policiais disponíveis (ocupação policial vigente, vivos, individuais, soltos e fora da patrulha
+ * física: filtro comum de src/domain/police/availability.ts), por id.
+ */
 async function availableOfficers(client: PoolClient, exclude: string, preferred: string | undefined, max: number): Promise<string[]> {
   const { rows } = await client.query<{ id: string; titles: string[] }>(
     `SELECT c.id, array_agg(o.title) AS titles
        FROM citizens c JOIN occupations o ON o.citizen_id = c.id AND o.valid_to IS NULL
       WHERE c.kind = 'npc' AND c.status = 'alive' AND c.population_tier = 'individual' AND c.id <> $1
-        AND NOT EXISTS (SELECT 1 FROM custody k WHERE k.citizen_id = c.id AND k.status IN ('booking', 'remand', 'serving', 'escaped'))
+        AND ${officerFreeSql('c.id')}
       GROUP BY c.id ORDER BY c.id`,
     [exclude],
   );
