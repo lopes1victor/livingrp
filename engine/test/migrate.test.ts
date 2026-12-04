@@ -78,6 +78,7 @@ const EXPECTED_TABLES = [
   'motorcade_members',
   'motorcade_transitions',
   'motorcades',
+  'npc_proactive_messages',
   'occupations',
   'offices',
   'opinion_snapshots',

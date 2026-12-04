@@ -7,6 +7,7 @@ import { getBalance } from '../ledger/index.js';
 import { AREAS, type Area } from './options.js';
 import { readPoll } from './panel.js';
 import { treasuryAccountId } from './seed.js';
+import { isolated, lastProactiveAt, PROACTIVE_DEADLINE_S, recordProactive, sentSubjects } from './proactive.js';
 import { fiscalParamsFor, spendOf } from './treasury.js';
 
 type Db = Pick<PoolClient, 'query'>;
@@ -23,18 +24,24 @@ type Db = Pick<PoolClient, 'query'>;
  *  - caixa do estado (saldo do tesouro e a última semana fechada);
  *  - pesquisa (saldo de aprovação ponderado pelas coortes e a pior região);
  *  - verba da semana de uma área (pelo secretário da área).
- * O assunto sai em rodízio pela contagem de avisos já mandados a este governador (determinístico; não
- * repete o mesmo seguido quando há mais de um). O texto sempre trata o destinatário como governador.
- * Nada de dado de outro jogador: só agregados do estado e nomes de NPCs com cargo público.
+ * Cada assunto tem uma versão do dado (`bill:<id>:voting`, `poll:<semana>`, `area:<semana>:<área>`,
+ * `treasury:<semana>`...): o aviso sai uma vez por versão (npc_proactive_messages, migração 0048), o
+ * primeiro ainda não mandado, na ordem da lista. O texto trata o destinatário como governador ou
+ * governadora, pelo cadastro. Nada de dado de outro jogador: só agregados do estado e nomes de NPCs
+ * com cargo público.
  *
  * Quem manda precisa de número no diretório da ponte: no boot (ensureAdvisorPhones) o vice e os
  * secretários sem número ganham o número fixo do cargo (5550100200 em diante), se ele estiver livre.
  * O SMS é um phone.send_message comum (a resposta do governador cai no agente do NPC, como sempre),
- * com idempotency_key `gov:briefing:<governador>:<n>` e caused_by `tick:...`.
+ * com idempotency_key `gov:briefing:<governador>:<assunto>`, caused_by `tick:...` e prazo real curto
+ * (PROACTIVE_DEADLINE_S): com a ponte fora, o aviso expira em vez de chegar junto com outros. A linha
+ * em npc_proactive_messages põe o aviso no histórico da conversa do NPC com o governador.
+ * Roda no tick rápido (o intervalo é em segundos reais), isolada num savepoint.
  */
 
 export const BRIEFING_KEY_PREFIX = 'gov:briefing:';
 export const BRIEFING_TICK = 'gov:briefing';
+export const BRIEFING_CHANNEL = 'gov_briefing';
 export const DEFAULT_BRIEFING_INTERVAL_S = 1200;
 
 /** Número fixo de cada cargo da assessoria (diretório da ponte, ^5550\d{6}$). */
@@ -66,6 +73,8 @@ export interface Advisor {
 
 export interface BriefingTopic {
   key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'treasury' | 'approval' | `area_budget:${Area}`;
+  /** Versão do dado: o aviso sai uma vez por assunto (o pedido do deputado e a votação do mesmo PL dividem um). */
+  subject: string;
   /** Cargo de quem manda. */
   office: string;
   /** Texto sem a apresentação ("Governador, aqui é ..."). */
@@ -76,6 +85,7 @@ export interface GovernorContact {
   citizen_id: string;
   citizenid: string;
   phone: string;
+  sex?: 'f' | 'm';
 }
 
 const usd = (cents: number) => `$${Math.round(cents / 100).toLocaleString('en-US')}`;
@@ -90,9 +100,12 @@ function lowerFirst(s: string): string {
   return s.length > 0 ? s[0]!.toLowerCase() + s.slice(1) : s;
 }
 
-/** Texto completo do SMS: apresentação para o governador + assunto. */
-export function briefingText(advisor: Pick<Advisor, 'name' | 'role'>, topic: Pick<BriefingTopic, 'body'>): string {
-  return `Governador, aqui é ${advisor.name}, ${advisor.role}. ${topic.body}`;
+/** "Governador" ou "Governadora", pelo sexo do cadastro. */
+export const governorTitle = (sex?: 'f' | 'm' | null) => (sex === 'f' ? 'Governadora' : 'Governador');
+
+/** Texto completo do SMS: apresentação para o governador (ou governadora) + assunto. */
+export function briefingText(advisor: Pick<Advisor, 'name' | 'role'>, topic: Pick<BriefingTopic, 'body'>, sex?: 'f' | 'm' | null): string {
+  return `${governorTitle(sex)}, aqui é ${advisor.name}, ${advisor.role}. ${topic.body}`;
 }
 
 const PLAYER_NUMBER = /^\d{3,15}$/;
@@ -103,8 +116,8 @@ const NPC_NUMBER = /^5550\d{6}$/;
  * npwd é o do último player.loaded (a ponte manda o do Qbox) ou, sem ele, o do último SMS que ele mandou.
  */
 export async function governorContact(client: Db): Promise<GovernorContact | null> {
-  const { rows } = await client.query<{ id: string; q: string | null }>(
-    `SELECT c.id, c.qbox_citizenid AS q
+  const { rows } = await client.query<{ id: string; q: string | null; sex: 'f' | 'm' | null }>(
+    `SELECT c.id, c.qbox_citizenid AS q, c.sex
        FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id
       WHERE m.office_code = 'state.governor' AND m.status = 'active' AND c.kind = 'player'
       ORDER BY m.started_virtual DESC LIMIT 1`,
@@ -129,7 +142,7 @@ export async function governorContact(client: Db): Promise<GovernorContact | nul
     phone = (sms.rows[0]?.phone ?? '').replace(/[\s\-().+]/g, '');
   }
   if (!PLAYER_NUMBER.test(phone) || NPC_NUMBER.test(phone)) return null;
-  return { citizen_id: g.id, citizenid: g.q, phone };
+  return { citizen_id: g.id, citizenid: g.q, phone, ...(g.sex ? { sex: g.sex } : {}) };
 }
 
 /** Assessores com mandato ativo e número (vice e secretários), por cargo. */
@@ -170,22 +183,23 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
   const vice = 'state.vice_governor';
 
   const voting = (
-    await client.query<{ number: number; title: string; deadline: Date; author_ref: string }>(
-      `SELECT number, title, voting_deadline_virtual AS deadline, author_ref FROM bills
+    await client.query<{ id: string; number: number; title: string; deadline: Date; author_ref: string }>(
+      `SELECT id, number, title, voting_deadline_virtual AS deadline, author_ref FROM bills
         WHERE status = 'voting' ORDER BY voting_deadline_virtual, number LIMIT 1`,
     )
   ).rows[0];
   if (voting) {
     out.push({
       key: 'bill_voting',
+      subject: `bill:${voting.id}:voting`,
       office: vice,
       body: `O PL ${voting.number}, "${voting.title}", está em votação na Assembleia e fecha ${when(voting.deadline)}. Quer orientar a base?`,
     });
   }
 
   const passed = (
-    await client.query<{ number: number; title: string; deadline: Date | null }>(
-      `SELECT number, title, sanction_deadline_virtual AS deadline FROM bills
+    await client.query<{ id: string; number: number; title: string; deadline: Date | null }>(
+      `SELECT id, number, title, sanction_deadline_virtual AS deadline FROM bills
         WHERE status = 'passed' ORDER BY sanction_deadline_virtual NULLS LAST, number LIMIT 1`,
     )
   ).rows[0];
@@ -193,6 +207,7 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
     const until = passed.deadline ? ` até ${when(passed.deadline)}` : '';
     out.push({
       key: 'bill_sanction',
+      subject: `bill:${passed.id}:passed`,
       office: vice,
       body: `O PL ${passed.number}, "${passed.title}", passou na Assembleia e espera a sua sanção ou veto${until}.`,
     });
@@ -200,8 +215,8 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
 
   // Pedido de deputado: o autor (deputado com mandato ativo) de um projeto em votação pede apoio.
   const ask = (
-    await client.query<{ number: number; title: string; name: string; party: string }>(
-      `SELECT b.number, b.title, btrim(c.first_name || ' ' || c.last_name) AS name, p.name AS party
+    await client.query<{ id: string; number: number; title: string; name: string; sex: 'f' | 'm' | null; party: string }>(
+      `SELECT b.id, b.number, b.title, btrim(c.first_name || ' ' || c.last_name) AS name, c.sex, p.name AS party
          FROM bills b
          JOIN mandates m ON b.author_ref = 'mandate:' || m.id::text AND m.status = 'active'
          JOIN offices o ON o.code = m.office_code AND o.kind = 'deputy'
@@ -211,10 +226,13 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
     )
   ).rows[0];
   if (ask) {
-    out.push({
+    const female = ask.sex === 'f';
+    // Mesmo assunto da votação do PL: um aviso só por projeto em votação (o pedido, quando há, vem antes).
+    out.unshift({
       key: 'deputy_request',
+      subject: `bill:${ask.id}:voting`,
       office: vice,
-      body: `O deputado ${ask.name} (${ask.party}) me ligou pedindo o seu apoio ao PL ${ask.number}, "${ask.title}". O que eu digo a ele?`,
+      body: `${female ? 'A deputada' : 'O deputado'} ${ask.name} (${ask.party}) me ligou pedindo o seu apoio ao PL ${ask.number}, "${ask.title}". O que eu digo a ${female ? 'ela' : 'ele'}?`,
     });
   }
 
@@ -223,8 +241,9 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
     const balance = (await getBalance(client as PoolClient, { account_id: await treasuryAccountId(client as PoolClient) })).balance_cents;
     out.push({
       key: 'treasury',
+      subject: `treasury:${closed.week}`,
       office: vice,
-      body: `O caixa do estado fechou a semana ${closed.week} com ${usd(Number(balance))}.`,
+      body: `O caixa do estado está com ${usd(Number(balance))} (última semana fechada: ${closed.week}).`,
     });
   }
 
@@ -235,6 +254,7 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
     const region = worst ? (await client.query<{ name: string }>('SELECT name FROM regions WHERE code = $1', [worst[0]])).rows[0]?.name ?? worst[0] : null;
     out.push({
       key: 'approval',
+      subject: `poll:${poll.week}`,
       office: vice,
       body:
         `A pesquisa da semana ${poll.week} dá saldo de aprovação de ${sign(poll.overall)} para o governo.` +
@@ -242,12 +262,14 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
     });
   }
 
-  const fiscal = await fiscalParamsFor(client, weekOf(vt).period);
+  const week = weekOf(vt).period;
+  const fiscal = await fiscalParamsFor(client, week);
   if (fiscal) {
     const spend = spendOf(fiscal);
     for (const a of AREAS) {
       out.push({
         key: `area_budget:${a}`,
+        subject: `area:${week}:${a}`,
         office: `state.secretary.${a}`,
         body: `A ${AREA_NAME[a]} tem ${usd(spend[a])} de verba nesta semana (${(fiscal.shares_bps[a] / 100).toFixed(2).replace('.', ',')}% do gasto). Precisa de alguma coisa da secretaria?`,
       });
@@ -268,7 +290,7 @@ export class GovBriefing {
 
   /**
    * Uma passada: manda no máximo um aviso, se o governador está online, o último aviso tem mais de
-   * intervalS segundos reais e há assunto com assessor de número. Devolve o comando (ou null).
+   * intervalS segundos reais e há assunto ainda não mandado com assessor de número. Devolve o comando.
    */
   async step(client: PoolClient, vt: Date, causedBy: string, enqueue: (c: EnqueueInput) => void): Promise<EnqueueInput | null> {
     if (!this.deps.cfg.enabled) return null;
@@ -276,34 +298,47 @@ export class GovBriefing {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:briefing'))`);
     const gov = await governorContact(client);
     if (!gov) return null;
-    const prefix = `${BRIEFING_KEY_PREFIX}${gov.citizen_id}:`;
-    const last = (
-      await client.query<{ n: number; recent: boolean }>(
-        `SELECT count(*)::int AS n, coalesce(bool_or(issued_at > $3::timestamptz - make_interval(secs => $2)), false) AS recent
-           FROM bridge_commands WHERE type = 'phone.send_message' AND starts_with(idempotency_key, $1)`,
-        [prefix, this.deps.cfg.intervalS, (this.deps.now ?? (() => new Date()))()],
-      )
-    ).rows[0]!;
-    if (last.recent) return null;
+    const now = (this.deps.now ?? (() => new Date()))();
+    const last = await lastProactiveAt(client, BRIEFING_CHANNEL, gov.citizen_id);
+    if (last && now.getTime() - last.getTime() < this.deps.cfg.intervalS * 1000) return null;
     const team = await advisors(client);
     const topics = (await briefingTopics(client, vt)).filter((t) => team.has(t.office));
-    if (topics.length === 0) return null;
-    const topic = topics[last.n % topics.length]!;
+    const done = await sentSubjects(client, BRIEFING_CHANNEL, gov.citizen_id, topics.map((t) => t.subject));
+    const topic = topics.find((t) => !done.has(t.subject));
+    if (!topic) return null;
     const from = team.get(topic.office)!;
+    const text = briefingText(from, topic, gov.sex);
+    const key = `${BRIEFING_KEY_PREFIX}${gov.citizen_id}:${topic.subject}`;
+    const fresh = await recordProactive(client, {
+      channel: BRIEFING_CHANNEL,
+      npcId: from.citizen_id,
+      toId: gov.citizen_id,
+      subject: topic.subject,
+      text,
+      commandKey: key,
+      virtualTime: vt,
+      sentAt: now,
+      causedBy,
+    });
+    if (!fresh) return null;
     const cmd: EnqueueInput<'phone.send_message'> = {
       type: 'phone.send_message',
-      payload: { from_number: from.phone, to_citizenid: gov.citizenid, to_number: gov.phone, text: briefingText(from, topic) },
+      payload: { from_number: from.phone, to_citizenid: gov.citizenid, to_number: gov.phone, text },
       causedBy,
-      idempotencyKey: `${prefix}${last.n + 1}`,
+      idempotencyKey: key,
+      deadline: new Date(now.getTime() + PROACTIVE_DEADLINE_S * 1000),
     };
     enqueue(cmd as EnqueueInput);
-    this.deps.logger.info({ topic: topic.key, office: topic.office, caused_by: causedBy }, 'governo: assessoria mandou aviso ao governador');
+    this.deps.logger.info({ topic: topic.key, subject: topic.subject, office: topic.office, caused_by: causedBy }, 'governo: assessoria mandou aviso ao governador');
     return cmd as EnqueueInput;
   }
 
+  /** Tick rápido (o intervalo é em segundos reais); num savepoint, para um erro não travar o tick. */
   register(ticks: TickRegistry): void {
-    ticks.register('slow', BRIEFING_TICK, async (ctx) => {
-      await this.step(ctx.client, ctx.virtualTime, ctx.causedBy, (c) => ctx.enqueueCommand(c));
+    ticks.register('fast', BRIEFING_TICK, async (ctx) => {
+      const cmds: EnqueueInput[] = [];
+      await isolated(ctx.client, 'gov_briefing', ctx.log, () => this.step(ctx.client, ctx.virtualTime, ctx.causedBy, (c) => cmds.push(c)));
+      for (const c of cmds) ctx.enqueueCommand(c);
     });
   }
 }

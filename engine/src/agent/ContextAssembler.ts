@@ -26,6 +26,9 @@ export const DIALOGUE_WINDOW_MINUTES = 120;
  * mensagem de entrada e da resposta enfileirada de cada decisão, da mais antiga para a mais nova.
  * Leitura única do histórico do par: o parser (contexto do turno) e o LlmReplyComposer (resposta
  * de uma decisão já gravada, que passa `excludeDecisionId` para não ler a própria mensagem).
+ * Entram também as mensagens que o NPC mandou ao solicitante por iniciativa própria (assessoria,
+ * imprensa: npc_proactive_messages, migração 0048), na mesma janela: quando o contato responde a um
+ * aviso, o NPC sabe o que perguntou.
  */
 export async function readRecentDialogue(
   client: PoolClient,
@@ -45,13 +48,27 @@ export async function readRecentDialogue(
       LIMIT $3`,
     [npcId, requesterId, DIALOGUE_TURNS, nowVirtual, DIALOGUE_WINDOW_MINUTES, opts.excludeDecisionId ?? null],
   );
-  const turns: DialogueTurn[] = [];
+  const proactive = await client.query<{ at: Date; text: string }>(
+    `SELECT virtual_time AS at, text FROM npc_proactive_messages
+      WHERE npc_citizen_id = $1 AND to_citizen_id = $2
+        AND virtual_time > $4::timestamptz - make_interval(mins => $5) AND virtual_time <= $4::timestamptz
+      ORDER BY virtual_time DESC, id DESC LIMIT $3`,
+    [npcId, requesterId, DIALOGUE_TURNS, nowVirtual, DIALOGUE_WINDOW_MINUTES],
+  );
+  const turns: Array<DialogueTurn & { t: number; o: number }> = [];
+  let o = 0;
   for (const r of rows.reverse()) {
     const at = r.at.toISOString();
-    if (r.inbound) turns.push({ from: 'contact', text: r.inbound.slice(0, 300), at });
-    if (r.reply) turns.push({ from: 'npc', text: r.reply.slice(0, 300), at });
+    if (r.inbound) turns.push({ from: 'contact', text: r.inbound.slice(0, 300), at, t: r.at.getTime(), o: o++ });
+    if (r.reply) turns.push({ from: 'npc', text: r.reply.slice(0, 300), at, t: r.at.getTime(), o: o++ });
   }
-  return turns;
+  for (const r of proactive.rows.reverse()) {
+    // O aviso vem antes de uma decisão do mesmo instante (foi ele que puxou a conversa).
+    turns.push({ from: 'npc', text: r.text.slice(0, 300), at: r.at.toISOString(), t: r.at.getTime(), o: o++ - 1_000_000 });
+  }
+  if (proactive.rows.length === 0) return turns.map(({ t: _t, o: _o, ...d }) => d);
+  turns.sort((a, b) => a.t - b.t || a.o - b.o);
+  return turns.slice(-2 * DIALOGUE_TURNS).map(({ t: _t, o: _o, ...d }) => d);
 }
 
 /**

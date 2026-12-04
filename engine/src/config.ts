@@ -283,7 +283,8 @@ export const configFields = z
       .transform((v) => v === 'true' || v === '1'),
     // Presença do governador (assessoria ativa): o vice e os secretários mandam SMS ao governador
     // (jogador em exercício, online) com assunto real do estado, no máximo um a cada
-    // LW_GOV_BRIEFING_INTERVAL_S segundos reais. LIGADO por padrão; só vale com LW_GOV_ENABLED.
+    // LW_GOV_BRIEFING_INTERVAL_S segundos reais (conferido no tick rápido). LIGADO por padrão; só vale
+    // com LW_GOV_ENABLED.
     LW_GOV_PRESENCE_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('true')
