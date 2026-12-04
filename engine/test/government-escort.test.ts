@@ -209,13 +209,22 @@ describe('regra de carros (escortCars)', () => {
     expect(escortCars({ ...RULE, threshold_a_cents: 0, threshold_b_cents: 0 }, 1)).toBe(2);
   });
 
-  it('o seed --gov dá verba de segurança na W02 (semana inicial do tesouro, ainda aberta: vale a lei) e nenhuma na W01', async () => {
+  it('o seed --gov dá verba de segurança na W02 (semana inicial do tesouro, ainda aberta: vale a lei)', async () => {
     const w2 = await securityBudget(pool, PLAY_VT);
     const fiscal = (await fiscalParamsFor(pool, '2027-W02'))!;
     expect(w2).toEqual({ week: '2027-W02', weekly_cents: spendOf(fiscal).security, initial_week: true, revenue_cents: null });
     expect(w2.weekly_cents).toBeGreaterThan(0);
+  });
+
+  it('semana do seed, antes da 1ª lei (W01): vale a lei da semana inicial e a escolta sai com carros', async () => {
+    // O seed grava a 1ª linha de fiscal_params para a semana SEGUINTE (W02); a W01 não tem lei.
+    expect(await fiscalParamsFor(pool, '2027-W01')).toBeNull();
+    const first = (await fiscalParamsFor(pool, '2027-W02'))!;
     const w1 = await securityBudget(pool, SEED_VT);
-    expect(w1).toMatchObject({ week: '2027-W01', weekly_cents: 0 });
+    expect(w1).toEqual({ week: '2027-W01', weekly_cents: spendOf(first).security, initial_week: false, revenue_cents: null });
+    expect(escortCars(RULE, w1.weekly_cents)).toBeGreaterThan(0);
+    // o fechamento do tesouro não muda: nenhuma semana fechada antes da inicial
+    expect(Number((await pool.query(`SELECT count(*) AS n FROM gov_treasury_weeks WHERE week < '2027-W02'`)).rows[0].n)).toBe(0);
   });
 
   it('ponte: a escolta depende da capacidade `escort` por nome, não do número do contrato', () => {
