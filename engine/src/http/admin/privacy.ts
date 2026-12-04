@@ -130,7 +130,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   // from_number é número de NPC (§4), público no jogo; o do jogador e o texto não.
   'phone.send_message': { show: ['from_number', 'to_citizenid'], hide: ['to_number', 'text'] },
   'phone.suggest_contact': { show: ['to_citizenid', 'number', 'display_name', 'avatar_url'], hide: [] },
-  'npc.say': { show: ['npc_citizen_id', 'to_citizenid', 'tone'], hide: ['text'] },
+  'npc.say': { show: ['npc_citizen_id', 'to_citizenid', 'tone', 'speaker_name'], hide: ['text'] },
   // reason é texto (ex.: "salário de Fulano"): sempre mascarado.
   'money.charge_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },

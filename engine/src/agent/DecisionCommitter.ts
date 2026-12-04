@@ -309,14 +309,27 @@ export function replyCommand(
   addr: SendAddress,
   text: string,
   tone: SpeechTone = 'neutro',
+  speakerName?: string | null,
 ): Pick<EnqueueInput, 'type' | 'payload'> {
   if (channel === 'presencial') {
-    return { type: 'npc.say', payload: { npc_citizen_id: npcId, to_citizenid: addr.to_citizenid, text: sanitizeCaption(text), tone } };
+    const name = speakerLabel(speakerName);
+    return {
+      type: 'npc.say',
+      payload: { npc_citizen_id: npcId, to_citizenid: addr.to_citizenid, text: sanitizeCaption(text), tone, ...(name ? { speaker_name: name } : {}) },
+    };
   }
   return { type: 'phone.send_message', payload: { ...addr, text } };
 }
 
 type SendAddress = { from_number: string; to_citizenid: string; to_number: string };
+
+/** Nome do NPC para a legenda (npc.say.speaker_name): uma linha, sem códigos do GTA, até 64; vazio = nenhum. */
+function speakerLabel(name: string | null | undefined): string | null {
+  if (typeof name !== 'string') return null;
+  const n = sanitizeCaption(name); // tira os códigos do GTA e junta espaços e quebras de linha
+  if (n === '' || n === '...') return null;
+  return Array.from(n).slice(0, 64).join('').trim() || null;
+}
 
 /**
  * Normaliza e valida o destinatário da resposta contra o contrato de phone.send_message
@@ -521,7 +534,7 @@ export class AgentService {
         const reply = selectReply(row.decision, ctx, t.composed?.source === 'llm' ? t.composed.text : undefined);
         await this.send(client, {
           // Contrato v0.2: to_number = número npwd de quem escreveu (responde no mesmo fio); conversa-presencial: presencial.
-          ...replyCommand(t.channel, row.citizen_id, { from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number }, reply.text, t.tone),
+          ...replyCommand(t.channel, row.citizen_id, { from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number }, reply.text, t.tone, t.npc_name),
           causedBy: `decision:${decisionId}`,
           idempotencyKey: `decision:${decisionId}:reply`,
         });
@@ -667,10 +680,10 @@ export class AgentService {
 
     // NPC da conversa: pelo UUID (presencial sem número; o motor já completou to_number na ingestão)
     // ou pelo número (SMS).
-    const npc = await client.query<{ id: string; population_tier: string | null; phone_number: string | null }>(
+    const npc = await client.query<{ id: string; population_tier: string | null; phone_number: string | null; first_name: string }>(
       msg.to_citizen_id
-        ? `SELECT id, population_tier, phone_number FROM citizens WHERE kind = 'npc' AND id = $1`
-        : `SELECT id, population_tier, phone_number FROM citizens WHERE kind = 'npc' AND phone_number = $1`,
+        ? `SELECT id, population_tier, phone_number, first_name FROM citizens WHERE kind = 'npc' AND id = $1`
+        : `SELECT id, population_tier, phone_number, first_name FROM citizens WHERE kind = 'npc' AND phone_number = $1`,
       [msg.to_citizen_id ?? msg.to_number],
     );
     const npcId = npc.rows[0]?.id;
@@ -699,7 +712,7 @@ export class AgentService {
       const addr = replyAddressFor(channel, npcPhone, msg.from_citizenid, msg.from_number);
       if (addr) {
         await this.send(client, {
-          ...replyCommand(channel, npcId, addr, AGGREGATED_REPLY, 'recusar'),
+          ...replyCommand(channel, npcId, addr, AGGREGATED_REPLY, 'recusar', npc.rows[0]!.first_name),
           causedBy: `event:${eventId}`,
           idempotencyKey: `event:${eventId}:npc_aggregated`,
         });

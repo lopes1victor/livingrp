@@ -226,6 +226,8 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 4. Com o passageiro a bordo: "para aqui", "cancela", "anda logo" e "quanto falta?" funcionam como no SMS; a resposta vem em legenda, não em SMS.
 5. Resposta longa quebra em várias legendas em sequência.
 6. **Sem número:** com um personagem sem celular (ou um NPC que não está no diretório, ex.: um segurança da escolta), `/falar` "oi" perto dele: a resposta vem em legenda igual. No banco, o `phone.message.inbound` traz `to_citizen_id` (e `to_number` preenchido pelo motor quando o NPC tem número).
+7. **Nome na legenda:** com um NPC fora do diretório da ponte (ex.: um segurança da escolta), a legenda sai "Nome: ..." com o primeiro nome do NPC no motor (o `npc.say` traz `speaker_name`).
+8. **Quem responde:** dentro do carro do Carlos, com um segurança a pé colado na janela, `/falar`: a caixa é "Falar com Carlos" (o NPC do seu carro ganha). A pé, entre dois NPCs no alcance, vire a câmera para um deles e `/falar`: a conversa abre com o que está na frente da câmera, mesmo que o outro esteja mais perto.
 
 ### 3.y Expressividade do NPC (boca, rosto, olhar e gesto)
 

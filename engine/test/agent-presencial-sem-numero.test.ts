@@ -2,14 +2,16 @@
 // to_citizen_id e os números são opcionais (NPC fora do diretório da ponte, jogador sem celular). A
 // ingestão completa to_number com o número do NPC (o UUID manda); o turno resolve o NPC pelo UUID,
 // responde por npc.say só com o citizenid e, com NPC sem número, a fila corre na raia do UUID. Fora do
-// presencial os dois números continuam obrigatórios; sem a capacidade talk e sem número, não há
-// como responder (ignorada).
+// presencial os dois números continuam obrigatórios (e sem to_citizen_id); sem a capacidade talk e sem
+// número, não há como responder (ignorada). Task G: a fala leva o nome do NPC (speaker_name), um número
+// velho da ponte nunca fica no evento de um NPC sem número, SMS e presencial no mesmo NPC mantêm a ordem
+// e a recomposição da resposta de um NPC sem número sai pelo npc.say.
 import { randomBytes, randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AgentService } from '../src/agent/DecisionCommitter.js';
 import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
-import { eventPayloadSchemas } from '../src/bridge/contract.js';
+import { commandPayloadSchemas, eventPayloadSchemas } from '../src/bridge/contract.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
@@ -34,6 +36,7 @@ let clock: VirtualClock;
 let notifier: PgCommandNotifier;
 let events: EventHandlerRegistry;
 let worker: AgentTurnWorker;
+let agent: AgentService;
 const ownWorkers: AgentTurnWorker[] = [];
 
 interface Npc {
@@ -142,7 +145,7 @@ beforeAll(async () => {
   const engine = new TaskEngine({ clock, logger });
   events = new EventHandlerRegistry();
   engine.register({ events, outbox: new CommandOutbox({ pool: db.pool, notifier, logger }), ticks: new TickRegistry() });
-  const agent = new AgentService({ pool: db.pool, clock, engine, logger, config: { talkEnabled: true } });
+  agent = new AgentService({ pool: db.pool, clock, engine, logger, config: { talkEnabled: true } });
   worker = new AgentTurnWorker({ pool: db.pool, agent, logger }, { pollMs: 60_000, concurrency: 4 });
   worker.register(events);
 });
@@ -175,6 +178,20 @@ describe('contrato: phone.message.inbound sem número', () => {
     expect(schema.safeParse({ from_citizenid: 'ABC1', from_number: '5551234', to_number: '5550100001', text: 'oi', channel: 'sms' }).success).toBe(true);
     expect(schema.safeParse({ from_citizenid: 'ABC1', to_number: '5550100001', text: 'oi', channel: 'sms' }).success).toBe(false);
   });
+  it('to_citizen_id só no presencial: no SMS é recusado mesmo com os dois números', () => {
+    expect(schema.safeParse({ from_citizenid: 'ABC1', from_number: '5551234', to_number: '5550100001', to_citizen_id: npc, text: 'oi' }).success).toBe(false);
+    expect(
+      schema.safeParse({ from_citizenid: 'ABC1', from_number: '5551234', to_number: '5550100001', to_citizen_id: npc, text: 'oi', channel: 'sms' }).success,
+    ).toBe(false);
+  });
+  it('npc.say: speaker_name opcional, uma linha, até 64 caracteres', () => {
+    const say = commandPayloadSchemas['npc.say'];
+    const base = { npc_citizen_id: npc, to_citizenid: 'ABC1', text: 'oi', tone: 'neutro' };
+    expect(say.safeParse(base).success).toBe(true);
+    expect(say.safeParse({ ...base, speaker_name: 'Carlos' }).success).toBe(true);
+    expect(say.safeParse({ ...base, speaker_name: 'Car\nlos' }).success).toBe(false);
+    expect(say.safeParse({ ...base, speaker_name: 'x'.repeat(65) }).success).toBe(false);
+  });
 });
 
 describe('conversa presencial sem número', () => {
@@ -190,7 +207,8 @@ describe('conversa presencial sem número', () => {
     expect(d!.reply_target).toMatchObject({ channel: 'presencial', to_citizenid: boss.citizenid, to_number: '' });
     const s = await says(npc);
     expect(s).toHaveLength(1);
-    expect(s[0]!.payload).toMatchObject({ npc_citizen_id: npc.id, to_citizenid: boss.citizenid });
+    // o nome do NPC vai junto: a ponte usa na legenda quando ele não está no diretório dela
+    expect(s[0]!.payload).toMatchObject({ npc_citizen_id: npc.id, to_citizenid: boss.citizenid, speaker_name: 'Carlos' });
     expect(await sms(npc)).toEqual([]);
   });
 
@@ -220,6 +238,67 @@ describe('conversa presencial sem número', () => {
     const [da] = await decisionOf(a.id);
     expect(da!.reply_target).toMatchObject({ from_number: '', to_number: '', to_citizenid: boss.citizenid });
     expect(await says(npc)).toHaveLength(2);
+  });
+
+  it('NPC sem número com um número velho da ponte: o to_number sai do evento e nada cai na fila do dono do número', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ phone: false, employer: boss.id });
+    const other = await newNpc({ employer: boss.id });
+    const ev = talk(npc, boss, 'oi Carlos, tudo bem?', { to_number: other.phone });
+    await send(ev);
+    const p = (await stored(ev.id))!;
+    expect(p.to_citizen_id).toBe(npc.id);
+    expect(p.to_number).toBeUndefined();
+    const [d] = await decisionOf(ev.id);
+    expect(d!.reply_target).toMatchObject({ to_number: '', to_citizenid: boss.citizenid });
+    expect(await says(npc)).toHaveLength(1);
+    expect(await says(other)).toEqual([]);
+    expect(await sms(other)).toEqual([]);
+  });
+
+  it('SMS e presencial no mesmo NPC, no mesmo lote: as respostas saem na ordem das mensagens', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ employer: boss.id });
+    const first = {
+      id: randomUUID(),
+      type: 'phone.message.inbound',
+      occurred_at: new Date().toISOString(),
+      payload: { from_citizenid: boss.citizenid, from_number: '5551234', to_number: npc.phone, text: 'oi Carlos, tudo bem?', has_embed: false },
+    };
+    const second = talk(npc, boss, 'bom dia, Carlos');
+    const third = { ...first, id: randomUUID(), payload: { ...first.payload, text: 'Carlos, tá por aí?' } };
+    const r = await ingestEvents({ pool: db.pool, registry: events, logger, clock }, [first, second, third]);
+    expect(r.rejected).toEqual([]);
+    await worker.drain();
+    // a fala presencial entrou na fila do número do NPC (a mesma do SMS)
+    expect((await stored(second.id))!.to_number).toBe(npc.phone);
+    const order = (
+      await db.pool.query<{ inbound_event_id: string }>(
+        `SELECT d.inbound_event_id FROM bridge_commands b JOIN agent_decisions d ON b.idempotency_key = 'decision:' || d.id || ':reply'
+          WHERE d.citizen_id = $1 ORDER BY b.seq`,
+        [npc.id],
+      )
+    ).rows.map((x) => x.inbound_event_id);
+    expect(order).toEqual([first.id, second.id, third.id]);
+    expect(await says(npc)).toHaveLength(1);
+    expect(await sms(npc)).toHaveLength(2);
+  });
+
+  it('recomposição da resposta de um NPC sem número (2ª transação): npc.say com o nome, sem números', async () => {
+    const boss = await newPlayer();
+    const npc = await newNpc({ phone: false, employer: boss.id });
+    const ev = talk(npc, boss, 'oi Carlos, tudo bem?');
+    // grava sem o worker (registro vazio): a decisão e a resposta vão separadas
+    const r = await ingestEvents({ pool: db.pool, registry: new EventHandlerRegistry(), logger, clock }, [ev]);
+    expect(r.rejected).toEqual([]);
+    const decided = await agent.decide(ev.id);
+    expect(decided).toMatchObject({ status: 'decided' });
+    expect(await says(npc)).toEqual([]);
+    expect(await agent.deliverReply(decided.decision_id!)).toBe(true);
+    const s = await says(npc);
+    expect(s).toHaveLength(1);
+    expect(s[0]!.payload).toMatchObject({ npc_citizen_id: npc.id, to_citizenid: boss.citizenid, speaker_name: 'Carlos' });
+    expect(await agent.deliverReply(decided.decision_id!)).toBe(false);
   });
 
   it('UUID que não é NPC do motor: ignorada (not_npc_number), sem resposta', async () => {

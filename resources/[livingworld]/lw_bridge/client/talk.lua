@@ -4,13 +4,21 @@
 --  * lw_bridge:talk:say (resposta do NPC): legenda nativa do GTA (BeginTextCommandPrint) em partes e
 --    fala ambiente do ped (PlayPedAmbientSpeechNative) escolhida pelo tom, com fallback silencioso.
 --    Com `expressed`, a fala, a boca, o rosto, o olhar e o gesto vêm do client/expression.lua (state bag).
--- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve.
+-- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve. Ele só manda para onde a câmera
+-- aponta (x, y), que o servidor usa para desempatar entre os NPCs que ele mesmo achou no alcance.
 
 local SPEECH_PARAM = 'SPEECH_PARAMS_FORCE_NORMAL'
 local SPEECH_RANGE_M = 40.0
 
+---Direção horizontal da câmera do jogo (x, y).
+local function camera_facing()
+    local rot = GetGameplayCamRot(2)
+    local yaw = math.rad(rot.z)
+    return { x = -math.sin(yaw), y = math.cos(yaw) }
+end
+
 RegisterCommand('falar', function()
-    TriggerServerEvent('lw_bridge:talk:open')
+    TriggerServerEvent('lw_bridge:talk:open', camera_facing())
 end, false)
 RegisterKeyMapping('falar', 'Falar com o NPC por perto', 'keyboard', '')
 
