@@ -13,6 +13,7 @@ local Health = require 'modules.physical.health'
 local Style = require 'modules.physical.style'
 local Registry = require 'modules.physical.registry'
 local Journal = require 'modules.command_journal'
+local RunError = require 'modules.physical.run_error'
 local geo = require 'modules.physical.geo'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
@@ -197,9 +198,9 @@ end
 -- npc.materialize
 ---------------------------------------------------------------------------
 local function run_materialize(entry, job, p)
-    local function abort(status, detail)
+    local function abort(status, detail, data)
         if stale(job) then return end
-        finish(entry, job, status, detail)
+        finish(entry, job, status, detail, data)
         apply_event(entry, 'spawn_failed')
         if entry.state == Fsm.S.IDLE then drop_entry(entry) end
     end
@@ -232,31 +233,33 @@ local function run_materialize(entry, job, p)
     -- dentro da faixa, ao longo da reta jogador -> âncora (o motor também faz isto).
     local anchor = SpawnPick.push_anchor(p.anchor, me, cfg.min_spawn_m + 30.0, cfg.max_spawn_m - 30.0)
 
-    -- Antes de desistir, amplia o raio máximo e o desvio da âncora (nunca o mínimo nem a invisibilidade).
+    -- Antes de desistir, amplia o raio máximo e o desvio da âncora (nunca o mínimo nem a invisibilidade);
+    -- na última tentativa, rodovia/desnível/rota longa só pesam na nota (SpawnPick.attempts).
+    -- Motivos de recusa de cada tentativa: log info e data.spawn_attempts do resultado (validação ao vivo).
     local picks, rejected, raw
+    local tries = {}
     for n_try, att in ipairs(SpawnPick.attempts({ min_spawn_m = cfg.min_spawn_m, max_spawn_m = cfg.max_spawn_m, max_snap_m = p.max_snap_m })) do
-        raw = client_call('lw_bridge:physical:probe', src, cfg.probe_timeout_ms, { anchor = anchor, n = att.nodes })
-        if stale(job) then return release_if_orphan() end
-        if type(raw) ~= 'table' then return abort('failed', 'probe_timeout') end
+        if not (att.reuse_probe and type(raw) == 'table') then
+            raw = client_call('lw_bridge:physical:probe', src, cfg.probe_timeout_ms, { anchor = anchor, n = att.nodes })
+            if stale(job) then return release_if_orphan() end
+            if type(raw) ~= 'table' then return abort('failed', 'probe_timeout', { spawn_attempts = tries }) end
+        end
         me = player_coords(src) or me
         local others = {}
         for _, pl in ipairs(players_in_bucket(bucket)) do
             if pl.src ~= src then others[#others + 1] = pl.coords end
         end
         picks, rejected = SpawnPick.pick(raw, {
-            player = me, anchor = anchor, others = others,
+            player = me, anchor = anchor, others = others, relaxed = att.relaxed,
             min_spawn_m = cfg.min_spawn_m, max_spawn_m = att.max_spawn_m, max_snap_m = att.max_snap_m,
         })
-        if #picks > 0 then
-            if n_try > 1 then log('info', ('%s: ponto escondido só com o raio ampliado (tentativa %d)'):format(entry.citizen_id, n_try)) end
-            break
-        end
+        tries[#tries + 1] = SpawnPick.attempt_summary(n_try, #raw, #picks, rejected)
+        log('info', ('%s: tentativa %d de ponto escondido: %d candidatos, %d aceitos%s (%s)'):format(
+            entry.citizen_id, n_try, #raw, #picks, att.relaxed and ', relaxada' or '', SpawnPick.describe(rejected)))
+        if #picks > 0 then break end
     end
     if #picks == 0 then
-        local why = {}
-        for k, v in pairs(rejected) do why[#why + 1] = k .. '=' .. v end
-        log('debug', ('%s: sem ponto escondido (%d candidatos; %s)'):format(entry.citizen_id, #raw, table.concat(why, ' ')))
-        return abort('failed', 'no_hidden_spawn')
+        return abort('failed', 'no_hidden_spawn', { spawn_attempts = tries })
     end
 
     local chosen
@@ -301,6 +304,7 @@ local function run_materialize(entry, job, p)
         coords = { x = geo.round(chosen.coords.x), y = geo.round(chosen.coords.y), z = geo.round(chosen.coords.z) },
         heading = geo.round(chosen.heading, 1),
         snapped_m = chosen.snapped_m,
+        spawn_attempts = tries,
     })
     log('info', ('%s materializado a %.0fm do jogador (desvio da âncora %.0fm)')
         :format(entry.citizen_id, chosen.dist_player_m, chosen.snapped_m))
@@ -535,7 +539,8 @@ local function make_handler(cmd_type)
             local ok, e = pcall(spec.run, entry, job, p)
             if not ok then
                 log('error', ('%s %s falhou: %s'):format(cmd_type, cmd.id, tostring(e)))
-                finish(entry, job, 'failed', 'bridge_internal_error')
+                -- SPAWNING sem zumbi nem entidade largada; failed bridge_internal_error com data.error
+                RunError.handle(entry, job, e, { delete = Spawn.delete, drop_entry = drop_entry, finish = finish })
             end
         end)
         return nil -- resultado vem por complete()
@@ -692,6 +697,8 @@ C = {
     get_source = function(cid) return deps.get_source(cid) end,
     entry_of = function(cid) return entries[cid] end,
     log = function(level, msg) log(level, msg) end,
+    players_in_bucket = function(bucket) return players_in_bucket(bucket) end,
+    -- C.cfg é preenchido em M.start (config física: raios de spawn, timeout da sonda)
 }
 
 ---------------------------------------------------------------------------
@@ -750,6 +757,7 @@ function M.start(d)
     end
 
     C.position_interval_ms = d.position_interval_ms
+    C.cfg = cfg
     CreateThread(monitor)
 
     -- IsPedDeadOrDying só existe no cliente: o dono avisa; só vale vindo do dono atual do ped.

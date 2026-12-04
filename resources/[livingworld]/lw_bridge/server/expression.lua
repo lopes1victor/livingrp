@@ -17,16 +17,23 @@ local CLEAR_SLACK_MS = 1000
 local written = {}
 
 -- Guarda: valor do bag que não é o último sinal do servidor (escrito por um cliente) é desfeito.
+-- O FiveM pode chamar o handler ANTES de gravar o valor novo: regravar ali seria sobrescrito em seguida.
+-- Então a correção vai para o próximo tick (SetTimeout 0), relendo o bag e só regravando se ainda for
+-- diferente do que o servidor gravou.
+local function same(a, b)
+    if a == nil and b == nil then return true end
+    return Expression.same_signal(a, b)
+end
+
 AddStateBagChangeHandler(Expression.BAG, nil, function(bag, _key, value)
     local ent = GetEntityFromStateBagName(bag)
-    if not ent or ent == 0 then return end
-    local mine = written[ent]
-    if value == nil then
-        if mine then Entity(ent).state:set(Expression.BAG, mine, true) end
-        return
-    end
-    if Expression.same_signal(value, mine) then return end
-    Entity(ent).state:set(Expression.BAG, mine, true)
+    if not ent or ent == 0 or same(value, written[ent]) then return end
+    SetTimeout(0, function()
+        if not DoesEntityExist(ent) then return end
+        local mine = written[ent]
+        if same(Entity(ent).state[Expression.BAG], mine) then return end
+        Entity(ent).state:set(Expression.BAG, mine, true)
+    end)
 end)
 
 AddEventHandler('entityRemoved', function(ent) written[ent] = nil end)

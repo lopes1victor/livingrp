@@ -6,6 +6,7 @@
 local validate = require 'modules.validate'
 local time = require 'modules.time'
 local uuid = require 'modules.uuid'
+local ErrText = require 'modules.errtext'
 
 local Dispatcher = {}
 Dispatcher.__index = Dispatcher
@@ -149,7 +150,7 @@ function Dispatcher:_run_async(cmd, hooks)
     local okh, status, detail, data = pcall(self.handlers[cmd.type], cmd, complete)
     if not okh then
         self.log('error', ('handler de %s falhou: %s'):format(cmd.type, tostring(status)))
-        complete('failed', 'bridge_internal_error')
+        complete('failed', 'bridge_internal_error', { error = ErrText.sanitize(status) })
     elseif status ~= nil then
         complete(status, detail, data)
     end
@@ -196,7 +197,8 @@ function Dispatcher:_run(cmd)
     local okh, status, detail, data = pcall(handler, cmd)
     if not okh then
         self.log('error', ('handler de %s falhou: %s'):format(cmd.type, tostring(status)))
-        return result('failed', 'bridge_internal_error')
+        -- o texto do erro (curto, saneado) vai em data.error: o motor grava e loga
+        return result('failed', 'bridge_internal_error', { error = ErrText.sanitize(status) })
     elseif not STATUS[status] then
         self.log('error', ('handler de %s devolveu status inválido'):format(cmd.type))
         return result('failed', 'bridge_internal_error')

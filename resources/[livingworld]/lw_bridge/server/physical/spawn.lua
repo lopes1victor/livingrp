@@ -79,49 +79,53 @@ function M.vehicle_type(model)
     return nil
 end
 
----Cria veículo (+ ped no banco do motorista) em etapas confirmadas (ADR 0002 §3.1).
----Precisa rodar numa thread. Em qualquer falha apaga o que já criou.
----@param o { citizen_id: string, task_id: string, command_id: string, ped_model: string, vehicle?: table, vehicle_type?: string, coords: table, heading: number, bucket: integer, alive: fun(): boolean }
----@return table? ents { ped, veh? }, string? err 'spawn_error:<vehicle|ped|seat>' | 'cancelled'
-function M.create(o)
-    local ped, veh = 0, 0
+---Etapas da criação. `h` guarda os handles criados (para o M.create apagar se algo lançar erro).
+local function create_steps(o, h)
     local function fail(detail)
-        M.delete(ped, veh)
+        M.delete(h.ped, h.veh)
         return nil, detail
     end
-    local x, y, z, h = o.coords.x, o.coords.y, o.coords.z, o.heading
+    local x, y, z, hd = o.coords.x, o.coords.y, o.coords.z, o.heading
 
     if o.vehicle then
         -- 1. veículo: bucket do jogador ANTES de esperar o dono (senão a posse/RPC cairia em clientes
         --    do bucket 0, onde a revalidação de "ninguém perto" não olhou); depois existe + dono (5 s).
-        veh = CreateVehicleServerSetter(joaat(o.vehicle.model), o.vehicle_type or 'automobile', x, y, z + 0.5, h)
+        h.veh = CreateVehicleServerSetter(joaat(o.vehicle.model), o.vehicle_type or 'automobile', x, y, z + 0.5, hd)
+        local veh = h.veh
         local ok = wait_until(function()
             return in_bucket(veh, o.bucket) and NetworkGetEntityOwner(veh) ~= -1
         end, 5000, o.alive)
         if not o.alive() then return fail('cancelled') end
-        if not ok then return fail('spawn_error:vehicle') end
+        if not ok or not exists(veh) then return fail('spawn_error:vehicle') end
         SetEntityOrphanMode(veh, 2)
         -- placa e cor são RPC: confirmar (a placa é identidade e base do plate_conflict)
         local plate_ok = false
         for _ = 1, 6 do
+            if not exists(veh) then return fail('spawn_error:vehicle') end
             SetVehicleNumberPlateText(veh, o.vehicle.plate)
-            if wait_until(function() return M.plate_matches(GetVehicleNumberPlateText(veh), o.vehicle.plate) end, 500, o.alive) then
+            if wait_until(function()
+                return exists(veh) and M.plate_matches(GetVehicleNumberPlateText(veh), o.vehicle.plate)
+            end, 500, o.alive) then
                 plate_ok = true
                 break
             end
         end
         if not o.alive() then return fail('cancelled') end
+        if not exists(veh) then return fail('spawn_error:vehicle') end
         if not plate_ok then return fail('spawn_error:plate') end
         if o.vehicle.color then
             local c = o.vehicle.color
             for _ = 1, 4 do -- cor é cosmética: tenta confirmar, mas não derruba o spawn
+                if not exists(veh) then break end
                 SetVehicleColours(veh, c.primary, c.secondary)
                 if wait_until(function()
+                    if not exists(veh) then return true end
                     local p1, p2 = GetVehicleColours(veh)
                     return p1 == c.primary and p2 == c.secondary
                 end, 500, o.alive) then break end
             end
         end
+        if not exists(veh) then return fail('spawn_error:vehicle') end
         tag(veh, o)
         local cond = o.vehicle.condition or {}
         local fuel = M.clamp_fuel(cond.fuel_pct) or 60.0
@@ -137,33 +141,62 @@ function M.create(o)
     end
 
     -- 2. ped (RPC: só roda com cliente com o ponto no escopo) — 3 s
-    ped = CreatePed(PED_TYPE_CIVMALE, joaat(o.ped_model), x, y, z + 1.0, h, true, true)
+    h.ped = CreatePed(PED_TYPE_CIVMALE, joaat(o.ped_model), x, y, z + 1.0, hd, true, true)
+    local ped, veh = h.ped, h.veh
     -- bucket aplicado assim que o ped existe e CONFIRMADO dentro da mesma espera (não no tick seguinte)
     local ok = wait_until(function() return in_bucket(ped, o.bucket) end, 3000, o.alive)
     if not o.alive() then return fail('cancelled') end
-    if not ok then return fail('spawn_error:ped') end
+    if not ok or not exists(ped) then return fail('spawn_error:ped') end
     SetEntityOrphanMode(ped, 2)
     tag(ped, o)
 
-    if exists(veh) then
+    if o.vehicle then
         -- 3. banco do motorista: RPC com 1 nova tentativa; depois alternativa via state bag
         --    aplicada pelo cliente dono do ped (client/physical/main.lua, 'lw:seat').
-        local seated = function() return GetPedInVehicleSeat(veh, -1) == ped end
+        -- Ped ou carro apagados por outro recurso no meio (ex.: qbx_entitiesblacklist apaga modelos
+        -- da lista dele em serverEntityCreated) viram spawn_error, não erro Lua em native de entidade
+        -- inválida (bug da patrulha, 04/12: o s_m_y_cop_01 está na lista do qbx).
+        local function lost()
+            if not exists(ped) then return 'spawn_error:ped' end
+            if not exists(veh) then return 'spawn_error:vehicle' end
+            return nil
+        end
+        local seated = function() return lost() == nil and GetPedInVehicleSeat(veh, -1) == ped end
         local done = false
         for _ = 1, 2 do
+            if lost() then return fail(lost()) end
             SetPedIntoVehicle(ped, veh, -1)
             if wait_until(seated, 3000, o.alive) then done = true break end
             if not o.alive() then return fail('cancelled') end
         end
         if not done then
+            if lost() then return fail(lost()) end
             Entity(ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(veh), seat = -1 }, true)
             done = wait_until(seated, 3000, o.alive)
             if not o.alive() then return fail('cancelled') end
         end
+        if lost() then return fail(lost()) end
         if not done then return fail('spawn_error:seat') end
         Entity(ped).state:set('lw:seat', nil, true)
     end
+    if not exists(ped) then return fail('spawn_error:ped') end
     return { ped = ped, veh = exists(veh) and veh or nil }
+end
+
+---Cria veículo (+ ped no banco do motorista) em etapas confirmadas (ADR 0002 §3.1).
+---Precisa rodar numa thread. Em qualquer falha apaga o que já criou — inclusive quando uma etapa
+---lança erro Lua: apaga o parcial e repassa o erro (o orquestrador responde bridge_internal_error
+---com o texto em data.error), para não deixar carro sem dono no mundo.
+---@param o { citizen_id: string, task_id: string, command_id: string, ped_model: string, vehicle?: table, vehicle_type?: string, coords: table, heading: number, bucket: integer, alive: fun(): boolean }
+---@return table? ents { ped, veh? }, string? err 'spawn_error:<vehicle|plate|ped|seat>' | 'cancelled'
+function M.create(o)
+    local h = { ped = 0, veh = 0 }
+    local ok, ents, err = pcall(create_steps, o, h)
+    if not ok then
+        pcall(M.delete, h.ped, h.veh)
+        error(ents, 0)
+    end
+    return ents, err
 end
 
 ---Tranca/destranca pelo qbx_vehiclekeys (não vale para modelos noLock/shared da config dele).

@@ -490,6 +490,18 @@ describe('aplicador do cliente (client/expression.lua)', function()
         assert.are.equal(0, #env.log)
     end)
 
+    it('o mesmo sinal de novo (o servidor restaurando o bag) não repete a expressão', function()
+        env = install({})
+        env.bag(talk)
+        env.bag({ seq = 77, kind = 'insult', target_src = ME_SRC }) -- escrita forjada por um cliente
+        env.bag(talk) -- restauração do servidor
+        assert.are.equal(2, #env.calls('Face'))
+        assert.are.equal('mood_happy_1', env.calls('Face')[1][2])
+        assert.are.equal('mood_angry_1', env.calls('Face')[2][2])
+        env.bag({ seq = 2, tone = 'recusar', target_src = ME_SRC, duration_ms = 2000 })
+        assert.are.equal(3, #env.calls('Face'))
+    end)
+
     it('expressão nova no mesmo ped solta os braços cruzados da anterior (nada fica em laço)', function()
         env = install({ async = true })
         local arms = Expression.ARMS[1].dict
@@ -624,15 +636,24 @@ end)
 
 local SRV_NPC, SRV_NET, CAR_NET = 400, 7, 8
 
+---w.handler_first: o handler roda ANTES de o valor ser gravado (o FiveM pode fazer assim); senão, depois.
 local function install_server(w)
     w = w or {}
     local saved, handlers, events, timeouts, store, sets = {}, {}, {}, {}, {}, 0
     local clock = 0
+    local function write(ent, key, value)
+        store[ent] = store[ent] or {}
+        if w.handler_first then
+            if handlers[key] then handlers[key]('entity:' .. ent, key, value) end
+            store[ent][key] = value
+        else
+            store[ent][key] = value
+            if handlers[key] then handlers[key]('entity:' .. ent, key, value) end
+        end
+    end
     local function set(ent, key, value)
         sets = sets + 1
-        store[ent] = store[ent] or {}
-        store[ent][key] = value
-        if handlers[key] then handlers[key]('entity:' .. ent, key, value) end
+        write(ent, key, value)
     end
     local natives = {
         GetConvarInt = function(name, d) if name == 'lw_expression_enabled' and w.disabled then return 0 end return d end,
@@ -658,11 +679,7 @@ local function install_server(w)
     function env.value(ent) return store[ent] and store[ent][Expression.BAG] end
     function env.sets() return sets end
     ---Um cliente dono da entidade grava no bag (chega ao servidor replicado).
-    function env.client_set(ent, value)
-        store[ent] = store[ent] or {}
-        store[ent][Expression.BAG] = value
-        handlers[Expression.BAG]('entity:' .. ent, Expression.BAG, value)
-    end
+    function env.client_set(ent, value) write(ent, Expression.BAG, value) end
     function env.advance(ms)
         clock = clock + ms
         local i = 1
@@ -732,29 +749,46 @@ describe('servidor (server/expression.lua)', function()
         assert.is_true(env.M.express(SRV_NET, { kind = 'stare', target_src = 5 }))
     end)
 
-    it('guarda: desfaz o que um cliente grava no bag (troca, apaga ou forja do nada)', function()
-        env = install_server()
-        env.M.express(SRV_NET, { tone = 'saudacao', target_src = 5, duration_ms = 3000 })
-        local mine = env.value(SRV_NPC)
-        env.client_set(SRV_NPC, { seq = 99, kind = 'insult', target_src = 5 })
-        assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
-        env.client_set(SRV_NPC, { seq = mine.seq, tone = 'xingar', target_src = 5, duration_ms = 3000 })
-        assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
-        env.client_set(SRV_NPC, nil)
-        assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
-        -- uma cópia idêntica (como chega replicada) fica
-        env.client_set(SRV_NPC, { seq = mine.seq, tone = 'saudacao', target_src = 5, duration_ms = 3000 })
-        assert.are.equal('saudacao', env.value(SRV_NPC).tone)
-        env.advance(5000)
-        assert.is_nil(env.value(SRV_NPC))
-        env.client_set(SRV_NPC, { seq = 100, kind = 'insult', target_src = 5 })
-        assert.is_nil(env.value(SRV_NPC))
-        -- entidade removida: o servidor esquece o sinal dela
-        env.M.express(SRV_NET, { tone = 'neutro', duration_ms = 3000 })
-        env.events.entityRemoved(SRV_NPC)
-        env.client_set(SRV_NPC, { seq = 101, kind = 'insult' })
-        assert.is_nil(env.value(SRV_NPC))
-    end)
+    for _, first in ipairs({ false, true }) do
+        it(('guarda: desfaz no tick seguinte o que um cliente grava no bag (handler %s da gravação)'):format(first and 'antes' or 'depois'), function()
+            env = install_server({ handler_first = first })
+            env.M.express(SRV_NET, { tone = 'saudacao', target_src = 5, duration_ms = 3000 })
+            local mine = env.value(SRV_NPC)
+            local sets = env.sets()
+            local function forge(value)
+                env.client_set(SRV_NPC, value)
+                env.advance(0)
+            end
+            forge({ seq = 99, kind = 'insult', target_src = 5 })
+            assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
+            forge({ seq = mine.seq, tone = 'xingar', target_src = 5, duration_ms = 3000 })
+            assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
+            forge(nil)
+            assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
+            assert.are.equal(sets + 3, env.sets()) -- uma regravação por escrita forjada
+            -- uma cópia idêntica (como chega replicada) fica e não gera regravação
+            local copy = {}
+            for k, v in pairs(mine) do copy[k] = v end
+            forge(copy)
+            assert.are.equal(copy, env.value(SRV_NPC))
+            assert.are.equal(sets + 3, env.sets())
+            -- duas escritas no mesmo tick: uma correção só, com o valor que ficou
+            env.client_set(SRV_NPC, { seq = 98, kind = 'stare' })
+            env.client_set(SRV_NPC, { seq = 97, kind = 'scowl' })
+            env.advance(0)
+            assert.is_true(Expression.same_signal(mine, env.value(SRV_NPC)))
+            assert.are.equal(sets + 4, env.sets())
+            env.advance(5000)
+            assert.is_nil(env.value(SRV_NPC))
+            forge({ seq = 100, kind = 'insult', target_src = 5 })
+            assert.is_nil(env.value(SRV_NPC))
+            -- entidade removida: o servidor esquece o sinal dela
+            env.M.express(SRV_NET, { tone = 'neutro', duration_ms = 3000 })
+            env.events.entityRemoved(SRV_NPC)
+            forge({ seq = 101, kind = 'insult' })
+            assert.is_nil(env.value(SRV_NPC))
+        end)
+    end
 end)
 
 describe('conversa: caminho expressed (server/talk.lua)', function()

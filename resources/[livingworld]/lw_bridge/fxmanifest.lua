@@ -24,7 +24,8 @@ client_scripts {
     '@ox_lib/init.lua',
     'client/phone.lua',
     'client/physical/main.lua',
-    -- Painel do governador (/governo; ADR 0011 §5): menu do ox_lib a partir do gov.panel.
+    -- Painel do governador (/governo; ADR 0011 §5): tela própria em NUI (html/) a partir do
+    -- gov.panel; `setr lw_gov_ui menu` volta ao menu do ox_lib.
     'client/gov.lua',
     -- Expressividade do NPC (boca, rosto, olhar, gesto; state bag lw:expr e export react).
     'client/expression.lua',
@@ -34,8 +35,16 @@ client_scripts {
     'client/clock.lua',
 }
 
--- Módulos puros que o cliente carrega pelo require do ox_lib.
+-- Tela do painel do governador: HTML/CSS/JS puros, sem CDN nem build.
+ui_page 'html/index.html'
+
+-- Módulos puros que o cliente carrega pelo require do ox_lib, e os arquivos da NUI.
 files {
     'modules/gov/menu.lua',
+    'modules/physical/roadnode.lua', -- flags de nó de estrada (client/physical/main.lua)
+    'modules/gov/view.lua',
     'modules/talk/expression.lua',
+    'html/index.html',
+    'html/style.css',
+    'html/app.js',
 }

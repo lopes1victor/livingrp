@@ -30,7 +30,8 @@ function M.start(deps)
         now_ms = GetGameTimer,
         show = show,
         notify = function(src, text)
-            lib.notify(src, { title = 'Governo', description = text, type = 'error' })
+            -- O cliente mostra dentro da tela do painel, se aberta; senão, no lib.notify.
+            TriggerClientEvent('lw_bridge:gov:notice', src, text)
         end,
         log = deps.log,
     })

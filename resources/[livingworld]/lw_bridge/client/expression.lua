@@ -28,6 +28,22 @@ local active = {} -- [ped] = geração da expressão em curso (a mais nova vence
 -- o ped para o laço da anterior; a dona para o seu no fim, mesmo substituída.
 local loops = {}
 local generation = 0
+-- [bag] = últimos seq aplicados: o mesmo sinal de novo (o servidor restaurando o bag depois de uma
+-- escrita de cliente) não repete a expressão.
+local seen = {}
+local SEEN_MAX = 4
+
+local function already_seen(bag, seq)
+    local list = seen[bag]
+    if not list then
+        list = {}
+        seen[bag] = list
+    end
+    for _, s in ipairs(list) do if s == seq then return true end end
+    list[#list + 1] = seq
+    if #list > SEEN_MAX then table.remove(list, 1) end
+    return false
+end
 
 local function enabled()
     return GetConvarInt('lw_expression_enabled', 1) == 1
@@ -230,7 +246,7 @@ end
 AddStateBagChangeHandler(Expression.BAG, nil, function(bag, _key, value)
     if value == nil or not enabled() then return end
     local sig = Expression.parse_signal(value)
-    if not sig then return end
+    if not sig or already_seen(bag, sig.seq) then return end
     CreateThread(function()
         local ped = entity_from_bag(bag)
         if ped == 0 or not DoesEntityExist(ped) or not IsEntityAPed(ped) or IsPedAPlayer(ped) then return end
