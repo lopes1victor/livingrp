@@ -92,9 +92,10 @@ const MISC = {
   woke_up: 'Tava dormindo, {req}, mas já vou.',
   drive_chained: 'Combinado, {req}. Assim que você entrar no carro a gente segue pra {place}.',
   pickup_chained: 'Combinado, {req}. No horário eu passo pra te pegar em {place}.',
-  // Task F: busca de prontidão do governador (ETA real de no máximo 1–2 minutos).
+  // Task F: busca de prontidão do governador (ETA real de no máximo 1–2 minutos: ceil(LW_GOV_DRIVER_MAX_ETA_S/60)).
   standby_arriving: 'Já estou chegando, {req}.',
   standby_one_minute: 'Beleza, {req}. Chego em 1 minuto.',
+  standby_minutes: 'Beleza, {req}. Chego em {eta} minutos.',
   confirm_plain: 'Fechado, {req}. Combinado.',
   hired_go_now: ' Já tô indo pra {place}, uns {eta} minutos.',
   hired_go_later: ' No horário eu passo em {place}.',
@@ -224,7 +225,12 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
       } else if (d.primary_intent === 'PICKUP_PLAYER' && isChained) {
         t = MISC.pickup_chained;
       } else if (d.primary_intent === 'PICKUP_PLAYER' && d.reply_facts.standby_eta) {
-        t = d.reply_facts.standby_eta === 'arriving' ? MISC.standby_arriving : MISC.standby_one_minute;
+        t =
+          d.reply_facts.standby_eta === 'arriving'
+            ? MISC.standby_arriving
+            : (d.reply_facts.eta_minutes ?? 1) <= 1
+              ? MISC.standby_one_minute
+              : MISC.standby_minutes;
       } else if (d.primary_intent === 'CONFIRM_OFFER' && d.job_action?.kind !== 'accept_job') {
         t = MISC.confirm_plain;
       } else {

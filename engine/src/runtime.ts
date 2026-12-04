@@ -115,9 +115,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   registerReplayableHandlers(eventRegistry, { gov: { enabled: config.LW_GOV_ENABLED, playerCitizenId: config.LW_GOV_PLAYER_CITIZENID } });
   const tickRegistry = new TickRegistry();
   // Sem as camadas (LW_ACTIVITY_ENABLED=false), a rotina (C4) roda no tick médio.
-  const activityCfg = loadActivityConfig(process.env);
+  // Task F: com a prontidão ligada, a rotina deixa o motorista no ponto de espera no expediente.
+  const standbyHold = config.LW_GOV_ENABLED && config.LW_GOV_DRIVER_STANDBY_ENABLED;
+  const activityCfg = { ...loadActivityConfig(process.env), standbyHold };
   // Mesma presença das camadas (LW_NPC_PRESENCE_TIMEOUT_MIN, LW_MATERIALIZE_RADIUS_M), com aviso.
-  if (!activityCfg.enabled) registerRoutine(tickRegistry, { guards: createPgRoutineGuards(activityCfg.presence) });
+  if (!activityCfg.enabled) registerRoutine(tickRegistry, { guards: createPgRoutineGuards(activityCfg.presence), standbyHold });
   // Folha de pagamento dos contratos jogador ↔ NPC (C5) no tick lento.
   registerPayroll(tickRegistry);
   // População híbrida (ADR 0006): fluxos demográficos (F3-03), promoções, rebaixamentos e
@@ -227,7 +229,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   let standby: GovDriverStandby | undefined;
   if (config.LW_GOV_ENABLED && config.LW_GOV_DRIVER_STANDBY_ENABLED) {
     standby = new GovDriverStandby({
-      cfg: { enabled: true, maxEtaS: config.LW_GOV_DRIVER_MAX_ETA_S, timeScale: config.LW_TIME_SCALE },
+      cfg: { enabled: true, maxEtaS: config.LW_GOV_DRIVER_MAX_ETA_S, timeScale: config.LW_TIME_SCALE, positionTtlS: config.LW_PLAYER_POSITION_TTL_S },
       logger,
     });
     standby.register({ ticks: tickRegistry, tasks: taskEngine });

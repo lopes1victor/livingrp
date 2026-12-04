@@ -28,6 +28,12 @@ export const ROUTINE_HANDLER_NAME = 'routine';
 export interface RoutineOptions {
   guards?: RoutineGuards;
   travel?: TravelParams;
+  /**
+   * Task F (LW_GOV_ENABLED e LW_GOV_DRIVER_STANDBY_ENABLED): no horário de trabalho, quem está com causa
+   * gov_standby:* é do tick gov:standby e a rotina não mexe. Desligado (padrão aqui), a rotina trata
+   * esse trajeto como qualquer outro.
+   */
+  standbyHold?: boolean;
 }
 
 export interface RoutineStats {
@@ -116,6 +122,7 @@ async function processCitizen(
   travel: TravelParams,
   guards: RoutineGuards,
   stats: RoutineStats,
+  standbyHold = false,
 ): Promise<void> {
   if (!(await lockIfFree(client, citizenId, guards, stats))) return;
   let citizen = await getCitizen(client, citizenId);
@@ -133,7 +140,7 @@ async function processCitizen(
   const now = ctx.virtualTime;
   // Task F: staff do governador de prontidão (ponto de espera) no horário de trabalho é do tick
   // gov:standby; a rotina só volta a mandar quando o bloco da agenda deixa de ser 'work'.
-  if (isStandbyCause(citizen.position_caused_by) && citizen.schedule && activityAt(citizen.schedule, now)?.activity === 'work') return;
+  if (standbyHold && isStandbyCause(citizen.position_caused_by) && citizen.schedule && activityAt(citizen.schedule, now)?.activity === 'work') return;
 
   // 1. Chegada: o ETA passou neste tick (ou antes, se o motor esteve parado).
   if (pos.kind === 'in_transit') {
@@ -205,7 +212,7 @@ export async function routineStep(
 ): Promise<RoutineStats> {
   const stats = emptyRoutineStats();
   stats.considered = 1;
-  await processCitizen(client, ctx, citizenId, opts.travel ?? DEFAULT_TRAVEL, opts.guards ?? pgRoutineGuards, stats);
+  await processCitizen(client, ctx, citizenId, opts.travel ?? DEFAULT_TRAVEL, opts.guards ?? pgRoutineGuards, stats, opts.standbyHold === true);
   return stats;
 }
 
@@ -276,7 +283,7 @@ export async function runRoutineTick(ctx: TickContext, opts: RoutineOptions = {}
           log: ctx.log,
         });
       }
-      await processCitizen(client, ctx, id, travel, guards, stats);
+      await processCitizen(client, ctx, id, travel, guards, stats, opts.standbyHold === true);
       await client.query('RELEASE SAVEPOINT lw_routine_citizen');
     } catch (err) {
       await client.query('ROLLBACK TO SAVEPOINT lw_routine_citizen');

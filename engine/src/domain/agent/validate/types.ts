@@ -75,12 +75,13 @@ export interface NpcSnapshot {
   /** Task E: o NPC endereçado é da equipe de segurança do principal (não abandona o posto, R18). */
   duty?: 'guard';
   /**
-   * Task F: o executor é do staff de prontidão do governador e quem pede é o governador em exercício.
+   * Task F: o executor é o motorista de prontidão do governador e quem pede é o governador em exercício.
+   * Só vale para o embarque a até `near_m` de `requester_xyz` (a posição fresca dele; null = não vale).
    * A busca (PICKUP_PLAYER) promete no máximo `max_eta_minutes` (minutos virtuais = o teto real de
-   * LW_GOV_DRIVER_MAX_ETA_S pela escala). Com a posição lógica a até `near_m` do embarque (o ponto de
-   * espera), "já estou chegando"; senão, "chego em 1 minuto".
+   * LW_GOV_DRIVER_MAX_ETA_S pela escala) e diz `eta_real_minutes` (ceil do teto em minutos reais). Com a
+   * posição lógica a até `near_m` do embarque (o ponto de espera), "já estou chegando".
    */
-  standby?: { max_eta_minutes: number; near_m: number };
+  standby?: { max_eta_minutes: number; eta_real_minutes: number; near_m: number; requester_xyz: { x: number; y: number; z: number } | null };
 }
 
 /**
@@ -280,8 +281,8 @@ export interface ReplyFacts {
   unavailable?: 'sleeping';
   /** Pedido do patrão com o NPC dormindo (aceite): a resposta abre com "tava dormindo". */
   woke_up?: boolean;
-  /** Task F: busca de prontidão do governador ("já estou chegando" ou "chego em 1 minuto"). */
-  standby_eta?: 'arriving' | 'one_minute';
+  /** Task F: busca de prontidão do governador ("já estou chegando" ou "chego em N minuto(s)", N = eta_minutes). */
+  standby_eta?: 'arriving' | 'minutes';
   /** Pedido do patrão fora do expediente, NPC acordado: aceito direto, sem preço (custo leve na relação). */
   off_shift?: boolean;
 }

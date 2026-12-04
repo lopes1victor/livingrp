@@ -646,13 +646,18 @@ class TurnValidator {
     let leg1 =
       (plannedMovement || dependsOnExisting || aboard ? driveMinutes(origin, loc.coords, cfg) : etaMinutes(origin, loc.coords, cfg)) * speedUp +
       wakeDelay;
-    // Task F: o staff de prontidão do governador nasce perto dele logo depois do aceite; a busca
+    // Task F: o motorista de prontidão do governador nasce perto dele logo depois do aceite; a busca
     // promete no máximo o teto real (LW_GOV_DRIVER_MAX_ETA_S), mesmo partindo de longe ou acordando.
+    // Só quando o embarque é onde o governador está (até near_m da posição fresca dele), a mesma
+    // condição do TaskEngine (spawn e âncora): "me busca no aeroporto" a 4 km segue o fluxo de sempre.
     let standbyEta: ReplyFacts['standby_eta'];
-    if (snap.standby && kind === 'PICKUP_PLAYER' && !plannedMovement && !dependsOnExisting) {
-      leg1 = Math.min(leg1, snap.standby.max_eta_minutes);
-      const near = Math.hypot(origin.x - loc.coords.x, origin.y - loc.coords.y) <= snap.standby.near_m;
-      standbyEta = near && !woke ? 'arriving' : 'one_minute';
+    const sb = snap.standby;
+    const govAt = sb?.requester_xyz ?? null;
+    const pickupAtGov = govAt !== null && sb !== undefined && Math.hypot(loc.coords.x - govAt.x, loc.coords.y - govAt.y) <= sb.near_m;
+    if (sb && pickupAtGov && kind === 'PICKUP_PLAYER' && !plannedMovement && !dependsOnExisting) {
+      leg1 = Math.min(leg1, sb.max_eta_minutes);
+      const near = Math.hypot(origin.x - loc.coords.x, origin.y - loc.coords.y) <= sb.near_m;
+      standbyEta = near && !woke ? 'arriving' : 'minutes';
     }
     const leg2 = kind === 'PICKUP_PLAYER' && thenLoc ? driveMinutes(loc.coords, thenLoc.coords, cfg) * speedUp : 0;
     // Prontidão: o teto da busca é o real (LW_GOV_DRIVER_MAX_ETA_S), não LW_TASK_MAX_ETA_MIN (que, em
@@ -740,8 +745,8 @@ class TurnValidator {
       this.lastSeqOf.set(i, seq);
     }
     if (this.facts.eta_minutes === undefined) {
-      // Prontidão: o número dito é o minuto REAL ("chego em 1 minuto"), não os minutos virtuais.
-      this.facts.eta_minutes = standbyEta ? 1 : Math.max(1, Math.ceil(leg1));
+      // Prontidão: o número dito é em minutos REAIS (ceil do teto), não os minutos virtuais.
+      this.facts.eta_minutes = standbyEta && sb ? Math.max(1, sb.eta_real_minutes) : Math.max(1, Math.ceil(leg1));
       this.facts.place_label = labelOf(loc);
       if (standbyEta) this.facts.standby_eta = standbyEta;
     }
