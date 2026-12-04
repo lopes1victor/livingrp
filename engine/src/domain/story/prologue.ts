@@ -5,11 +5,15 @@ type Db = Pool | PoolClient;
 import type { PlannedTask, ResolvedLocation } from '../agent/validate/types.js';
 import { stableUuid } from '../population/random.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
+import type { SpeechTone } from '../agent/reply/speech.js';
+import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, type Deputy } from './legionSquare.js';
 import type { Next, StepDef, StepEnv, StoryDef, Vec3 } from './types.js';
 
 /**
- * Prólogo "A Posse" (roteiro v1 §4), parte (a): P1 (estacionamento do tribunal) e P2 (a porta do
- * carro) até o embarque, que é o CP1. O comboio, a posse e as decisões entram nas partes (b) e (c).
+ * Prólogo "A Posse" (roteiro v1 §4). Parte (a): P1 (estacionamento do tribunal) e P2 (a porta do
+ * carro) até o embarque, que é o CP1. Parte (b): P3 (comboio, a ligação da Denise), P4 (Legion Square:
+ * multidão, deputados por partido, o elenco), P5 (a escadaria, CP2 ao chegar) e P6 (o juramento, que
+ * não pula; "Juro." é o CP3 e encerra o prólogo). As decisões P-B e P-C e o P7 entram na parte (c).
  *
  * O carro é o de verdade: a busca do motorista do governador (PICKUP_PLAYER seguida de DRIVE_TO até a
  * Legion Square), com a comitiva da escolta quando ligada. Com a prontidão (Task F), ele nasce escondido
@@ -137,7 +141,7 @@ export function parkingActors(p: Place): SceneActor[] {
 /** Ponto de embarque: o meio-fio à frente do jogador. */
 export const curbOf = (p: Place) => offset(p, 10, 0);
 
-const line = (actor: string | undefined, name: string, text: string, tone: 'saudacao' | 'neutro' | 'concordar' = 'neutro'): SceneOp => ({
+const line = (actor: string | undefined, name: string, text: string, tone: SpeechTone = 'neutro'): SceneOp => ({
   op: 'line',
   ...(actor ? { actor } : {}),
   name,
@@ -155,7 +159,26 @@ export const LINES = {
   robertoRepete: 'Senhor, precisamos ir. O carro está esperando.',
   robertoSemCarro: 'O carro não vai chegar a tempo, senhor. Vamos por conta própria até a Legion Square.',
   robertoAcaminho: 'A caminho da posse, senhor. Uns minutos até a Legion Square.',
+  // P3
+  deniseImproviso: 'Nada de improviso no discurso.',
+  deniseOtavio: 'O Otávio ligou de novo. Das dívidas de campanha a gente fala depois da posse.',
+  // P4
+  robertoEsquerda: 'Caminhe ao meu lado, senhor, pela esquerda.',
+  otavioCompromissos: 'Governador, os nossos compromissos continuam de pé. A gente conversa com calma.',
+  // P5
+  ademarAguarda: 'A Assembleia o aguarda.',
+  fatimaPrometeu: 'Espero que o senhor cumpra o que prometeu.',
+  liviaCumprir: 'Prefiro ver o senhor cumprir a prometer.',
+  nairPorto: 'Governador, o senhor vai manter o Porto Livre?',
+  // P6
+  juramento:
+    'Juro manter a Constituição do Estado de San Andreas, cumprir e fazer cumprir as leis, e governar com igual respeito a Los Santos, Sandy Shores e Paleto Bay, prestando contas à Assembleia e ao povo.',
+  juro: 'Juro.',
+  ademarEmpossado: 'Declaro empossado o Governador do Estado de San Andreas.',
 } as const;
+
+/** Nome na legenda da ligação (P3): a Denise não está na cena, fala pelo telefone. */
+export const DENISE_PHONE = 'Denise (telefone)';
 
 // ---------------------------------------------------------------------------
 // Tarefas do carro (rascunho em run.data)
@@ -172,6 +195,8 @@ interface CarData {
   arrive_retries?: number;
   driver_id?: string;
   driver_name?: string;
+  denise_called?: boolean;
+  otavio_said?: boolean;
 }
 const car = (env: StepEnv) => env.data as CarData;
 
@@ -216,7 +241,7 @@ async function planCar(env: StepEnv, parking: Place, posse: Place): Promise<bool
   const scale = env.services.timeScale;
   const addReal = (min: number) => new Date(env.at.getTime() + min * 60_000 * scale).toISOString();
   const pickup: ResolvedLocation = { kind: 'place', place_id: parking.id, code: parking.code, label: parking.name, coords: curbOf(parking), heading: parking.heading };
-  const destination: ResolvedLocation = { kind: 'place', place_id: posse.id, code: posse.code, label: posse.name, coords: posse.coords, heading: posse.heading };
+  const destination: ResolvedLocation = { kind: 'place', place_id: posse.id, code: posse.code, label: posse.name, coords: curbOfPosse(posse), heading: posse.heading };
   const plan: PlannedTask[] = [
     {
       seq: 0,
@@ -404,47 +429,189 @@ const p2Porta: StepDef = {
   },
 };
 
-/** CP1 (fim de P2): o governador embarcou. A parte (b) continua daqui (comboio e chegada à posse). */
+/**
+ * CP1 (fim de P2): o governador embarcou e o comboio sai. Pulo do admin ou volta depois de cair: sem
+ * carro na cena, corta direto para a chegada à posse (P4).
+ */
 const p2Embarcado: StepDef = {
   id: 'p2_embarcado',
   checkpoint: 'CP1',
   resume: 'p2_embarcado',
+  skip: 'p5_escadaria',
   async enter(env) {
+    if (env.via === 'skip' || env.via === 'resume') return 'p4_legion';
     const d = car(env);
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
-    const arrival = offset(posse, -18, 0);
-    if (env.via === 'skip' || env.via === 'resume') {
-      // Pulo do admin ou volta depois de cair: sem carro na cena, o jogador já está perto da posse.
-      await cancelCarTasks(env);
-      env.ops.push(
-        { op: 'fade', dir: 'out', ms: 800 },
-        { op: 'clear', mode: 'now' },
-        { op: 'teleport', coords: arrival, heading: posse.heading },
-        { op: 'outfit', preset: 'governor_suit' },
-        { op: 'wait', ms: 600 },
-        { op: 'fade', dir: 'in', ms: 1500 },
-        { op: 'objective', text: 'Vá até a escadaria da posse', coords: posse.coords, radius_m: 10 },
-      );
-      return;
-    }
     env.ops.push({ op: 'clear', mode: 'when_hidden' });
     if (d.no_car) {
-      env.ops.push(line('roberto', 'Roberto', LINES.robertoSemCarro), {
-        op: 'objective',
-        text: 'Siga para a Legion Square',
-        coords: posse.coords,
-        radius_m: 15,
-      });
-      return;
+      env.ops.push(line('roberto', 'Roberto', LINES.robertoSemCarro), { op: 'objective', text: 'Siga para a Legion Square', coords: posse.coords, radius_m: 15 });
+    } else {
+      env.ops.push(line(undefined, 'Roberto', LINES.robertoAcaminho), { op: 'objective', text: 'A caminho da posse', coords: posse.coords, radius_m: 15 });
     }
-    env.ops.push(line(undefined, 'Roberto', LINES.robertoAcaminho), { op: 'objective', text: 'A caminho da posse', coords: posse.coords, radius_m: 15 });
+    return 'p3_comboio';
+  },
+};
+
+/** A ligação da Denise vem uns segundos depois da saída (roteiro P3). */
+export const DENISE_CALL_S = 10;
+/** Comboio que não chega (trânsito, carro preso): corta para a posse depois de 10 min reais. */
+export const CONVOY_MAX_S = 600;
+
+/** P3: o comboio até a Legion Square; a Denise liga. Chega quando a ida termina ou o jogador está perto. */
+const p3Comboio: StepDef = {
+  id: 'p3_comboio',
+  resume: 'p2_embarcado',
+  skip: 'p5_escadaria',
+  async enter() {
+    return null;
+  },
+  async react(env, t) {
+    const posse = await place(env.client, PROLOGUE_PLACES.posse);
+    if (t.kind === 'position') return dist2d(t.coords, posse.coords) <= ARRIVE_RADIUS_M ? 'p4_legion' : null;
+    if (t.kind !== 'tick') return null;
+    const d = car(env);
+    const st = await taskStatus(env, d.drive_task_id);
+    if (st === 'completed') return 'p4_legion';
+    if (t.elapsedS >= CONVOY_MAX_S) {
+      env.log.warn({ run_id: env.run.id, status: st }, 'prólogo: o comboio não chegou a tempo; corte para a posse');
+      return 'p4_legion';
+    }
+    if ((st === 'failed' || st === 'cancelled') && !d.no_car) {
+      // O carro ficou pelo caminho: o jogador segue por conta própria (o objetivo já aponta a praça).
+      d.no_car = true;
+      env.ops.push(line(undefined, 'Roberto', LINES.robertoSemCarro));
+    }
+    if (!d.denise_called && t.elapsedS >= DENISE_CALL_S) {
+      d.denise_called = true;
+      env.ops.push(line(undefined, DENISE_PHONE, LINES.deniseImproviso), line(undefined, DENISE_PHONE, LINES.deniseOtavio));
+    }
+    return null;
+  },
+};
+
+async function deputies(client: PoolClient): Promise<Deputy[]> {
+  const { rows } = await client.query<Deputy>(
+    `SELECT c.first_name, c.last_name, c.sex, m.party_code FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id
+      WHERE m.office_code LIKE 'state.deputy.%' AND m.status = 'active'
+      ORDER BY m.office_code LIMIT $1`,
+    [DEPUTIES_MAX],
+  );
+  return rows;
+}
+
+/**
+ * Monta a Legion Square com a tela escura: o jogador desce do carro em `where` (corte seco do roteiro:
+ * "câmera aérea, depois corte para o carro"), a multidão e o degrau nascem juntos.
+ */
+async function legionOps(env: StepEnv, posse: Place, where: Vec3): Promise<void> {
+  const crowd = crowdActors(posse);
+  const stage = [...deputyActors(posse, await deputies(env.client)), ...castActors(posse)];
+  env.ops.push(
+    { op: 'fade', dir: 'out', ms: 800 },
+    { op: 'clear', mode: 'now' },
+    { op: 'teleport', coords: where, heading: posse.heading },
+  );
+  if (env.via === 'skip' || env.via === 'resume') env.ops.push({ op: 'outfit', preset: 'governor_suit' });
+  env.ops.push({ op: 'actors', actors: crowd }, { op: 'actors', actors: stage }, { op: 'wait', ms: 600 }, { op: 'fade', dir: 'in', ms: 2000 });
+}
+
+/** O Otávio fala quando o jogador passa pela primeira fila (ou depois de uns segundos andando). */
+export const OTAVIO_AT_FWD = -9;
+export const OTAVIO_AFTER_S = 15;
+/** Chegou ao pé da escadaria: à frente deste ponto do eixo, perto do corredor. */
+export const STEPS_AT_FWD = -3;
+export const STEPS_HALF_WIDTH_M = 8;
+
+/** P4: Legion Square. Roberto acompanha pela esquerda; o Otávio fala baixo; o pé da escadaria é o CP2. */
+const p4Legion: StepDef = {
+  id: 'p4_legion',
+  resume: 'p2_embarcado',
+  skip: 'p5_escadaria',
+  async enter(env) {
+    await cancelCarTasks(env);
+    car(env).otavio_said = false;
+    const posse = await place(env.client, PROLOGUE_PLACES.posse);
+    await legionOps(env, posse, arrivalOf(posse));
+    env.ops.push(
+      line('roberto', 'Roberto', LINES.robertoEsquerda),
+      { op: 'walk', actor: 'roberto', coords: at(posse, LEGION.stepsFootFwd - 0.5, -1.3) },
+      { op: 'objective', text: 'Caminhe até a escadaria', coords: stepsFootOf(posse), radius_m: 3 },
+    );
+  },
+  async react(env, t) {
+    const d = car(env);
+    const posse = await place(env.client, PROLOGUE_PLACES.posse);
+    const here = t.kind === 'position' ? along(posse, t.coords) : null;
+    if (here && here.fwd >= STEPS_AT_FWD && Math.abs(here.right) <= STEPS_HALF_WIDTH_M) return 'p5_escadaria';
+    const passing = (here !== null && here.fwd >= OTAVIO_AT_FWD) || (t.kind === 'tick' && t.elapsedS >= OTAVIO_AFTER_S);
+    if (!d.otavio_said && passing) {
+      d.otavio_said = true;
+      env.ops.push(line('otavio', 'Otávio Lessa', LINES.otavioCompromissos));
+    }
+    return null;
+  },
+};
+
+/** As falas da escadaria têm uns segundos para passar antes do juramento (a parte (c) põe a P-B aqui). */
+export const STAIRS_HOLD_S = 16;
+
+/** P5: a escadaria (CP2). Ademar, Fátima, Lívia e o grito da Nair. */
+const p5Escadaria: StepDef = {
+  id: 'p5_escadaria',
+  checkpoint: 'CP2',
+  resume: 'p5_escadaria',
+  skip: 'p6_juramento',
+  async enter(env) {
+    const posse = await place(env.client, PROLOGUE_PLACES.posse);
+    if (env.via === 'skip' || env.via === 'resume') {
+      await cancelCarTasks(env);
+      await legionOps(env, posse, stepsFootOf(posse));
+    }
+    env.ops.push(
+      { op: 'objective', text: null },
+      line('ademar', 'Ademar Sudré', LINES.ademarAguarda),
+      line('fatima', 'Fátima Rezende', LINES.fatimaPrometeu, 'reclamar'),
+      line('livia', 'Lívia Canto', LINES.liviaCumprir),
+      line('nair', 'Nair Bastos', LINES.nairPorto),
+    );
+  },
+  react: async (_env, t) => (t.kind === 'tick' && t.elapsedS >= STAIRS_HOLD_S ? 'p6_juramento' : null),
+};
+
+export const OATH_PROMPT = 'juramento';
+export const OATH_OPTION = 'juro';
+/** O texto do juramento fica 3 s na tela antes do "Juro." (roteiro §4.2: não pula, mas avança). */
+export const OATH_READ_MS = 3000;
+
+/** P6: o juramento. Não tem pulo; só o "Juro." avança. */
+const p6Juramento: StepDef = {
+  id: 'p6_juramento',
+  resume: 'p5_escadaria',
+  async enter(env) {
+    env.ops.push(
+      line(undefined, 'Juramento', LINES.juramento),
+      { op: 'wait', ms: OATH_READ_MS },
+      { op: 'prompt', prompt_id: OATH_PROMPT, title: 'Juramento', text: LINES.juramento, options: [{ id: OATH_OPTION, label: LINES.juro }] },
+    );
+  },
+  react: async (_env, t) => (t.kind === 'choice' && t.promptId === OATH_PROMPT && t.option === OATH_OPTION ? 'p6_jurado' : null),
+};
+
+/** CP3 (fim de P6): empossado. Na parte (b) o prólogo termina aqui (a (c) segue para a P-C e o P7). */
+const p6Jurado: StepDef = {
+  id: 'p6_jurado',
+  checkpoint: 'CP3',
+  resume: 'p6_jurado',
+  async enter(env) {
+    if (env.via === 'advance') env.ops.push(line(undefined, 'Governador', LINES.juro), line('ademar', 'Ademar Sudré', LINES.ademarEmpossado, 'saudacao'));
+    return 'complete';
   },
 };
 
 export const PROLOGUE_DEF: StoryDef = {
   story: PROLOGUE,
   first: p1Estacionamento.id,
-  steps: Object.fromEntries([p1Estacionamento, p1Carro, p2Porta, p2Embarcado].map((s) => [s.id, s])),
+  steps: Object.fromEntries([p1Estacionamento, p1Carro, p2Porta, p2Embarcado, p3Comboio, p4Legion, p5Escadaria, p6Juramento, p6Jurado].map((s) => [s.id, s])),
   async finish(env, status) {
     await cancelCarTasks(env);
     env.ops.push({ op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' }, { op: 'objective', text: null }, { op: 'fade', dir: 'in', ms: 500 });

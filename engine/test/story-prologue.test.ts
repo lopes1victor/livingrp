@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { SceneOp } from '../src/bridge/contract.js';
+import { commandPayloadSchemas, type SceneOp } from '../src/bridge/contract.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
@@ -18,7 +18,8 @@ import { bindPlayerGovernor, GovDriverStandby, GovEscort, govOptions, seedGovern
 import { seedPopulationMvp } from '../src/domain/population/index.js';
 import { stableUuid } from '../src/domain/population/random.js';
 import { ensureProloguePlaces, PROLOGUE_DEF, PROLOGUE_PLACES, StoryRunner } from '../src/domain/story/index.js';
-import { BOARD_REMINDERS_MAX, LINES } from '../src/domain/story/prologue.js';
+import { along, arrivalOf, at, CROWD_TOTAL, curbOfPosse, northSide, stepsFootOf, type Anchor } from '../src/domain/story/legionSquare.js';
+import { BOARD_REMINDERS_MAX, DENISE_CALL_S, DENISE_PHONE, LINES, OATH_OPTION, OATH_PROMPT, OATH_READ_MS, STAIRS_HOLD_S } from '../src/domain/story/prologue.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { registerReplayableHandlers } from '../src/events/replay-check.js';
@@ -257,28 +258,34 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect((await run())!.step).toBe('p2_porta');
   });
 
-  it('o embarque (busca concluída) é o CP1: os peds de cena somem fora da vista e a ida à posse segue', async () => {
+  it('o embarque (busca concluída) é o CP1: os peds de cena somem fora da vista e o comboio sai (P3)', async () => {
     await w.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [pickup]);
     await tick();
     const r = (await run())!;
-    expect(r).toMatchObject({ step: 'p2_embarcado', checkpoint: 'CP1' });
+    expect(r).toMatchObject({ step: 'p3_comboio', checkpoint: 'CP1' });
     const last = (await scenes(runId)).at(-1)!;
+    expect(last.step).toBe('p2_embarcado');
     expect(last.ops[0]).toEqual({ op: 'clear', mode: 'when_hidden' });
     expect(opsOf(last.ops, 'teleport')).toEqual([]);
     expect(opsOf(last.ops, 'objective')[0]!.text).toBe('A caminho da posse');
   });
 
-  it('reconectar retoma no CP1: perto da posse, sem o carro (a ida é cancelada)', async () => {
+  it('reconectar retoma no CP1: corte para a chegada à posse, sem o carro (a ida é cancelada)', async () => {
     await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 });
     const r = (await run())!;
-    expect(r).toMatchObject({ status: 'active', step: 'p2_embarcado', checkpoint: 'CP1', attempt: 1 });
+    expect(r).toMatchObject({ status: 'active', step: 'p4_legion', checkpoint: 'CP1', attempt: 1 });
     expect(await taskStatus(drive)).toBe('cancelled');
     const last = (await scenes(runId)).at(-1)!;
+    expect(last.step).toBe('p4_legion');
+    expect(opsOf(last.ops, 'outfit')).toHaveLength(1);
     const posse = await placeXyz(PROLOGUE_PLACES.posse);
     const tp = opsOf(last.ops, 'teleport')[0]!;
     expect(Math.hypot(tp.coords.x - posse.x, tp.coords.y - posse.y)).toBeCloseTo(18, 0);
-    const tr = (await w.pool.query<{ trigger: string }>('SELECT trigger FROM story_transitions WHERE run_id = $1 ORDER BY step_seq DESC LIMIT 1', [runId])).rows[0]!;
-    expect(tr.trigger).toBe('resume');
+    const tr = (await w.pool.query<{ to_step: string; trigger: string }>('SELECT to_step, trigger FROM story_transitions WHERE run_id = $1 ORDER BY step_seq DESC LIMIT 2', [runId])).rows;
+    expect(tr).toEqual([
+      { to_step: 'p4_legion', trigger: 'chain' },
+      { to_step: 'p2_embarcado', trigger: 'resume' },
+    ]);
   });
 
   it('sinal de outra tentativa é ignorado; encerrar (skip_all) fecha a história, e o próximo login não refaz', async () => {
@@ -301,17 +308,22 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     await expect(w.pool.query(`UPDATE story_runs SET step = 'p1_carro' WHERE id = $1`, [runId])).rejects.toMatchObject({ code: '23001' });
   });
 
-  it('reiniciar (admin, teste) abre outra tentativa do zero; pular a cena vai ao CP1 perto da posse', async () => {
+  it('reiniciar (admin, teste) abre outra tentativa do zero; pular vai de CP em CP, e o juramento não pula', async () => {
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' });
     const r = (await run())!;
     expect(r).toMatchObject({ status: 'active', step: 'p1_estacionamento', attempt: 2 });
     expect(r.id).not.toBe(runId);
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
-    const s = (await run())!;
-    expect(s).toMatchObject({ step: 'p2_embarcado', checkpoint: 'CP1' });
+    expect(await run()).toMatchObject({ step: 'p4_legion', checkpoint: 'CP1' });
     const last = (await scenes(r.id)).at(-1)!;
     expect(opsOf(last.ops, 'teleport')).toHaveLength(1);
-    // no CP1 a parte (a) não tem pulo: o sinal é ignorado
+    // P4 pula para o CP2 (a escadaria) e a escadaria para o juramento
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
+    expect(await run()).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
+    const s = (await run())!;
+    expect(s).toMatchObject({ step: 'p6_juramento', checkpoint: 'CP2' });
+    // o juramento não pula: o sinal é ignorado
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
     expect((await run())!.step_seq).toBe(s.step_seq);
     // reiniciar de novo encerra a tentativa em curso como pulada
@@ -332,6 +344,210 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
   it('reiniciar pedido por quem não é governador é ignorado', async () => {
     await ingest('story.signal', { citizenid: OTHER, story: 'prologo', kind: 'restart' });
     expect(await run(OTHER)).toBeUndefined();
+  });
+});
+
+describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', () => {
+  let b: World;
+  let runId = '';
+  let posse: Anchor;
+
+  const pos = (coords: Xyz) => ingest('player.position', { citizenid: GOVERNOR, coords, heading: 0 }, b);
+  const ageB = (seconds: number) => b.pool.query(`UPDATE story_runs SET step_entered_at = now() - make_interval(secs => $2) WHERE id = $1`, [runId, seconds]);
+  const last = async () => (await scenes(runId, b)).at(-1)!;
+
+  beforeAll(async () => {
+    b = await makeWorld('prologo_b');
+    const p = await placeXyz(PROLOGUE_PLACES.posse, b);
+    posse = { coords: { x: p.x, y: p.y, z: p.z }, heading: p.heading };
+  });
+
+  afterAll(async () => {
+    await b?.notifier.close();
+    await b?.db.drop();
+  });
+
+  it('do embarque ao comboio: a ida é até o meio-fio atrás da multidão; a Denise liga depois de uns segundos', async () => {
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, b);
+    runId = (await run(GOVERNOR, b))!.id;
+    await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
+    const r = (await run(GOVERNOR, b))!;
+    const drive = (await b.pool.query<{ dest: Xyz }>(`SELECT params->'destination'->'coords' AS dest FROM tasks WHERE id = $1`, [r.data['drive_task_id']])).rows[0]!;
+    expect(drive.dest).toEqual(curbOfPosse(posse));
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);
+    await tick(b);
+    expect(await run(GOVERNOR, b)).toMatchObject({ step: 'p3_comboio', checkpoint: 'CP1' });
+    const n = (await scenes(runId, b)).length;
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n);
+    await ageB(DENISE_CALL_S + 1);
+    await tick(b);
+    const call = await last();
+    expect(call.step).toBe('p3_comboio');
+    expect(opsOf(call.ops, 'line').map((l) => [l.name, l.text])).toEqual([
+      [DENISE_PHONE, LINES.deniseImproviso],
+      [DENISE_PHONE, LINES.deniseOtavio],
+    ]);
+    // uma ligação só
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n + 1);
+    // longe da praça, o comboio segue
+    await pos({ x: 0, y: 0, z: 70 });
+    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
+  });
+
+  it('a ida termina: Legion Square com 60 na multidão (32/11/17), a vaia ao norte, os deputados por partido e o elenco', async () => {
+    const r = (await run(GOVERNOR, b))!;
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['drive_task_id']]);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    const s = await last();
+    expect(s.step).toBe('p4_legion');
+    // o payload passa no contrato (modelos, ids, limites)
+    commandPayloadSchemas['story.scene'].parse({ to_citizenid: GOVERNOR, story: 'prologo', run_id: runId, step: s.step, ops: s.ops });
+    const order = s.ops.map((o) => o.op);
+    expect(order.slice(0, 3)).toEqual(['fade', 'clear', 'teleport']);
+    expect(order.lastIndexOf('actors')).toBeLessThan(order.lastIndexOf('fade'));
+    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
+    // no avanço normal o terno já está no corpo
+    expect(opsOf(s.ops, 'outfit')).toEqual([]);
+    const [crowd, stage] = opsOf(s.ops, 'actors').map((o) => o.actors);
+    expect(crowd).toHaveLength(CROWD_TOTAL);
+    const kind = (id: string) => id.split('_')[1];
+    expect(crowd!.filter((a) => kind(a.id) === 'clap')).toHaveLength(32);
+    expect(crowd!.filter((a) => kind(a.id) === 'boo')).toHaveLength(11);
+    expect(crowd!.filter((a) => kind(a.id) === 'film')).toHaveLength(17);
+    expect(crowd!.filter((a) => a.anim === 'sign').length).toBeGreaterThan(0);
+    const north = northSide(posse);
+    expect(crowd!.filter((a) => kind(a.id) === 'boo').every((a) => Math.sign(along(posse, a.coords).right) === north)).toBe(true);
+    // o corredor fica livre
+    expect(crowd!.every((a) => Math.abs(along(posse, a.coords).right) >= 3 - 0.01)).toBe(true);
+    const dbDeputies = (
+      await b.pool.query<{ party_code: string }>(
+        `SELECT m.party_code FROM mandates m WHERE m.office_code LIKE 'state.deputy.%' AND m.status = 'active' AND m.holder_citizen_id IS NOT NULL`,
+      )
+    ).rows;
+    expect(dbDeputies.length).toBeGreaterThan(0);
+    const deps = stage!.filter((a) => a.id.startsWith('dep_'));
+    expect(deps).toHaveLength(Math.min(dbDeputies.length, 30));
+    expect(deps.every((a) => a.name?.startsWith('Dep. '))).toBe(true);
+    expect(stage!.filter((a) => !a.id.startsWith('dep_')).map((a) => a.id)).toEqual([
+      'ademar',
+      'dora',
+      'livia',
+      'fatima',
+      'otavio',
+      'juvenal',
+      'nair',
+      'roberto',
+      'seg_1',
+      'seg_2',
+    ]);
+    const ids = [...crowd!, ...stage!].map((a) => a.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
+    expect(opsOf(s.ops, 'walk')[0]!.actor).toBe('roberto');
+    expect(opsOf(s.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria', coords: stepsFootOf(posse) });
+  });
+
+  it('o Otávio fala baixo quando o jogador passa pela primeira fila (uma vez); o pé da escadaria é o CP2', async () => {
+    const n = (await scenes(runId, b)).length;
+    await pos(at(posse, -14, -1));
+    expect(await scenes(runId, b)).toHaveLength(n);
+    await pos(at(posse, -8, -1));
+    const s = await last();
+    expect(opsOf(s.ops, 'line').map((l) => [l.actor, l.text])).toEqual([['otavio', LINES.otavioCompromissos]]);
+    await pos(at(posse, -6, -1));
+    expect(await scenes(runId, b)).toHaveLength(n + 1);
+    expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    await pos(at(posse, -1, 0.5));
+    expect(await run(GOVERNOR, b)).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
+    const stairs = await last();
+    expect(opsOf(stairs.ops, 'teleport')).toEqual([]);
+    expect(opsOf(stairs.ops, 'line').map((l) => [l.actor, l.text])).toEqual([
+      ['ademar', LINES.ademarAguarda],
+      ['fatima', LINES.fatimaPrometeu],
+      ['livia', LINES.liviaCumprir],
+      ['nair', LINES.nairPorto],
+    ]);
+  });
+
+  it('as falas da escadaria passam e vem o juramento: texto fixo, 3 s, e só "Juro." (sem pulo)', async () => {
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p5_escadaria');
+    await ageB(STAIRS_HOLD_S + 1);
+    await tick(b);
+    const r = (await run(GOVERNOR, b))!;
+    expect(r.step).toBe('p6_juramento');
+    const s = await last();
+    expect(s.ops).toEqual([
+      { op: 'line', name: 'Juramento', text: LINES.juramento, tone: 'neutro' },
+      { op: 'wait', ms: OATH_READ_MS },
+      { op: 'prompt', prompt_id: OATH_PROMPT, title: 'Juramento', text: LINES.juramento, options: [{ id: OATH_OPTION, label: 'Juro.' }] },
+    ]);
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip' }, b);
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'choice', prompt_id: 'outro', option: OATH_OPTION }, b);
+    expect((await run(GOVERNOR, b))!.step_seq).toBe(r.step_seq);
+  });
+
+  it('"Juro." é o CP3: empossado, o prólogo termina, e reconectar não refaz', async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'choice', prompt_id: OATH_PROMPT, option: OATH_OPTION }, b);
+    const r = (await run(GOVERNOR, b))!;
+    expect(r).toMatchObject({ status: 'completed', step: 'p6_jurado', checkpoint: 'CP3' });
+    const all = await scenes(runId, b);
+    expect(lines(all.find((x) => x.step === 'p6_jurado')!.ops)).toEqual([LINES.juro, LINES.ademarEmpossado]);
+    expect(all.at(-1)!.ops[0]).toEqual({ op: 'clear', mode: 'when_hidden' });
+    const tr = (await b.pool.query<{ to_step: string; checkpoint: string | null }>('SELECT to_step, checkpoint FROM story_transitions WHERE run_id = $1 ORDER BY step_seq', [runId])).rows;
+    expect(tr.map((t) => t.to_step)).toEqual([
+      'p1_estacionamento',
+      'p1_carro',
+      'p2_embarcado',
+      'p3_comboio',
+      'p4_legion',
+      'p5_escadaria',
+      'p6_juramento',
+      'p6_jurado',
+      'completed',
+    ]);
+    expect(tr.flatMap((t) => (t.checkpoint ? [t.checkpoint] : []))).toEqual(['CP1', 'CP2', 'CP3']);
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, b);
+    expect(await scenes(runId, b)).toHaveLength(all.length);
+    expect((await run(GOVERNOR, b))!.attempt).toBe(1);
+  });
+
+  it('reconectar na escadaria (CP2) remonta a praça no pé da escadaria, de terno', async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
+    const r = (await run(GOVERNOR, b))!;
+    runId = r.id;
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip' }, b);
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip' }, b);
+    expect(await run(GOVERNOR, b)).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
+    await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, b);
+    expect(await run(GOVERNOR, b)).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
+    const s = await last();
+    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(stepsFootOf(posse));
+    expect(opsOf(s.ops, 'outfit')).toHaveLength(1);
+    expect(opsOf(s.ops, 'actors').map((o) => o.actors.length)[0]).toBe(CROWD_TOTAL);
+    expect(lines(s.ops)).toContain(LINES.ademarAguarda);
+  });
+
+  it('o carro fica pelo caminho: Roberto avisa uma vez e a chegada a pé à praça abre a P4', async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
+    runId = (await run(GOVERNOR, b))!.id;
+    await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
+    const r = (await run(GOVERNOR, b))!;
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
+    await b.pool.query(`UPDATE tasks SET status = 'failed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['drive_task_id']]);
+    await tick(b);
+    expect(lines((await last()).ops)).toEqual([LINES.robertoSemCarro]);
+    const n = (await scenes(runId, b)).length;
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n);
+    expect((await run(GOVERNOR, b))!.data['no_car']).toBe(true);
+    await pos(at(posse, -30, 0));
+    expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
   });
 });
 
