@@ -12,9 +12,10 @@ import { nextWeek, weekByPeriod, weekOf } from './weeks.js';
  *
  * A passada roda num worker próprio (todas as instâncias; a ordem é garantida no banco por
  * economy_household_weeks e pelas travas de linha), ligado só com LW_ECON_ENABLED. Levar para
- * `activity_jobs` (#46) é um follow-up: aquela fila é por cidadão, com lista fechada de tipos no
- * CHECK, e só existe com LW_ACTIVITY_ENABLED; a economia precisa de um job por domicílio, o que
- * pede mudar o esquema da 0022 e o despacho do worker de camadas.
+ * `activity_jobs` (#46) é follow-up NÃO bloqueante (decisão do F4-01, BACKLOG e
+ * docs/economia-calibracao.md §3): aquela fila é por cidadão, com lista fechada de tipos no CHECK, e
+ * só existe com LW_ACTIVITY_ENABLED; a economia precisa de um job por domicílio, o que pede mudar o
+ * esquema da 0022 e o despacho do worker de camadas. Medido: passada ociosa ~0,8 s com 68 unidades.
  */
 export interface EconomyPassReport {
   closed: number;

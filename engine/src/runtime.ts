@@ -7,7 +7,8 @@ import { PgLeaderLock } from './clock/leader.js';
 import { TickRegistry, TickScheduler } from './clock/scheduler.js';
 import { registerMoneyResultHandlers } from './commands/money-results.js';
 import { registerPayroll } from './domain/employment/payroll.js';
-import { EconomyWorker, economyOptions, resolveEconomyPrices } from './domain/economy/index.js';
+import { EconomyWorker, resolveEconomyPrices } from './domain/economy/index.js';
+import { economyOptionsFromConfig } from './domain/economy/from-config.js';
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { GovLegislatureWorker, GovTreasuryWorker, GovernmentPolitics, ensureGovPanelSupport, govOptions, registerGovPanel, resolveCohortWage, resolveVoteWeights } from './domain/government/index.js';
@@ -322,23 +323,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const reconciliations = new ReconciliationWorker(pool, logger);
   reconciliations.start();
   // Economia dos NPCs (ADR 0008): fechamento semanal por domicílio, coortes e conferências.
-  // Só com LW_ECON_ENABLED (desligada por padrão até a calibração).
+  // Só com LW_ECON_ENABLED (desligada por padrão; calibrada no F4-01, docs/economia-calibracao.md).
   const economy = config.LW_ECON_ENABLED
-    ? new EconomyWorker(
-        pool,
-        economyOptions({
-          prices: resolveEconomyPrices(config.LW_ECON_PRICES),
-          wageCapPerWorkerWeek: config.LW_ECON_WAGE_CAP_PER_WORKER_WEEK,
-          netIssueBand: config.LW_ECON_NET_ISSUE_BAND,
-          endowmentWeeks: config.LW_ECON_ENDOWMENT_WEEKS,
-          evictionWeeks: config.LW_ECON_EVICTION_WEEKS,
-          hardshipWeeks: config.LW_ECON_HARDSHIP_WEEKS,
-          routeFactor: config.LW_ECON_ROUTE_FACTOR,
-          maxWeeksPerRun: config.LW_ECON_MAX_WEEKS_PER_RUN,
-          protectSlice: config.LW_ECON_PROTECT_SLICE,
-        }),
-        logger,
-      )
+    ? new EconomyWorker(pool, economyOptionsFromConfig(config), logger, config.LW_ECON_PASS_INTERVAL_MS)
     : null;
   economy?.start();
   const justice = justiceOpts ? new JusticeWorker(pool, justiceOpts, logger) : null;
@@ -350,7 +337,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   }
   const govTreasury =
     config.LW_GOV_ENABLED && config.LW_ECON_ENABLED
-      ? new GovTreasuryWorker(pool, govOpts, logger)
+      ? new GovTreasuryWorker(pool, govOpts, logger, config.LW_ECON_PASS_INTERVAL_MS)
       : null;
   govTreasury?.start();
   // Legislativo (sessões, sanções, posses): só com LW_GOV_ENABLED; não depende da economia.

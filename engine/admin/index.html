@@ -24,6 +24,7 @@
     <button data-tab="accounts">Contas</button>
     <button data-tab="money">Pedidos de dinheiro <span id="uncertain-badge" class="badge" hidden></span></button>
     <button data-tab="world">Eventos · Tarefas · Comandos</button>
+    <button data-tab="economy">Economia</button>
   </nav>
 
   <main id="app" hidden>
@@ -86,6 +87,14 @@
         <thead id="world-head"></thead>
         <tbody id="world-body"></tbody>
       </table>
+    </section>
+
+    <section id="tab-economy" hidden>
+      <form id="economy-refresh" class="filters"><button type="submit">Atualizar</button></form>
+      <p class="muted">Só leitura, de GET /v1/admin/metrics (seção economy): a última semana virtual que a
+        economia fechou, dívidas, despejos, conferências E1–E5 e o tesouro do estado (com o governo ligado).
+        Só números agregados. Sem semana fechada (economia desligada ou recém-ligada), a tabela fica vazia.</p>
+      <div id="economy-body"></div>
     </section>
   </main>
 

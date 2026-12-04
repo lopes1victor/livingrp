@@ -9,7 +9,7 @@ import {
 } from '../ledger/index.js';
 import { writeMemory } from '../memory/repository.js';
 import { currentCellOf } from '../population/cells.js';
-import { DEFAULT_ECONOMY_PRICES, configVersion, type EconomyPrices } from './prices.js';
+import { DEFAULT_ECONOMY_PRICES, configVersion, minIncomeFor, type EconomyPrices } from './prices.js';
 import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from './weeks.js';
 
 /**
@@ -56,7 +56,7 @@ export interface EconomyOptions {
 export const DEFAULT_ECONOMY_OPTIONS: EconomyOptions = {
   prices: DEFAULT_ECONOMY_PRICES,
   wageCapPerWorkerWeek: 250_000,
-  netIssueBand: [-20_000, 20_000],
+  netIssueBand: [-10_000, 20_000],
   endowmentWeeks: 4,
   evictionWeeks: 4,
   hardshipWeeks: 6,
@@ -101,7 +101,17 @@ export interface WeekSummary {
   version: string;
   members: number;
   region: string | null;
-  income: { transfers: number; wages: number; arrears_paid: number; arrears_new: number; endowment: number };
+  income: {
+    transfers: number;
+    wages: number;
+    arrears_paid: number;
+    arrears_new: number;
+    endowment: number;
+    /** Renda mínima paga na semana (F4-01, econ:wage:floor:); ausente nos marcadores antigos. */
+    min_income?: number;
+    /** Unidade solo: créditos de fora da economia abstrata contados na semana (cumulativo; salary:, money_request:, bridge). */
+    external?: number;
+  };
   due: Record<string, number>;
   paid: Record<string, number>;
   debts_paid: number;
@@ -514,6 +524,40 @@ async function unitAccount(client: PoolClient, unit: EconomyUnit): Promise<strin
     : (await ensureCitizenAccount(client, unit.key)).id;
 }
 
+/** Renda ganha na semana (sem o dote, que é estoque, e sem a renda mínima). */
+function weekEarned(summary: WeekSummary): number {
+  const i = summary.income;
+  return i.transfers + i.wages + i.arrears_paid + (i.external ?? 0);
+}
+
+/**
+ * Renda de fora da economia abstrata da unidade solo, de forma cumulativa (como o repasse do domicílio):
+ * créditos na conta com chave fora da família econ: e hora virtual antes do fim da semana, a partir do
+ * início da primeira semana da unidade, menos o que os marcadores anteriores já contaram. Assim o crédito
+ * liquidado depois que a semana do vencimento fechou (folha atrasada, pedido retryable, jogador offline;
+ * chave money_request:<id> com hora virtual do vencimento) entra na semana seguinte, uma só vez. Idempotente:
+ * o já contado vem dos marcadores gravados; reprocessar a mesma semana dá o mesmo valor.
+ */
+async function externalCredits(client: PoolClient, unit: EconomyUnit, accountId: string, w: Week): Promise<number> {
+  const first = (
+    await client.query<{ p: string | null }>('SELECT min(period) AS p FROM economy_household_weeks WHERE household_id = $1', [unit.key])
+  ).rows[0]?.p;
+  const from = first && first < w.period ? weekByPeriod(first).start : w.start;
+  const counted = (
+    await client.query<{ s: string }>(
+      `SELECT coalesce(sum((summary->'income'->>'external')::bigint), 0) AS s FROM economy_household_weeks WHERE household_id = $1 AND period < $2`,
+      [unit.key, w.period],
+    )
+  ).rows[0]!.s;
+  const { rows } = await client.query<{ s: string }>(
+    `SELECT coalesce(sum(e.amount_cents), 0) AS s FROM ledger_entries e JOIN ledger_transactions x ON x.id = e.transaction_id
+      WHERE e.account_id = $1 AND e.amount_cents > 0 AND x.virtual_time >= $2 AND x.virtual_time < $3
+        AND x.idempotency_key NOT LIKE 'econ:%'`,
+    [accountId, from, w.end],
+  );
+  return Math.max(0, Number(rows[0]!.s) - Number(counted));
+}
+
 /** Saldo com as transações até o instante t, limitado ao disponível agora (reservas). */
 async function availableAsOf(client: PoolClient, accountId: string, t: Date): Promise<number> {
   const { rows } = await client.query<{ s: string }>(
@@ -599,7 +643,7 @@ function emptySummary(version: string): WeekSummary {
     version,
     members: 0,
     region: null,
-    income: { transfers: 0, wages: 0, arrears_paid: 0, arrears_new: 0, endowment: 0 },
+    income: { transfers: 0, wages: 0, arrears_paid: 0, arrears_new: 0, endowment: 0, min_income: 0 },
     due: {},
     paid: {},
     debts_paid: 0,
@@ -751,6 +795,36 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
   }
   capLeft = await payEndedPeriods(client, unit, occs, w, account, capLeft, summary);
 
+  // 2b. Renda mínima (F4-01): unidade com adulto (18+) contado recebe o complemento até o piso: os
+  // gastos básicos de um domicílio de 1 adulto na região (aluguel de 1 pessoa + comida de 1 adulto,
+  // decisão do guardião) mais a comida dos demais membros (dependentes), sem o aluguel maior da casa
+  // de família. A renda da semana é o repasse, os salários e os atrasos pagos (o dote não conta: é
+  // estoque). Emissão do mundo na família econ:wage: (lista fechada do §2.1, sem migração), chave por
+  // unidade e semana: reprocessar não paga de novo. A E2 confere o valor contra o marcador e o teto.
+  // Piso 0 na região desliga a renda mínima ali (sem a parte dos dependentes também).
+  const reference = live.find((m) => ageAt(m.birth_date, w.end) >= ENDOWMENT_MIN_AGE);
+  const floorBase = reference ? minIncomeFor(region, p) : 0;
+  const floorIncome =
+    floorBase > 0 ? floorBase + live.filter((m) => m !== reference).reduce((a, m) => a + foodFor(ageAt(m.birth_date, w.end), p), 0) : 0;
+  // Unidade solo: a conta é a pessoal e não há repasse; a renda vinda de fora da economia abstrata
+  // (salário de emprego real, acertos do bridge, chave salary: ou money_request:<id>) são os créditos na
+  // conta com chave fora da família econ: e hora virtual até o fim da semana, ainda não contados nas
+  // semanas anteriores (cumulativo: o crédito liquidado atrasado entra na semana seguinte). O mesmo valor entra no piso e no gasto discricionário (passo 4c).
+  if (unit.kind === 'solo') summary.income.external = await externalCredits(client, unit, account, w);
+  const earned = weekEarned(summary);
+  const topUp = floor100(Math.max(0, floorIncome - earned));
+  if (topUp > 0) {
+    await issueFromWorld(client, {
+      idempotency_key: `econ:wage:floor:${unit.key}:${w.period}`,
+      description: `Renda mínima da semana (complemento até o piso da região ${region})`,
+      caused_by: cause,
+      virtual_time: vt,
+      account: { account_id: account },
+      amount_cents: topUp,
+    });
+    summary.income.min_income = topUp;
+  }
+
   // 3. Dote por pessoa (§3.4): adultos (18+) contados ainda sem dote. Quem nasceu ou chegou
   // criança recebe a parte dele na semana em que faz 18 anos.
   const hasPlace =
@@ -882,6 +956,26 @@ export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: 
       );
       summary.debts_new += d - pay;
     }
+  }
+
+  // 4c. Consumo discricionário (lazer e bens, F4-01): uma fração da sobra de renda da semana (renda
+  // − despesas devidas), só do disponível depois das dívidas e das categorias; nunca vira dívida. Sem
+  // ele, quem ganha acima do básico acumula sem fim (inflação de saldo, ADR 0008 §13) e a E5 sai da
+  // faixa. A sobra guardada é o que separa as faixas de renda ao longo das semanas (desigualdade).
+  const weekIncome = weekEarned(summary) + (summary.income.min_income ?? 0);
+  const surplus = weekIncome - CATEGORIES.reduce((a, c) => a + dueBy[c], 0);
+  const other = floor100(Math.min(avail, Math.floor((Math.max(0, surplus) * p.discretionaryBps) / 10_000)));
+  if (other > 0) {
+    await sinkToWorld(client, {
+      idempotency_key: `econ:expense:${unit.key}:other:${w.period}`,
+      description: `Consumo discricionário da semana (${p.discretionaryBps / 100}% da sobra de renda)`,
+      caused_by: cause,
+      virtual_time: vt,
+      account: { account_id: account },
+      amount_cents: other,
+    });
+    avail -= other;
+    summary.paid.other = other;
   }
 
   // 5. Eventos (§6.2, §6.3).

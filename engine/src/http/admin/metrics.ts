@@ -4,6 +4,7 @@ import { sqlKnownCode } from '../../observability/codes.js';
 import type { EngineMetrics } from '../../observability/metrics.js';
 import { DENSITY_DEFERRED_CODE, PhysicalDensity, type DensityWatch } from '../../tasks/density.js';
 import type { AdminExtension } from '../routes/admin.js';
+import { collectEconomyMetrics } from './economy-metrics.js';
 
 /**
  * GET /v1/admin/metrics — métricas básicas do motor (F1-14/D2), protegidas pelo token admin
@@ -246,13 +247,15 @@ export async function collectMetrics(
 
   // Governo (ADR 0011 §9): só contagens globais, sem id, nome, voto nominal nem valor. As tabelas
   // são pequenas (projetos por semana, um voto por deputado e projeto). gov_actions_total{result}
-  // chega com o painel (parte 3).
+  // vem do painel (#86).
   const [govBills, govVotes, govCap] = await Promise.all([
     q<{ status: string; n: string }>(`SELECT status, count(*) AS n FROM bills GROUP BY 1 ORDER BY 1`),
     q<{ vote: string; n: string }>(`SELECT vote, count(*) AS n FROM bill_votes GROUP BY 1 ORDER BY 1`),
     q<{ n: string }>(`SELECT count(*) AS n FROM system_alerts WHERE kind = 'gov.cohort_tax_cap_exceeded'`),
   ]);
 
+  // Economia dos NPCs e tesouro (ADR 0008 §9, ADR 0011; F4-01): última semana fechada e conferências.
+  const economy = await collectEconomyMetrics(pool);
   // Agressão (ADR 0013 §8): só contagens globais, sem pessoa, região nem degrau por pessoa. Com um
   // único jogador, um rótulo de degrau por cena diria o que aconteceu com ele: o rótulo é só
   // `contact` (D2 ou mais). Nenhum eixo, valor de impulso ou texto de fala.
@@ -370,6 +373,7 @@ export async function collectMetrics(
       social_acts_total_approx: num(totals[0]?.acts),
       relationship_entries_total_approx: num(totals[0]?.entries),
     },
+    economy,
     government: {
       window_s: w,
       gov_actions_total: {

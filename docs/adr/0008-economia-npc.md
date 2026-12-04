@@ -407,7 +407,7 @@ O ledger garante no banco a soma zero por transação, que `sys:world` só se mo
 |---|---|---|
 | `LW_ECON_PRICES` | `{}` (padrões ilustrativos no código) | aluguel por região e tamanho; comida por faixa; transporte por dia; litro de combustível; consumo `L/100 km`; consumo per capita das coortes |
 | `LW_ECON_WAGE_CAP_PER_WORKER_WEEK` | acima do maior salário semanal da tabela de ocupações | teto de emissão de salário abstrato por trabalhador e semana (§3.5) |
-| `LW_ECON_NET_ISSUE_BAND` | `[-20000, 20000]` (centavos por pessoa e semana) | faixa da E5 |
+| `LW_ECON_NET_ISSUE_BAND` | `[-10000, 20000]` (centavos por pessoa e semana; calibrado no F4-01, §15) | faixa da E5 |
 | `LW_ECON_ENDOWMENT_WEEKS` | 4 | semanas de despesa no dote por pessoa |
 | `LW_ECON_EVICTION_WEEKS` | 4 | semanas de aluguel atrasado até o despejo |
 | `LW_ECON_HARDSHIP_WEEKS` | 6 | semanas de aperto até o indicador para a migração |
@@ -415,7 +415,7 @@ O ledger garante no banco a soma zero por transação, que `sys:world` só se mo
 | `LW_ECON_MAX_WEEKS_PER_RUN` | 8 | semanas fechadas por domicílio a cada job (recuperação) |
 | `LW_ECON_PROTECT_SLICE` | `true` | proteção do domicílio com `slice_protagonist` (§6.3) |
 
-Os valores são **ilustrativos**, como as taxas demográficas (documento §6.5): servem à mecânica, não são calibração.
+Os valores eram **ilustrativos**, como as taxas demográficas (documento §6.5). A calibração do F4-01 (§15) trocou os padrões de aluguel e da faixa da E5 e acrescentou a renda mínima e o consumo discricionário (`minIncome` e `discretionaryBps` em `LW_ECON_PRICES`).
 
 ## 11. Migração 0023 (resumo)
 
@@ -468,3 +468,24 @@ O resultado é o mesmo em qualquer ordem relativa às migrações já existentes
 - Despesa, dívida e despejo viram regras testáveis e determinísticas, e a IA só usa o resultado como contexto.
 - A morte e o nascimento mudam a renda e o consumo do domicílio, sem lógica a mais na demografia.
 - Empresas e governo (F4/F5) entram trocando o fornecedor abstrato (`sys:world`) pela conta deles, e novas emissões só entram ampliando a lista fechada por ADR.
+
+## 15. Emenda F4-01: calibração (renda mínima e consumo discricionário)
+
+Feita para ligar `LW_ECON_ENABLED` no servidor de teste. Números, simulação e "como ver em jogo" em `docs/economia-calibracao.md`. Sem migração.
+
+- **Renda mínima (decisão do guardião: moderada, gastos básicos de um domicílio de 1 adulto, sem luxo).**
+  - No fechamento, depois dos salários (passo 2b do §5.1), a unidade com adulto (18+) contado recebe o complemento até o piso.
+  - Piso: aluguel de 1 pessoa na região + comida de 1 adulto + a comida dos demais membros. Configurável por região (`minIncome`, 0 desliga).
+  - Renda da semana: repasse + salários + atrasos pagos (o dote não conta).
+  - Unidade solo (conta pessoal, sem repasse): a renda de fora da economia abstrata (salário de emprego real, acertos do bridge) entra como `income.external`, o mesmo valor no piso e no consumo discricionário.
+    - Contagem cumulativa, como o repasse do domicílio: créditos com chave fora da família `econ:` e hora virtual antes do fim da semana (a partir da primeira semana da unidade), menos o que os marcadores anteriores já contaram.
+    - Assim a liquidação atrasada (a folha cria o pedido com a hora virtual do vencimento e a ponte liquida com a chave `money_request:<id>`, depois que a semana fechou) reduz o piso na semana seguinte, uma só vez, e o NPC não recebe piso inteiro mais salário.
+  - Lançamento: `issueFromWorld` com chave `econ:wage:floor:<unidade>:<semana>`, causa `tick:econ:<semana>`. A família `econ:wage:` já está na lista fechada do §2.1, então o banco aceita sem mudar `lw_world_tick_issue_key_allowed`.
+  - Conferência: a E2 confere cada pagamento `econ:wage:floor:` da semana contra o `min_income` do marcador fechado da unidade e contra o teto (maior piso das regiões + a maior comida por membro além do primeiro). O pagamento por período (`econ:wage:<ocupação>:<n>`) continua conferido como antes. Na E5, a renda mínima entra no emitido.
+- **Consumo discricionário (lazer e bens).**
+  - Depois das dívidas e das quatro categorias (passo 4c), a unidade gasta `discretionaryBps` (padrão 6000 = 60%) da sobra de renda da semana (renda, com a renda mínima, − despesas devidas), só do disponível.
+  - Nunca vira dívida.
+  - `sinkToWorld` com chave `econ:expense:<unidade>:other:<semana>`.
+  - Sem isso, a emissão de salário acima do básico vira inflação de saldo (§13); com isso, a emissão líquida fica em US$ 75–85 por pessoa e semana sem o governo (US$ 120–160 com ele, faixa observada de 128 a 159; o seed não é determinístico).
+- **Aluguel recalibrado e faixa da E5:** tabela de aluguel menor e com degrau por tamanho menor; faixa da E5 em −US$ 100 a +US$ 200.
+- **Testes:** CAL-01 a CAL-06 (`economy.test.ts`; o CAL-05 cobre a renda de fora da unidade solo e o CAL-06 a liquidação atrasada com a chave real `money_request:<id>`); o ECO-15 com a calibração ligada (recuperação igual ao tempo real, com unidade solo e renda de fora); calibração de 8 semanas e fumaça do motor (`economy-calibration.test.ts`); o ECO-12 roda com os padrões, sem alargar a faixa.

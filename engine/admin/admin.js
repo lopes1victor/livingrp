@@ -113,6 +113,7 @@ for (const button of document.querySelectorAll('#tabs button')) {
     if (button.dataset.tab === 'accounts') loadAccounts();
     if (button.dataset.tab === 'money') loadMoney();
     if (button.dataset.tab === 'world') loadWorld();
+    if (button.dataset.tab === 'economy') loadEconomy();
   });
 }
 
@@ -503,6 +504,87 @@ async function loadWorld() {
 $('#world-filter').addEventListener('submit', (event) => {
   event.preventDefault();
   loadWorld();
+});
+
+// ---------------------------------------------------------------------------
+// Economia (F4-01): seção economy de /v1/admin/metrics
+// ---------------------------------------------------------------------------
+
+function kvTable(rows) {
+  return el('table', {}, el('tbody', {}, rows.map(([k, v]) => el('tr', {}, el('th', {}, k), el('td', { class: 'num' }, v)))));
+}
+
+async function loadEconomy() {
+  const body = $('#economy-body');
+  body.replaceChildren(el('p', { class: 'muted' }, 'carregando…'));
+  let eco;
+  try {
+    eco = (await api('/metrics')).economy;
+  } catch (error) {
+    body.replaceChildren(el('p', { class: 'error' }, error.message));
+    return;
+  }
+  const nodes = [];
+  const w = eco.last_week;
+  if (!w) {
+    nodes.push(el('p', { class: 'muted' }, 'Nenhuma semana fechada ainda (LW_ECON_ENABLED=false, ou a primeira semana virtual inteira ainda não terminou).'));
+  } else {
+    nodes.push(el('h3', {}, `Semana ${w.period}`));
+    nodes.push(
+      kvTable([
+        ['Domicílios que fecharam', w.units_closed],
+        ['Congelados (rebaixados/extintos)', w.units_frozen],
+        ['Pessoas', w.members],
+        ['Salários pagos', money(w.income_cents.wages)],
+        ['Renda mínima', `${w.min_income.units} domicílio(s), ${money(w.min_income.cents)}`],
+        ['Consumo discricionário', money(w.discretionary_cents)],
+        ['Saldo por domicílio p10 / p50 / p90', `${money(w.household_balance_cents.p10)} / ${money(w.household_balance_cents.p50)} / ${money(w.household_balance_cents.p90)}`],
+      ]),
+    );
+    nodes.push(el('h3', {}, 'Fluxos da semana'));
+    nodes.push(kvTable(Object.entries(w.world_flows_cents).map(([k, v]) => [k, money(v)])));
+    if (w.cohort_demand_cents.length > 0) {
+      nodes.push(el('h3', {}, 'Consumo das coortes (indicador)'));
+      nodes.push(kvTable(w.cohort_demand_cents.map((c) => [`${c.region} · ${c.category}`, money(c.cents)])));
+    }
+  }
+  nodes.push(el('h3', {}, 'Dívidas e despejos'));
+  nodes.push(
+    kvTable([
+      ['Domicílios com dívida aberta', eco.households_in_debt],
+      ...eco.debts_open.map((d) => [`  ${d.category}`, `${d.households} domicílio(s), ${money(d.open_cents)}`]),
+      [`Despejos (últimas ${eco.window_weeks} semanas)`, eco.evictions_total],
+      ['Semanas com despejo adiado (mesma janela)', eco.evictions_deferred_weeks],
+    ]),
+  );
+  nodes.push(el('h3', {}, 'Conferências E1–E5 (últimas semanas)'));
+  nodes.push(
+    el(
+      'table',
+      {},
+      el('thead', {}, el('tr', {}, el('th', {}, 'Semana'), el('th', {}, 'ok'), el('th', {}, 'emissão líquida por pessoa'), el('th', {}, 'na faixa'))),
+      el(
+        'tbody',
+        {},
+        eco.checks.map((c) =>
+          el('tr', {}, el('td', {}, c.period), el('td', { class: c.ok ? '' : 'error' }, c.ok ? 'sim' : 'NÃO'), el('td', { class: 'num' }, c.net_per_capita_cents === null ? '' : money(c.net_per_capita_cents)), el('td', {}, c.in_band ? 'sim' : 'não')),
+        ),
+      ),
+    ),
+  );
+  const alerts = Object.entries(eco.alerts_open);
+  nodes.push(el('h3', {}, 'Alertas abertos da economia'));
+  nodes.push(alerts.length === 0 ? el('p', { class: 'muted' }, 'nenhum') : kvTable(alerts));
+  if (eco.treasury) {
+    nodes.push(el('h3', {}, 'Tesouro do estado'));
+    nodes.push(kvTable([['Última semana', eco.treasury.last_week], ['Saldo', money(eco.treasury.balance_cents)], ['E6', eco.treasury.e6_ok === null ? '—' : eco.treasury.e6_ok ? 'ok' : 'NÃO']]));
+  }
+  body.replaceChildren(...nodes);
+}
+
+$('#economy-refresh').addEventListener('submit', (event) => {
+  event.preventDefault();
+  loadEconomy();
 });
 
 // ---------------------------------------------------------------------------
