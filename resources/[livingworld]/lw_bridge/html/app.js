@@ -1026,7 +1026,7 @@
     var items = arr(b.items);
     return h('div', { class: 'gov-stack' }, [
       h('div', { class: 'gov-dash-title', text: b.title + ' (' + items.length + ')' }),
-      items.length ? h('div', { class: 'gov-grid cols-auto' }, items.map(personCard)) : empty('Ninguém no cargo.'),
+      items.length ? h('div', { class: 'gov-grid cols-auto gov-people-grid' }, items.map(personCard)) : empty('Ninguém no cargo.'),
     ]);
   }
   function feedBlock(b) {
@@ -1769,7 +1769,7 @@
       case 'bills': return billsList(state.vm, b);
       case 'approval': return approvalBlockV2(b, ctx.view !== 'summary');
       case 'people': return peopleBlock(b);
-      case 'seats': return seatsBlockV2(b);
+      case 'seats': return seatsBlockV2(b, ctx.view === 'people');
       case 'feed': return feedBlock(b);
       case 'facts': return factsBlock(b);
       default: return null; // tipo novo de um motor mais novo: ignora sem quebrar a tela
@@ -1785,7 +1785,10 @@
       if (!b || typeof b !== 'object') return;
       var el = dashBlock(b, ctx);
       if (!el) return;
-      if (narrowKinds[b.kind]) {
+      if (b.kind === 'seats' && ctx.view === 'people') {
+        // Pessoas: a Assembleia ocupa a linha toda, como em Projetos (hemiciclo ao lado da lista).
+        pair = null; out.appendChild(el);
+      } else if (narrowKinds[b.kind]) {
         if (!pair) { pair = h('div', { class: 'gov-grid cols-2', style: 'align-items:start' }); out.appendChild(pair); }
         pair.appendChild(el);
         if (pair.children.length === 2) pair = null;
@@ -1823,36 +1826,56 @@
   }
 
   /**
-   * O gráfico divide a linha com a aprovação: ajusta a altura do desenho para o cartão não sobrar
-   * vazio embaixo (a escala do SVG acompanha a largura, então a altura útil depende da tela).
+   * Duas colunas no Resumo: aprovação + agenda à esquerda, gráfico (+ acontecimentos) à direita. O gráfico
+   * absorve a diferença de altura entre as colunas, entre 150 e 420 px. Se ainda faltar altura (feed
+   * curto), os atalhos entram embaixo do feed; se sobrar (feed longo), o feed desce para a linha inteira.
+   * Mede com as colunas na altura natural (sem esticar).
    */
-  function spareOf(cardEl) {
-    // Vão no fim do cartão: do fim do último bloco (descendo nos que esticam) até o padding de baixo.
-    var max = cardEl.getBoundingClientRect().top;
-    (function deep(el) {
-      Array.prototype.forEach.call(el.children, function (ch) {
-        var r = ch.getBoundingClientRect();
-        if (r.height <= 0) return;
-        if (getComputedStyle(ch).flexGrow !== '0' && ch.children.length) deep(ch); else max = Math.max(max, r.bottom);
-      });
-    })(cardEl);
-    return cardEl.getBoundingClientRect().bottom - parseFloat(getComputedStyle(cardEl).paddingBottom) - max;
-  }
-  function fitChart(grid, chart, apprEl) {
-    var cardEl = grid.querySelector('svg.gov-chart2');
-    cardEl = cardEl && cardEl.closest('.gov-card');
-    if (!cardEl || !apprEl || cardEl === apprEl) return;
-    var svg = cardEl.querySelector('svg.gov-chart2');
+  var CHART_MIN = 150, CHART_MAX = 420;
+  function fitSummary(grid, chart) {
+    var colA = grid.querySelector('.gov-sumcol.span-2'), colB = grid.querySelector('.gov-sumcol.span-3');
+    var cardEl = colB && colB.firstElementChild;
+    var svg = cardEl && cardEl.querySelector('svg.gov-chart2');
+    if (!colA || !svg) return;
+    var feedEl = colB.querySelector('.gov-sumfeed'), quickEl = grid.querySelector('.gov-sumquick');
+    function need() {
+      grid.classList.add('is-measuring');
+      var d = colA.getBoundingClientRect().height - colB.getBoundingClientRect().height;
+      var cur = svg.getBoundingClientRect().height;
+      grid.classList.remove('is-measuring');
+      return cur + d;
+    }
+    var px = need();
+    if (px < CHART_MIN && feedEl) {
+      feedEl.classList.remove('span-3'); feedEl.classList.add('span-all');
+      grid.insertBefore(feedEl, colB.nextSibling);
+      px = need();
+    }
+    if (px > CHART_MAX && quickEl && quickEl.parentNode === grid) {
+      quickEl.classList.remove('span-all'); colB.appendChild(quickEl);
+      px = need();
+    }
+    px = clamp(px, CHART_MIN, CHART_MAX);
     var sb = svg.getBoundingClientRect();
-    // Sobra no gráfico: cresce; sobra na aprovação: o gráfico encolhe (os dois dividem a linha).
-    var spare = spareOf(cardEl);
-    if (spare < 8) { var other = spareOf(apprEl); spare = other >= 8 ? -other : 0; }
-    if (!spare || sb.width <= 0) return;
-    var vb = svg.viewBox.baseVal;
-    var hNew = Math.round(clamp(vb.height * ((sb.height + spare) / sb.height), 150, 420));
-    var fresh = seriesBlock(chart, { h: hNew });
+    if (sb.height <= 0 || Math.abs(px - sb.height) < 2) return;
+    var fresh = seriesBlock(chart, { h: Math.round(svg.viewBox.baseVal.height * px / sb.height) });
     fresh.className = cardEl.className;
-    cardEl.parentNode.replaceChild(fresh, cardEl);
+    colB.replaceChild(fresh, cardEl);
+  }
+
+  /** Gráfico sozinho ao lado da agenda (sem aprovação): mesma altura dos dois cartões. */
+  function fitPair(cardEl, other, chart) {
+    var svg = cardEl.querySelector('svg.gov-chart2'), grid = cardEl.parentNode;
+    if (!svg || !grid) return;
+    grid.classList.add('is-measuring');
+    var px = svg.getBoundingClientRect().height + other.getBoundingClientRect().height - cardEl.getBoundingClientRect().height;
+    var sb = svg.getBoundingClientRect();
+    grid.classList.remove('is-measuring');
+    px = clamp(px, CHART_MIN, CHART_MAX);
+    if (sb.height <= 0 || Math.abs(px - sb.height) < 2) return;
+    var fresh = seriesBlock(chart, { h: Math.round(svg.viewBox.baseVal.height * px / sb.height) });
+    fresh.className = cardEl.className;
+    grid.replaceChild(fresh, cardEl);
   }
 
   /** Acontecimentos do motor e as ações desta sessão num feed só (sessão primeiro: é o mais novo). */
@@ -1936,14 +1959,28 @@
       if (a && b) { a.classList.add('span-2'); b.classList.add('span-3'); grid.appendChild(a); grid.appendChild(b); }
       else if (a || b) { var x = a || b; x.classList.add('span-all'); grid.appendChild(x); }
     }
-    row(appr ? approvalBlockV2(appr, true) : null, chart ? seriesBlock(chart, { h: 190 }) : null);
-    var events = mergedFeed(feed);
-    var agenda = agendaCard(vm, facts);
-    if (agenda && events) { events.classList.add('span-3'); agenda.classList.add('span-2'); grid.appendChild(events); grid.appendChild(agenda); }
-    else row(events || agenda, null);
-    row(quickCard(vm), null);
+    var apprEl = appr ? approvalBlockV2(appr, true) : null, chartEl = chart ? seriesBlock(chart, { h: 190 }) : null;
+    // Sem semanas fechadas o bloco do gráfico vem só com a mensagem: vira uma faixa curta, sem coluna.
+    var hasSvg = !!(chartEl && chartEl.querySelector('svg.gov-chart2'));
+    var events = mergedFeed(feed), agenda = agendaCard(vm, facts), quick = quickCard(vm);
+    if (events) events.classList.add('gov-sumfeed');
+    if (quick) quick.classList.add('gov-sumquick');
+    if (apprEl && hasSvg) {
+      grid.appendChild(h('div', { class: 'gov-sumcol span-2' }, [apprEl, agenda]));
+      grid.appendChild(h('div', { class: 'gov-sumcol span-3' }, [chartEl, events]));
+    } else {
+      // Sem as duas colunas: o par de cima divide a linha (o menor estica pelas linhas da tabela); o feed
+      // vai na linha inteira, na altura natural, para nunca sobrar vão ao lado de um cartão alto.
+      var top = apprEl || (hasSvg ? chartEl : null);
+      row(top, top ? agenda : null);
+      if (!top) row(agenda, null);
+      if (chartEl && !hasSvg) { chartEl.classList.add('gov-sumempty'); row(chartEl, null); }
+      row(events, null);
+    }
+    row(quick, null);
     root.appendChild(grid);
-    if (chart && appr) fitChart(grid, chart, grid.firstElementChild);
+    if (apprEl && hasSvg) fitSummary(grid, chart);
+    else if (!apprEl && hasSvg && agenda) fitPair(chartEl, agenda, chart);
     var rest = blocks.filter(function (b) { return used.indexOf(b) < 0; }).map(function (b) { return dashBlock(b, ctx); }).filter(Boolean);
     if (rest.length) root.appendChild(h('div', { class: 'gov-grid cols-2', style: 'align-items:start;margin-top:16px' }, rest));
   }
@@ -2104,6 +2141,17 @@
     if (state.sheet !== null && state.sheet !== undefined) { try { renderSheet(); } catch (e) { closeSheet(); } }
     if (changedView) $('gov-content').scrollTop = 0;
   }
+
+  // O Resumo ajusta o gráfico à altura das colunas no render; se a janela muda de tamanho, refaz.
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      var vm = state.vm;
+      if (!vm || !vm.dash || $('gov-root').classList.contains('gov-hidden')) return;
+      if ((vm.dash.view || vm.view) === 'summary') render();
+    }, 150);
+  });
 
   function close() {
     hideModal(); setPending(false);
