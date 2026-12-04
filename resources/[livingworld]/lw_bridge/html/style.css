@@ -468,6 +468,13 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
 .gov-sumgrid > .gov-card > :last-child { flex: 1 1 auto; }
 .gov-sumgrid .gov-log, .gov-sumgrid .gov-rows { display: flex; flex-direction: column; }
 .gov-sumgrid .gov-log { justify-content: flex-start; }
+/* Colunas do Resumo: o último cartão de cada coluna completa a altura; o gráfico é ajustado no JS. */
+.gov-sumcol { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.gov-sumcol > .gov-card { margin: 0; display: flex; flex-direction: column; }
+.gov-sumcol > .gov-card:last-child, .gov-sumcol > .gov-card > :last-child { flex: 1 1 auto; }
+.gov-sumgrid.is-measuring > .gov-sumcol { align-self: start; }
+.gov-sumgrid.is-measuring .gov-sumcol > .gov-card, .gov-sumgrid.is-measuring .gov-sumcol > .gov-card > :last-child { flex: none; }
+.gov-sumfeed .gov-log { justify-content: flex-start; }
 .gov-sumgrid .gov-rows { justify-content: space-evenly; }
 /* Pessoas: cada cartão na própria altura (Governador e Vice não têm pasta nem telefone). */
 .gov-people-grid { align-items: start; }
