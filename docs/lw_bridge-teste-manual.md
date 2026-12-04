@@ -226,15 +226,18 @@ $N raw '{"type":"npc.materialize","payload":{"citizen_id":"c0ffee00-0000-4000-80
 4. Com o passageiro a bordo: "para aqui", "cancela", "anda logo" e "quanto falta?" funcionam como no SMS; a resposta vem em legenda, não em SMS.
 5. Resposta longa quebra em várias legendas em sequência.
 6. **Sem número:** com um personagem sem celular (ou um NPC que não está no diretório, ex.: um segurança da escolta), `/falar` "oi" perto dele: a resposta vem em legenda igual. No banco, o `phone.message.inbound` traz `to_citizen_id` (e `to_number` preenchido pelo motor quando o NPC tem número).
+7. **Nome na legenda:** com um NPC fora do diretório da ponte (ex.: um segurança da escolta), a legenda sai "Nome: ..." com o primeiro nome do NPC no motor (o `npc.say` traz `speaker_name`).
+8. **Quem responde:** dentro do carro do Carlos, com um segurança a pé colado na janela, `/falar`: a caixa é "Falar com Carlos" (o NPC do seu carro ganha). A pé, entre dois NPCs no alcance, vire a câmera para um deles e `/falar`: a conversa abre com o que está na frente da câmera, mesmo que o outro esteja mais perto.
 
 ### 3.y Expressividade do NPC (boca, rosto, olhar e gesto)
 
-Liga sozinha (`lw_expression_enabled` padrão 1). Para desligar no servidor e nos clientes: `setr lw_expression_enabled 0` (com a ponte desligada, a conversa volta ao comportamento antigo: só a fala ambiente).
+Liga sozinha (`lw_expression_enabled` padrão 1). Para desligar no servidor e nos clientes: `setr lw_expression_enabled 0` (desligada, o NPC não mexe boca, rosto nem corpo e não toca a fala ambiente: a conversa fica só na legenda).
+A fala ambiente do GTA (clipe curto em inglês) é opcional e vem desligada: `setr lw_talk_ambient_speech 1` toca uma vez no início de cada fala, como dica vocal (precisa ser `setr`; padrão 0).
 
 1. **Enquanto digita:** no passo 2 da conversa presencial, com o NPC a pé e parado, ele vira para você e fica olhando enquanto a caixa está aberta (até 15 s). No carro, só olha.
-2. **Na resposta, a pé:** durante a legenda inteira a boca mexe (mesmo sem fala do jogo para aquele modelo), o rosto acompanha o tom (`saudacao` sorri, `reclamar`/`xingar` fecha a cara, `recusar` fica sério), ele olha para você e faz um gesto (aceno no "oi", não com a cabeça no "não", "por quê?" na reclamação). Sério ou irritado e parado, cruza os braços depois do gesto. Ao terminar, o rosto volta ao normal e ele para de encarar.
-3. **Na resposta, no carro (motorista dirigindo):** só boca, rosto e olhar. O carro não freia, não desvia e a corrida segue.
-4. **Outro jogador perto:** vê a boca e o rosto do NPC mexendo; a fala ambiente toca só para quem conversa (como antes).
+2. **Na resposta, a pé:** a boca e os gestos leves mexem exatamente pelo tempo de cada legenda, começando e acabando junto com ela (com pausa curta entre falas seguidas, sem sobrepor), o rosto acompanha o tom (`saudacao` sorri, `reclamar`/`xingar` fecha a cara, `recusar` fica sério), ele olha para você e faz um gesto (aceno no "oi", não com a cabeça no "não", "por quê?" na reclamação). Sério ou irritado não cruza os braços durante a fala (só os gestos dela). Ao terminar, o rosto volta ao normal e ele para de encarar.
+3. **Na resposta, no carro (motorista dirigindo):** só boca, rosto e olhar (sem gestos). O carro não freia, não desvia e a corrida segue.
+4. **Outro jogador perto:** vê a boca e o rosto do NPC mexendo; a fala ambiente (se ligada) toca só para quem conversa.
 5. **API de reação** (`setr lw_expression_debug 1`): perto de um pedestre do GTA, `/lw_expr greet`, `stare`, `scowl`, `insult` e `guard_alert`. Ele para, vira, reage e depois volta a andar sozinho (nada de ped travado). Repetir no mesmo ped em menos de 10 s não faz nada (cooldown; o console do F8 mostra `cooldown`). Em outro recurso: `exports.lw_bridge:react(ped, 'greet', PlayerPedId())` devolve `true` ou `false, motivo`.
 
 ### 3.w Seguranças do governador como personagens (capacidade guards)
@@ -261,6 +264,7 @@ Motor: `LW_GOV_ENABLED=true`; `LW_GOV_DRIVER_STANDBY_ENABLED` já vem `true` e `
 4. **Fora do expediente:** à noite (ou dormindo) o Carlos segue o fluxo de sempre ("Tava dormindo, governador, mas já vou." / fora de serviço); se aceitar, o ETA também fica em 1 minuto. No fim do expediente a rotina volta a levar ele para casa, e o ponto de espera para.
 5. **Outro jogador:** pedindo ao chefe, nada muda (a recusa de sempre).
 6. **Busca longe de você:** "me busca no aeroporto" (você longe do aeroporto): fluxo de sempre, "chego em uns N minutos" com a viagem inteira, e nenhum carro aparecendo perto de você.
+7. **Escolta na chamada direta** (`LW_GOV_ESCORT_ENABLED=true` e `escort` na ponte): mande "me busca aqui" direto para o Carlos (por SMS ou `/falar` ao lado dele; o Carlos precisa ter aceitado o seu contrato, como sempre). As viaturas da escolta (1 ou 2, pela verba de segurança) aparecem escondidas perto do carro do Carlos logo que ele surge e seguem em comboio, como no pedido pelo chefe. Banco: `motorcades` ganha uma linha com o `decision_id` da conversa com o Carlos. Pedindo pelo chefe, continua uma comitiva só por pedido.
 
 ### 3.z Reconhecimento do governador na rua (recognition)
 
@@ -277,11 +281,11 @@ No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recogni
 No motor: `LW_GOV_ENABLED=true` (seed `--gov`) e `LW_GOV_PRESENCE_ENABLED=true` (padrão). Para testar rápido, `LW_GOV_BRIEFING_INTERVAL_S=60`. No boot, o log diz quantos assessores ganharam número.
 
 1. **Diretório:** no npwd, os contatos do vice (5550100200) e dos secretários (5550100201 a 5550100204) aparecem com o nome de cada um.
-2. **Online como governador:** em até um tick lento depois do intervalo, chega um SMS do vice ou de um secretário começando por `Governador, aqui é <nome>, <cargo>.` e com um assunto real: o PL em votação que fecha primeiro, um projeto esperando sanção, o pedido de um deputado autor, o caixa da semana, a pesquisa ou a verba da área do secretário.
-3. **Intervalo:** depois de um aviso, nada novo antes de `LW_GOV_BRIEFING_INTERVAL_S`; o próximo é outro assunto do rodízio.
-4. **Responder:** responda o SMS: a conversa segue com o assessor, como com qualquer NPC.
-5. **Offline ou sem celular:** saia do jogo; nenhum aviso é enfileirado. Com `LW_GOV_PRESENCE_ENABLED=false`, nada.
-6. **Banco:** cada aviso é um `phone.send_message` em `bridge_commands` com `idempotency_key` `gov:briefing:<id do governador>:<n>`.
+2. **Online como governador:** em até 1 minuto (tick rápido) depois do intervalo, chega um SMS do vice ou de um secretário começando por `Governador, aqui é <nome>, <cargo>.` (`Governadora,` para personagem feminina) e com um assunto real: o pedido de um deputado autor ou o PL em votação que fecha primeiro, um projeto esperando sanção, o caixa do estado (com a última semana fechada), a pesquisa ou a verba da área do secretário.
+3. **Intervalo e repetição:** depois de um aviso, nada novo antes de `LW_GOV_BRIEFING_INTERVAL_S`. O mesmo assunto não volta enquanto o dado não muda (outra semana, outra pesquisa, outro projeto). Esgotados os assuntos, a assessoria fica quieta.
+4. **Responder:** responda o SMS ("pode orientar contra"): o assessor sabe do que falou, porque o aviso entra no histórico da conversa.
+5. **Offline ou sem celular:** saia do jogo; nenhum aviso é enfileirado. Com `LW_GOV_PRESENCE_ENABLED=false`, nada. **Ponte fora:** pare o recurso por mais de 5 min com o governador marcado online; ao voltar, nenhum aviso velho chega (o comando expira).
+6. **Banco:** cada aviso é um `phone.send_message` em `bridge_commands` com `idempotency_key` `gov:briefing:<id do governador>:<assunto>` (ex.: `poll:2027-W02`) e `deadline` de 5 min, e uma linha em `npc_proactive_messages` (canal `gov_briefing`).
 
 ### 3.q Cidadãos reconhecem o governador cara a cara (presença, item b)
 

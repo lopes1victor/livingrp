@@ -1,21 +1,26 @@
 // Presença do governador, item (a): assessoria ativa. O vice e os secretários ganham número no diretório
 // (fixo por cargo, idempotente) e, com o governador jogador online e com celular, mandam um SMS com
 // assunto real do estado (projeto em votação, pedido de deputado, pesquisa, verba de área...), tratando o
-// destinatário como governador; no máximo um a cada intervalo, em rodízio de assuntos; nada offline,
-// sem celular ou com a flag desligada.
+// destinatário como governador; no máximo um a cada intervalo, cada assunto uma vez por versão do dado,
+// com prazo curto; o aviso entra no histórico da conversa; nada offline, sem celular ou com a flag desligada.
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { VirtualClock } from '../src/clock/clock.js';
 import { enqueueCommand, type EnqueueInput } from '../src/commands/outbox.js';
 import { withTransaction, type Pool } from '../src/db.js';
+import { readRecentDialogue } from '../src/agent/ContextAssembler.js';
+import { TickRegistry } from '../src/clock/scheduler.js';
 import { listNpcNumbers } from '../src/domain/citizens/repository.js';
 import {
   ADVISOR_PHONES,
   advisors,
   bindPlayerGovernor,
   BRIEFING_KEY_PREFIX,
+  BRIEFING_TICK,
   briefingTopics,
+  isolated,
+  PROACTIVE_DEADLINE_S,
   ensureAdvisorPhones,
   GovBriefing,
   governorContact,
@@ -64,8 +69,8 @@ async function step(b: GovBriefing = briefing) {
 
 async function sent() {
   return (
-    await pool.query<{ idempotency_key: string; payload: { from_number: string; to_citizenid: string; to_number: string; text: string } }>(
-      `SELECT idempotency_key, payload FROM bridge_commands WHERE type = 'phone.send_message' AND starts_with(idempotency_key, $1) ORDER BY seq`,
+    await pool.query<{ idempotency_key: string; deadline: Date | null; issued_at: Date; payload: { from_number: string; to_citizenid: string; to_number: string; text: string } }>(
+      `SELECT idempotency_key, deadline, issued_at, payload FROM bridge_commands WHERE type = 'phone.send_message' AND starts_with(idempotency_key, $1) ORDER BY seq`,
       [BRIEFING_KEY_PREFIX],
     )
   ).rows;
@@ -132,7 +137,11 @@ describe('assessoria ativa (presença do governador, a)', () => {
     expect(first).not.toBeNull();
     const s = await sent();
     expect(s).toHaveLength(1);
-    expect(s[0]!.idempotency_key).toBe(`${BRIEFING_KEY_PREFIX}${governorId}:1`);
+    // Chave por assunto e versão do dado; prazo real curto (com a ponte fora, o aviso expira).
+    const bill0 = (await pool.query<{ id: string }>(`SELECT id FROM bills WHERE status = 'voting' ORDER BY voting_deadline_virtual, number LIMIT 1`)).rows[0]!;
+    expect(s[0]!.idempotency_key).toBe(`${BRIEFING_KEY_PREFIX}${governorId}:bill:${bill0.id}:voting`);
+    expect(first!.deadline!.getTime()).toBe(realNow + PROACTIVE_DEADLINE_S * 1000);
+    expect(s[0]!.deadline).not.toBeNull();
     expect(s[0]!.payload).toMatchObject({ from_number: '5550100200', to_citizenid: GOVERNOR, to_number: GOV_PHONE });
     const vice = (await withTransaction(pool, (c) => advisors(c))).get('state.vice_governor')!;
     expect(s[0]!.payload.text.startsWith(`Governador, aqui é ${vice.name}, vice-governador. `)).toBe(true);
@@ -144,7 +153,17 @@ describe('assessoria ativa (presença do governador, a)', () => {
     expect(await sent()).toHaveLength(1);
   });
 
-  it('passado o intervalo: o próximo assunto do rodízio (sem repetir o anterior), um por vez', async () => {
+  it('o aviso entra no histórico da conversa do assessor com o governador', async () => {
+    const vice = (await withTransaction(pool, (c) => advisors(c))).get('state.vice_governor')!;
+    const text = (await sent())[0]!.payload.text;
+    const dialogue = await withTransaction(pool, async (c) => readRecentDialogue(c, vice.citizen_id, governorId, await clock.peek(c)));
+    expect(dialogue).toEqual([expect.objectContaining({ from: 'npc', text })]);
+    // Outro NPC não vê o aviso do vice.
+    const sec = (await withTransaction(pool, (c) => advisors(c))).get('state.secretary.health')!;
+    expect(await withTransaction(pool, async (c) => readRecentDialogue(c, sec.citizen_id, governorId, await clock.peek(c)))).toEqual([]);
+  });
+
+  it('passado o intervalo: o próximo assunto, sem repetir nenhum; esgotados, a assessoria fica quieta', async () => {
     const seen = new Set<string>();
     for (let i = 0; i < 4; i++) {
       await age();
@@ -152,9 +171,21 @@ describe('assessoria ativa (presença do governador, a)', () => {
     }
     const s = await sent();
     expect(s).toHaveLength(5);
-    for (let i = 1; i < s.length; i++) expect(s[i]!.payload.text).not.toBe(s[i - 1]!.payload.text);
+    expect(new Set(s.map((x) => x.payload.text)).size).toBe(5);
     for (const x of s) seen.add(x.payload.from_number);
-    expect(s.map((x) => x.idempotency_key)).toEqual([1, 2, 3, 4, 5].map((n) => `${BRIEFING_KEY_PREFIX}${governorId}:${n}`));
+    expect(new Set(s.map((x) => x.idempotency_key)).size).toBe(5);
+    for (const x of s) expect(x.idempotency_key.startsWith(`${BRIEFING_KEY_PREFIX}${governorId}:`)).toBe(true);
+    // Esgota os assuntos: depois disso, nada (o mesmo texto nunca volta).
+    let more = 0;
+    for (let i = 0; i < 12; i++) {
+      await age();
+      if (await step()) more++;
+    }
+    const all = await sent();
+    expect(all).toHaveLength(5 + more);
+    expect(new Set(all.map((x) => x.idempotency_key)).size).toBe(all.length);
+    await age();
+    expect(await step()).toBeNull();
     // a pesquisa vem do vice; a verba de área, do secretário da área (outro número)
     expect(s.some((x) => /saldo de aprovação de [+-]?\d+ para o governo/.test(x.payload.text))).toBe(true);
     expect(seen.size).toBeGreaterThan(1);
@@ -181,8 +212,41 @@ describe('assessoria ativa (presença do governador, a)', () => {
     const topics = await withTransaction(pool, async (c) => briefingTopics(c, await clock.peek(c)));
     const ask = topics.find((t) => t.key === 'deputy_request')!;
     expect(ask.office).toBe('state.vice_governor');
-    expect(ask.body).toContain(`O deputado ${dep.name}`);
+    const sex = (await pool.query<{ sex: string }>('SELECT c.sex FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id WHERE m.id = $1', [dep.id])).rows[0]!.sex;
+    expect(ask.body).toContain(`${sex === 'f' ? 'A deputada' : 'O deputado'} ${dep.name}`);
+    // O pedido vem antes e divide o assunto com a votação do mesmo projeto: um aviso só.
+    expect(topics[0]!.key).toBe('deputy_request');
+    const sameBill = topics.find((t) => t.key === 'bill_voting' && t.subject === ask.subject);
+    if (sameBill) expect(topics.indexOf(sameBill)).toBeGreaterThan(0);
     expect(ask.body).toContain('"Ponte nova em Sandy"');
+  });
+
+  it('governadora: o texto trata no feminino', async () => {
+    await pool.query(`UPDATE citizens SET sex = 'f' WHERE id = $1`, [governorId]);
+    try {
+      await age();
+      const novo = (await withTransaction(pool, async (c) => briefingTopics(c, await clock.peek(c)))).find((t) => t.key === 'deputy_request');
+      expect(novo).toBeDefined();
+      const out = await step();
+      expect(out).not.toBeNull();
+      expect((out!.payload as { text: string }).text.startsWith('Governadora, aqui é ')).toBe(true);
+    } finally {
+      await pool.query(`UPDATE citizens SET sex = 'm' WHERE id = $1`, [governorId]);
+    }
+  });
+
+  it('roda no tick rápido, num savepoint: um erro do passo não derruba a transação do tick', async () => {
+    const ticks = new TickRegistry();
+    briefing.register(ticks);
+    expect(ticks.handlersFor('fast').map((h) => h.name)).toContain(BRIEFING_TICK);
+    expect(ticks.handlersFor('slow').map((h) => h.name)).not.toContain(BRIEFING_TICK);
+    const errors: unknown[] = [];
+    const after = await withTransaction(pool, async (c) => {
+      await isolated(c, 'gov_briefing', { error: (o: unknown) => errors.push(o) }, () => c.query('SELECT 1/0'));
+      return (await c.query<{ n: number }>('SELECT 1 AS n')).rows[0]!.n;
+    });
+    expect(after).toBe(1);
+    expect(errors).toHaveLength(1);
   });
 
   it('flag desligada: nada', async () => {
