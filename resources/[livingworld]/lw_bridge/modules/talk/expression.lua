@@ -414,6 +414,95 @@ function Refs:count(name) return self.n[name] or 0 end
 M.Refs = Refs
 
 -- ---------------------------------------------------------------------------
+-- Fala sincronizada com a legenda (client/talk.lua dispara, client/expression.lua aplica).
+-- A boca e o corpo do NPC "falam" exatamente pelo tempo da legenda de cada fala: o cliente do jogador
+-- alvo dirige o ped por esta camada, e a fala ambiente em inglês (curta) é só uma dica vocal opcional.
+-- ---------------------------------------------------------------------------
+-- Pausa entre duas falas seguidas (a boca fecha, a legenda troca) e entre dois gestos da mesma fala.
+M.LINE_GAP_MS = 450
+M.GESTURE_GAP_MS = 500
+-- Gesto só começa se sobrar este tempo de fala.
+M.GESTURE_MIN_LEFT_MS = 900
+-- Passo de reaplicação da boca: a duração do clipe, presa a este intervalo.
+M.MOUTH_STEP_MIN_MS, M.MOUTH_STEP_MAX_MS = 600, 2500
+M.TALK_QUEUE_MAX = 6
+
+---Clipes de boca falando: o primeiro cujo dicionário existir. FACIAL_IDLE: volta ao rosto parado no fim.
+M.TALK_FACIAL = {
+    { dict = 'mp_facial', anim = 'mic_chatter' },
+    { dict = 'facials@gen_male@variations', anim = 'speaking' },
+}
+M.FACIAL_IDLE = { dict = 'facials@gen_male@variations', anim = 'mood_normal_1' }
+
+---Gestos de conversa leves (parte de cima, tarefa secundária), na ordem em que se alternam.
+M.TALK_GESTURES = {
+    'gesture_easy_now', 'gesture_hand_down', 'gesture_shrug_soft', 'gesture_pleased', 'gesture_nod_yes_soft',
+}
+
+---Duração (ms) da fala: a soma da duração de cada parte da legenda (a mesma que o cliente espera entre partes).
+---@param parts any lista { text, ms }
+---@return integer
+function M.parts_ms(parts)
+    local total = 0
+    if type(parts) ~= 'table' then return 0 end
+    for _, part in ipairs(parts) do
+        if type(part) == 'table' and type(part.text) == 'string' then
+            total = total + (math.tointeger(part.ms) or 3000)
+        end
+    end
+    return total
+end
+
+---Plano de uma fala: boca durante todo o tempo; gestos só a pé (no carro, só o rosto); fala ambiente
+---só se a convar lw_talk_ambient_speech estiver ligada (e só uma vez, no início).
+---@param opts { ms?: number, in_vehicle?: boolean, ambient?: boolean }
+---@return { ms: integer, mouth: boolean, gestures: boolean, ambient: boolean, gesture_anims: string[] }
+function M.talk_plan(opts)
+    opts = type(opts) == 'table' and opts or {}
+    local ms = math.floor(tonumber(opts.ms) or 0)
+    if ms < 0 then ms = 0 end
+    local on_foot = opts.in_vehicle ~= true
+    return {
+        ms = ms,
+        mouth = ms > 0,
+        gestures = on_foot and ms > 0,
+        ambient = opts.ambient == true and ms > 0,
+        gesture_anims = on_foot and copy(M.TALK_GESTURES) or {},
+    }
+end
+
+---Fila FIFO de falas: a mais antiga cai quando passa do teto (o cliente toca uma por vez).
+local Lines = {}
+Lines.__index = Lines
+
+function Lines.new(max) return setmetatable({ max = max or M.TALK_QUEUE_MAX, items = {} }, Lines) end
+
+function Lines:push(item)
+    if #self.items >= self.max then table.remove(self.items, 1) end
+    self.items[#self.items + 1] = item
+end
+
+function Lines:pop() return table.remove(self.items, 1) end
+
+function Lines:size() return #self.items end
+
+M.Lines = Lines
+
+---Linha do tempo de falas em sequência: cada uma começa depois do fim da anterior mais a pausa.
+---@param durations integer[] ms de cada fala
+---@param gap? integer
+---@return { start: integer, stop: integer }[]
+function M.timeline(durations, gap)
+    gap = gap or M.LINE_GAP_MS
+    local out, t = {}, 0
+    for i, d in ipairs(durations) do
+        out[i] = { start = t, stop = t + d }
+        t = t + d + gap
+    end
+    return out
+end
+
+-- ---------------------------------------------------------------------------
 -- Cooldown por chave (ped) e teto de reações ao mesmo tempo.
 -- ---------------------------------------------------------------------------
 local Cooldown = {}
