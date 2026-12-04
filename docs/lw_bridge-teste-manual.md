@@ -276,6 +276,41 @@ No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recogni
 4. **No carro:** nada acontece (só a pé).
 5. **Banco:** cada reação vira uma linha em `world_events` com `type = 'street.recognition'` e `caused_by` `bridge:recognition:<citizenid>:<janela>`; `opinion_snapshots` não muda.
 
+### 3.p Assessoria do governador (presença, item a)
+
+No motor: `LW_GOV_ENABLED=true` (seed `--gov`) e `LW_GOV_PRESENCE_ENABLED=true` (padrão). Para testar rápido, `LW_GOV_BRIEFING_INTERVAL_S=60`. No boot, o log diz quantos assessores ganharam número.
+
+1. **Diretório:** no npwd, os contatos do vice (5550100200) e dos secretários (5550100201 a 5550100204) aparecem com o nome de cada um.
+2. **Online como governador:** em até 1 minuto (tick rápido) depois do intervalo, chega um SMS do vice ou de um secretário começando por `Governador, aqui é <nome>, <cargo>.` (`Governadora,` para personagem feminina) e com um assunto real: o pedido de um deputado autor ou o PL em votação que fecha primeiro, um projeto esperando sanção, o caixa do estado (com a última semana fechada), a pesquisa ou a verba da área do secretário.
+3. **Intervalo e repetição:** depois de um aviso, nada novo antes de `LW_GOV_BRIEFING_INTERVAL_S`. O mesmo assunto não volta enquanto o dado não muda (outra semana, outra pesquisa, outro projeto). Esgotados os assuntos, a assessoria fica quieta.
+4. **Responder:** responda o SMS ("pode orientar contra"): o assessor sabe do que falou, porque o aviso entra no histórico da conversa.
+5. **Offline ou sem celular:** saia do jogo; nenhum aviso é enfileirado. Com `LW_GOV_PRESENCE_ENABLED=false`, nada. **Ponte fora:** pare o recurso por mais de 5 min com o governador marcado online; ao voltar, nenhum aviso velho chega (o comando expira).
+6. **Banco:** cada aviso é um `phone.send_message` em `bridge_commands` com `idempotency_key` `gov:briefing:<id do governador>:<assunto>` (ex.: `poll:2027-W02`) e `deadline` de 5 min, e uma linha em `npc_proactive_messages` (canal `gov_briefing`).
+
+### 3.q Cidadãos reconhecem o governador cara a cara (presença, item b)
+
+No motor: o mesmo de 3.p, com `talk` em `LW_BRIDGE_CAPABILITIES` e a resposta por IA ligada (`LW_LLM_ENABLED`, `LW_LLM_REPLY_ENABLED`); sem IA, a resposta é o template de sempre. Precisa de uma pesquisa semanal (sem ela, ninguém reconhece).
+
+1. **Como governador, `/falar` com vários NPCs comuns** (sem vínculo com você): parte deles (a mesma chance do reconhecimento na rua, maior quanto mais polarizada a aprovação da coorte) responde sabendo que é o governador ("governador" no tratamento).
+2. **Opinião:** com aprovação alta na região, quem reconhece fala com simpatia; neutra, sem opinião formada; baixa, com desconfiança ou cobrança, sem ofensa.
+3. **Sempre a mesma pessoa:** fale de novo com quem não reconheceu: continua sem reconhecer; quem reconheceu continua reconhecendo.
+4. **Por SMS:** mande mensagem para um NPC que reconheceu cara a cara: pelo número, ele não sabe quem é.
+5. **Deputados:** `/falar` (ou SMS) com um deputado: ele sempre sabe que é o governador, pela política; do partido do governador, apoia; senão, a opinião da coorte.
+6. **Quem escreveu antes:** responda um SMS que um NPC mandou por iniciativa própria (a repórter, item c): ele sabe com quem fala, com fala neutra.
+7. **Com vínculo:** vice, secretários, equipe, família e funcionários falam como antes (cada um pelo próprio caminho).
+8. **Parser:** com IA, o contexto do parser traz o vínculo (`requester.relationship`) de quem reconheceu.
+
+### 3.r Imprensa pede declaração (presença, item c)
+
+No motor: o mesmo de 3.p, mais `LW_GOV_PRESS_ENABLED=true` (padrão). No boot, o log avisa "repórter de política criada" na primeira vez; se o número 5550100300 estiver com outro cidadão, avisa a cada boot que a imprensa não manda SMS. Para testar rápido, `LW_GOV_PRESS_INTERVAL_S=60`.
+
+1. **Diretório:** no npwd, o contato da Lívia Prado (5550100300) aparece.
+2. **Fato do governo:** sancione ou vete um projeto aprovado pelo painel, ou assine um decreto de verba. Em até um minuto (tick rápido), chega um SMS da Lívia (ou `Governadora, ...`): `Governador, aqui é Lívia Prado, do Diário de San Andreas.` e a pergunta sobre o fato ("virou lei", "foi vetado", "assinou um decreto..."). Projeto aprovado pela Assembleia também gera pergunta ("vai sancionar ou vetar?"), mas só enquanto ele espera a decisão: sancionado ou vetado antes do pedido, a pergunta é sobre a lei ou o veto.
+3. **Um por fato e por intervalo:** dois fatos seguidos geram dois pedidos, o mais antigo primeiro, com o intervalo entre eles; o mesmo fato nunca é perguntado de novo.
+4. **Responder:** responda o SMS: a repórter sabe o que perguntou (o pedido entra no histórico da conversa) e que fala com o governador (papel público "contato", também no parser), e a conversa segue como com qualquer NPC.
+5. **Fora:** offline, sem celular, fato do seed ou com mais de 48 h virtuais: nada. Com a ponte parada mais de 5 minutos, o pedido expira sem chegar. `LW_GOV_PRESS_ENABLED=false`: nada (a assessoria segue).
+6. **Banco:** `npc_proactive_messages` com `channel = 'gov_press'` e `subject_key` `bill:<projeto>:<status>` ou `decree:<evento>`; `bridge_commands` com `idempotency_key` `gov:press:<id do governador>:<assunto>` e `deadline`.
+
 ### 3.s Estado quebrado: caixa, dívida e nota de crédito (LW_GOV_FISCAL_CRISIS)
 
 No motor: `LW_GOV_ENABLED=true`, `LW_ECON_ENABLED=true` e `LW_GOV_FISCAL_CRISIS=true`, com o governo semeado (`npm run seed -- --gov`). Não precisa de nada novo na ponte: o painel só ganha seções e uma ação.

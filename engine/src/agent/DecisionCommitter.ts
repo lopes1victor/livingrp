@@ -42,9 +42,11 @@ import {
   templateReply,
   type ComposedReplyRecord,
   type ReplyMetricsSink,
+  type ReplySpeaker,
   type ReplyTextComposer,
 } from '../domain/agent/index.js';
 import type { NpcSnapshot } from '../domain/agent/validate/types.js';
+import { publicRelationship } from '../domain/government/fame.js';
 import type { ReplyVoice } from '../domain/agent/reply/voice.js';
 import { writeMemory } from '../domain/memory/index.js';
 import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.js';
@@ -213,6 +215,15 @@ export interface AgentDeps {
    * governador em exercício promete no máximo o teto real de LW_GOV_DRIVER_MAX_ETA_S.
    */
   standby?: { forRequest(client: PoolClient, executorId: string, requesterId: string): Promise<NpcSnapshot['standby'] | null> };
+  /**
+   * Presença do governador (b): se o NPC reconhece quem fala como o governador (fama cara a cara,
+   * mandato ou porque escreveu para ele) e o que acha do governo. Vai para a resposta e para o
+   * contexto do parser. Ausente (LW_GOV_PRESENCE_ENABLED=false): nada muda.
+   */
+  publicRole?: (
+    client: PoolClient,
+    args: { npcId: string; requesterId: string; at: Date; channel: 'presencial' | 'sms' },
+  ) => Promise<NonNullable<ReplySpeaker['public_role']> | null>;
 }
 
 /**
@@ -617,6 +628,16 @@ export class AgentService {
           ...(d.reply_facts.tone ? { tone: d.reply_facts.tone } : {}),
           ...(t.voice ? { voice: t.voice } : {}),
         });
+        // Presença do governador (b): quem não tem vínculo pode reconhecê-lo (fama cara a cara, cargo, contato).
+        if (this.deps.publicRole && (rc.speaker.relation === 'stranger' || rc.speaker.relation === 'known')) {
+          const role = await this.deps.publicRole(client, {
+            npcId: row.citizen_id,
+            requesterId: row.requester_citizen_id,
+            at: row.virtual_time,
+            channel: t.channel === 'presencial' ? 'presencial' : 'sms',
+          });
+          if (role) rc.speaker.public_role = role;
+        }
         return { ...rc, message: msg.rows[0]?.text ?? '' };
       });
       const candidate = await composer.compose(
@@ -780,12 +801,22 @@ export class AgentService {
       : snapshot;
     // Proposta viva (só para o parser entender o rumo da conversa; quem a resolve é o Validator).
     const live = (await loadPendingOffers(client, npcId, requesterId)).find((o) => Date.parse(o.expires_at) > vt.getTime());
+    // Presença do governador (b): sem vínculo de trabalho, o NPC pode saber que fala com o governador.
+    const served = req.relation === 'governor' || delegate?.principal;
+    const role =
+      !served && !req.has_active_contract && this.deps.publicRole
+        ? await this.deps.publicRole(client, { npcId, requesterId, at: vt, channel: this.channelOf(msg) === 'presencial' ? 'presencial' : 'sms' })
+        : null;
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_label: req.label,
       // Equipe do governo: o parser sabe que quem escreve é o governador que a pessoa serve.
-      ...(req.relation === 'governor' || delegate?.principal ? { requester_relationship: principalRelationship(req.label) } : {}),
+      ...(served
+        ? { requester_relationship: principalRelationship(req.label) }
+        : role
+          ? { requester_relationship: publicRelationship(role) }
+          : {}),
       message_text: msg.text,
       received_at: route.receivedAt.toISOString(),
       now_virtual: vt.toISOString(),
