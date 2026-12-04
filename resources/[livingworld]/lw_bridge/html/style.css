@@ -461,24 +461,43 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
 /* Resumo denso (Gabinete v2): grade de áreas fixas, cartões esticam até o fim da linha. */
 .gov-kpis.fill-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .gov-kpis.fill-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.gov-sumgrid { display: grid; gap: 16px; margin-top: 16px; align-items: stretch;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
-  grid-template-areas: "appr chart chart" "appr agenda quick" "feed feed act"; }
-.gov-sumgrid > .gov-card { margin: 0; }
-.gov-area-appr { grid-area: appr; } .gov-area-chart { grid-area: chart; } .gov-area-agenda { grid-area: agenda; }
-.gov-area-quick { grid-area: quick; } .gov-area-feed { grid-area: feed; } .gov-area-act { grid-area: act; }
+.gov-sumgrid { display: grid; gap: 16px; margin-top: 16px; align-items: stretch; grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.gov-sumgrid > .gov-card { margin: 0; display: flex; flex-direction: column; }
+.gov-sumgrid > .span-2 { grid-column: span 2; } .gov-sumgrid > .span-3 { grid-column: span 3; } .gov-sumgrid > .span-all { grid-column: 1 / -1; }
+/* Linha com altura do vizinho: a lista distribui as linhas em vez de deixar um vão no fim do cartão. */
+.gov-sumgrid > .gov-card > :last-child { flex: 1 1 auto; }
+.gov-sumgrid .gov-log, .gov-sumgrid .gov-rows { display: flex; flex-direction: column; justify-content: space-evenly; }
 .gov-countdown { display: flex; align-items: center; gap: 14px; padding-bottom: 12px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .gov-countdown-num { font-size: 40px; font-weight: 700; color: var(--accent); line-height: 1; min-width: 56px; }
-.gov-quick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.gov-quick { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
 .gov-quick-btn { all: unset; cursor: pointer; display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); min-width: 0; }
 .gov-quick-btn:hover { border-color: var(--accent); }
 .gov-quick-btn .gov-meta { font-size: 12px; }
 @media (max-width: 1100px) {
-  .gov-sumgrid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    grid-template-areas: "chart chart" "appr agenda" "appr quick" "feed act"; }
+  .gov-sumgrid { grid-template-columns: minmax(0, 1fr); }
+  .gov-sumgrid > .span-2, .gov-sumgrid > .span-3 { grid-column: 1 / -1; }
 }
 
 /* Foco visível nos botões sem estilo nativo (all: unset tira o contorno). */
 .gov-quick-btn:focus-visible, .gov-bill-row:focus-visible, .gov-dec-name:focus-visible, .gov-seg-cell:focus-visible,
 .gov-step:focus-visible, .gov-itabs button:focus-visible, .gov-filters button:focus-visible, .gov-tab:focus-visible,
 .gov-kinds button:focus-visible, .gov-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Resumo: faixa compacta dos indicadores sem série; orientação das bancadas; assembleia larga. */
+.gov-kstrip { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.gov-kstrip-item { flex: 1 1 180px; display: flex; align-items: baseline; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; min-width: 0; }
+.gov-kstrip-item b { font-size: 18px; font-weight: 650; }
+.gov-kstrip-item b.neg { color: var(--bad); }
+.gov-kstrip-item .gov-meta { font-size: 12px; margin-left: auto; text-align: right; }
+.gov-ldots { display: flex; gap: 5px; margin-bottom: 3px; }
+.gov-ldots i { width: 10px; height: 10px; border-radius: 50%; background: var(--faint); }
+.gov-ldots i.ok { background: var(--ok); } .gov-ldots i.bad { background: var(--bad); }
+.gov-pline { grid-template-columns: minmax(0, 1fr) auto; }
+.gov-seats-wide { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); gap: 24px; align-items: center; }
+/* Aprovação no Resumo: duas colunas estreitas (região | renda), sem a mini-série por linha. */
+.gov-sumgrid .gov-div.gov-div-spark { grid-template-columns: minmax(64px, 1fr) minmax(36px, 1fr) 40px; gap: 8px; }
+.gov-sumgrid .gov-div.gov-div-spark > :last-child { display: none; }
+/* Cartões de indicador da mesma linha com conteúdo diferente: a mini-série desce para o pé. */
+.gov-kpi > .gov-spark { margin-top: auto; }
+.gov-hemi { overflow: visible; }
+.gov-seats-wide .gov-hemi { max-height: 190px; }

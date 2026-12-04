@@ -929,10 +929,10 @@
     return svg;
   }
 
-  function seatsBlockV2(b) {
+  function seatsBlockV2(b, wide) {
     var items = arr(b.items);
     var total = b.total || 0;
-    return card(b.title, [
+    return card(b.title, [h('div', { class: wide ? 'gov-seats-wide' : '' }, [
       hemicycle(items, total),
       h('div', { class: 'gov-rows' }, items.map(function (p, i) {
         return h('div', { class: 'gov-row' }, [h('span', {}, [partyDot(p.key, i), p.name]), h('span', { class: 'gov-row-value', text: p.seats + ' cadeiras' })]);
@@ -940,7 +940,7 @@
         total ? h('div', { class: 'gov-row' }, [h('span', { class: 'gov-row-label', text: 'Maioria simples' }), h('span', { class: 'gov-row-value', text: (Math.floor(total / 2) + 1) + ' de ' + total })]) : null,
         b.president ? h('div', { class: 'gov-row' }, [h('span', { class: 'gov-row-label', text: 'Presidente' }), h('span', { class: 'gov-row-value', text: b.president })]) : null,
       ])),
-    ]);
+    ])]);
   }
 
   function heatColor(v) {
@@ -1557,6 +1557,12 @@
   function rankOf(st) { var r = own(STATUS_RANK, st); return isNum(r) ? r : 9; }
   function statusIcon(st) { return st === 'enacted' || st === 'passed' ? '✓' : st === 'rejected' || st === 'vetoed' ? '✕' : '◷'; }
   function statusChip(it) { return h('span', { class: 'gov-chip ' + (own(BILL_TONE, it.status) || '') }, [h('span', { class: 'gov-chip-ic', text: statusIcon(it.status) }), it.status_label || it.status]); }
+  /** Um ponto por bancada, na cor da orientação (verde a favor, vermelho contra, cinza sem). */
+  function linesDots(lines) {
+    return h('div', { class: 'gov-ldots' }, arr(lines).map(function (p) {
+      return h('i', { class: p.line === 'favor' ? 'ok' : p.line === 'contra' ? 'bad' : '', 'data-tip': p.name + ': ' + (own(LINE_LABEL, p.line) || '') });
+    }));
+  }
   function shortDate(d) { return d ? d.replace(/\/\d{4}$/, '') : ''; }
 
   function billRow(it) {
@@ -1575,7 +1581,8 @@
       h('span', { class: 'gov-bill-author' }, [partyDot(author.party_key), h('span', {}, [h('div', { text: author.name || '?' }), h('div', { class: 'gov-meta', text: author.party || author.role || '' })])]),
       h('span', {}, [statusChip(it), it.mine ? h('span', { class: 'gov-chip mine', text: 'meu' }) : null]),
       h('span', { class: 'gov-bill-dates' }, dates),
-      h('span', { class: 'gov-bill-votes' }, votes ? [yna(votes, 'thin'), h('div', { class: 'gov-meta', text: (it.result ? 'resultado ' : 'previsão ') + votes.yes + '–' + votes.no + '–' + votes.abstain })] : [h('span', { class: 'gov-meta', text: '—' })]),
+      h('span', { class: 'gov-bill-votes' }, votes ? [yna(votes, 'thin'), h('div', { class: 'gov-meta', text: (it.result ? 'resultado ' : 'previsão ') + votes.yes + '–' + votes.no + '–' + votes.abstain })]
+        : arr(it.lines).length ? [linesDots(it.lines), h('div', { class: 'gov-meta', text: 'orientação das bancadas' })] : [h('span', { class: 'gov-meta', text: '—' })]),
     ]);
   }
 
@@ -1668,11 +1675,24 @@
           it.status === 'passed' && it.sanction_by ? [h('div', { class: 'gov-tl-item next' }, [h('i'), h('time', { text: it.sanction_by }), h('span', { text: 'Prazo para sancionar ou vetar' })])] : [])),
       ]));
     }
-    if (fc) {
+    if (!fc && arr(it.lines).length) {
+      // Quem só lê: a orientação de cada bancada é pública; a previsão de voto é só do governador.
       body.appendChild(h('div', { class: 'gov-forecast', style: 'margin-top:14px' }, [
-        h('div', { class: 'gov-sublabel', text: 'Previsão da votação (informação pública)' }),
+        h('div', { class: 'gov-sublabel', text: 'Orientação das bancadas' }),
+        h('div', { class: 'gov-pvotes' }, arr(it.lines).map(function (p, i) {
+          return h('div', { class: 'gov-pvote gov-pline' }, [
+            h('span', { class: 'gov-pvote-name' }, [partyDot(p.key, i), p.name + (isNum(p.seats) ? ' (' + p.seats + ')' : '')]),
+            h('span', { class: 'gov-chip ' + (p.line === 'favor' ? 'ok' : p.line === 'contra' ? 'bad' : ''), text: own(LINE_LABEL, p.line) || '' }),
+          ]);
+        })),
+      ]));
+    }
+    if (fc) {
+      var nDep = arr(fc.deputies).length, totDep = (fc.yes || 0) + (fc.no || 0) + (fc.abstain || 0);
+      body.appendChild(h('div', { class: 'gov-forecast', style: 'margin-top:14px' }, [
+        h('div', { class: 'gov-sublabel', text: 'Previsão da votação (só para o governador)' }),
         yna(fc), totalsLine(fc), partyVoteRows(fc.parties, true),
-        arr(fc.deputies).length ? h('details', { class: 'gov-details' }, [h('summary', { text: 'Previsão por deputado (' + arr(fc.deputies).length + ')' }), voteList(fc.deputies)]) : null,
+        nDep ? h('details', { class: 'gov-details' }, [h('summary', { text: 'Previsão por deputado (' + nDep + (nDep < totDep ? ' de ' + totDep + ', lista resumida' : '') + ')' }), voteList(fc.deputies)]) : null,
         fc.basis ? h('div', { class: 'gov-note', text: fc.basis }) : null,
       ]));
     }
@@ -1680,7 +1700,7 @@
       body.appendChild(h('div', { class: 'gov-forecast', style: 'margin-top:14px' }, [
         h('div', { class: 'gov-sublabel', text: 'Resultado da votação' + (it.voted ? ' (' + it.voted + ')' : '') }),
         yna(res), totalsLine(res), partyVoteRows(res.parties, false),
-        arr(it.votes).length ? h('details', { class: 'gov-details' }, [h('summary', { text: 'Voto de cada deputado (' + arr(it.votes).length + ')' }), voteList(it.votes)]) : null,
+        arr(it.votes).length ? h('details', { class: 'gov-details' }, [h('summary', { text: 'Voto de cada deputado (' + arr(it.votes).length + ((res.yes + res.no + res.abstain) > arr(it.votes).length ? ' de ' + (res.yes + res.no + res.abstain) + ', lista resumida' : '') + ')' }), voteList(it.votes)]) : null,
       ]));
     }
     // Ações: posição do governo (três escolhas) e sancionar/vetar; todas pedem confirmação explicada.
@@ -1727,11 +1747,12 @@
       proposals.forEach(function (a) { ctx.handled[a.index] = true; });
       side.push(proposeCard(proposals));
     }
-    if (seats) side.push(seatsBlockV2(seats));
+    // Sozinha (leitura, sem formulário), a assembleia ocupa a largura toda em duas colunas.
+    if (seats) side.push(seatsBlockV2(seats, !side.length));
     // Lista na largura toda (linhas legíveis); propor e a assembleia logo abaixo, lado a lado.
     root.appendChild(h('div', { class: 'gov-stack' }, [
       b ? billsList(vm, b) : card('Projetos de lei', [empty('Sem projetos.')]),
-      side.length ? h('div', { class: 'gov-grid', style: 'grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);align-items:start' }, side) : null,
+      side.length > 1 ? h('div', { class: 'gov-grid', style: 'grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);align-items:stretch' }, side) : side[0] || null,
     ]));
   }
 
@@ -1777,6 +1798,72 @@
       pair.appendChild(activityCard());
     }
     root.appendChild(out);
+  }
+
+  /**
+   * Indicadores do Resumo: os que têm série semanal viram cartões com mini-gráfico, em linhas cheias;
+   * os sem série (um número só) vão numa faixa compacta, sem espaço vazio de gráfico.
+   */
+  function summaryKpis(b) {
+    var items = arr(b.items);
+    var withTrend = items.filter(function (k) { return arr(k.trend).length > 1; });
+    var flat = items.filter(function (k) { return arr(k.trend).length <= 1; });
+    var n = withTrend.length, cols = n <= 5 ? n : Math.ceil(n / Math.ceil(n / 5));
+    return h('div', { class: 'gov-dash-block' }, [
+      b.title ? h('div', { class: 'gov-dash-title', text: b.title }) : null,
+      flat.length ? h('div', { class: 'gov-kstrip' }, flat.map(function (k) {
+        return h('div', { class: 'gov-kstrip-item' }, [
+          h('span', { class: 'gov-kpi-label', text: k.label }),
+          h('b', { class: isNum(k.value) && k.value < 0 && k.unit !== 'bps' ? 'neg' : '', text: fmtUnit(k.value, k.unit) }),
+          k.note ? h('span', { class: 'gov-meta', text: k.note }) : null,
+        ]);
+      })) : null,
+      n ? h('div', { class: 'gov-kpis', style: 'grid-template-columns:repeat(' + cols + ',minmax(0,1fr))' }, withTrend.map(kpiTile)) : null,
+    ]);
+  }
+
+  /**
+   * O gráfico divide a linha com a aprovação: ajusta a altura do desenho para o cartão não sobrar
+   * vazio embaixo (a escala do SVG acompanha a largura, então a altura útil depende da tela).
+   */
+  function spareOf(cardEl) {
+    // Vão no fim do cartão: do fim do último bloco (descendo nos que esticam) até o padding de baixo.
+    var max = cardEl.getBoundingClientRect().top;
+    (function deep(el) {
+      Array.prototype.forEach.call(el.children, function (ch) {
+        var r = ch.getBoundingClientRect();
+        if (r.height <= 0) return;
+        if (getComputedStyle(ch).flexGrow !== '0' && ch.children.length) deep(ch); else max = Math.max(max, r.bottom);
+      });
+    })(cardEl);
+    return cardEl.getBoundingClientRect().bottom - parseFloat(getComputedStyle(cardEl).paddingBottom) - max;
+  }
+  function fitChart(grid, chart, apprEl) {
+    var cardEl = grid.querySelector('svg.gov-chart2');
+    cardEl = cardEl && cardEl.closest('.gov-card');
+    if (!cardEl || !apprEl || cardEl === apprEl) return;
+    var svg = cardEl.querySelector('svg.gov-chart2');
+    var sb = svg.getBoundingClientRect();
+    // Sobra no gráfico: cresce; sobra na aprovação: o gráfico encolhe (os dois dividem a linha).
+    var spare = spareOf(cardEl);
+    if (spare < 8) { var other = spareOf(apprEl); spare = other >= 8 ? -other : 0; }
+    if (!spare || sb.width <= 0) return;
+    var vb = svg.viewBox.baseVal;
+    var hNew = Math.round(clamp(vb.height * ((sb.height + spare) / sb.height), 150, 420));
+    var fresh = seriesBlock(chart, { h: hNew });
+    fresh.className = cardEl.className;
+    cardEl.parentNode.replaceChild(fresh, cardEl);
+  }
+
+  /** Acontecimentos do motor e as ações desta sessão num feed só (sessão primeiro: é o mais novo). */
+  function mergedFeed(feed) {
+    var rows = state.log.slice(0, 4).map(function (it) {
+      return h('div', { class: 'gov-log-item' }, [h('time', { text: it.time }), h('span', { class: 'gov-dot ' + (it.ok ? 'ok' : 'bad') }), h('span', { text: it.text })]);
+    }).concat(arr(feed && feed.items).map(function (it) {
+      return h('div', { class: 'gov-log-item' }, [h('time', { text: it.date }), h('span', { class: 'gov-dot ' + toneClass(it.tone) }), h('span', { text: it.text })]);
+    }));
+    if (!rows.length) return null;
+    return card((feed && feed.title) || 'Acontecimentos', [h('div', { class: 'gov-log' }, rows.slice(0, 10))]);
   }
 
   /** Abre outra visão (mesmo caminho das abas do menu); sub é a sub-página da Fazenda. */
@@ -1841,21 +1928,22 @@
       return b;
     }
     var kpis = take('kpis'), appr = take('approval'), chart = take('series'), feed = take('feed'), facts = take('facts');
-    if (kpis) {
-      var el = kpisBlock(kpis), n = arr(kpis.items).length;
-      // Linhas cheias: 8 indicadores = 8 colunas na tela larga ou 4 + 4 na menor.
-      el.querySelector('.gov-kpis').classList.add(n % 4 === 0 ? 'fill-4' : n % 3 === 0 ? 'fill-3' : 'fill-auto');
-      root.appendChild(el);
-    }
+    if (kpis) root.appendChild(summaryKpis(kpis));
+    // Grade montada pelos cartões presentes: cada linha soma 5 colunas (2 + 3); cartão sozinho ocupa a linha
+    // toda (sem buraco quando falta um). Os pares foram escolhidos por altura parecida.
     var grid = h('div', { class: 'gov-sumgrid' });
-    function put(el, area) { if (el) { el.classList.add('gov-area-' + area); grid.appendChild(el); } }
-    put(appr ? approvalBlockV2(appr, false) : null, 'appr');
-    put(chart ? seriesBlock(chart, { h: 210 }) : null, 'chart');
-    put(agendaCard(vm, facts), 'agenda');
-    put(quickCard(vm), 'quick');
-    put(feed ? feedBlock(feed) : null, 'feed');
-    put(activityCard(), 'act');
+    function row(a, b) {
+      if (a && b) { a.classList.add('span-2'); b.classList.add('span-3'); grid.appendChild(a); grid.appendChild(b); }
+      else if (a || b) { var x = a || b; x.classList.add('span-all'); grid.appendChild(x); }
+    }
+    row(appr ? approvalBlockV2(appr, true) : null, chart ? seriesBlock(chart, { h: 190 }) : null);
+    var events = mergedFeed(feed);
+    var agenda = agendaCard(vm, facts);
+    if (agenda && events) { events.classList.add('span-3'); agenda.classList.add('span-2'); grid.appendChild(events); grid.appendChild(agenda); }
+    else row(events || agenda, null);
+    row(quickCard(vm), null);
     root.appendChild(grid);
+    if (chart && appr) fitChart(grid, chart, grid.firstElementChild);
     var rest = blocks.filter(function (b) { return used.indexOf(b) < 0; }).map(function (b) { return dashBlock(b, ctx); }).filter(Boolean);
     if (rest.length) root.appendChild(h('div', { class: 'gov-grid cols-2', style: 'align-items:start;margin-top:16px' }, rest));
   }
