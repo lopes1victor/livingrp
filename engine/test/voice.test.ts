@@ -436,7 +436,9 @@ describe('VoiceService', () => {
       expect(await readdir(join(dir, 'cache'))).toEqual([]);
       // Três falas pedidas juntas: a primeira em síntese, as outras esperando; o prazo cresce com a fila.
       const r = await Promise.all(['Um.', 'Dois.', 'Três.'].map((t, i) => s.render({ citizen_id: `f${i}` }, t)));
-      const waits = r.map((x) => (x.ok ? 0 : (x.wait_ms ?? 0)));
+      // A ordem em que as três entram na fila depende de quem resolve o elenco primeiro (Promise.all):
+      // o que vale é que cada posição na fila tem um prazo maior que a anterior.
+      const waits = r.map((x) => (x.ok ? 0 : (x.wait_ms ?? 0))).sort((a, b) => a - b);
       for (const x of r) expect(x).toMatchObject({ ok: false, reason: 'pending', retry_ms: 1000 });
       expect(waits[0]!).toBeLessThan(waits[1]!);
       expect(waits[1]!).toBeLessThan(waits[2]!);
