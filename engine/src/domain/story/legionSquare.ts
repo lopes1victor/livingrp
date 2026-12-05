@@ -180,7 +180,8 @@ export function castActors(p: Anchor): SceneActor[] {
     named('nair', 'a_f_y_hipster_01', nair, facing(nair, corridor), 'Nair Bastos', 'film'),
     named('roberto', 's_m_m_highsec_02', at(p, LEGION.arrivalFwd, -1.3), p.heading, 'Roberto', 'talk'),
     named('seg_1', 's_m_m_highsec_01', at(p, LEGION.arrivalFwd - 2, 1), p.heading, 'Segurança', 'guard'),
-    named('seg_2', 's_m_m_highsec_01', at(p, LEGION.arrivalFwd - 2, -1), p.heading, 'Segurança', 'guard'),
+    // A escolta cansada do roteiro (P3): um dos seguranças chega sem fôlego, mãos nos joelhos.
+    named('seg_2', 's_m_m_highsec_01', at(p, LEGION.arrivalFwd - 2, -1), p.heading, 'Segurança', 'tired'),
   ];
 }
 

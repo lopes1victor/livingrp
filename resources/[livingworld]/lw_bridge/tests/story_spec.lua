@@ -315,14 +315,68 @@ describe('cenários montados e ambiente', function()
         local posto = Actors.kit_layout('posto_fechado', { x = 0, y = 0, z = 0 }, 0)
         local pump = posto[1]
         assert.are.equal('object', pump.kind)
-        assert.is_true(math.abs(pump.coords.x - 9) < 1e-9 and math.abs(pump.coords.y + 3) < 1e-9)
+        assert.is_true(math.abs(pump.coords.x - 15) < 1e-9 and math.abs(pump.coords.y + 3) < 1e-9)
         local turned = Actors.kit_layout('posto_fechado', { x = 0, y = 0, z = 0 }, 90)[1]
         -- heading 90 (oeste): fwd aponta para -x e right para +y
-        assert.is_true(math.abs(turned.coords.x - 3) < 1e-9 and math.abs(turned.coords.y - 9) < 1e-9)
+        assert.is_true(math.abs(turned.coords.x - 3) < 1e-9 and math.abs(turned.coords.y - 15) < 1e-9)
         local kinds = {}
         for _, p in ipairs(posto) do kinds[p.kind] = (kinds[p.kind] or 0) + 1 end
         assert.are.same({ object = 5, vehicle = 3, ped = 3 }, kinds)
         assert.is_nil(Actors.kit_layout('circo', { x = 0, y = 0, z = 0 }, 0))
+    end)
+
+    it('cenários de estrada ficam fora das faixas: nada a menos de 7,5 m à direita do nó (revisão do PR 116)', function()
+        assert.are.equal(7.5, Actors.ROADSIDE_MIN_RIGHT_M)
+        for kit in pairs(Actors.ROADSIDE_KITS) do
+            local k = Actors.KITS[kit]
+            for _, group in ipairs({ k.objects, k.vehicles, k.peds }) do
+                for _, p in ipairs(group) do
+                    assert.is_true(p.right >= Actors.ROADSIDE_MIN_RIGHT_M, kit .. ' ' .. p.model .. ' a ' .. p.right .. ' m')
+                end
+            end
+        end
+        -- a van da rádio não sai com a pintura da Weazel
+        assert.are.equal('burrito3', Actors.KITS.van_radio.vehicles[1].model)
+    end)
+
+    it('densidade: com o qbx_density rodando, vai pelo SetDensity (base × valor, até 1) e não pede laço próprio', function()
+        local calls = {}
+        local io = { state = 'started', base = 0.8, set = function(k, v) calls[#calls + 1] = { k, v } end }
+        assert.are.equal('qbx', Actors.apply_density({ peds = 0.15, vehicles = 0.25 }, io))
+        local got = {}
+        for _, c in ipairs(calls) do got[c[1]] = c[2] end
+        assert.are.equal(5, #calls)
+        assert.is_true(math.abs(got.peds - 0.12) < 1e-9 and math.abs(got.scenario - 0.12) < 1e-9)
+        assert.is_true(math.abs(got.vehicle - 0.2) < 1e-9 and math.abs(got.randomvehicles - 0.2) < 1e-9 and math.abs(got.parked - 0.2) < 1e-9)
+        -- 1 e 1 devolvem a base (restauração)
+        calls = {}
+        Actors.apply_density({ peds = 1, vehicles = 1 }, io)
+        for _, c in ipairs(calls) do assert.are.equal(0.8, c[2]) end
+        -- nunca passa de 1
+        assert.are.equal(1.0, Actors.density_values({ peds = 1, vehicles = 1 }, 1.0).peds)
+        -- sem o qbx_density (parado, ausente): a ponte roda o próprio laço e não chama o export
+        for _, st in ipairs({ 'stopped', 'missing', 'starting' }) do
+            calls = {}
+            assert.are.equal('loop', Actors.apply_density({ peds = 0.15, vehicles = 0.25 }, { state = st, base = 0.8, set = io.set }))
+            assert.are.equal(0, #calls)
+        end
+        -- base da convar: 0..1, senão 0,8
+        assert.are.equal(0.6, Actors.density_base('0.6'))
+        assert.are.equal(0.8, Actors.density_base('abc'))
+        assert.are.equal(0.8, Actors.density_base('1.5'))
+        assert.are.equal(0.8, Actors.density_base(nil))
+    end)
+
+    it('limpeza da praça: só o ambiente do GTA (2, 4, 5) no raio, sem jogador nem NPC da ponte num banco', function()
+        assert.is_true(Actors.may_clear({ pop = 5, dist = 30 }, 70))
+        assert.is_true(Actors.may_clear({ pop = 2, dist = 69 }, 70))
+        assert.is_true(Actors.may_clear({ pop = 4, dist = 10 }, 70))
+        assert.is_false(Actors.may_clear({ pop = 5, dist = 71 }, 70))
+        -- missão (peds de cena, NPCs da ponte), permanente, desconhecido
+        for _, pop in ipairs({ 0, 1, 3, 6, 7, 8 }) do assert.is_false(Actors.may_clear({ pop = pop, dist = 5 }, 70)) end
+        -- o carro do Carlos no desembarque: com o jogador ou o motorista da ponte dentro, fica
+        assert.is_false(Actors.may_clear({ pop = 5, dist = 5, keep_seat = true }, 70))
+        assert.is_false(Actors.may_clear({ pop = 5, dist = 5, player = true }, 70))
     end)
 
     it('na beira da estrada o cenário vira para o sentido de quem vem', function()

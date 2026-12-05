@@ -548,7 +548,7 @@ export const vehicleConditionSchema = z.object({
 // somem quando o jogador não os vê.
 const sceneLine = (max: number) => bridgeText(max, { singleLine: true });
 // clap e sign comemoram; boo vaia (gesto e grito); protest vaia com placa na mão.
-export const SCENE_ANIMS = ['idle', 'guard', 'clap', 'boo', 'protest', 'film', 'sign', 'talk', 'wait_car'] as const;
+export const SCENE_ANIMS = ['idle', 'guard', 'clap', 'boo', 'protest', 'film', 'sign', 'talk', 'wait_car', 'tired'] as const;
 /** Cenários montados que a ponte conhece (objetos, carros parados e peds locais). */
 export const SCENE_KITS = ['posto_fechado', 'obra_parada', 'van_radio'] as const;
 export const SCENE_MAX_ACTORS = 80;

@@ -7,6 +7,7 @@ local M = {}
 --  * clap/sign: comemoração (aplauso; sign = torcida animada).
 --  * boo: vaia sem placa (gesto de reprovação, em laço, e grito).
 --  * protest: vaia com placa do sindicato (no ombro ou baixa, variando por ped) e grito.
+--  * tired: segurança sem fôlego, mãos nos joelhos (a escolta cansada do roteiro P3/P4).
 M.ANIMS = {
     idle = 'WORLD_HUMAN_STAND_IMPATIENT',
     guard = 'WORLD_HUMAN_GUARD_STAND',
@@ -20,6 +21,7 @@ M.ANIMS = {
     sign = 'WORLD_HUMAN_CHEERING',
     talk = false,
     wait_car = 'WORLD_HUMAN_STAND_IMPATIENT',
+    tired = { dict = 're@construction', clip = 'out_of_breath' },
 }
 
 -- Variações da placa (mesma animação de vaia, placa diferente); escolhida pelo id do ped.
@@ -91,52 +93,59 @@ end
 -- Cenários montados (set_piece): conjuntos de objetos, veículos parados e peds, todos locais, montados
 -- num ponto (coords) ou à frente do jogador na beira da estrada (ahead_m). Offsets em metros no referencial
 -- do cenário: right (para fora da pista) e fwd (no sentido de quem vem).
+-- O ponto da beira da estrada é um nó da pista (o meio da via ou da faixa): tudo o que um cenário de
+-- estrada monta fica a pelo menos ROADSIDE_MIN_RIGHT_M à direita dele, fora das faixas, para não travar o
+-- comboio (revisão do PR 116: a fila do posto a 3,2 m parava na faixa da direita).
 -- ---------------------------------------------------------------------------
+M.ROADSIDE_MIN_RIGHT_M = 7.5
+M.ROADSIDE_KITS = { posto_fechado = true, obra_parada = true }
+
 M.KITS = {
-    -- Posto sem combustível (roteiro P3): bombas com faixa de fechado, cones, fila de carros parada,
-    -- motoristas impacientes e o frentista de braços cruzados.
+    -- Posto sem combustível (roteiro P3): bombas com faixa de fechado, cones, fila de carros parada no
+    -- pátio (paralela à pista), motoristas impacientes e o frentista de braços cruzados.
     posto_fechado = {
         objects = {
-            { model = 'prop_gas_pump_1d', right = 9, fwd = -3, heading = 90 },
-            { model = 'prop_gas_pump_1d', right = 9, fwd = 3, heading = 90 },
-            { model = 'prop_barrier_work06a', right = 6, fwd = 0, heading = 90 },
-            { model = 'prop_roadcone02a', right = 5.5, fwd = -5 },
-            { model = 'prop_roadcone02a', right = 5.5, fwd = 5 },
+            { model = 'prop_gas_pump_1d', right = 15, fwd = -3, heading = 90 },
+            { model = 'prop_gas_pump_1d', right = 15, fwd = 3, heading = 90 },
+            { model = 'prop_barrier_work06a', right = 12, fwd = 0, heading = 90 },
+            { model = 'prop_roadcone02a', right = 8, fwd = -5 },
+            { model = 'prop_roadcone02a', right = 8, fwd = 5 },
         },
         vehicles = {
-            { model = 'emperor', right = 3.2, fwd = -10, heading = 0 },
-            { model = 'asea', right = 3.2, fwd = -16, heading = 0 },
-            { model = 'blista', right = 3.2, fwd = -22, heading = 0 },
+            { model = 'emperor', right = 10, fwd = -8, heading = 0 },
+            { model = 'asea', right = 10, fwd = -14, heading = 0 },
+            { model = 'blista', right = 10, fwd = -20, heading = 0 },
         },
         peds = {
-            { model = 's_m_y_xmech_01', right = 8, fwd = 0, heading = 270, scenario = 'WORLD_HUMAN_GUARD_STAND' },
-            { model = 'a_m_m_salton_01', right = 5, fwd = -12, heading = 90, scenario = 'WORLD_HUMAN_STAND_IMPATIENT' },
-            { model = 'a_f_m_downtown_01', right = 5, fwd = -18, heading = 90, scenario = 'WORLD_HUMAN_STAND_MOBILE' },
+            { model = 's_m_y_xmech_01', right = 14, fwd = 0, heading = 270, scenario = 'WORLD_HUMAN_GUARD_STAND' },
+            { model = 'a_m_m_salton_01', right = 12, fwd = -11, heading = 90, scenario = 'WORLD_HUMAN_STAND_IMPATIENT' },
+            { model = 'a_f_m_downtown_01', right = 12, fwd = -17, heading = 90, scenario = 'WORLD_HUMAN_STAND_MOBILE' },
         },
     },
     -- Obra parada (roteiro P3): tapumes, blocos, betoneira parada e operários sentados à toa.
     obra_parada = {
         objects = {
-            { model = 'prop_barrier_work05', right = 4, fwd = -6, heading = 0 },
-            { model = 'prop_barrier_work05', right = 4, fwd = 0, heading = 0 },
-            { model = 'prop_barrier_work05', right = 4, fwd = 6, heading = 0 },
-            { model = 'prop_conc_blocks01a', right = 9, fwd = -3, heading = 20 },
-            { model = 'prop_generator_03b', right = 8, fwd = 5, heading = 0 },
-            { model = 'prop_roadcone02a', right = 3, fwd = -9 },
+            { model = 'prop_barrier_work05', right = 8, fwd = -6, heading = 0 },
+            { model = 'prop_barrier_work05', right = 8, fwd = 0, heading = 0 },
+            { model = 'prop_barrier_work05', right = 8, fwd = 6, heading = 0 },
+            { model = 'prop_conc_blocks01a', right = 12, fwd = -3, heading = 20 },
+            { model = 'prop_generator_03b', right = 11, fwd = 5, heading = 0 },
+            { model = 'prop_roadcone02a', right = 7.5, fwd = -9 },
         },
         vehicles = {
-            { model = 'mixer', right = 12, fwd = 0, heading = 180 },
+            { model = 'mixer', right = 15, fwd = 0, heading = 180 },
         },
         peds = {
-            { model = 's_m_y_construct_01', right = 7, fwd = 2, heading = 270, scenario = 'WORLD_HUMAN_SMOKING' },
-            { model = 's_m_y_construct_02', right = 7.5, fwd = -1, heading = 300, scenario = 'WORLD_HUMAN_STAND_IMPATIENT' },
-            { model = 's_m_y_construct_01', right = 10, fwd = 3, heading = 200, scenario = 'WORLD_HUMAN_AA_COFFEE' },
+            { model = 's_m_y_construct_01', right = 10, fwd = 2, heading = 270, scenario = 'WORLD_HUMAN_SMOKING' },
+            { model = 's_m_y_construct_02', right = 10.5, fwd = -1, heading = 300, scenario = 'WORLD_HUMAN_STAND_IMPATIENT' },
+            { model = 's_m_y_construct_01', right = 13, fwd = 3, heading = 200, scenario = 'WORLD_HUMAN_AA_COFFEE' },
         },
     },
-    -- Van da rádio Voz do Deserto (roteiro P4), estacionada junto ao Juvenal.
+    -- Van da rádio Voz do Deserto (roteiro P4), estacionada junto ao Juvenal. Burrito branco sem pintura
+    -- (o rumpo sai com a pintura da Weazel News; revisão do PR 116).
     van_radio = {
         objects = {},
-        vehicles = { { model = 'rumpo', right = 0, fwd = 0, heading = 0 } },
+        vehicles = { { model = 'burrito3', right = 0, fwd = 0, heading = 0 } },
         peds = {},
     },
 }
@@ -181,6 +190,50 @@ M.AMBIENT_DEFAULT = { peds = 1.0, vehicles = 1.0 }
 ---A cena está mexendo na densidade? (1 e 1 = devolve ao normal)
 function M.ambient_active(a)
     return type(a) == 'table' and ((a.peds or 1) < 1 or (a.vehicles or 1) < 1)
+end
+
+-- Com o qbx_density rodando, a densidade vai pelo export dele (SetDensity), que já roda o próprio laço
+-- por quadro: um segundo laço com os mesmos natives brigaria com ele a cada quadro (vence quem chama por
+-- último). Sem o qbx_density, a ponte roda o próprio laço. Nunca os dois (ADR 0012 §6.1; revisão do PR 116).
+M.DENSITY_BASE_DEFAULT = 0.8
+M.DENSITY_TYPES = { 'peds', 'scenario', 'vehicle', 'randomvehicles', 'parked' }
+
+---Base do qbx_density (convar lw_ambient_density_base, espelho do config dele): 0..1, senão 0,8.
+function M.density_base(raw)
+    local v = tonumber(raw)
+    if not v or v < 0 or v > 1 then return M.DENSITY_BASE_DEFAULT end
+    return v
+end
+
+---Valores do SetDensity para os multiplicadores da cena: base × multiplicador, até 1. Multiplicador 1
+---devolve a base (é a restauração).
+function M.density_values(a, base)
+    local p = math.min(1.0, base * ((a and a.peds) or 1))
+    local v = math.min(1.0, base * ((a and a.vehicles) or 1))
+    return { peds = p, scenario = p, vehicle = v, randomvehicles = v, parked = v }
+end
+
+---Aplica a densidade da cena. io = { state = GetResourceState('qbx_density'), base = number,
+---set = function(type, value) (o export) }. Devolve 'qbx' (aplicou pelo export) ou 'loop' (a ponte roda
+---o próprio laço; não chamou o export).
+function M.apply_density(a, io)
+    if io.state ~= 'started' then return 'loop' end
+    local vals = M.density_values(a, io.base)
+    for _, k in ipairs(M.DENSITY_TYPES) do io.set(k, vals[k]) end
+    return 'qbx'
+end
+
+-- Limpeza da praça (ambient.clear): só pedestres e carros do ambiente do GTA (população 2 = estacionado
+-- aleatório, 4 = de cenário, 5 = ambiente), sem jogador dentro nem ped que não seja do ambiente num banco.
+-- O carro do Carlos, os da escolta e os peds de cena (missão, 7) ficam (revisão do PR 116: o ClearArea
+-- apagava o carro oficial no desembarque).
+M.CLEAR_POP_TYPES = { [2] = true, [4] = true, [5] = true }
+
+---@param e { pop: integer, dist: number, player: boolean?, keep_seat: boolean? }
+function M.may_clear(e, radius)
+    if e.player or e.keep_seat then return false end
+    if not M.CLEAR_POP_TYPES[e.pop] then return false end
+    return e.dist <= radius
 end
 
 -- ---------------------------------------------------------------------------

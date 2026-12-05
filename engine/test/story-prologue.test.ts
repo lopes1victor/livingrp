@@ -23,6 +23,9 @@ import {
   ARRIVE_RETRIES_MAX,
   ARRIVE_RETRY_S,
   BOARD_REMINDERS_MAX,
+  DISMOUNT_WAIT_S,
+  ESCORT_RADIO,
+  ESCORT_TIRED_AT_S,
   OPENING_DONE_WAIT_S,
   OPENING_MIN_S,
   DENISE_CALL_S, DENISE_PHONE, LEGION_AMBIENT, LINES, OBRA_AT_S, POSTO_AT_S, SET_PIECE_AHEAD_M, OATH_OPTION, OATH_PROMPT, OATH_READ_MS, STAIRS_HOLD_S } from '../src/domain/story/prologue.js';
@@ -521,6 +524,15 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     const n = (await scenes(runId, b)).length;
     await tick(b);
     expect(await scenes(runId, b)).toHaveLength(n);
+    // a escolta cansada (roteiro P3): o rádio pede rendição e o Carlos comenta, uma vez
+    await ageB(ESCORT_TIRED_AT_S + 1);
+    await tick(b);
+    expect(opsOf((await last()).ops, 'line').map((l) => [l.name, l.text, l.tone])).toEqual([
+      [ESCORT_RADIO, LINES.escoltaRadio, 'neutro'],
+      ['Carlos', LINES.carlosEscolta, 'reclamar'],
+    ]);
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n + 1);
     await ageB(OBRA_AT_S + 1);
     await tick(b);
     const s = await last();
@@ -539,9 +551,10 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     // o payload passa no contrato (modelos, ids, limites)
     commandPayloadSchemas['story.scene'].parse({ to_citizenid: GOVERNOR, story: 'prologo', run_id: runId, step: s.step, seq: s.seq, ops: s.ops });
     const order = s.ops.map((o) => o.op);
-    expect(order.slice(0, 3)).toEqual(['fade', 'clear', 'teleport']);
+    // chegou sentado no carro: a praça monta com ele no carro parado no desembarque (sem teleporte)
+    expect(order.slice(0, 3)).toEqual(['fade', 'clear', 'ambient']);
+    expect(opsOf(s.ops, 'teleport')).toEqual([]);
     expect(order.lastIndexOf('actors')).toBeLessThan(order.lastIndexOf('fade'));
-    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
     // no avanço normal o terno já está no corpo
     expect(opsOf(s.ops, 'outfit')).toEqual([]);
     const [crowd, stage] = opsOf(s.ops, 'actors').map((o) => o.actors);
@@ -587,9 +600,24 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     ]);
     const ids = [...crowd!, ...stage!].map((a) => a.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
-    expect(opsOf(s.ops, 'walk')[0]!.actor).toBe('roberto');
-    expect(opsOf(s.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria', coords: stepsFootOf(posse) });
+    // a escolta cansada: um dos seguranças da chegada sem fôlego
+    expect(stage!.find((a) => a.id === 'seg_2')!.anim).toBe('tired');
+    // o objetivo é descer do carro; o Roberto e a caminhada esperam
+    expect(lines(s.ops)).toEqual([]);
+    expect(opsOf(s.ops, 'objective')).toEqual([{ op: 'objective', text: 'Desça do carro', coords: curbOfPosse(posse), radius_m: 10 }]);
+    // dentro do carro, nada muda
+    const n = (await scenes(runId, b)).length;
+    await ingest('player.position', { citizenid: GOVERNOR, coords: curbOfPosse(posse), heading: 0, in_vehicle_net_id: 77 }, b);
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n);
+    // desceu: Roberto pela esquerda, a caminhada e o objetivo da escadaria (sem teleporte)
+    await pos(curbOfPosse(posse));
+    const walk = await last();
+    expect(walk.step).toBe('p4_legion');
+    expect(walk.ops.map((o) => o.op)).toEqual(['line', 'walk', 'objective']);
+    expect(lines(walk.ops)).toEqual([LINES.robertoEsquerda]);
+    expect(opsOf(walk.ops, 'walk')[0]!.actor).toBe('roberto');
+    expect(opsOf(walk.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria', coords: stepsFootOf(posse) });
   });
 
   it('o Otávio fala baixo quando o jogador passa pela primeira fila (uma vez); o pé da escadaria é o CP2', async () => {
@@ -691,6 +719,40 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     expect((await run(GOVERNOR, b))!.data['no_car']).toBe(true);
     await pos(at(posse, -30, 0));
     expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    // chegou a pé: aparece no começo do corredor, já com a caminhada
+    const s = await last();
+    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
+    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
+    expect(opsOf(s.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria' });
+  });
+
+  it('sem descer do carro no desembarque em 45 s, a tela escurece e o jogador aparece fora dele', async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
+    runId = (await run(GOVERNOR, b))!.id;
+    await openingDone(0);
+    await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
+    const r = (await run(GOVERNOR, b))!;
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
+    await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0, in_vehicle_net_id: 77 }, b);
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['drive_task_id']]);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    expect(opsOf((await last()).ops, 'objective')[0]).toMatchObject({ text: 'Desça do carro' });
+    const n = (await scenes(runId, b)).length;
+    await ageB(DISMOUNT_WAIT_S - 5);
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n);
+    await ageB(DISMOUNT_WAIT_S + 1);
+    await tick(b);
+    const s = await last();
+    expect(s.ops.map((o) => o.op)).toEqual(['fade', 'teleport', 'fade', 'line', 'walk', 'objective']);
+    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
+    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
+    // o Otávio conta a partir da descida, não da chegada
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n + 1);
   });
 });
 

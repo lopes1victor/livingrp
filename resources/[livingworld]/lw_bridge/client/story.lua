@@ -13,7 +13,9 @@
 --    nasce em segundo plano (a cena não espera). A vaia (boo, protest) grita de tempos em tempos;
 --  * set_piece: cenário montado (posto sem combustível, obra parada, van da rádio) num ponto ou à frente
 --    do jogador na beira da estrada, com uma fala opcional quando ele passa perto;
---  * ambient: menos pedestres e carros comuns durante a cena (e limpa a área da praça);
+--  * ambient: menos pedestres e carros comuns durante a cena, pelo export SetDensity do qbx_density
+--    quando ele roda (senão um laço próprio; nunca os dois), e limpa a área da praça apagando só o que é do
+--    ambiente do GTA (nunca o carro do Carlos, a escolta, os peds de cena nem um carro com jogador);
 --  * clear: apaga os peds de cena já (now) ou quando o jogador não os vê (when_hidden);
 --  * line: legenda e boca pela fila da conversa presencial (client/talk.lua, evento local);
 --  * walk: o ped de cena anda até um ponto; objective: texto na tela e rota no mapa; prompt: menu do
@@ -268,19 +270,57 @@ local function set_piece(op, say_line)
     end)
 end
 
--- Densidade do ambiente: os multiplicadores valem a cada quadro enquanto a cena pede menos gente.
+-- Densidade do ambiente: pelo qbx_density (export) quando ele roda; senão, os multiplicadores valem a
+-- cada quadro num laço próprio enquanto a cena pede menos gente.
 local ambient_running = false
+local ambient_loop = false
+
+local function density_io()
+    return {
+        state = GetResourceState('qbx_density'),
+        base = Scene.density_base(GetConvar('lw_ambient_density_base', tostring(Scene.DENSITY_BASE_DEFAULT))),
+        set = function(k, v) pcall(function() exports.qbx_density:SetDensity(k, v) end) end,
+    }
+end
+
+-- Sem jogador e sem ped fora do ambiente em algum banco (o motorista do carro oficial, os seguranças).
+local function seats_keep(veh)
+    for seat = -1, GetVehicleMaxNumberOfPassengers(veh) - 1 do
+        local p = GetPedInVehicleSeat(veh, seat)
+        if p ~= 0 and (IsPedAPlayer(p) or not Scene.CLEAR_POP_TYPES[GetEntityPopulationType(p)]) then return true end
+    end
+    return false
+end
+
+local function clear_ambient_area(clear_op)
+    local c = vector3(clear_op.coords.x, clear_op.coords.y, clear_op.coords.z)
+    local r = clear_op.radius_m + 0.0
+    for _, veh in ipairs(GetGamePool('CVehicle')) do
+        local e = { pop = GetEntityPopulationType(veh), dist = #(GetEntityCoords(veh) - c), keep_seat = seats_keep(veh) }
+        if Scene.may_clear(e, r) then
+            for seat = -1, GetVehicleMaxNumberOfPassengers(veh) - 1 do delete_entity(GetPedInVehicleSeat(veh, seat)) end
+            delete_entity(veh)
+        end
+    end
+    for _, ped in ipairs(GetGamePool('CPed')) do
+        local veh = GetVehiclePedIsIn(ped, false)
+        local e = { pop = GetEntityPopulationType(ped), dist = #(GetEntityCoords(ped) - c), player = IsPedAPlayer(ped), keep_seat = veh ~= 0 and seats_keep(veh) }
+        if Scene.may_clear(e, r) then delete_entity(ped) end
+    end
+end
+
 local function set_ambient(op)
     ambient.peds, ambient.vehicles = op.peds, op.vehicles
-    if op.clear then
-        local c = op.clear.coords
-        ClearAreaOfPeds(c.x, c.y, c.z, op.clear.radius_m + 0.0, 1)
-        ClearAreaOfVehicles(c.x, c.y, c.z, op.clear.radius_m + 0.0, false, false, false, false, false)
+    if op.clear then clear_ambient_area(op.clear) end
+    if Scene.apply_density(ambient, density_io()) == 'qbx' then
+        ambient_loop = false
+        return
     end
+    ambient_loop = true
     if ambient_running or not Scene.ambient_active(ambient) then return end
     ambient_running = true
     CreateThread(function()
-        while Scene.ambient_active(ambient) do
+        while ambient_loop and Scene.ambient_active(ambient) do
             SetPedDensityMultiplierThisFrame(ambient.peds)
             SetScenarioPedDensityMultiplierThisFrame(ambient.peds, ambient.peds)
             SetVehicleDensityMultiplierThisFrame(ambient.vehicles)
@@ -524,6 +564,8 @@ AddEventHandler('onResourceStop', function(name)
     for id in pairs(actors) do delete_ped(id) end
     for id in pairs(pieces) do delete_piece(id) end
     ambient.peds, ambient.vehicles = 1.0, 1.0
+    ambient_loop = false
+    Scene.apply_density(ambient, density_io())
     if objective.blip and DoesBlipExist(objective.blip) then RemoveBlip(objective.blip) end
     if objective.shown then lib.hideTextUI() end
 end)
