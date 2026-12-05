@@ -11,6 +11,8 @@ import { LlmIntentParser, type LlmMessagesClient } from './llm/LlmIntentParser.j
 import { RuleBasedIntentParser } from './rules/RuleBasedIntentParser.js';
 import type { ReplyTextComposer } from '../reply/compose.js';
 import { LlmReplyComposer } from '../reply/llm/LlmReplyComposer.js';
+import type { PoliticalChooser } from '../validate/political.js';
+import { LlmPoliticalChooser } from './llm/LlmPoliticalChooser.js';
 
 export interface CreateIntentParserOptions {
   /** Env do processo, passado pela raiz de composição (o módulo do agente não lê `process`). */
@@ -93,4 +95,15 @@ export function createReplyComposer(opts: CreateReplyComposerOptions): ReplyText
   }
   const { settings } = env;
   return new LlmReplyComposer(opts.client ?? new Anthropic(), settings.llm, opts.budget, new CircuitBreaker(settings.breaker), log);
+}
+
+/**
+ * A IA que escolhe a resposta a um pedido político dentro das opções da regra: com LW_LLM_ENABLED e
+ * orçamento (o mesmo do parser). Sem ela, null e vale o escore determinístico da regra.
+ */
+export function createPoliticalChooser(opts: CreateReplyComposerOptions): PoliticalChooser | null {
+  const env = loadLlmEnv(opts.env);
+  if (!env.enabled || !opts.budget) return null;
+  const { settings } = env;
+  return new LlmPoliticalChooser(opts.client ?? new Anthropic(), settings.llm, opts.budget, new CircuitBreaker(settings.breaker), opts.log ?? silentLogger);
 }
