@@ -67,6 +67,7 @@ const WireIntent = z.object({
   political_action: z.enum([...POLITICAL_ACTIONS, 'none']).optional(),
   bill_number: z.number().int().nullable().optional(),
   bill_theme: z.string().nullable().optional(),
+  bill_plural: z.boolean().nullable().optional(),
 });
 export type WireIntent = z.infer<typeof WireIntent>;
 
@@ -210,7 +211,9 @@ function toIntent(w: WireIntent, i: number): unknown {
       // Número fora da faixa não derruba o turno: fica só o tema (ou nada).
       const number = w.bill_number !== null && w.bill_number !== undefined && w.bill_number >= 1 && w.bill_number <= 9999 ? w.bill_number : undefined;
       const theme = w.bill_theme?.trim().slice(0, 80) || undefined;
-      const bill = number !== undefined || theme ? { ...(number !== undefined ? { number } : {}), ...(theme ? { theme } : {}) } : undefined;
+      const plural = w.bill_plural === true && number === undefined;
+      const bill =
+        number !== undefined || theme ? { ...(number !== undefined ? { number } : {}), ...(theme ? { theme } : {}), ...(plural ? { plural: true } : {}) } : undefined;
       return { kind: w.kind, action: w.political_action, ...(bill ? { bill } : {}), ...common };
     }
     case 'STATUS_QUERY':

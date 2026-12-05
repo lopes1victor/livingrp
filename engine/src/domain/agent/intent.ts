@@ -186,6 +186,8 @@ export const Intent = z.discriminatedUnion('kind', [
         .object({
           number: z.number().int().min(1).max(9999).optional(),
           theme: z.string().trim().min(1).max(80).optional(),
+          /** Vários projetos do mesmo tema ("os projetos de redução de imposto"): todos os em votação. */
+          plural: z.boolean().optional(),
         })
         .strict()
         .optional(),

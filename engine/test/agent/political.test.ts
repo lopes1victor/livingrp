@@ -116,7 +116,8 @@ describe('regra do cargo (politicalVerdict)', () => {
     ['deputado da base, relação boa', { role: 'deputy', bloc: 'base', regard: 'good' }, true, 'accepted', undefined],
     ['deputado da base, relação neutra', { role: 'deputy', bloc: 'base', regard: 'neutral' }, true, 'accepted', undefined],
     ['deputado da base, relação ruim', { role: 'deputy', bloc: 'base', regard: 'bad' }, true, 'refused', 'relation'],
-    ['deputado de fora da base', { role: 'deputy', bloc: 'outside', regard: 'good' }, true, 'refused', 'opposition'],
+    ['deputado de fora da base, relação boa: condiciona', { role: 'deputy', bloc: 'outside', regard: 'good' }, true, 'conditioned', undefined],
+    ['deputado de fora da base, relação neutra', { role: 'deputy', bloc: 'outside', regard: 'neutral' }, true, 'refused', 'opposition'],
     ['deputado, quem pede não é o governador', { role: 'deputy', bloc: 'base' }, false, 'refused', 'not_governor'],
     ['secretária', { role: 'secretary' }, true, 'forwarded', undefined],
     ['vice', { role: 'vice_governor' }, true, 'forwarded', undefined],
@@ -125,14 +126,14 @@ describe('regra do cargo (politicalVerdict)', () => {
     ['cidadão comum', { role: 'civil' }, true, 'out_of_reach', 'no_mandate'],
     ['sem cargo lido', undefined, true, 'out_of_reach', 'no_mandate'],
   ])('%s', (_name, civic, governor, answer, why) => {
-    const v = politicalVerdict(it0, PL2, civic ? { civic } : {}, { governor });
+    const v = politicalVerdict(it0, { bill: PL2 }, civic ? { civic } : {}, { governor });
     expect(v.political.answer).toBe(answer);
     expect(v.political.why).toBe(why);
     expect(v.political).toMatchObject({ bill_number: 2, bill_title: 'Alívio no imposto de renda' });
   });
 
   it('secretário falando à imprensa a pedido do governador: aceita', () => {
-    const v = politicalVerdict({ ...it0, action: 'press_statement' }, null, { civic: { role: 'secretary' } }, { governor: true });
+    const v = politicalVerdict({ ...it0, action: 'press_statement' }, { bill: null }, { civic: { role: 'secretary' } }, { governor: true });
     expect(v).toMatchObject({ outcome: 'accept', political: { answer: 'accepted' } });
   });
 

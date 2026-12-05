@@ -4,6 +4,7 @@
 import type { ClarifyField, Intent, IntentKind } from '../intent.js';
 import { addMinutes, driveMinutes, etaMinutes, minutesBetween } from './eta.js';
 import { guardGist } from './GistGuard.js';
+import { politicalVerdict } from './political.js';
 import { extractWageOffer } from './wage.js';
 import {
   ACTIVE_STATUSES,
@@ -52,50 +53,16 @@ interface Verdict {
   acceptance?: NonNullable<Decision['offer_acceptance']>;
   /** Pedido político: o que a regra decidiu (vai para reply_facts.political). */
   political?: PoliticalFacts;
+  /**
+   * Pedido político junto de outro pedido (ir, levar, avisar): a resposta dele vai junto, mas não decide
+   * o desfecho do turno (a recusa política não veta a corrida).
+   */
+  aside?: boolean;
   /** DECLINE do parser: o motivo próprio da pessoa (vai para reply_facts.decline_reason). */
   declineReason?: NonNullable<ReplyFacts['decline_reason']>;
 }
 
-/**
- * Pedido político (POLITICAL_REQUEST) pela regra, sem efeito no voto nesta etapa:
- *  - deputado da base (mesmo partido do governador), pedido do governador e relação que não é ruim: aceita;
- *  - deputado fora da base, relação ruim, ou quem pede não é o governador: recusa (R20);
- *  - secretário e vice, pedido do governador: encaminham (vão conversar com a bancada da base; o
- *    governo ainda não tem líder na Assembleia). Pedido de outra pessoa: recusa (R20);
- *  - falar à imprensa: secretário e vice falam pelo governo quando o governador pede;
- *  - equipe pessoal (motorista, seguranças) e cidadão comum: fora do alcance (R19).
- */
-export function politicalVerdict(
-  it: Extract<Intent, { kind: 'POLITICAL_REQUEST' }>,
-  bill: ResolvedIntent['bill'],
-  snap: Pick<NpcSnapshot, 'civic'>,
-  req: Pick<RequesterSnapshot, 'governor'>,
-): { outcome: Outcome; reason?: ReasonCode; political: PoliticalFacts } {
-  const civic = snap.civic ?? { role: 'civil' as const };
-  const facts: PoliticalFacts = {
-    action: it.action,
-    answer: 'out_of_reach',
-    role: civic.role,
-    ...(bill ? { bill_number: bill.number, bill_title: bill.title } : it.bill?.number !== undefined ? { bill_number: it.bill.number } : {}),
-    ...(!bill && it.bill?.theme ? { bill_theme: it.bill.theme } : {}),
-  };
-  const refuse = (why: NonNullable<PoliticalFacts['why']>) => ({ outcome: 'decline' as const, reason: 'R20_POLITICAL_REFUSED' as const, political: { ...facts, answer: 'refused' as const, why } });
-  switch (civic.role) {
-    case 'deputy':
-      if (!req.governor) return refuse('not_governor');
-      if (civic.bloc !== 'base') return refuse('opposition');
-      if (civic.regard === 'bad') return refuse('relation');
-      return { outcome: 'accept', political: { ...facts, answer: 'accepted' } };
-    case 'secretary':
-    case 'vice_governor':
-      if (!req.governor) return refuse('not_governor');
-      if (it.action === 'press_statement') return { outcome: 'accept', political: { ...facts, answer: 'accepted' } };
-      return { outcome: 'reply_only', political: { ...facts, answer: 'forwarded' } };
-    default:
-      // Governador, prefeito, equipe pessoal e cidadão comum: não têm como agir na Assembleia.
-      return { outcome: 'decline', reason: 'R19_POLITICAL_OUT_OF_REACH', political: { ...facts, why: 'no_mandate' } };
-  }
-}
+export { politicalVerdict } from './political.js';
 
 /** Intenções que uma oferta de hora extra/atraso guarda para revalidar no "sim". */
 const REPLAYABLE: ReadonlySet<IntentKind> = new Set(['PICKUP_PLAYER', 'DRIVE_TO', 'NOTIFY_CONTACT']);
@@ -284,9 +251,12 @@ class TurnValidator {
 
   run(): Decision {
     this.a.intents.forEach((ri, i) => this.verdicts.push(this.evaluate(ri, i)));
+    // O pedido político responde por si; com outro pedido de verdade no turno, quem decide é o outro.
+    const otherRequest = this.a.intents.some((r) => r.intent.kind !== 'POLITICAL_REQUEST' && r.intent.kind !== 'SMALL_TALK');
+    if (otherRequest) for (const v of this.verdicts) if (v.political) v.aside = true;
 
-    const counted = this.verdicts.map((v, i) => ({ v, i })).filter(({ v }) => !v.notifyRefused);
-    const reasons = unique(this.verdicts.flatMap((v) => (v.reason ? [v.reason] : [])));
+    const counted = this.verdicts.map((v, i) => ({ v, i })).filter(({ v }) => !v.notifyRefused && !v.aside);
+    const reasons = unique(this.verdicts.flatMap((v) => (v.reason && !v.aside ? [v.reason] : [])));
     const notifyRefused = this.verdicts.some((v) => v.notifyRefused);
 
     let outcome: Outcome = 'decline';
@@ -371,7 +341,7 @@ class TurnValidator {
     // 2) R12 persona
     if (it.kind === 'DECLINE') return { outcome: 'decline', reason: 'R12_PERSONA_DECLINE', declineReason: it.reason_code };
     // Pedido político: só a regra do cargo (sem vínculo de emprego, sem tarefa).
-    if (it.kind === 'POLITICAL_REQUEST') return politicalVerdict(it, ri.bill, snap, req);
+    if (it.kind === 'POLITICAL_REQUEST') return politicalVerdict(it, ri, snap, req);
     // 3) R01/R02 vínculo
     if (LINK_REQUIRED.has(it.kind)) {
       if (!req.known_contact) return { outcome: 'decline', reason: 'R01_UNKNOWN_REQUESTER' };

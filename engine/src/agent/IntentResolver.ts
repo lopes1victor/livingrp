@@ -18,14 +18,24 @@ const THEME_STOPWORDS = new Set(['projeto', 'projetos', 'lei', 'leis', 'sobre', 
 /** Raiz curta da palavra (5 letras): "impostos" e "imposto" casam; "reducao" e "reduzir" também. */
 const stem = (w: string) => w.slice(0, 5);
 
+/** Ações que só fazem sentido com o projeto em votação (obstruir, segurar, apoiar). */
+const VOTING_ONLY = new Set(['obstruct', 'delay', 'support']);
+
 /**
- * Projeto citado num pedido político (fato público da Assembleia): pelo número, ou pelo tema contra os
- * títulos (projetos em votação primeiro). Tema que casa com mais de um projeto no mesmo grau = null.
+ * Projeto(s) citado(s) num pedido político (fato público da Assembleia). Pelo número: aquele projeto,
+ * em qualquer situação (a regra recusa o que saiu de votação). Pelo tema, contra os títulos: para
+ * obstruir, segurar ou apoiar, só os projetos em votação; para o resto, os em votação primeiro.
+ *  - singular: o de mais palavras em comum; empate no mesmo grau = null (não achado);
+ *  - plural ("os projetos de redução de imposto"): todos os que casam, o de mais palavras primeiro.
  */
-export async function resolveBill(client: Pick<PoolClient, 'query'>, ref: { number?: number | undefined; theme?: string | undefined }): Promise<ResolvedBill | null> {
+export async function resolveBills(
+  client: Pick<PoolClient, 'query'>,
+  ref: { number?: number | undefined; theme?: string | undefined; plural?: boolean | undefined },
+  action?: string,
+): Promise<{ bill: ResolvedBill | null; bills?: ResolvedBill[] }> {
   if (ref.number !== undefined) {
     const { rows } = await client.query<ResolvedBill>('SELECT number, title, status FROM bills WHERE number = $1', [ref.number]);
-    return rows[0] ?? null;
+    return { bill: rows[0] ?? null };
   }
   const words = new Set(
     normalizeText(ref.theme ?? '')
@@ -33,21 +43,29 @@ export async function resolveBill(client: Pick<PoolClient, 'query'>, ref: { numb
       .filter((w) => w.length >= 4 && !THEME_STOPWORDS.has(w))
       .map(stem),
   );
-  if (words.size === 0) return null;
+  if (words.size === 0) return { bill: null };
+  const votingOnly = action !== undefined && VOTING_ONLY.has(action);
   const { rows } = await client.query<ResolvedBill>(
-    `SELECT number, title, status FROM bills ORDER BY (status = 'voting') DESC, number DESC LIMIT 50`,
+    `SELECT number, title, status FROM bills WHERE ($1::boolean IS FALSE OR status = 'voting')
+      ORDER BY (status = 'voting') DESC, number DESC LIMIT 50`,
+    [votingOnly],
   );
-  let best: ResolvedBill | null = null;
-  let bestScore = 0;
-  let tie = false;
-  for (const b of rows) {
-    const title = new Set(normalizeText(b.title).split(/[^a-z0-9]+/).filter((w) => w.length >= 4).map(stem));
-    const score = [...words].filter((w) => title.has(w)).length + (b.status === 'voting' ? 0.5 : 0);
-    if (score <= 0.5) continue;
-    if (score > bestScore) [best, bestScore, tie] = [b, score, false];
-    else if (score === bestScore) tie = true;
-  }
-  return tie ? null : best;
+  const scored = rows
+    .map((b) => {
+      const title = new Set(normalizeText(b.title).split(/[^a-z0-9]+/).filter((w) => w.length >= 4).map(stem));
+      return { b, score: [...words].filter((w) => title.has(w)).length + (b.status === 'voting' ? 0.5 : 0) };
+    })
+    .filter((x) => x.score > 0.5)
+    .sort((x, y) => y.score - x.score || x.b.number - y.b.number);
+  if (scored.length === 0) return { bill: null };
+  if (ref.plural) return { bill: scored[0]!.b, bills: scored.map((x) => x.b) };
+  if (scored.length > 1 && scored[1]!.score === scored[0]!.score) return { bill: null };
+  return { bill: scored[0]!.b };
+}
+
+/** O projeto citado (singular), sem filtro de ação: atalho de resolveBills. */
+export async function resolveBill(client: Pick<PoolClient, 'query'>, ref: { number?: number | undefined; theme?: string | undefined }): Promise<ResolvedBill | null> {
+  return (await resolveBills(client, ref)).bill;
 }
 
 export interface ResolverConfig {
@@ -100,7 +118,7 @@ export class IntentResolver {
           out.push({ intent, contact: await this.contact(client, intent.contact) });
           break;
         case 'POLITICAL_REQUEST':
-          out.push({ intent, ...(intent.bill ? { bill: await resolveBill(client, intent.bill) } : {}) });
+          out.push({ intent, ...(intent.bill ? await resolveBills(client, intent.bill, intent.action) : {}) });
           break;
         default:
           out.push({ intent });

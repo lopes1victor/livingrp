@@ -26,7 +26,7 @@ diferente do token da ponte), `LW_HOST` (127.0.0.1), `LW_PORT` (4100),
 (60/900/3600/86400 s virtuais), `LW_CLOCK_CHECKPOINT_MS` (1000), `LW_COMMAND_GRACE_S` (60),
 `LW_COMMAND_EXEC_TIMEOUTS` (JSON `{"tipo": s}`), `LW_MONEY_RETENTION_DAYS` (29), `LW_AI_STALE_RESERVATION_S` (900),
 `LW_AGENT_WORKER_POLL_MS` (1000), `LW_AGENT_WORKER_CONCURRENCY` (4), `LW_AGENT_INBOUND_MAX_AGE_S`
-(3600), `LW_AGENT_TURN_TIMEOUT_MS` (20000), `LW_AGENT_MEMORY_TOKENS` (350; 0 = sem memórias no contexto do agente), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
+(3600), `LW_AGENT_TURN_TIMEOUT_MS` (20000), `LW_AGENT_MEMORY_TOKENS` (200; 0 = sem memórias no contexto do agente), `LW_LOG_LEVEL` (info). Variáveis já definidas no ambiente têm
 precedência sobre o `.env`.
 
 Relações, atos sociais e carma (ADR 0010; validadas em `src/domain/relations/config.ts`):

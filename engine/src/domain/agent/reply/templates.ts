@@ -190,8 +190,19 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
   const reason = d.reasons.find((r) => r !== 'R15_NOTIFY_CONTENT') ?? d.reasons[0];
   // ADR 0013 §3.2: pergunta meta do jogador, sem ato social: a pessoa não entende.
   if (f.deflect) return fill(pick(DEFLECT, seed)!, v);
-  // ADR 0010 §5.3: pergunta de confirmação de um ato e resposta a ato confirmado.
   const social = f.social;
+  // Pedido político: a resposta dele vem primeiro; o suborno ou a pressão confirmados no mesmo turno
+  // ganham a recusa no fim (o turno político nunca abre pergunta de confirmação).
+  const political = f.political;
+  if (political && !d.reasons.includes('R11_RATE_LIMITED')) {
+    const pv = { ...v, bill: billRef(political) };
+    const own = fill(politicalTemplate(political, registerOf(d, ctx.voice)), pv);
+    const refusal = social?.answer === 'bribe_refused' || social?.answer === 'pressure_refused' ? ` ${fill(SOCIAL_ANSWER[social.answer], v)}` : '';
+    if (d.primary_intent === 'POLITICAL_REQUEST') return own + refusal;
+    // Pedido político junto de outro pedido (a corrida, o recado): o outro responde, e o político vai junto.
+    return `${baseReply(d, v, seed, reason, ctx.voice)} ${own}${refusal}`;
+  }
+  // ADR 0010 §5.3: pergunta de confirmação de um ato e resposta a ato confirmado.
   if (social?.question && (d.outcome === 'clarify' || d.outcome === 'reply_only')) return social.question;
   if (social?.answer && d.outcome === 'reply_only' && !d.reasons.includes('R11_RATE_LIMITED')) return fill(SOCIAL_ANSWER[social.answer], v);
   const text = baseReply(d, v, seed, reason, ctx.voice);
@@ -248,9 +259,6 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
   let t: Template | undefined;
   const r = registerOf(d, voice);
   const MISC_R: Misc = r === 'governo' ? { ...MISC, ...MISC_GOV } : MISC;
-  // Pedido político que definiu a resposta: o texto do pedido (aceito, recusado, encaminhado).
-  const political = d.reply_facts.political;
-  if (political && d.primary_intent === 'POLITICAL_REQUEST') return fill(politicalTemplate(political, r), { ...v, bill: billRef(political) });
   switch (d.outcome) {
     case 'accept': {
       const isChained = d.plan.length > 0 && d.plan.every((p) => !p.is_movement || p.initial_status === 'pending');

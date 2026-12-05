@@ -15,7 +15,7 @@ export const REPLY_SYSTEM_PROMPT = `Você escreve a próxima mensagem de celular
 
 O que a pessoa responde já está decidido em <decisao>. Você só põe isso em palavras, do jeito dela:
 - "sentido" é só um texto de reserva com o rumo da resposta: escreva com as palavras da pessoa, sem copiar a frase. Não mude a decisão: não aceite o que foi recusado, não recuse o que foi aceito, não prometa nada a mais.
-- Se houver "motivo", a pessoa explica o motivo do jeito dela. Se houver "pedido_politico", responda ao pedido que foi feito (o que, sobre qual projeto), dê o motivo e diga o próximo passo de "proximo_passo", sem prometer o que ali não está.
+- Se houver "motivo", a pessoa explica o motivo do jeito dela. Se houver "pedido_politico", responda ao pedido que foi feito (o que, sobre qual projeto), dê o motivo e diga o próximo passo de "proximo_passo", sem prometer o que ali não está. Com "contrapartida", diga o que a pessoa quer em troca; "interesse" e "por_que_escolheu" explicam a posição dela.
 - Se "vai_ate_o_contato" for "não", o texto não pode dizer nem sugerir que a pessoa vai até o contato, está a caminho, passa lá ou chega logo.
 - Use só os números de "numeros_permitidos", em algarismos. Se a lista estiver vazia, escreva sem nenhum número, nem por extenso.
 - Português do Brasil coloquial, de mensagem de celular, salvo quando "registro" pede outro. No máximo ${MAX_REPLY_CHARS} caracteres, uma ou duas frases.
@@ -160,6 +160,8 @@ const ANSWER_PT: Record<PoliticalFacts['answer'], string> = {
   accepted: 'aceita fazer',
   refused: 'recusa',
   forwarded: 'não pode fazer pessoalmente: quem vota e articula na Assembleia são os deputados; encaminha',
+  conditioned: 'aceita ajudar, com uma condição: a contrapartida',
+  asked_return: 'ainda não aceita: antes, pede a contrapartida',
   out_of_reach: 'não tem como ajudar: não tem mandato nem acesso à Assembleia',
 };
 
@@ -169,7 +171,13 @@ function nextStep(p: PoliticalFacts): string | undefined {
     case 'accepted':
       return p.action === 'press_statement'
         ? 'vai falar à imprensa em nome do governo; sem prometer manchete'
-        : 'vai trabalhar nisso na Assembleia; sem prometer o resultado da votação';
+        : p.role === 'deputy'
+          ? 'vai trabalhar nisso na Assembleia; sem prometer o resultado da votação'
+          : 'vai conversar pessoalmente com a bancada da base e dar retorno; sem prometer o resultado da votação';
+    case 'conditioned':
+      return 'diz que ajuda se a contrapartida vier; sem prometer o resultado da votação';
+    case 'asked_return':
+      return 'pergunta se o governo consegue a contrapartida; não se compromete antes disso';
     case 'forwarded':
       return 'o governo ainda não tem líder na Assembleia: a pessoa vai levar o assunto à bancada da base ou sugere que o governador fale direto com um deputado da base; sem prometer resultado';
     case 'refused':
@@ -188,6 +196,9 @@ function politicalView(p: PoliticalFacts): Record<string, string> {
     pedido: politicalRequestWords(p),
     resposta: ANSWER_PT[p.answer],
     ...(why ? { motivo: why } : {}),
+    ...(p.counterpart ? { contrapartida: p.counterpart } : {}),
+    ...(p.interest_why ? { interesse: p.interest_why } : {}),
+    ...(p.choice_reason ? { por_que_escolheu: p.choice_reason } : {}),
     ...(next ? { proximo_passo: next } : {}),
   };
 }

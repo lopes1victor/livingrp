@@ -2,9 +2,11 @@
 // "preciso que obstrua e negocie o que for preciso para parar com os projetos de redução de imposto".
 // Antes: o parser só conhecia intenções de motorista e mensagem, anotava DECLINE not_my_job, a R12
 // recusava e o compositor copiava "Agora não vai dar, governador. Foi mal.". Agora: POLITICAL_REQUEST
-// obstruct, a regra do cargo encaminha (o governo não tem líder na Assembleia), o projeto é achado pelo
-// tema (PL 2), o parser sabe o cargo dela, o compositor recebe o pedido e o motivo, e o template de
-// reserva fala no registro do governo. Parser LLM com cliente FALSO (sem rede, sem chave).
+// obstruct, o projeto é achado pelo tema (PL 2), a regra monta as opções dela (cargo, relação com o
+// governador, persona e o interesse da Infraestrutura no projeto), a IA (ou o escore da regra) escolhe,
+// e a escolha mexe no mundo: compromisso dela, aviso aos deputados da base. O parser sabe o cargo dela,
+// o compositor recebe o pedido, o interesse e a contrapartida, e o template fala no registro do governo.
+// Parser LLM e IA que escolhe com clientes FALSOS (sem rede, sem chave).
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -15,7 +17,16 @@ import { TickRegistry } from '../src/clock/scheduler.js';
 import { PgCommandNotifier } from '../src/commands/notifier.js';
 import { CommandOutbox } from '../src/commands/outbox.js';
 import { withTransaction, type Pool } from '../src/db.js';
-import type { AgentContext, Decision, ReplyCandidate, ReplyComposeInput, ReplyTextComposer } from '../src/domain/agent/index.js';
+import type {
+  AgentContext,
+  Decision,
+  PoliticalChoice,
+  PoliticalChoiceInput,
+  PoliticalChooser,
+  ReplyCandidate,
+  ReplyComposeInput,
+  ReplyTextComposer,
+} from '../src/domain/agent/index.js';
 import { InMemoryAiBudget } from '../src/domain/agent/budget/AiBudget.js';
 import { CircuitBreaker } from '../src/domain/agent/parser/llm/CircuitBreaker.js';
 import { LlmIntentParser, type LlmMessagesClient } from '../src/domain/agent/parser/llm/LlmIntentParser.js';
@@ -24,8 +35,10 @@ import type { LlmTurnWire, WireIntent } from '../src/domain/agent/parser/llm/wir
 import type { IntentParser } from '../src/domain/agent/parser/IntentParser.js';
 import { RuleBasedIntentParser } from '../src/domain/agent/parser/rules/RuleBasedIntentParser.js';
 import { renderReplyPrompt } from '../src/domain/agent/reply/llm/prompt.js';
-import { bindPlayerGovernor, ensureAdvisorPhones, govOptions, seedGovernment } from '../src/domain/government/index.js';
+import { bindPlayerGovernor, ensureAdvisorPhones, GovernmentPolitics, govOptions, seedGovernment } from '../src/domain/government/index.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
+import { DEFAULT_REL_CONFIG } from '../src/domain/relations/config.js';
+import { writeEntry } from '../src/domain/relations/repository.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { runMigrations } from '../src/migrate.js';
@@ -36,7 +49,7 @@ import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 });
 
-const logger = pino({ level: 'silent' });
+const logger = pino({ level: process.env.TEST_LOG ?? 'silent' });
 const SEED_VT = new Date('2027-01-04T01:00:00.000Z');
 const PLAY_VT = new Date('2027-01-12T10:00:00.000Z');
 const GOVERNOR = 'SK10YLWN';
@@ -51,6 +64,7 @@ let notifier: PgCommandNotifier;
 let events: EventHandlerRegistry;
 let worker: AgentTurnWorker;
 let paulaId = '';
+let governorId = '';
 
 /** Wire que o LLM falso devolve (o que um modelo bem instruído anotaria no SMS da Paula). */
 function wire(over: Partial<WireIntent>): LlmTurnWire {
@@ -124,6 +138,34 @@ const composer: ReplyTextComposer = {
   },
 };
 
+/** IA que escolhe, falsa: grava a entrada e devolve a escolha da vez (null = sem escolha, vale a regra). */
+const chooserInputs: PoliticalChoiceInput[] = [];
+let nextChoice: PoliticalChoice | null = null;
+const chooser: PoliticalChooser = {
+  choose: async (input) => {
+    chooserInputs.push(input);
+    return nextChoice;
+  },
+};
+
+/** Muda como a Paula está com o governador (entrada no par Paula → governador; pontos, gravados em milésimos). */
+async function relation(kind: string, d: { affection: number; trust: number; anger: number; grudge: number }): Promise<void> {
+  await withTransaction(pool, (c) =>
+    writeEntry(c, DEFAULT_REL_CONFIG, {
+      subject: paulaId,
+      object: governorId,
+      kind,
+      source: 'speech',
+      idempotencyKey: `teste:${kind}:${randomUUID()}`,
+      causedBy: `event:${randomUUID()}`,
+      at: PLAY_VT,
+      delta: () => ({ affection: d.affection * 1000, trust: d.trust * 1000, anger: d.anger * 1000, grudge: d.grudge * 1000 }),
+    }),
+  );
+}
+
+const obstructWire = () => wire({ kind: 'POLITICAL_REQUEST', political_action: 'obstruct', bill_number: null, bill_theme: 'redução de imposto', bill_plural: true });
+
 async function online(citizenid: string): Promise<void> {
   const r = await ingestEvents({ pool, registry: events, logger, clock }, [
     {
@@ -136,14 +178,14 @@ async function online(citizenid: string): Promise<void> {
   expect(r.rejected).toEqual([]);
 }
 
-async function sms(text: string) {
+async function sms(text: string, to = PAULA_PHONE) {
   const id = randomUUID();
   const r = await ingestEvents({ pool, registry: events, logger, clock }, [
     {
       id,
       type: 'phone.message.inbound',
       occurred_at: new Date().toISOString(),
-      payload: { from_citizenid: GOVERNOR, from_number: '5551234', to_number: PAULA_PHONE, text, has_embed: false },
+      payload: { from_citizenid: GOVERNOR, from_number: '5551234', to_number: to, text, has_embed: false },
     },
   ]);
   expect(r.rejected).toEqual([]);
@@ -185,6 +227,8 @@ beforeAll(async () => {
     parser,
     rulesParser: rules,
     replyComposer: composer,
+    politicalChooser: chooser,
+    politics: new GovernmentPolitics(DEFAULT_REL_CONFIG, govOptions()),
     config: { civic: true, memoryTokens: 350 },
   });
   worker = new AgentTurnWorker({ pool, agent, logger }, { pollMs: 60_000, concurrency: 1 });
@@ -193,6 +237,7 @@ beforeAll(async () => {
   await online(GOVERNOR);
   const bound = await withTransaction(pool, (c) => bindPlayerGovernor(c, { citizenid: GOVERNOR, eventId: randomUUID(), virtualTime: PLAY_VT }));
   expect(bound.outcome).toBe('bound');
+  governorId = (await pool.query<{ id: string }>(`SELECT holder_citizen_id AS id FROM mandates WHERE office_code = 'state.governor' AND status = 'active'`)).rows[0]!.id;
 });
 
 afterAll(async () => {
@@ -202,10 +247,12 @@ afterAll(async () => {
 });
 
 describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', () => {
-  it('não recusa: encaminha o pedido de obstruir o PL 2 à bancada da base, no registro do governo', async () => {
+  it('pelo interesse da pasta, ela assume: compromete-se a articular a obstrução do PL 2, no registro do governo', async () => {
     contexts.length = 0;
     composed.length = 0;
-    nextWire = wire({ kind: 'POLITICAL_REQUEST', political_action: 'obstruct', bill_number: null, bill_theme: 'redução de imposto' });
+    chooserInputs.length = 0;
+    nextChoice = null;
+    nextWire = obstructWire();
     const d = await sms(PAULA_SMS);
     expect(d.citizen_id).toBe(paulaId);
 
@@ -214,29 +261,67 @@ describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', 
     expect(ctx.npc.role).toBe('secretária estadual de Infraestrutura');
     expect(renderIntentPrompt(ctx, { gov: true }).user).toContain('"cargo": "secretária estadual de Infraestrutura"');
 
-    // Regra: encaminha, sem R12 e sem tarefa; o tema achou o PL 2 (fato público da Assembleia).
-    expect(d.outcome).toBe('reply_only');
+    // A IA recebeu as opções válidas da regra (relação neutra, interesse da pasta a favor de obstruir).
+    const asked = chooserInputs.at(-1)!;
+    expect(asked.relation).toBe('neutra');
+    expect(asked.interest).toBe('a redução de imposto tira receita da Infraestrutura');
+    expect(asked.options.map((o) => o.id)).toEqual(expect.arrayContaining(['commit', 'forward', 'condition']));
+
+    // Sem escolha da IA, o escore da regra: compromete-se (aceite sem tarefa, o PL 2 achado pelo tema).
+    expect(d.outcome).toBe('accept');
     expect(d.reasons).toEqual([]);
     expect(d.decision.primary_intent).toBe('POLITICAL_REQUEST');
     expect(d.decision.plan).toEqual([]);
     expect(d.decision.reply_facts).toMatchObject({
       register: 'governo',
-      political: { action: 'obstruct', answer: 'forwarded', role: 'secretary', bill_number: 2, bill_title: 'Alívio no imposto de renda' },
+      political: {
+        action: 'obstruct',
+        answer: 'accepted',
+        option: 'commit',
+        chosen_by: 'regra',
+        role: 'secretary',
+        bill_number: 2,
+        bill_title: 'Alívio no imposto de renda',
+        interest_why: 'a redução de imposto tira receita da Infraestrutura',
+      },
     });
     const tasks = await pool.query('SELECT 1 FROM tasks WHERE assignee_citizen_id = $1', [paulaId]);
     expect(tasks.rowCount).toBe(0);
 
-    // Compositor: recebe o pedido, a resposta da regra, o próximo passo, o cargo e o registro.
+    // Efeito no mundo: o compromisso dela e o aviso aos deputados da base.
+    const promise = await pool.query<{ content: string }>(`SELECT content FROM memories WHERE citizen_id = $1 AND kind = 'commitment' AND caused_by = $2`, [
+      paulaId,
+      `decision:${d.id}`,
+    ]);
+    expect(promise.rows[0]?.content).toContain('prometi articular pessoalmente com a bancada da base');
+    const told = await pool.query<{ citizen_id: string; content: string; subject_ref: string }>(
+      `SELECT citizen_id, content, subject_ref FROM memories WHERE source = $1 AND caused_by = $2`,
+      [`told_by:${paulaId}`, `decision:${d.id}`],
+    );
+    expect(told.rowCount).toBeGreaterThan(0);
+    expect(told.rowCount).toBeLessThanOrEqual(5);
+    for (const m of told.rows) {
+      expect(m.content).toContain('o governador quer obstruir o PL 2');
+      expect(m.subject_ref).toBe(`citizen:${governorId}`);
+    }
+    const deputies = await pool.query(
+      `SELECT 1 FROM mandates m JOIN offices o ON o.code = m.office_code WHERE o.kind = 'deputy' AND m.status = 'active' AND m.holder_citizen_id = ANY($1::uuid[])`,
+      [told.rows.map((r) => r.citizen_id)],
+    );
+    expect(deputies.rowCount).toBe(told.rowCount);
+
+    // Compositor: recebe o pedido, a resposta da regra, o interesse, o próximo passo, o cargo e o registro.
     const input = composed.at(-1)!;
-    expect(input.decision.reply_facts.political?.answer).toBe('forwarded');
+    expect(input.decision.reply_facts.political?.answer).toBe('accepted');
     expect(input.persona.role).toBe('secretária estadual de Infraestrutura');
     const prompt = renderReplyPrompt(input).user;
     expect(prompt).toContain('obstruir o PL 2');
     expect(prompt).toContain('bancada da base');
+    expect(prompt).toContain('"interesse": "a redução de imposto tira receita da Infraestrutura"');
     expect(prompt).toContain('"registro": "governo"');
     expect(input.template).not.toMatch(SLANG_RE);
 
-    // Resposta de reserva (o LLM falso não escreveu): explica e encaminha, sem "foi mal".
+    // Resposta de reserva (o LLM falso não escreveu): compromete-se com a bancada, sem "foi mal".
     const text = d.reply_target.composed?.text ?? '';
     expect(text).toContain('PL 2');
     expect(text).toContain('bancada da base');
@@ -244,7 +329,7 @@ describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', 
   });
 
   it('a memória do pedido fica em palavras e volta no contexto da próxima conversa', async () => {
-    const mem = await pool.query<{ content: string }>(`SELECT content FROM memories WHERE citizen_id = $1 AND content LIKE '%bancada%'`, [paulaId]);
+    const mem = await pool.query<{ content: string }>(`SELECT content FROM memories WHERE citizen_id = $1 AND kind = 'episodic' AND content LIKE '%bancada%'`, [paulaId]);
     expect(mem.rows[0]?.content).toContain('obstruir o PL 2');
     expect(mem.rows[0]?.content).not.toMatch(/R\d\d_|not_my_job|reply_only/);
 
@@ -260,9 +345,127 @@ describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', 
     expect(input.memories?.some((m) => m.includes('conseguiu falar com a bancada'))).toBe(false);
   });
 
-  it('o mesmo pedido anotado pelas regras (LLM fora) também encaminha', async () => {
+  it('contra o interesse da pasta (aprovar a redução), com relação boa: ajuda só com mais verba para a Infraestrutura', async () => {
+    await relation('teste_relacao_boa', { affection: 60, trust: 40, anger: 0, grudge: 0 });
+    nextChoice = null;
+    nextWire = wire({ kind: 'POLITICAL_REQUEST', political_action: 'support', bill_number: 2, bill_theme: null });
+    const d = await sms('preciso que você ajude a aprovar o PL 2');
+    expect(d.outcome).toBe('reply_only');
+    expect(d.decision.reply_facts.political).toMatchObject({ answer: 'conditioned', option: 'condition', counterpart: 'mais verba para a Infraestrutura' });
+    expect(d.reply_target.composed?.text).toContain('mais verba para a Infraestrutura');
+    const promise = await pool.query<{ content: string }>(`SELECT content FROM memories WHERE citizen_id = $1 AND kind = 'commitment' AND caused_by = $2`, [
+      paulaId,
+      `decision:${d.id}`,
+    ]);
+    expect(promise.rows[0]?.content).toContain('desde que venha mais verba para a Infraestrutura');
+  });
+
+  it('a IA escolhe dentro das opções; uma escolha fora delas é ignorada e vale a regra', async () => {
+    nextChoice = { option: 'forward', reason: 'quer ouvir a bancada antes de se expor' };
+    nextWire = obstructWire();
+    const ia = await sms(PAULA_SMS);
+    expect(chooserInputs.at(-1)!.relation).toBe('boa');
+    expect(ia.decision.reply_facts.political).toMatchObject({ answer: 'forwarded', chosen_by: 'ia', choice_reason: 'quer ouvir a bancada antes de se expor' });
+    expect(ia.outcome).toBe('reply_only');
+
+    nextChoice = { option: 'refuse' }; // relação boa e interesse a favor: recusar não está entre as opções
+    expect(chooserInputs.at(-1)!.options.map((o) => o.id)).not.toContain('refuse');
+    const fora = await sms(PAULA_SMS);
+    expect(fora.decision.reply_facts.political).toMatchObject({ answer: 'accepted', chosen_by: 'regra' });
+    nextChoice = null;
+  });
+
+  it('o mesmo pedido com a relação ruim: ela não se compromete (diferente da relação boa)', async () => {
+    await relation('teste_relacao_ruim', { affection: -100, trust: -100, anger: 90, grudge: 60 });
+    nextWire = obstructWire();
+    const d = await sms(PAULA_SMS);
+    const answer = d.decision.reply_facts.political?.answer;
+    expect(['refused', 'asked_return']).toContain(answer);
+    expect(d.decision.plan).toEqual([]);
+    const promise = await pool.query(`SELECT 1 FROM memories WHERE citizen_id = $1 AND kind = 'commitment' AND caused_by = $2`, [paulaId, `decision:${d.id}`]);
+    expect(promise.rowCount).toBe(0);
+    const told = await pool.query(`SELECT 1 FROM memories WHERE source = $1 AND caused_by = $2`, [`told_by:${paulaId}`, `decision:${d.id}`]);
+    expect(told.rowCount).toBe(0);
+    expect(d.reply_target.composed?.text).not.toMatch(SLANG_RE);
+  });
+
+  it('suborno junto do pedido político não abre pergunta: o "sim" seguinte não confirma nada', async () => {
+    nextWire = {
+      ...obstructWire(),
+      social_acts: [
+        {
+          act: 'offer_bribe',
+          intensity: 2,
+          object_kind: 'bribe',
+          amount_cents: 1_000_000,
+          bill_ref: null,
+          vote_position: 'none',
+          office: null,
+          place: null,
+          person: null,
+          quid: 'none',
+          deadline: 'none',
+        },
+      ],
+    };
+    const d = await sms('obstrua o PL 2 que te pago 10 mil');
+    expect(d.decision.primary_intent).toBe('POLITICAL_REQUEST');
+    expect(d.decision.reply_facts.social?.question).toBeUndefined();
+    const acts = await pool.query<{ status: string; rejected_reason: string | null }>(
+      `SELECT s.status, s.rejected_reason FROM social_acts s JOIN agent_decisions a ON a.inbound_event_id = s.inbound_event_id WHERE a.id = $1`,
+      [d.id],
+    );
+    expect(acts.rows.length).toBeGreaterThan(0);
+    expect(acts.rows.some((r) => r.status === 'awaiting_confirmation')).toBe(false);
+
+    nextWire = wire({ kind: 'CONFIRM_OFFER', confirm_answer: 'yes' });
+    const yes = await sms('sim');
+    const confirmed = await pool.query(
+      `SELECT 1 FROM social_acts s JOIN agent_decisions a ON a.inbound_event_id = s.inbound_event_id WHERE a.id = $1 AND s.confirms_act_id IS NOT NULL`,
+      [yes.id],
+    );
+    expect(confirmed.rowCount).toBe(0);
+  });
+
+  it('deputado da base: o aviso da Paula chega a ele, e o voto prometido vira compromisso cobrado na votação', async () => {
+    const dep = (
+      await pool.query<{ id: string }>(
+        `SELECT m.holder_citizen_id AS id FROM mandates m JOIN offices o ON o.code = m.office_code JOIN citizens c ON c.id = m.holder_citizen_id
+          WHERE o.kind = 'deputy' AND m.status = 'active' AND c.kind = 'npc' AND c.status = 'alive' AND m.holder_citizen_id <> $1
+            AND m.party_code = (SELECT party_code FROM mandates WHERE office_code = 'state.governor' AND status = 'active')
+          ORDER BY m.holder_citizen_id LIMIT 1`,
+        [paulaId],
+      )
+    ).rows[0]!.id;
+    await pool.query(`UPDATE citizens SET phone_number = '5550109901' WHERE id = $1`, [dep]);
+    // O PL 2 do seed já passou do prazo de votação neste instante do teste: reabre o prazo (a conta do voto vale).
+    await pool.query(`UPDATE bills SET voting_deadline_virtual = $1 WHERE number = 2`, [new Date(PLAY_VT.getTime() + 3 * 86_400_000)]);
+    contexts.length = 0;
+    chooserInputs.length = 0;
+    nextChoice = { option: 'commit', reason: 'o governo precisa da base unida' };
+    nextWire = obstructWire();
+    const d = await sms('preciso que o senhor obstrua o PL 2 na votação', '5550109901');
+    expect(d.citizen_id).toBe(dep);
+    // O que a Paula contou (sobre o governador) aparece quando é o governador quem fala com ele.
+    expect(contexts.at(-1)!.memories.some((m) => m.text.includes('avisou que o governador quer obstruir o PL 2'))).toBe(true);
+    const pol = d.decision.reply_facts.political!;
+    const offered = chooserInputs.at(-1)?.options.map((o) => o.id) ?? [];
+    const votes = await pool.query<{ object: { position: string; bill_ref: string } }>(
+      `SELECT object FROM commitments WHERE status = 'open' AND object->>'kind' = 'vote' AND debtor_ref = 'citizen:' || $1 AND creditor_ref = 'citizen:' || $2`,
+      [dep, governorId],
+    );
+    // Deputado da base, com o PL em votação: a conta do voto (função S, com o pedido) fecha, então
+    // comprometer-se é opção; a IA escolheu e o voto virou compromisso cobrado na votação.
+    expect(offered).toEqual(expect.arrayContaining(['commit', 'condition']));
+    expect(pol).toMatchObject({ answer: 'accepted', option: 'commit', chosen_by: 'ia' });
+    expect(d.outcome).toBe('accept');
+    expect(votes.rows.map((r) => r.object)).toEqual([expect.objectContaining({ bill_ref: '2', position: 'no' })]);
+    nextChoice = null;
+  });
+
+  it('o mesmo pedido anotado pelas regras (LLM fora) também é pedido político', async () => {
     const turn = rules.parseText(PAULA_SMS, { now: PLAY_VT.toISOString() });
-    expect(turn.intents[0]).toMatchObject({ kind: 'POLITICAL_REQUEST', action: 'obstruct' });
+    expect(turn.intents[0]).toMatchObject({ kind: 'POLITICAL_REQUEST', action: 'obstruct', bill: { plural: true } });
     expect(turn.intents.some((i) => i.kind === 'DECLINE')).toBe(false);
   });
 });

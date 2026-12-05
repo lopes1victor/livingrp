@@ -78,6 +78,10 @@ export function allowedNumbers(d: Decision): Set<string> {
   // Pedido político: o número do projeto (e os do título, se houver) pode ser citado.
   if (f.political?.bill_number !== undefined) add(f.political.bill_number);
   for (const n of f.political?.bill_title?.match(/\d+/g) ?? []) add(n);
+  for (const b of f.political?.more_bills ?? []) {
+    add(b.number);
+    for (const n of b.title.match(/\d+/g) ?? []) add(n);
+  }
   for (const n of numbersInWords(normalizeText(f.status_text ?? ''))) add(n);
   for (const n of f.social?.question?.match(/\d+/g) ?? []) add(n);
   const c = d.counter_offer;

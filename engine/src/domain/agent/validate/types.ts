@@ -29,6 +29,42 @@ export interface ResolvedIntent {
   contact?: ResolvedContact | null;
   /** Projeto citado num POLITICAL_REQUEST, achado pelo número ou pelo tema (null = não achado). */
   bill?: ResolvedBill | null;
+  /** Pedido no plural ("os projetos de redução de imposto"): todos os projetos em votação que casam. */
+  bills?: ResolvedBill[];
+  /** POLITICAL_REQUEST: o que pesa para a pessoa (lido pelo motor) e a escolha da IA, se houve. */
+  political?: { stance: PoliticalStance; choice?: PoliticalChoice };
+}
+
+/**
+ * Opções de resposta a um pedido político (a regra monta o conjunto válido; a IA escolhe dentro dele):
+ *  - commit: compromete-se (deputado: o voto; secretário e vice: articular pessoalmente com a bancada);
+ *  - forward: encaminha à bancada da base, sem se comprometer com o resultado;
+ *  - condition: faz, desde que venha a contrapartida;
+ *  - ask_return: antes de entrar, pede a contrapartida;
+ *  - refuse: recusa, com motivo.
+ */
+export const POLITICAL_OPTIONS = ['commit', 'forward', 'condition', 'ask_return', 'refuse'] as const;
+export type PoliticalOption = (typeof POLITICAL_OPTIONS)[number];
+
+/** O que pesa para a pessoa num pedido político (motor), fora o cargo e a relação (CivicSelf). */
+export interface PoliticalStance {
+  /** Interesse da pessoa em que o projeto passe, de −1000 a 1000 (0 = indiferente ou sem projeto). */
+  interest: number;
+  /** De onde vem o interesse, em palavras ("a redução de imposto tira receita das obras"). */
+  interest_why?: string;
+  /** Temperamento (0..100) da persona. */
+  persona?: { loyalty: number; temper: number; warmth: number };
+  /** Só deputado: a conta do voto (função S, com o pedido incluído) dá a posição pedida. */
+  vote_ok?: boolean;
+  /** O que a pessoa pediria em troca, em palavras e sem número ("mais verba para a Infraestrutura"). */
+  counterpart?: string;
+}
+
+/** A escolha da IA entre as opções válidas (fora delas, vale o escore determinístico). */
+export interface PoliticalChoice {
+  option: PoliticalOption;
+  /** Motivo curto dado pela IA (para o compositor e o log; nunca decide nada). */
+  reason?: string;
 }
 
 /** Projeto de lei como a resposta pode citá-lo (público: número, título e situação). */
@@ -55,20 +91,36 @@ export interface CivicSelf {
 }
 
 /** Resposta da regra a um pedido político (POLITICAL_REQUEST). */
-export type PoliticalAnswer = 'accepted' | 'refused' | 'forwarded' | 'out_of_reach';
+export type PoliticalAnswer = 'accepted' | 'refused' | 'forwarded' | 'conditioned' | 'asked_return' | 'out_of_reach';
 
 /** Fatos de um pedido político que a resposta pode citar. */
 export interface PoliticalFacts {
   action: Extract<Intent, { kind: 'POLITICAL_REQUEST' }>['action'];
   answer: PoliticalAnswer;
-  /** Motivo da recusa, em código (o texto sai do template ou do compositor). */
-  why?: 'opposition' | 'relation' | 'not_governor' | 'no_mandate';
+  /**
+   * Motivo da recusa, em código (o texto sai do template ou do compositor): fora da base, relação ruim,
+   * quem pede não é o governador, sem mandato, contra o interesse da pessoa, projeto fora de votação,
+   * a conta do voto não fecha.
+   */
+  why?: 'opposition' | 'relation' | 'not_governor' | 'no_mandate' | 'interest' | 'closed' | 'vote';
+  /** A opção que valeu (ausente = fora do alcance). */
+  option?: PoliticalOption;
+  /** Quem escolheu a opção: a IA (dentro das válidas) ou o escore da regra. */
+  chosen_by?: 'ia' | 'regra';
+  /** Motivo curto da IA para a escolha, se ela escolheu. */
+  choice_reason?: string;
+  /** Contrapartida pedida (condition, ask_return), em palavras. */
+  counterpart?: string;
+  /** De onde vem o interesse da pessoa no projeto, em palavras. */
+  interest_why?: string;
   /** Quem a pessoa é na política (o compositor explica a partir disso). */
   role: CivicSelf['role'];
   bill_number?: number;
   bill_title?: string;
   /** Tema dito, quando o projeto não foi achado. */
   bill_theme?: string;
+  /** Pedido no plural: os outros projetos em votação que o pedido alcança (o primeiro está em bill_number). */
+  more_bills?: Array<{ number: number; title: string }>;
 }
 
 export type TaskStatus = 'pending' | 'accepted' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'failed' | 'cancelled';

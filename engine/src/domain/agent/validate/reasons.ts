@@ -48,10 +48,17 @@ const WHY_WORDS: Record<NonNullable<PoliticalFacts['why']>, string> = {
   relation: 'a relação com quem pediu está ruim',
   not_governor: 'quem pediu não é o governador',
   no_mandate: 'não tenho mandato para agir na Assembleia',
+  interest: 'vai contra o que eu defendo',
+  closed: 'o projeto já saiu de votação',
+  vote: 'a conta do meu voto não fecha',
 };
 
-/** Projeto citado em palavras ("o PL 2", "o projeto de saúde", "o projeto"). */
-export function billWords(p: Pick<PoliticalFacts, 'bill_number' | 'bill_title' | 'bill_theme'>): string {
+/** Projeto citado em palavras ("o PL 2", "os PLs 2 e 5", "o projeto de saúde", "o projeto"). */
+export function billWords(p: Pick<PoliticalFacts, 'bill_number' | 'bill_title' | 'bill_theme' | 'more_bills'>): string {
+  if (p.bill_number !== undefined && p.more_bills && p.more_bills.length > 0) {
+    const ns = [p.bill_number, ...p.more_bills.map((b) => b.number)];
+    return `os PLs ${ns.slice(0, -1).join(', ')} e ${ns.at(-1)}`;
+  }
   if (p.bill_number !== undefined) return p.bill_title ? `o PL ${p.bill_number} ("${p.bill_title}")` : `o PL ${p.bill_number}`;
   if (p.bill_theme) return `o projeto de ${p.bill_theme}`;
   return 'o projeto';
@@ -60,6 +67,32 @@ export function billWords(p: Pick<PoliticalFacts, 'bill_number' | 'bill_title' |
 /** O pedido político em palavras ("obstruir o PL 2 ("Alívio no imposto de renda")"). */
 export function politicalRequestWords(p: PoliticalFacts): string {
   return p.action === 'press_statement' ? `falar à imprensa${p.bill_number !== undefined || p.bill_theme ? ` sobre ${billWords(p)}` : ''}` : `${ACTION_WORDS[p.action]} ${billWords(p)}`;
+}
+
+/**
+ * O que a pessoa decidiu sobre o pedido político, em palavras de quem lembra (memória do NPC): o
+ * compromisso, o encaminhamento, a condição, a contrapartida pedida ou a recusa com o motivo.
+ */
+export function politicalDecisionWords(p: PoliticalFacts, label: string): string {
+  const asked = `${label} me pediu para ${politicalRequestWords(p)}`;
+  switch (p.answer) {
+    case 'accepted':
+      return p.role === 'deputy' || p.action === 'press_statement'
+        ? `${asked}; prometi que faço.`
+        : `${asked}; prometi articular pessoalmente com a bancada da base.`;
+    case 'forwarded':
+      return `${asked}; disse que levo o assunto à bancada da base.`;
+    case 'conditioned':
+      return `${asked}; aceitei, desde que venha ${p.counterpart ?? 'uma contrapartida'}.`;
+    case 'asked_return':
+      return `${asked}; pedi ${p.counterpart ?? 'uma contrapartida'} antes de entrar nisso.`;
+    case 'refused': {
+      const why = p.why ? WHY_WORDS[p.why] : undefined;
+      return `${asked}; recusei${why ? ` (${why})` : ''}.`;
+    }
+    case 'out_of_reach':
+      return `${asked}; não tenho como ajudar nisso.`;
+  }
 }
 
 /** Por que a regra recusou o pedido político, em palavras. */

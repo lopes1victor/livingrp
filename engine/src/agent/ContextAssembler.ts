@@ -10,7 +10,7 @@ export interface MemoryContextConfig extends MemoryBudget {
   candidateLimit: number;
 }
 
-export const DEFAULT_MEMORY_CONTEXT: MemoryContextConfig = { maxTokens: 350, maxItems: 8, candidateLimit: 60 };
+export const DEFAULT_MEMORY_CONTEXT: MemoryContextConfig = { maxTokens: 200, maxItems: 8, candidateLimit: 60 };
 
 /**
  * Memórias do próprio NPC para o contexto (parser e compositor), já escolhidas pelo ranking da
@@ -26,7 +26,14 @@ export async function readMemorySnippets(
   const about = await retriever.aboutRequester(`citizen:${args.requesterId}`, 8);
   const recent = await retriever.active(args.cfg.candidateLimit);
   const records = [...about, ...recent].filter((r) => r.source !== args.excludeSource);
-  return selectMemories(records, { npcId: args.npcId, requesterId: args.requesterId, message: args.message, now: args.now, budget: args.cfg });
+  // Privacidade entre jogadores: o que a pessoa sabe de OUTRO jogador (conversa, pedido, promessa) não
+  // vai para a conversa com este. Fica o que é sobre quem fala, sobre NPCs, lugares e o mundo.
+  const others = [...new Set(records.flatMap((r) => (r.subject_ref?.startsWith('citizen:') && r.subject_ref !== `citizen:${args.requesterId}` ? [r.subject_ref.slice(8)] : [])))];
+  const players = others.length
+    ? new Set((await client.query<{ id: string }>(`SELECT id FROM citizens WHERE id = ANY($1::uuid[]) AND kind = 'player'`, [others])).rows.map((r) => `citizen:${r.id}`))
+    : new Set<string>();
+  const visible = players.size ? records.filter((r) => !r.subject_ref || !players.has(r.subject_ref)) : records;
+  return selectMemories(visible, { npcId: args.npcId, requesterId: args.requesterId, message: args.message, now: args.now, budget: args.cfg });
 }
 
 export interface AssembleInput {

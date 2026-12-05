@@ -81,7 +81,11 @@ export const MISC_GOV = {
 } as const;
 
 /** "o PL 2, Alívio no imposto de renda" / "o projeto de redução de imposto" / "esse projeto". */
-export function billRef(p: Pick<PoliticalFacts, 'bill_number' | 'bill_title' | 'bill_theme'>): string {
+export function billRef(p: Pick<PoliticalFacts, 'bill_number' | 'bill_title' | 'bill_theme' | 'more_bills'>): string {
+  if (p.bill_number !== undefined && p.more_bills && p.more_bills.length > 0) {
+    const ns = [p.bill_number, ...p.more_bills.map((b) => b.number)];
+    return `os PLs ${ns.slice(0, -1).join(', ')} e ${ns.at(-1)}`;
+  }
   if (p.bill_number !== undefined && p.bill_title) return `o PL ${p.bill_number}, "${p.bill_title}",`;
   if (p.bill_number !== undefined) return `o PL ${p.bill_number}`;
   if (p.bill_theme) return `o projeto de ${p.bill_theme}`;
@@ -120,20 +124,44 @@ const REFUSED: Record<Register, Record<NonNullable<PoliticalFacts['why']>, strin
     relation: 'Depois de tudo, não conta comigo nessa, {req}.',
     not_governor: 'Esse tipo de pedido eu não aceito assim, {req}.',
     no_mandate: 'Aí não tenho como ajudar, {req}. Isso é coisa da Assembleia, não é comigo.',
+    interest: 'Nisso eu não entro, {req}. Vai contra o que eu defendo.',
+    closed: 'Esse projeto já saiu de votação, {req}. Não tem mais o que fazer na Assembleia.',
+    vote: 'Nesse projeto eu não mudo meu voto, {req}.',
   },
   governo: {
     opposition: 'Com todo o respeito, {req}, nisso eu não acompanho o governo.',
     relation: 'Com todo o respeito, {req}, nessa não dá para contar comigo.',
     not_governor: 'Esse tipo de pedido eu só trato com o governador, {req}.',
     no_mandate: 'Isso foge da minha função, {req}. Quem trata disso na Assembleia são os deputados da base.',
+    interest: 'Com todo o respeito, {req}, isso vai contra o que eu defendo.',
+    closed: 'Esse projeto já saiu de votação, {req}. Não há mais o que fazer na Assembleia.',
+    vote: 'Com todo o respeito, {req}, nesse projeto o meu voto não muda.',
   },
 };
 
+/** O que foi pedido, como a pessoa diz ("obstruir o PL 2 na Assembleia", "falar com a imprensa..."). */
+function doWhat(p: PoliticalFacts, v: Vars): string {
+  return p.action === 'press_statement' ? 'falar com a imprensa em nome do governo' : `${VERB[p.action]} ${v.bill} na Assembleia`;
+}
+
 /** Texto do template para um pedido político já decidido pela regra. */
 export function politicalTemplate(p: PoliticalFacts, register: Register): Template {
+  const gov = register === 'governo';
+  const back = p.counterpart ?? 'uma contrapartida do governo';
   switch (p.answer) {
     case 'accepted':
+      // Secretário e vice se comprometem a articular pessoalmente (quem vota são os deputados).
+      if (p.role !== 'deputy' && p.action !== 'press_statement') {
+        return (v) =>
+          gov
+            ? `Pode contar comigo, ${v.req}. Vou conversar pessoalmente com a bancada da base para ${VERB[p.action]} ${v.bill} e te dou retorno.`
+            : `Pode deixar, ${v.req}. Vou conversar com a bancada pra ${VERB[p.action]} ${v.bill} e te dou retorno.`;
+      }
       return ACCEPTED[register][p.action];
+    case 'conditioned':
+      return (v) => (gov ? `Posso ajudar a ${doWhat(p, v)}, ${v.req}, desde que venha ${back}.` : `Eu ajudo a ${doWhat(p, v)}, ${v.req}, mas preciso de ${back}.`);
+    case 'asked_return':
+      return (v) => (gov ? `Para entrar nessa, ${v.req}, preciso de ${back}. O governo consegue isso?` : `Pra entrar nessa, ${v.req}, preciso de ${back}. Dá pra fazer?`);
     case 'forwarded':
       // Secretário ou vice: o governo ainda não tem líder na Assembleia; vai à bancada, sem prometer o resultado.
       return (v) =>
@@ -154,6 +182,13 @@ export function registerTexts(): Template[] {
   out.push(...SMALL_TALK_GOV, ...Object.values(MISC_GOV));
   for (const r of Object.values(ACCEPTED)) out.push(...Object.values(r));
   for (const r of Object.values(REFUSED)) out.push(...Object.values(r));
-  for (const action of Object.keys(VERB) as PoliticalAction[]) out.push(politicalTemplate({ action, answer: 'forwarded', role: 'secretary' }, 'governo'));
+  for (const action of Object.keys(VERB) as PoliticalAction[]) {
+    for (const register of ['civil', 'governo'] as const) {
+      for (const answer of ['accepted', 'forwarded', 'conditioned', 'asked_return'] as const) {
+        out.push(politicalTemplate({ action, answer, role: 'secretary', counterpart: 'mais verba para a Infraestrutura' }, register));
+        out.push(politicalTemplate({ action, answer, role: 'secretary' }, register));
+      }
+    }
+  }
   return out;
 }

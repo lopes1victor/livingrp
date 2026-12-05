@@ -107,16 +107,25 @@ const SMALL_TALK:ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_
 ];
 
 /**
- * Pedido político (governo ligado): um verbo de ação política E uma âncora do mundo político (projeto,
- * PL, lei, votação, Assembleia, bancada, imprensa) em qualquer parte da mensagem. Ordem = prioridade.
+ * Pedido político (governo ligado): um verbo de ação política e uma âncora do mundo político NA MESMA
+ * ORAÇÃO. Verbo forte (obstruir, engavetar, aprovar, articular) vale com qualquer âncora (projeto, PL,
+ * lei, votação, Assembleia, bancada, imprensa); verbo fraco (segurar, travar, impedir, barrar, apoiar,
+ * negociar) só com menção a projeto ou votação: "segura o carro na porta da Assembleia" e "não deixa
+ * ninguém impedir a passagem" são pedidos ao motorista. Ordem da lista = prioridade.
  */
-const POLITICAL_ANCHOR_RE = /\b(?:projetos?|pls?|lei|leis|votacao|assembleia|bancada|deputad[oa]s?|plenario|imprensa|jornalistas?|entrevista)\b/;
-const POLITICAL_ACTION_RES: ReadonlyArray<readonly [RegExp, PoliticalAction]> = [
-  [/\b(?:obstru\w*|barr(?:a|e|ar|em)|derrub(?:a|e|ar|em)|trav(?:a|e|ar|em)|impe(?:ca|dir|de)|parar com)\b/, 'obstruct'],
-  [/\b(?:atras(?:a|e|ar)|adi(?:a|e|ar)|segur(?:a|e|ar)|empurr(?:a|e|ar)|engavet\w*|pedir vista|pede vista|peca vista)\b/, 'delay'],
-  [/\b(?:(?:fala|fale|falar|declar\w*|da|de|dar) (?:uma )?(?:entrevista|declaracao|nota)|(?:fala|fale|falar|declara|declare) (?:com |para |a )?(?:a )?imprensa|nota (?:a|para a) imprensa)\b/, 'press_statement'],
-  [/\b(?:apoi(?:a|e|ar)|defend(?:a|e|er)|aprov(?:a|e|ar)|ajud(?:a|e|ar) a aprovar)\b/, 'support'],
-  [/\b(?:articul\w*|negoci(?:a|e|ar)|costur(?:a|e|ar)|convers(?:a|e|ar) com (?:a bancada|os deputados))\b/, 'articulate'],
+const POLITICAL_ANCHOR_RE = /\b(?:projetos?|pls?|lei|leis|votacao|pauta|assembleia|bancada|deputad[oa]s?|plenario|imprensa|jornalistas?|entrevista)\b/;
+const BILL_MENTION_RE = /\b(?:projetos?|pls?|lei|leis|votacao|pauta|plenario)\b/;
+const PLURAL_BILLS_RE = /\b(?:projetos|pls|leis)\b/;
+const POLITICAL_ACTION_RES: ReadonlyArray<readonly [RegExp, PoliticalAction, 'strong' | 'weak']> = [
+  [/\bobstru\w*/, 'obstruct', 'strong'],
+  [/\b(?:barr(?:a|e|ar|em)|derrub(?:a|e|ar|em)|trav(?:a|e|ar|em)|impe(?:ca|dir|de)|parar com)\b/, 'obstruct', 'weak'],
+  [/\b(?:engavet\w*|pedir vista|pede vista|peca vista)\b/, 'delay', 'strong'],
+  [/\b(?:atras(?:a|e|ar)|adi(?:a|e|ar)|segur(?:a|e|ar)|empurr(?:a|e|ar))\b/, 'delay', 'weak'],
+  [/\b(?:(?:fala|fale|falar|declar\w*|da|de|dar) (?:uma )?(?:entrevista|declaracao|nota)|(?:fala|fale|falar|declara|declare) (?:com |para |a )?(?:a )?imprensa|nota (?:a|para a) imprensa)\b/, 'press_statement', 'strong'],
+  [/\b(?:aprov(?:a|e|ar)|ajud(?:a|e|ar) a aprovar)\b/, 'support', 'strong'],
+  [/\b(?:apoi(?:a|e|ar)|defend(?:a|e|er))\b/, 'support', 'weak'],
+  [/\b(?:articul\w*|convers(?:a|e|ar) com (?:a bancada|os deputados))\b/, 'articulate', 'strong'],
+  [/\b(?:negoci(?:a|e|ar)|costur(?:a|e|ar))\b/, 'articulate', 'weak'],
 ];
 const BILL_NUMBER_RE = /\b(?:pl|projeto(?: de lei)?)\s*(?:n[o]?\.?\s*)?(\d{1,4})\b/;
 const BILL_THEME_RE = /\bprojetos? (?:de lei )?(?:d[aeo]s? |de )([a-z ]{3,60})/;
@@ -128,11 +137,17 @@ const THEME_STOP_RE = /\s(?:que|para|porque|pois|e|na|no|ate|agora|hoje|ja|por f
  */
 export function politicalRequest(full: string, common: { urgency: Urgency; evidence: string }, original = ''): Intent | null {
   if (!POLITICAL_ANCHOR_RE.test(full)) return null;
-  const action = POLITICAL_ACTION_RES.find(([re]) => re.test(full))?.[1];
-  if (!action) return null;
-  const n = BILL_NUMBER_RE.exec(full)?.[1];
+  let found: { rank: number; action: PoliticalAction; clause: string } | null = null;
+  for (const { text } of splitClauses(full)) {
+    if (!POLITICAL_ANCHOR_RE.test(text)) continue;
+    const bill = BILL_MENTION_RE.test(text);
+    const rank = POLITICAL_ACTION_RES.findIndex(([re, , force]) => re.test(text) && (force === 'strong' || bill));
+    if (rank >= 0 && (!found || rank < found.rank)) found = { rank, action: POLITICAL_ACTION_RES[rank]![1], clause: text };
+  }
+  if (!found) return null;
+  const n = BILL_NUMBER_RE.exec(found.clause)?.[1] ?? BILL_NUMBER_RE.exec(full)?.[1];
   let theme: string | undefined;
-  const t = n ? undefined : BILL_THEME_RE.exec(full)?.[1];
+  const t = n ? undefined : (BILL_THEME_RE.exec(found.clause) ?? BILL_THEME_RE.exec(full))?.[1];
   if (t) {
     const stop = THEME_STOP_RE.exec(t);
     const accented = new Map(original.toLowerCase().split(/[^\p{L}]+/u).map((w) => [stripAccents(w), w] as const));
@@ -144,8 +159,9 @@ export function politicalRequest(full: string, common: { urgency: Urgency; evide
         .join(' ')
         .slice(0, 80) || undefined;
   }
-  const bill = n && Number(n) >= 1 ? { number: Number(n) } : theme ? { theme } : undefined;
-  return { kind: 'POLITICAL_REQUEST', action, ...(bill ? { bill } : {}), when: { type: 'now' }, ...common };
+  const plural = !n && PLURAL_BILLS_RE.test(found.clause);
+  const bill = n && Number(n) >= 1 ? { number: Number(n) } : theme ? { theme, ...(plural ? { plural: true } : {}) } : undefined;
+  return { kind: 'POLITICAL_REQUEST', action: found.action, ...(bill ? { bill } : {}), when: { type: 'now' }, ...common };
 }
 
 /** Palavras que encerram um texto de lugar ("na prefeitura agora", "no bar as 22h"). */

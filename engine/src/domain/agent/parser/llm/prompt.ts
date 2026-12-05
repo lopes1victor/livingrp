@@ -84,7 +84,11 @@ Pedido político (kind POLITICAL_REQUEST):
   obstruct), apoiar ou defender a aprovação (support), articular, negociar ou conversar com a bancada (articulate),
   atrasar, segurar ou adiar a votação (delay), ou falar à imprensa em defesa de algo (press_statement).
 - bill_number = número do projeto se dito ("PL 2", "projeto 12"); bill_theme = o tema como foi dito, curto
-  ("redução de imposto", "saúde"). Use null no que não foi dito.
+  ("redução de imposto", "saúde"); bill_plural = true quando fala de vários projetos ("os projetos de redução de
+  imposto"). Use null no que não foi dito.
+- Só é pedido político quando a ação recai sobre um projeto, a votação, a bancada ou a imprensa. "Segura o carro na
+  porta", "trava o carro" ou "não deixa ninguém impedir a passagem" a caminho da Assembleia são pedidos ao motorista,
+  não pedidos políticos.
 - Vale com ou sem cargo da pessoa (pessoa.cargo): quem decide se ela pode ajudar são as regras. Nunca anote um
   pedido político como DECLINE (nem not_my_job) e nunca como ASK_CLARIFICATION só porque a pessoa não é deputada.
 - "Obstrua e negocie o que for preciso para parar o projeto X" é um pedido só: POLITICAL_REQUEST obstruct.
