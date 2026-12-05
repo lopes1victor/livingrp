@@ -13,6 +13,8 @@ import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
 import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
+import { ensureSeedDialogues } from './domain/ambient/seed.js';
+import type { AmbientDeps } from './domain/ambient/talk.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -272,6 +274,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
   // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade
   // `recognition` na ponte, as rotas não existem e o boot grava gov.recognition_unsupported.
+  // Fala de pedestre ambiente (capacidade `ambient_talk`): roteiro sorteado do banco street_dialogues, sem IA.
+  let ambient: AmbientDeps | undefined;
+  if (config.LW_BRIDGE_CAPABILITIES.includes('ambient_talk')) {
+    await ensureSeedDialogues(pool);
+    ambient = { pool, regionOf, virtualNow: () => clock.peek(pool) };
+  }
   let recognition: RecognitionDeps | undefined;
   if (config.LW_STREET_RECOGNITION_ENABLED && !config.LW_GOV_ENABLED) {
     logger.warn('reconhecimento: LW_STREET_RECOGNITION_ENABLED exige LW_GOV_ENABLED; desligado');
@@ -528,6 +536,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     metrics,
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
     ...(recognition ? { recognition } : {}),
+    ...(ambient ? { ambient } : {}),
   });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });

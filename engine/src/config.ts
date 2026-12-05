@@ -392,7 +392,7 @@ export const configFields = z
     // Extensões ADITIVAS da ponte, por nome (não são versões do contrato: a numeração v0.x segue só os
     // marcos do contrato). `rush` = a ponte entende driving_style "rush" (docs/CONTRACT.md, extensões).
     // `escort` = npc.escort_follow (escolta do governador); `patrol` = npc.patrol e npc.stop_target
-    // (polícia física); `talk` = conversa presencial (npc.say). Vazio = nenhuma; ponte antiga recusaria o
+    // (polícia física); `talk` = conversa presencial (npc.say); `ambient_talk` = fala de roteiro de pedestre ambiente (POST /v1/bridge/ambient-talk). Vazio = nenhuma; ponte antiga recusaria o
     // estilo com invalid_driving_style.
     LW_BRIDGE_CAPABILITIES: z
       .string()

@@ -119,6 +119,7 @@ const EXPECTED_TABLES = [
   'story_flags',
   'story_runs',
   'story_transitions',
+  'street_dialogues',
   'system_alerts',
   'target_sightings',
   'task_signals',
