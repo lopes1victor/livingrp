@@ -49,7 +49,10 @@ function M.sense(C, entry, p, now, want_intruder)
     local s = { now = now, gov_present = false, gov_on_foot = false, guard_in_car = false, guard_on_foot = false }
     local ped_ok, veh_ok = Spawn.exists(entry.ped), Spawn.exists(entry.veh)
     if ped_ok then
-        s.guard_on_foot = GetVehiclePedIsIn(entry.ped, false) == 0
+        local v = GetVehiclePedIsIn(entry.ped, false)
+        s.guard_on_foot = v == 0
+        -- sentado em outro carro (o oficial, ao lado do governador): Guard nunca senta pelo servidor assim
+        s.guard_in_other_vehicle = v ~= 0 and (not veh_ok or v ~= entry.veh)
         s.guard_in_car = veh_ok and GetPedInVehicleSeat(entry.veh, -1) == entry.ped
     end
     local src = C.get_source(p.protect_citizenid)

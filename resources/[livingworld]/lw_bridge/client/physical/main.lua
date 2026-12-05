@@ -170,16 +170,14 @@ local function ungroup(ped)
     guard_group:leave(ped, GetPedGroupIndex(cache.ped))
 end
 
----Segurança ao lado do governador: no grupo do jogador quando o governador é este jogador (formação
----em volta dele); senão, segue a entidade dele com deslocamento (lado pelo carro da escolta).
----Governador (jogador local) já num veículo ou entrando: nada de grupo (entraria no carro); fica parado.
+---Segurança ao lado do governador: segue a entidade dele com deslocamento (lado pelo carro da escolta).
+---Nunca no grupo do jogador: o jogo embarcaria o segurança no carro do governador (porta da frente do
+---oficial). Governador (jogador local) já num veículo ou entrando: fica parado.
 local function bodyguard(ped, target, side)
     guard_group:protect(ped) -- LW_GUARDS: respeito a jogadores e à polícia
     local seated = Guard.should_ungroup(IsPedInAnyVehicle(cache.ped, false), GetVehiclePedIsTryingToEnter(cache.ped) ~= 0)
     local plan = Guard.follow_plan(target == cache.ped, side, seated)
-    if plan.mode == 'group' then
-        guard_group:join(ped, GetPedGroupIndex(cache.ped))
-    elseif plan.mode == 'hold' then
+    if plan.mode == 'hold' then
         ungroup(ped)
         TaskStandStill(ped, 2000)
     else
@@ -370,7 +368,9 @@ local function apply(ped, st)
     -- Abordagem a pé (extensão patrol): descer, ir até o alvo (entidade se estiver no escopo, senão o ponto),
     -- virar para ele; e voltar ao volante para patrulhar de novo.
     elseif st.op == 'exit' then
-        TaskLeaveVehicle(ped, veh, 0)
+        -- desce do carro em que está (o próprio ou, por engano, outro: o oficial)
+        local cur = GetVehiclePedIsIn(ped, false)
+        TaskLeaveVehicle(ped, cur ~= 0 and cur or veh, 0)
     elseif st.op == 'walk_to' then
         local target = entity_from_net(st.target)
         local dist = (tonumber(st.distance) or 3.0) + 0.0

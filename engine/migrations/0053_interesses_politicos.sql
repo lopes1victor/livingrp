@@ -8,8 +8,8 @@
 -- 2. O termo I(d, b) do voto em SQL (lw_gov_interest_term, com lw_gov_relative_bps) e a função S com o termo novo
 --    (lw_gov_vote_score com 8 argumentos; a de 7 argumentos da 0036 fica como está), iguais às do
 --    TypeScript (GOV-07).
--- 3. gov_policy_reactions: o que cada personagem sentiu de uma lei em vigor, de um decreto, de uma
---    mudança fiscal (contingenciamento) ou de um veto (só acréscimo; inclusive impacto 0). É a fila
+-- 3. gov_policy_reactions: o que cada personagem sentiu de uma lei em vigor, de um decreto (inclusive
+--    o contingenciamento da 0052) ou de um veto (só acréscimo; inclusive impacto 0). É a fila
 --    do RelationshipEventConsumer e o rastro que o diretor político (etapa 5) lê.
 -- 4. `politics` na lista de fontes de relationship_entries (CHECK reescrito com a lista inteira).
 --
@@ -140,7 +140,8 @@ $$;
 -- ===========================================================================
 
 -- cause: a medida (`fiscal:<id>` para uma linha nova de fiscal_params que não é do seed: lei em
--- vigor, decreto ou contingenciamento; `bill:<id>:vetoed` para um veto). measure: o tipo, para
+-- vigor, decreto ou outra mudança fiscal; `freeze:<id>` para um decreto de contingenciamento em
+-- gov_budget_freezes; `bill:<id>:vetoed` para um veto). measure: o tipo, para
 -- leitura. object_id: o governador em exercício a quem a medida é atribuída (nulo sem titular).
 -- impact: o I da pessoa para a medida (o veto tem o sinal trocado). effect: o que foi gravado no
 -- par (benefit, harm), ou por que nada foi (none: impacto pequeno; no_object; stale: velha demais).

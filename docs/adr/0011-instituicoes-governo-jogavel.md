@@ -671,7 +671,8 @@ B (base) = (w_party × P) / 1000 + (w_gov × R × g) / 1000 + (w_base × O) / 10
 
 | Medida | Causa | Instante | Antes → depois | Impacto |
 |---|---|---|---|---|
-| Lei em vigor, decreto ou outra mudança fiscal (contingenciamento) | `fiscal:<id>` (linha de `fiscal_params` que não é do seed; `measure` = `law`, `decree` ou `fiscal` pela causa da linha) | segunda-feira 00:00 da `valid_from_week`: a pessoa sente quando a medida passa a valer | a linha anterior → a linha nova | `I` |
+| Lei em vigor, decreto ou outra mudança fiscal | `fiscal:<id>` (linha de `fiscal_params` que não é do seed; `measure` = `law`, `decree` ou `fiscal` pela causa da linha) | segunda-feira 00:00 da `valid_from_week`: a pessoa sente quando a medida passa a valer | a linha anterior → a linha nova | `I` |
+| Contingenciamento (`budget.freeze`) e descongelamento | `freeze:<id>` (linha de `gov_budget_freezes`, 0052; `measure` = `decree`) | segunda-feira 00:00 da `valid_from_week` | a linha fiscal vigente nessa semana com o congelamento anterior → a mesma linha com o novo (o gasto de cada área cai nos bps congelados; os impostos não mudam) | `I` |
 | Veto | `bill:<id>:vetoed` | o evento do veto | a linha vigente no veto → o projeto aplicado | `−I` (quem ganharia perde) |
 
 - Votação e rejeição na Assembleia não entram: ali quem decide são os próprios deputados.
@@ -679,4 +680,11 @@ B (base) = (w_party × P) / 1000 + (w_gov × R × g) / 1000 + (w_base × O) / 10
 - `gov_policy_reactions` (só acréscimo) guarda o que cada um sentiu, inclusive nada (`effect` = `benefit`, `harm`, `none`, `no_object` ou `stale`), com o impacto e a causa: é a fila reconstruível do consumidor e o rastro que o diretor político lê. A entrada do par usa a causa da medida e a chave `<causa>:eff:<sujeito>:<objeto>`, então reprocessar não grava de novo.
 - `relationship_entries.source` ganha `politics` (CHECK reescrito com a lista inteira).
 
-**Fica para depois:** interesses de vereadores e de NPCs fora de cargo (empresários, sindicatos); interesses regionais em medidas regionais (hoje toda medida fiscal é do estado inteiro, e a região só registra a base); o contingenciamento como ação própria do painel (hoje qualquer linha fiscal nova que não seja lei nem decreto conta como `fiscal`); e o diretor político (etapa 5), que usa `ambition` e `gov_policy_reactions`.
+- O I mede a mudança relativa ao antes, então a volta pesa mais que o corte: congelar 30% da saúde dá −216 ao secretário dela, e descongelar dá +440 (+42,8% sobre o que sobrou). É a mesma régua das leis e do voto; o custo do contingenciamento na opinião semanal (0052) segue valendo.
+
+**Fica para depois:**
+- Interesses de vereadores e de NPCs fora de cargo (empresários, sindicatos).
+- Interesses regionais em medidas regionais. Hoje toda medida fiscal é do estado inteiro, e a região só registra a base.
+- A curva de Laffer e o comportamento em crise não estão modelados no I. A receita projetada anda na proporção das alíquotas somadas: um aumento de imposto sempre "dá" receita às pastas, mesmo quando, no estado quebrado, a arrecadação de verdade cairia.
+- Leis só de imposto ainda não geram reação própria do setor de cada secretário. O secretário sente a lei de imposto só pela receita que ela dá ou tira da pasta (o repasse do B1), não por um interesse em imposto da própria pasta.
+- O diretor político (etapa 5), que usa `ambition` e `gov_policy_reactions`.
