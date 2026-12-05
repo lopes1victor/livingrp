@@ -3,11 +3,15 @@
 //  - sem ação: a nota cai a C na primeira revisão e chega a D;
 //  - emitir o teto toda semana: o dinheiro paga os atrasados, mas juros, déficit e estoque sobem, a
 //    nota cai (nunca melhora) e a saúde fiscal termina abaixo da inicial;
-//  - ajuste fiscal (custeio cortado até fechar o déficit): a nota se segura em B- e a saúde sobe.
+//  - ajuste fiscal (custeio cortado até fechar o déficit): a nota se segura em B- e a saúde sobe;
+//  - imposto no teto (renda e consumo em 40%): a base encolhe (Laffer), a receita não salva a conta e
+//    a aprovação cai na semana da lei (revisão do PR 113, B3);
+//  - ajuste sério (renda 18%, consumo 17%, custeio −30%): a nota sobe a B.
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
 import { closeCohortWeek, economyOptions } from '../src/domain/economy/index.js';
+import { weekOf } from '../src/domain/economy/weeks.js';
 import {
   CRISIS_SHARES_BPS,
   closeTreasuryWeek,
@@ -54,6 +58,9 @@ interface Step {
   cash: number;
   arrears: number;
   issued: number;
+  revenue: number;
+  /** Aprovação média (última pesquisa de cada região e faixa até a semana). */
+  approval: number;
   target?: Grade;
 }
 
@@ -77,6 +84,8 @@ async function trajectory(before: (c: PoolClient, vt: Date, k: number) => Promis
         cash: s.balance,
         arrears: s.payroll_overdue_cents + s.open_supplier_cents,
         issued,
+        revenue: s.revenue,
+        approval: await approvalAt(c, w.week),
         ...(s.review ? { target: s.review.target } : {}),
       });
     }
@@ -85,6 +94,26 @@ async function trajectory(before: (c: PoolClient, vt: Date, k: number) => Promis
     await c.query('ROLLBACK');
     c.release();
   }
+}
+
+async function approvalAt(c: PoolClient, week: string): Promise<number> {
+  const { rows } = await c.query<{ a: string }>(
+    `SELECT avg(approval) AS a FROM (SELECT DISTINCT ON (region_code, income_band) approval FROM opinion_snapshots WHERE week <= $1
+       ORDER BY region_code, income_band, week DESC) l`,
+    [week],
+  );
+  return Math.round(Number(rows[0]!.a) * 10) / 10;
+}
+
+/** Lei fiscal a partir da semana corrente (linha nova de fiscal_params, como a sanção grava). */
+async function law(c: PoolClient, vt: Date, p: { income?: number; consumption?: number; spendingBps?: number }): Promise<void> {
+  await c.query(
+    `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
+     SELECT $4, coalesce($1, income_tax_bps), coalesce($2, consumption_tax_bps),
+            floor(spending_weekly_cents * $3::bigint / 1000000) * 100, shares_bps, 'law:teste'
+       FROM fiscal_params ORDER BY id DESC LIMIT 1`,
+    [p.income ?? null, p.consumption ?? null, p.spendingBps ?? 10_000, weekOf(vt).period],
+  );
 }
 
 /** Emite o que a nota deixa (o teto até a revisão), como o governador pelo painel. */
@@ -178,5 +207,34 @@ describe('estado quebrado: trajetórias de 13 semanas', () => {
     });
     expect(t.every((s) => s.grade === 'B-')).toBe(true);
     expect(t.at(-1)!.health).toBeGreaterThan(seedHealth);
+  });
+
+  it('imposto no teto (renda e consumo 40%): a receita cai, a nota não passa de B- e a aprovação despenca', async () => {
+    const before = await trajectory(async () => 0);
+    const t = await trajectory(async (c, vt, k) => {
+      // A lei vale da semana k = 1 (depois da primeira semana da crise, como uma sanção de verdade).
+      if (k === 1) await law(c, vt, { income: 4000, consumption: 4000 });
+      return 0;
+    });
+    if (process.env.LW_TRACE) console.log(JSON.stringify(t.map((x) => [x.week, x.grade, x.health, x.revenue, x.approval])));
+    // Laffer: com a base encolhida, a receita no teto fica abaixo da de antes da lei.
+    expect(t[1]!.revenue).toBeLessThan(t[0]!.revenue);
+    expect(t.every((s) => rank(s.grade) >= rank('B-'))).toBe(true);
+    expect(t.every((s) => s.health <= 80)).toBe(true);
+    // A pesquisa cai na semana da lei, muito mais que sem a lei.
+    expect(t[1]!.approval).toBeLessThan(before[1]!.approval - 20);
+  });
+
+  it('ajuste sério (renda 18%, consumo 17%, custeio −30%): a receita sobe e a nota chega a B', async () => {
+    const t = await trajectory(async (c, vt, k) => {
+      if (k === 1) await law(c, vt, { income: 1800, consumption: 1700, spendingBps: 7000 });
+      return 0;
+    });
+    if (process.env.LW_TRACE) console.log(JSON.stringify(t.map((x) => [x.week, x.grade, x.health, x.revenue, x.approval])));
+    expect(t[1]!.revenue).toBeGreaterThan(t[0]!.revenue);
+    expect(t.some((s) => s.grade === 'B')).toBe(true);
+    // Custa aprovação, mas proporcional: bem menos que o teto.
+    expect(t[1]!.approval).toBeLessThan(t[0]!.approval);
+    expect(t[1]!.approval).toBeGreaterThan(t[0]!.approval - 10);
   });
 });

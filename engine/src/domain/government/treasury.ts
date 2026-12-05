@@ -1,10 +1,10 @@
 import type { PoolClient } from '../../db.js';
 import { cohortCellsAt } from '../economy/cohorts.js';
-import { nextWeek, weekByPeriod, weekInstant, type Week } from '../economy/weeks.js';
+import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from '../economy/weeks.js';
 import { issueFromWorld, sinkToWorld } from '../ledger/index.js';
 import { applyBps } from './math.js';
 import { AREAS, type Area, type GovOptions } from './options.js';
-import { closeCrisisWeek, crisisMarker, type CrisisWeekSummary } from './crisis.js';
+import { closeCrisisWeek, crisisMarker, taxResponsiveBases, type CrisisWeekSummary } from './crisis.js';
 import { cohortBases, treasuryAccountId } from './seed.js';
 
 /**
@@ -174,6 +174,11 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
   const vt = weekInstant(w);
   const summary: TreasuryWeekSummary = { week: w.period, fiscal_id: fiscal.id, cohort_tax: {}, spend: spendOf(fiscal), cap_exceeded: [] };
 
+  // Modo crise: a base responde ao imposto (Laffer, crisis.ts taxResponsiveBases). A base gravada em
+  // gov_cohort_tax_bases já é a que respondeu: a E6 e o painel recalculam a partir dela.
+  const marker = o.fiscalCrisis ? await crisisMarker(client) : null;
+  const crisisWeek = marker !== null && w.period >= marker.first_week;
+
   // 1. Receita das coortes, por região em ordem de código (só regiões com consumo gravado em W).
   const regions = (
     await client.query<{ region_code: string; consumption: string }>(
@@ -185,8 +190,9 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
   for (const r of regions) {
     const cells = await cohortCellsAt(client, r.region_code, w.end);
     const b = cohortBases(r.region_code, cells, o);
+    const base = crisisWeek ? taxResponsiveBases({ consumption: Number(r.consumption), income: b.income }, fiscal) : { consumption: Number(r.consumption), income: b.income };
     const tax = cohortTaxOf(
-      { consumption: Number(r.consumption), income: b.income, people: b.people, workers: b.workers },
+      { consumption: base.consumption, income: base.income, people: b.people, workers: b.workers },
       fiscal,
       { consumptionPerCapita: o.capConsumptionPerCapita, wagePerWorker: o.capWagePerWorker },
     );
@@ -221,9 +227,18 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
   // 2. Gasto por área (tesouro → mundo). O tesouro pode ficar negativo (dívida pública); só a
   //    semana inicial sem receita não gasta.
   summary.spend = spendFor(fiscal, revenue, w.period === (await initialTreasuryWeek(client)));
-  const marker = o.fiscalCrisis ? await crisisMarker(client) : null;
-  if (marker && w.period >= marker.first_week) {
-    summary.crisis = await closeCrisisWeek(client, { w, vt, cause, treasury, revenue, spend: summary.spend, marker });
+  if (marker && crisisWeek) {
+    const prev = await fiscalParamsFor(client, weekOf(new Date(w.start.getTime() - 1)).period);
+    summary.crisis = await closeCrisisWeek(client, {
+      w,
+      vt,
+      cause,
+      treasury,
+      revenue,
+      spend: summary.spend,
+      marker,
+      rates: { now: fiscal, prev },
+    });
   }
   for (const a of summary.crisis ? [] : AREAS) {
     const amount = summary.spend[a];

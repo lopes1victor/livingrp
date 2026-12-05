@@ -77,6 +77,63 @@ export const REVIEW_EVERY_DAYS = 14;
  */
 export const PAYROLL_PENALTY_DAYS = 8;
 
+/**
+ * Resposta da base ao imposto no modo crise (revisão do PR 113, B3): acima da alíquota do roteiro
+ * (renda 14%, consumo 12%), a base encolhe com o QUADRADO da alta: fator = 1 − 16 × alta²
+ * (alta em fração), com piso de 25%. Calibrada no K15-A: consumo de 12% para 17% derruba o consumo
+ * em 4% (16 × 0,05² = 0,04). A receita tem pico perto de 23% (curva de Laffer): de 12% a 17% ela sobe,
+ * no teto de 40% ela cai abaixo da de hoje. Alíquota abaixo da referência não aumenta a base.
+ */
+export const TAX_BASE_CURVE = 16;
+export const TAX_BASE_FLOOR_BPS = 2_500;
+
+/** Fator (bps) da base com a alíquota `rateBps` sobre a de referência. */
+export function taxBaseFactorBps(rateBps: number, refBps: number): number {
+  const d = Math.max(0, rateBps - refBps);
+  return Math.max(TAX_BASE_FLOOR_BPS, 10_000 - Math.floor((TAX_BASE_CURVE * d * d) / 10_000));
+}
+
+/** As bases de consumo e renda de uma região depois da resposta ao imposto (só no modo crise). */
+export function taxResponsiveBases(
+  bases: { consumption: number; income: number },
+  rates: { consumption_tax_bps: number; income_tax_bps: number },
+): { consumption: number; income: number; consumption_factor_bps: number; income_factor_bps: number } {
+  const cf = taxBaseFactorBps(rates.consumption_tax_bps, CRISIS_CONSUMPTION_TAX_BPS);
+  const inf = taxBaseFactorBps(rates.income_tax_bps, CRISIS_INCOME_TAX_BPS);
+  return { consumption: applyBps(bases.consumption, cf), income: applyBps(bases.income, inf), consumption_factor_bps: cf, income_factor_bps: inf };
+}
+
+/**
+ * Custo de opinião de mudar o imposto (B3), em milipontos por ponto percentual, por faixa: o consumo
+ * pesa mais na renda baixa (K15-A: +5 pp no consumo = −5 na renda baixa), a renda pesa mais na média
+ * e na alta. Uma vez, na semana em que a alíquota muda (a pesquisa seguinte repete a última); baixar
+ * o imposto devolve metade.
+ */
+export const TAX_OPINION_MILLI_PER_PP: Record<'consumption' | 'income', Record<'low' | 'mid' | 'high', number>> = {
+  consumption: { low: 1000, mid: 600, high: 300 },
+  income: { low: 300, mid: 800, high: 1000 },
+};
+
+/** Pontos de aprovação (com sinal) por faixa pela mudança de alíquota de uma semana para a outra. */
+export function taxOpinionPoints(
+  prev: { consumption_tax_bps: number; income_tax_bps: number },
+  next: { consumption_tax_bps: number; income_tax_bps: number },
+): Record<'low' | 'mid' | 'high', number> {
+  const out = { low: 0, mid: 0, high: 0 };
+  for (const band of ['low', 'mid', 'high'] as const) {
+    let milli = 0;
+    for (const [tax, d] of [
+      ['consumption', next.consumption_tax_bps - prev.consumption_tax_bps],
+      ['income', next.income_tax_bps - prev.income_tax_bps],
+    ] as const) {
+      const cost = Math.floor((TAX_OPINION_MILLI_PER_PP[tax][band] * Math.abs(d)) / 100);
+      milli += d > 0 ? -cost : Math.floor(cost / 2);
+    }
+    out[band] = tdiv(milli, 1000) + 0;
+  }
+  return out;
+}
+
 const DAY = 86_400_000;
 type Db = Pick<PoolClient, 'query'>;
 
@@ -611,7 +668,9 @@ export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<Crisi
 // --------------------------------------------------------------------------------------------
 
 export interface CrisisPenalty {
-  kind: 'payroll_late' | 'supplier_late';
+  kind: 'payroll_late' | 'supplier_late' | 'tax_change';
+  /** tax_change: pontos de aprovação por faixa (com sinal), de taxOpinionPoints. */
+  points_by_band?: Record<'low' | 'mid' | 'high', number>;
   /**
    * Folha: o atraso do governo do jogador (contado do início da primeira semana da crise, ver
    * PAYROLL_PENALTY_DAYS). Fornecedor: o atraso total.
@@ -636,28 +695,64 @@ export type CrisisPenaltyHook = (client: PoolClient, ctx: { week: string; vt: Da
  */
 export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalties }) => {
   const payroll = penalties.find((p) => p.kind === 'payroll_late');
-  if (!payroll || payroll.days < PAYROLL_PENALTY_DAYS) return;
-  const points = Math.min(3, Math.floor(payroll.days / 7));
-  const byBand = Object.fromEntries(Object.entries(SERVANT_WEIGHT_BPS).map(([b, w]) => [b, Math.floor((points * w) / 10_000)]));
+  const tax = penalties.find((p) => p.kind === 'tax_change')?.points_by_band ?? null;
+  const points = payroll && payroll.days >= PAYROLL_PENALTY_DAYS ? Math.min(3, Math.floor(payroll.days / 7)) : 0;
+  const byBand = Object.fromEntries(Object.entries(SERVANT_WEIGHT_BPS).map(([b, w]) => [b, Math.floor((points * w) / 10_000)])) as Record<'low' | 'mid' | 'high', number>;
+  const taxOn = tax !== null && Object.values(tax).some((v) => v !== 0);
+  // Folha em dia (nenhum atraso nesta semana): a pesquisa devolve 1 ponto por semana do que a folha
+  // atrasada tirou (crisis_owed, levado de pesquisa em pesquisa pelo próprio fechamento).
+  const recovering = !payroll;
+  const owed = recovering
+    ? Number(
+        (
+          await client.query<{ n: string }>(
+            `SELECT count(*) AS n FROM (SELECT DISTINCT ON (region_code, income_band) inputs FROM opinion_snapshots WHERE week < $1
+                ORDER BY region_code, income_band, week DESC) l WHERE coalesce((l.inputs->>'crisis_owed')::int, 0) > 0`,
+            [week],
+          )
+        ).rows[0]!.n,
+      )
+    : 0;
+  if (points === 0 && !taxOn && owed === 0) return;
+  const effect = (extra: Record<string, unknown>) => ({
+    approval_points: -points,
+    by_band: byBand,
+    ...(taxOn ? { tax_by_band: tax } : {}),
+    ...(owed > 0 ? { recovering: owed } : {}),
+    ...extra,
+  });
   const existing = Number((await client.query<{ n: string }>('SELECT count(*) AS n FROM opinion_snapshots WHERE week = $1', [week])).rows[0]!.n);
   if (existing > 0) {
     await client.query(`INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.crisis_penalty_not_applied', 'warning', $1, $2::jsonb)`, [
       `tick:gov:${week}`,
-      JSON.stringify({ week, points, by_band: byBand, existing }),
+      JSON.stringify({ week, points, by_band: byBand, ...(taxOn ? { tax_by_band: tax } : {}), existing }),
     ]);
-    return { approval_points: -points, by_band: byBand, snapshots: 0, skipped_existing: existing };
+    return effect({ snapshots: 0, skipped_existing: existing });
   }
+  // Por faixa: a pesquisa anterior, menos a folha atrasada, mais o que volta (folha em dia), mais a
+  // mudança do imposto. crisis_owed acumula o que a folha tirou e ainda não voltou.
   const r = await client.query(
-    `INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
-     SELECT DISTINCT ON (region_code, income_band) region_code, income_band, $1,
-            greatest(-100, least(100, approval - ($2::jsonb->>income_band)::int)),
-            jsonb_build_object('from_week', week, 'crisis_payroll_days_late', $3::int, 'crisis_penalty', ($2::jsonb->>income_band)::int),
+    `WITH last AS (
+       SELECT DISTINCT ON (region_code, income_band) region_code, income_band, week, approval, rules_version,
+              coalesce((inputs->>'crisis_owed')::int, 0) AS owed
+         FROM opinion_snapshots WHERE week < $1
+        ORDER BY region_code, income_band, week DESC
+     ), step AS (
+       SELECT l.*, ($2::jsonb->>income_band)::int AS pen,
+              CASE WHEN $5::boolean THEN least(1, owed) ELSE 0 END AS back,
+              coalesce(($6::jsonb->>income_band)::int, 0) AS tax
+         FROM last l
+     )
+     INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
+     SELECT region_code, income_band, $1,
+            greatest(-100, least(100, approval - pen + back + tax)),
+            jsonb_build_object('from_week', week, 'crisis_payroll_days_late', $3::int, 'crisis_penalty', pen,
+                               'crisis_owed', owed + pen - back, 'crisis_recovered', back, 'crisis_tax', tax),
             rules_version, $4
-       FROM opinion_snapshots WHERE week < $1
-      ORDER BY region_code, income_band, week DESC`,
-    [week, JSON.stringify(byBand), payroll.days, `tick:gov:${week}`],
+       FROM step`,
+    [week, JSON.stringify(byBand), payroll?.days ?? 0, `tick:gov:${week}`, recovering, JSON.stringify(tax ?? {})],
   );
-  return { approval_points: -points, by_band: byBand, snapshots: r.rowCount ?? 0 };
+  return effect({ snapshots: r.rowCount ?? 0 });
 };
 
 export interface CrisisWeekSummary {
@@ -705,7 +800,17 @@ export function paydayWeekFrom(w: Week): Week {
 
 export async function closeCrisisWeek(
   client: PoolClient,
-  ctx: { w: Week; vt: Date; cause: string; treasury: string; revenue: number; spend: Record<Area, number>; marker: CrisisMarker },
+  ctx: {
+    w: Week;
+    vt: Date;
+    cause: string;
+    treasury: string;
+    revenue: number;
+    spend: Record<Area, number>;
+    marker: CrisisMarker;
+    /** Alíquotas de W e da semana anterior (custo de opinião da mudança; só depois da primeira semana da crise). */
+    rates?: { now: { consumption_tax_bps: number; income_tax_bps: number }; prev: { consumption_tax_bps: number; income_tax_bps: number } | null };
+  },
   hook: CrisisPenaltyHook = approvalPenalty,
 ): Promise<CrisisWeekSummary> {
   const { w, vt, cause, treasury, marker } = ctx;
@@ -817,10 +922,13 @@ export async function closeCrisisWeek(
   const supplierDays = Math.max(s.supplier_max_days, s.supplier_paid_late_days);
   if (s.payroll_penalty_days > 0) s.penalties.push({ kind: 'payroll_late', days: s.payroll_penalty_days, amount_cents: s.payroll_overdue_cents });
   if (supplierDays > 0) s.penalties.push({ kind: 'supplier_late', days: supplierDays, amount_cents: s.open_supplier_cents });
-  if (s.penalties.length > 0) {
-    const effect = await hook(client, { week: w.period, vt, penalties: s.penalties });
-    if (effect) s.penalty_effect = effect;
+  if (ctx.rates?.prev && w.period > marker.first_week) {
+    const pts = taxOpinionPoints(ctx.rates.prev, ctx.rates.now);
+    if (Object.values(pts).some((v) => v !== 0)) s.penalties.push({ kind: 'tax_change', days: 0, amount_cents: 0, points_by_band: pts });
   }
+  // O gancho roda toda semana: sem penalidade, ainda pode devolver o que a folha atrasada tirou.
+  const effect = await hook(client, { week: w.period, vt, penalties: s.penalties });
+  if (effect) s.penalty_effect = effect;
   // 8. Saúde fiscal e revisão da nota (quando vencida). Juros e estoque com os títulos da semana.
   const inputs: HealthInputs = {
     cash_cents: balance,
