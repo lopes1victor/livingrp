@@ -66,6 +66,11 @@ export class LlmIntentParser implements IntentParser {
     private readonly gov: boolean = false,
   ) {}
 
+  /** Disjuntor aberto: o próximo turno cai nas regras sem chamar o LLM. */
+  unavailable(): boolean {
+    return this.breaker.isOpen();
+  }
+
   async parse(input: ParseInput): Promise<ParsedTurn> {
     if (this.breaker.isOpen()) return this.degrade(input, 'circuit_open');
     const prompt = renderIntentPrompt(input.context, { gov: this.gov });

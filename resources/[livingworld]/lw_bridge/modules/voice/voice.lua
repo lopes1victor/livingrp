@@ -11,6 +11,14 @@ local M = {}
 M.CAPABILITY = 'voice'
 -- O motor tem até isto para devolver o áudio de uma fala; depois, a fala sai só com legenda.
 M.RENDER_TIMEOUT_MS = 3000
+-- Fala de espera (VOZ-02, npc.say com filler): existe para esconder a latência da IA, nunca para criar mais.
+-- O áudio já vem pré-gerado do motor: pedido com prazo curto, e sem áudio a tempo (ou com voz do Kokoro ainda
+-- em síntese) a fala é DESCARTADA, sem legenda e sem esperar. Também é descartada se a resposta da IA já está
+-- na fila do jogador atrás dela, ou se no cliente ela só começaria depois de FILLER_MAX_WAIT_MS (a fila de
+-- falas ainda está ocupada com outra fala). A resposta que chega com a de espera ainda tocando espera o fim
+-- dela (a fila única do cliente toca uma fala por vez); a de espera nunca é cortada.
+M.FILLER_RENDER_TIMEOUT_MS = 1000
+M.FILLER_MAX_WAIT_MS = 1500
 -- Voz do Kokoro em síntese no motor (reason 'pending'): a legenda sai na hora e a ponte pede o áudio de
 -- novo a cada retry_ms (entre os limites abaixo) até wait_ms, o prazo que o motor estima pela posição da
 -- fala na fila (revisão do PR 118, B5); sem ele, PENDING_MAX_MS. Chegou, toca no ped (talk:audio).
@@ -70,6 +78,58 @@ function M.render_request(speaker, text)
         if speaker.sex == 'm' or speaker.sex == 'f' then s.sex = speaker.sex end
     end
     return { speaker = s, text = text }
+end
+
+---Prazo do pedido de áudio da fala: curto para a fala de espera.
+---@param job { filler?: boolean }
+function M.render_timeout(job)
+    return job and job.filler and M.FILLER_RENDER_TIMEOUT_MS or M.RENDER_TIMEOUT_MS
+end
+
+---A fala de espera já perdeu a hora antes de pedir o áudio? Sim se a resposta da IA já está na fila do
+---jogador atrás dela (nada a esconder: a resposta sai já).
+---@param job { filler?: boolean }
+---@param queued_after integer quantas falas esperam atrás desta
+---@return boolean
+function M.filler_stale(job, queued_after)
+    return job ~= nil and job.filler == true and (math.tointeger(queued_after) or 0) > 0
+end
+
+---Depois do pedido: a fala de espera só segue com o áudio na mão; sem ele (inclusive pendente), cai.
+---@param job { filler?: boolean }
+---@param audio table? o áudio de parse_render
+---@return boolean drop
+function M.filler_without_audio(job, audio)
+    return job ~= nil and job.filler == true and audio == nil
+end
+
+---Um trabalho da fila por jogador (server/voice.lua, drain): decide o que sai ao cliente. Pura: o pedido do
+---áudio vem como função (a rede fica no servidor).
+---@param job { data: table, filler?: boolean }
+---@param queued_after integer falas esperando atrás deste trabalho
+---@param render fun(timeout_ms: integer): table?, table? pede o áudio (audio, pending); pode lançar erro
+---@return { say: boolean, why?: string, data?: table, late?: table } late = áudio do Kokoro ainda em síntese
+function M.process_job(job, queued_after, render)
+    if M.filler_stale(job, queued_after) then return { say = false, why = 'reply_waiting' } end
+    local ok, audio, pending = pcall(render, M.render_timeout(job))
+    if not ok then audio, pending = nil, nil end
+    if M.filler_without_audio(job, audio) then return { say = false, why = 'no_audio' } end
+    local data = job.data
+    if audio then data.audio = audio end
+    local late = (not audio and type(pending) == 'table') and pending or nil
+    -- `late_audio`: o cliente sabe que o áudio vem depois e não deixa uma fala de espera entrar na frente.
+    if late then data.late_audio = true end
+    return { say = true, data = data, late = late }
+end
+
+---No cliente: a fala de espera não entra atrás de uma fala que ainda vai demorar a acabar.
+---@param data { filler?: boolean }
+---@param wait_ms integer quanto falta para a fila livrar (Lines:wait_ms) e a voz da resposta anterior acabar (Playback:blocked_ms)
+---@param late_expected boolean? o áudio atrasado da resposta anterior ainda vai chegar (Playback:late_expected)
+---@return boolean
+function M.filler_too_late(data, wait_ms, late_expected)
+    if type(data) ~= 'table' or data.filler ~= true then return false end
+    return late_expected == true or (tonumber(wait_ms) or 0) > M.FILLER_MAX_WAIT_MS
 end
 
 ---Resposta do /voice/render. Dado não confiável (vem do motor).
@@ -324,6 +384,12 @@ function Serial:next(key)
     return job
 end
 
+---Quantas falas esperam na fila da chave (sem contar a que está sendo processada).
+function Serial:size(key)
+    local q = self.q[key]
+    return q and #q or 0
+end
+
 function Serial:forget(key)
     self.q[key] = nil
     self.busy[key] = nil
@@ -350,18 +416,32 @@ Playback.__index = Playback
 M.Playback = Playback
 
 function Playback.new()
-    return setmetatable({ last_seq = 0, last_at = 0, busy_until = 0 }, Playback)
+    return setmetatable({ last_seq = 0, last_at = 0, busy_until = 0, pending_until = 0 }, Playback)
 end
 
----A legenda da fala seq saiu agora (com o áudio de audio_ms, se tiver).
-function Playback:said(seq, now, audio_ms)
+---A legenda da fala seq saiu agora (com o áudio de audio_ms, se tiver). `late`: sem áudio ainda, mas o servidor
+---vai mandá-lo depois (lw_bridge:talk:audio). `filler`: fala de espera; ocupa a voz mas não avança o seq, para o
+---áudio atrasado da resposta anterior nunca virar "fora de ordem" por causa dela.
+function Playback:said(seq, now, audio_ms, late, filler)
     seq = math.tointeger(seq)
-    if seq and seq > self.last_seq then
+    if seq and seq > self.last_seq and not filler then
         self.last_seq = seq
         self.last_at = now
+        self.pending_until = 0
     end
     audio_ms = math.tointeger(audio_ms)
     if audio_ms then self.busy_until = math.max(self.busy_until, now) + audio_ms end
+    if late and not audio_ms and not filler then self.pending_until = now + M.PENDING_WAIT_MAX_MS end
+end
+
+---Quanto falta para a voz da fala anterior acabar (0 = livre).
+function Playback:blocked_ms(now)
+    return math.max(0, self.busy_until - now)
+end
+
+---O áudio atrasado de uma resposta anterior ainda deve chegar (e tocar): a fala de espera não entra na frente.
+function Playback:late_expected(now)
+    return self.pending_until > now
 end
 
 ---O áudio atrasado da fala seq chegou: 'stash' (guardar até a legenda sair), nil (descartar) ou quantos
@@ -373,6 +453,7 @@ function Playback:late(seq, now, audio_ms)
     if not seq then return nil end
     if seq > self.last_seq then return 'stash' end
     if seq < self.last_seq then return nil end
+    self.pending_until = 0
     local start = math.max(now, self.busy_until)
     if start - self.last_at > M.LATE_AUDIO_MAX_MS then return nil end
     self.busy_until = start + audio_ms

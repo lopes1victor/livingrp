@@ -426,6 +426,19 @@ export const configFields = z
     // linha JSON por fala. É o da hora (revisão do PR 118, B5); sem ele, a hora usa o LW_VOICE_KOKORO_CMD
     // (um processo por fala, que recarrega o modelo e passa do prazo da ponte).
     LW_VOICE_KOKORO_WORKER: z.string().min(1).optional(),
+    // Fala de espera (VOZ-02, DESLIGADA por padrão; exige LW_VOICE_ENABLED, `voice` e `talk` na ponte e o
+    // parser LLM): a mensagem do jogador a um NPC com nome, cara a cara, recebe na hora uma frase curta
+    // (2 a 4 s) na voz do NPC, com o áudio já pré-gerado (npm run voice:pregen -- --fillers), e a resposta
+    // da IA vem depois. Sem o áudio pronto, a frase é pulada, nunca esperada.
+    LW_VOICE_FILLER_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Silêncio (s) que encerra a conversa: a mensagem seguinte é primeiro contato (cumprimento) de novo.
+    LW_VOICE_FILLER_CONVERSATION_GAP_S: z.coerce.number().int().min(30).max(86_400).default(300),
+    // Prazo (ms) para a ponte começar a falar a frase de espera; passou disso, ela é descartada (o comando
+    // vence, a resposta da IA segue).
+    LW_VOICE_FILLER_DEADLINE_MS: z.coerce.number().int().min(1000).max(15_000).default(5000),
     // Versão do contrato da ponte instalada (docs/CONTRACT.md). O motor só emite comandos de uma
     // versão que a ponte entende: o painel do governo (gov.panel) exige 0.5 (ADR 0011 §5.1).
     LW_BRIDGE_CONTRACT_VERSION: z

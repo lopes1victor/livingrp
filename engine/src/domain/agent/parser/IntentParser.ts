@@ -10,6 +10,8 @@ export interface ParseInput {
 
 export interface IntentParser {
   readonly name: 'rules' | 'llm';
+  /** O parser já sabe que vai cair nas regras (ex.: disjuntor do LLM aberto); a fala de espera não sai (VOZ-02). */
+  unavailable?(): boolean;
   /** Nunca lança por "não entendi": devolve ASK_CLARIFICATION. */
   parse(input: ParseInput): Promise<ParsedTurn>;
 }

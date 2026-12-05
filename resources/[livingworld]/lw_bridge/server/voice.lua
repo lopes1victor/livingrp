@@ -11,6 +11,11 @@
 --    por jogador de cada vez (Busy).
 --  * Voz do Kokoro em síntese no motor ('pending'): a legenda sai na hora, e o áudio chega depois
 --    (lw_bridge:talk:audio), com a mesma voz; nunca outra voz no lugar.
+--  * Fala de espera (VOZ-02, npc.say com filler): frase curta e pré-gerada que cobre a latência da IA. Pedido de
+--    áudio com prazo de 1 s; sem áudio (ou com o do Kokoro ainda em síntese) a fala é descartada, nunca
+--    atrasada, e some também se a resposta da IA já está na fila atrás dela. Entra na MESMA fila por jogador
+--    (a resposta da IA sai depois, na ordem) e na fila única do cliente (que toca uma fala por vez, sem cortar
+--    nem sobrepor: a resposta espera o fim da fala de espera).
 local Voice = require 'modules.voice.voice'
 local Speech = require 'modules.talk.speech'
 local Throttle = require 'modules.throttle'
@@ -18,7 +23,7 @@ local Throttle = require 'modules.throttle'
 local M = {}
 
 ---@param deps { http: table, log: fun(level: string, msg: string), get_citizenid: fun(src: integer): string?, speak: fun(src: integer, text: string, cam: table?): boolean, nearest?: fun(src: integer): table? }
----@return { enabled: boolean, deliver: fun(src: integer, data: table, speaker: table, text: string) }
+---@return { enabled: boolean, deliver: fun(src: integer, data: table, speaker: table, text: string, filler?: boolean): boolean }
 function M.start(deps)
     local enabled = GetConvarInt('lw_voice_enabled', 0) == 1
     local serial = Voice.Serial.new(12)
@@ -28,9 +33,9 @@ function M.start(deps)
     local seqs = {}
     local warned = false
 
-    local function render(speaker, text)
+    local function render(speaker, text, timeout_ms)
         local status, body = deps.http:request('POST', '/v1/bridge/voice/render', Voice.render_request(speaker, text),
-            { timeout_ms = Voice.RENDER_TIMEOUT_MS })
+            { timeout_ms = timeout_ms or Voice.RENDER_TIMEOUT_MS })
         local audio, reason, pending = Voice.parse_render(status, body)
         if not audio and (status == 0 or status == 404 or status >= 500) and not warned then
             warned = true
@@ -72,31 +77,42 @@ function M.start(deps)
             while true do
                 local job = serial:next(src)
                 if not job then return end
-                local ok, audio, pending = pcall(render, job.speaker, job.text)
-                local data = job.data
-                if ok and audio then data.audio = audio end
-                -- Sempre latente (com ou sem áudio): mantém a ordem entre as falas do mesmo jogador.
-                TriggerLatentClientEvent('lw_bridge:talk:say', src, Voice.LATENT_BPS, data)
-                if ok and not audio and pending then late_audio(src, job, pending) end
+                -- A fala de espera com a resposta da IA já esperando atrás, ou sem áudio pronto, é descartada.
+                local act = Voice.process_job(job, serial:size(src), function(timeout_ms)
+                    return render(job.speaker, job.text, timeout_ms)
+                end)
+                if not act.say then deps.log('debug', 'voz: fala de espera descartada (' .. tostring(act.why) .. ')') end
+                if act.say then
+                    -- Sempre latente (com ou sem áudio): mantém a ordem entre as falas do mesmo jogador.
+                    TriggerLatentClientEvent('lw_bridge:talk:say', src, Voice.LATENT_BPS, act.data)
+                    if act.late then late_audio(src, job, act.late) end
+                end
             end
         end)
     end
 
-    ---Entrega uma fala ao cliente: com voz ligada, pede o áudio antes; senão, só a legenda.
-    local function deliver(src, data, speaker, text)
-        if not enabled then
+    ---Entrega uma fala ao cliente: com voz ligada, pede o áudio antes; senão, só a legenda. `filler`: fala de
+    ---espera (VOZ-02): sem voz ligada, ou com a fila cheia, descarta (legenda sozinha não esconde nada).
+    ---@return boolean delivered false = a fala de espera foi descartada
+    local function deliver(src, data, speaker, text, filler)
+        if filler then
+            if not enabled then return false end
+            data.filler = true
+        elseif not enabled then
             TriggerClientEvent('lw_bridge:talk:say', src, data)
-            return
+            return true
         end
         -- O número da fala: o cliente põe o áudio atrasado na ordem certa (Voice.Playback).
         seqs[src] = (seqs[src] or 0) + 1
         data.seq = seqs[src]
-        local start, accepted = serial:push(src, { data = data, speaker = speaker, text = text })
+        local start, accepted = serial:push(src, { data = data, speaker = speaker, text = text, filler = filler or nil })
         if not accepted then
+            if filler then return false end
             TriggerClientEvent('lw_bridge:talk:say', src, data) -- fila cheia: legenda na hora, sem voz
-            return
+            return true
         end
         if start then drain(src) end
+        return true
     end
 
     ---Um NPC da cena fala com o jogador (pergunta de confirmação, "não entendi"): sempre legenda com

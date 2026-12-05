@@ -47,7 +47,7 @@ export const REPLY_SYSTEM_PROMPT_PRESENCIAL = REPLY_SYSTEM_PROMPT.replace(
   .replace('de mensagem de celular,', 'de conversa em voz alta, frente a frente,')
   .replace(
     '- Sem links,',
-    '- Vocês estão frente a frente: fale, não escreva mensagem. Não diga que vai mandar mensagem, ligar ou avisar por celular; o contato está ali.\n- Sem links,',
+    '- Vocês estão frente a frente: fale, não escreva mensagem. Não diga que vai mandar mensagem, ligar ou avisar por celular; o contato está ali.\n- Se <contato> trouxer "acabou_de_dizer", a pessoa disse isso em voz alta um instante atrás (um cumprimento ou um "já vejo"): continue dali, sem cumprimentar de novo e sem repetir.\n- Sem links,',
   );
 
 export interface RenderedReplyPrompt {
@@ -258,6 +258,7 @@ export function renderReplyPrompt(input: ReplyComposeInput): RenderedReplyPrompt
   const contato = JSON.stringify(
     {
       ...speakerView(input.speaker, p.sex),
+      ...(input.already_said ? { acabou_de_dizer: escapeDelimiters(input.already_said.slice(0, 200)) } : {}),
       conversa_recente: input.dialogue.map((t) => ({
         quem: t.from === 'contact' ? 'contato' : 'eu',
         texto: escapeDelimiters((t.from === 'contact' ? cleanContactText(t.text) : t.text).slice(0, MAX_DIALOGUE_CHARS)),

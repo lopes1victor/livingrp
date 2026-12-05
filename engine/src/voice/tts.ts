@@ -175,6 +175,56 @@ export class VoiceService {
     return { removed, bytes: total };
   }
 
+  /** Uma síntese de fala de espera em segundo plano por vez (o Piper é o mesmo da fala ao vivo). */
+  private fillerFilling = false;
+
+  /**
+   * Falas de espera (VOZ-02): para cada texto, o áudio já está pronto (pré-gerado ou em cache) na voz deste
+   * NPC? Resolve a voz uma vez e confere os arquivos juntos; só olha o disco, nunca espera síntese. Com
+   * `fill`, a voz Piper sem o áudio do primeiro texto começa a gerá-lo em segundo plano (uma geração por vez
+   * em todo o serviço), para a próxima vez já sair na hora; o Kokoro nunca é gerado aqui (2 a 4 s de CPU por
+   * frase não valem uma fala de espera): fica só o que o voice:pregen gerou.
+   */
+  async fillerAudios(speaker: Speaker, rawTexts: readonly string[], opts: { fill: boolean }): Promise<boolean[]> {
+    const none = rawTexts.map(() => false);
+    const s = await this.resolveSpeaker(speaker);
+    if (!speakerKey(s)) return none;
+    const voice = voiceFor(s, this.opts.models);
+    if (!voice) return none;
+    const texts = rawTexts.map(spokenText);
+    const ready = await Promise.all(
+      texts.map(async (text) => {
+        if (text === '' || text.length > MAX_SPOKEN_CHARS) return false;
+        const id = audioId(voice, text);
+        for (const [dir, source] of [
+          [this.opts.pregenDir, 'pregen'],
+          [this.opts.cacheDir, 'cache'],
+        ] as const) {
+          const st = await stat(join(dir, `${id}.wav`)).catch(() => null);
+          if (!st?.isFile() || st.size <= 44) continue;
+          if (source === 'cache') void utimes(join(dir, `${id}.wav`), new Date(), new Date()).catch(() => undefined);
+          return true;
+        }
+        return false;
+      }),
+    );
+    const first = texts[0];
+    if (opts.fill && first && !ready[0] && voice.engine === 'piper' && this.opts.piper && !this.fillerFilling && first.length <= MAX_SPOKEN_CHARS) {
+      this.fillerFilling = true;
+      void this.renderPiper(voice, first)
+        .catch(() => undefined)
+        .finally(() => {
+          this.fillerFilling = false;
+        });
+    }
+    return ready;
+  }
+
+  /** Piper com a voz dada (o lote de falas de espera gera para cada voz do elenco, sem passar por um NPC). */
+  renderPiperVoice(voice: PiperVoice, rawText: string): Promise<RenderResult> {
+    return this.renderPiper(voice, spokenText(rawText));
+  }
+
   /** Só procura (pré-gerado e cache), sem sintetizar. */
   async lookup(id: string, voice: VoiceChoice): Promise<RenderResult | null> {
     for (const [dir, source] of [

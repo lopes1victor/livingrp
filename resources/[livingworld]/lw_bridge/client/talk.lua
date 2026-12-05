@@ -89,7 +89,7 @@ local function play(data)
     if seq then
         for k in pairs(stashed) do if k <= seq then stashed[k] = nil end end
     end
-    playback:said(seq, GetGameTimer(), type(data.audio) == 'table' and data.audio.ms or nil)
+    playback:said(seq, GetGameTimer(), type(data.audio) == 'table' and data.audio.ms or nil, data.late_audio == true, data.filler == true)
     -- O áudio começa junto com a primeira parte da legenda.
     if type(data.audio) == 'table' then TriggerEvent('lw_bridge:voice:play', data.audio, ped) end
     -- Começa junto com a primeira parte da legenda e dura a soma das partes.
@@ -160,6 +160,13 @@ local function enqueue(data)
     -- Com áudio, as partes duram o áudio (a boca e a legenda terminam junto com a voz).
     if type(data.audio) == 'table' and math.tointeger(data.audio.ms) then
         data.parts = Voice.scale_parts(data.parts, data.audio.ms)
+    end
+    -- Fala de espera (VOZ-02): não entra atrás de uma fala que ainda demora a acabar (a resposta da IA seria
+    -- empurrada para depois dela, e a espera já terá passado). A resposta que chega depois dela espera o fim.
+    -- Conta também a voz da resposta anterior ainda tocando (busy_until) e o áudio atrasado dela que ainda vem.
+    if data.filler then
+        local now = GetGameTimer()
+        if Voice.filler_too_late(data, math.max(queue:wait_ms(now), playback:blocked_ms(now)), playback:late_expected(now)) then return end
     end
     if not queue:push(data, GetGameTimer(), Expression.parts_ms(data.parts) + Expression.LINE_GAP_MS) then return end -- fila cheia: a fala nova cai
     pump()

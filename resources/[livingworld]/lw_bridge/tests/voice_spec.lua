@@ -254,3 +254,219 @@ describe('voz: a escolha aberta na cena', function()
         assert.is_nil(VoiceScene.wire())
     end)
 end)
+
+describe('voz: fala de espera que esconde a latência da IA (VOZ-02)', function()
+    local Speech = require 'modules.talk.speech'
+    local Expression = require 'modules.talk.expression'
+    local UUID = '7d1e9a4c-2b8f-4e0d-8a5c-7b9e1f4a6c8d'
+    local function say_payload(extra)
+        local p = { npc_citizen_id = UUID, to_citizenid = 'ABC1', text = 'Hum, deixa eu ver...', tone = 'neutro' }
+        for k, v in pairs(extra or {}) do p[k] = v end
+        return p
+    end
+    local AUDIO = { id = 'a1', ms = 3000, b64 = B64 }
+
+    it('o npc.say leva a marca filler só com o true literal', function()
+        assert.is_true(assert(Speech.parse_say(say_payload({ filler = true }))).filler)
+        assert.is_nil(assert(Speech.parse_say(say_payload())).filler)
+        assert.is_nil(assert(Speech.parse_say(say_payload({ filler = false }))).filler)
+        assert.is_nil(assert(Speech.parse_say(say_payload({ filler = 'true' }))).filler)
+        assert.is_nil(assert(Speech.parse_say(say_payload({ filler = 1 }))).filler)
+    end)
+
+    it('o áudio da fala de espera é pedido com prazo curto; o das outras falas, com o prazo de sempre', function()
+        assert.are.equal(Voice.FILLER_RENDER_TIMEOUT_MS, Voice.render_timeout({ filler = true }))
+        assert.are.equal(Voice.RENDER_TIMEOUT_MS, Voice.render_timeout({}))
+        assert.is_true(Voice.FILLER_RENDER_TIMEOUT_MS < Voice.RENDER_TIMEOUT_MS)
+    end)
+
+    it('com a resposta da IA já na fila atrás, a fala de espera cai; a resposta nunca cai por isso', function()
+        assert.is_true(Voice.filler_stale({ filler = true }, 1))
+        assert.is_false(Voice.filler_stale({ filler = true }, 0))
+        assert.is_false(Voice.filler_stale({}, 3))
+        assert.is_false(Voice.filler_stale({ filler = true }, nil))
+    end)
+
+    it('sem áudio a fala de espera cai (nunca só legenda); a fala normal segue sem áudio', function()
+        assert.is_true(Voice.filler_without_audio({ filler = true }, nil))
+        assert.is_false(Voice.filler_without_audio({ filler = true }, AUDIO))
+        assert.is_false(Voice.filler_without_audio({}, nil))
+    end)
+
+    it('process_job: com áudio pronto a fala de espera sai com ele', function()
+        local timeout
+        local act = Voice.process_job({ filler = true, data = { name = 'Carlos' } }, 0, function(t) timeout = t; return AUDIO end)
+        assert.is_true(act.say)
+        assert.are.equal(AUDIO, act.data.audio)
+        assert.is_nil(act.late)
+        assert.are.equal(Voice.FILLER_RENDER_TIMEOUT_MS, timeout)
+    end)
+
+    it('process_job: sem áudio, Kokoro em síntese ou erro do pedido, a fala de espera some sem esperar o áudio atrasado', function()
+        local none = Voice.process_job({ filler = true, data = {} }, 0, function() return nil, 'no_audio' end)
+        assert.same({ say = false, why = 'no_audio' }, none)
+        local pending = Voice.process_job({ filler = true, data = {} }, 0, function() return nil, { id = 'k', retry_ms = 500, wait_ms = 8000 } end)
+        assert.same({ say = false, why = 'no_audio' }, pending)
+        local boom = Voice.process_job({ filler = true, data = {} }, 0, function() error('rede') end)
+        assert.same({ say = false, why = 'no_audio' }, boom)
+    end)
+
+    it('process_job: com a resposta da IA já esperando atrás, nem pede o áudio', function()
+        local called = false
+        local act = Voice.process_job({ filler = true, data = {} }, 1, function() called = true; return AUDIO end)
+        assert.same({ say = false, why = 'reply_waiting' }, act)
+        assert.is_false(called)
+    end)
+
+    it('process_job: a fala normal não muda (legenda sem áudio, áudio do Kokoro atrasado, erro do pedido)', function()
+        local timeout
+        local plain = Voice.process_job({ data = { name = 'Carlos' } }, 5, function(t) timeout = t; return nil, 'synth_failed' end)
+        assert.is_true(plain.say)
+        assert.is_nil(plain.data.audio)
+        assert.is_nil(plain.late)
+        assert.are.equal(Voice.RENDER_TIMEOUT_MS, timeout)
+        local pend = { id = 'k', retry_ms = 500, wait_ms = 8000 }
+        local late = Voice.process_job({ data = {} }, 0, function() return nil, pend end)
+        assert.is_true(late.say)
+        assert.are.equal(pend, late.late)
+        local boom = Voice.process_job({ data = {} }, 0, function() error('rede') end)
+        assert.is_true(boom.say)
+        assert.is_nil(boom.data.audio)
+        assert.is_nil(boom.late)
+    end)
+
+    it('a fila por jogador mantém a ordem: a fala de espera sai antes da resposta, mesmo com a resposta pronta cedo', function()
+        local serial = Voice.Serial.new(12)
+        local out = {}
+        local function step(key)
+            local job = serial:next(key)
+            if not job then return false end
+            local act = Voice.process_job(job, serial:size(key), function() return job.audio end)
+            if act.say then out[#out + 1] = job.data.name end
+            return true
+        end
+        -- a fala de espera começa a ser processada (a fila estava parada); a resposta chega durante o pedido do áudio
+        local start = serial:push(1, { data = { name = 'espera' }, filler = true, audio = AUDIO })
+        assert.is_true(start)
+        local job = serial:next(1)
+        local act = Voice.process_job(job, serial:size(1), function() return AUDIO end)
+        assert.is_true(act.say)
+        out[#out + 1] = 'espera'
+        local start2 = serial:push(1, { data = { name = 'resposta' }, audio = AUDIO })
+        assert.is_false(start2) -- a fila está ocupada: a resposta espera a vez
+        assert.is_true(step(1))
+        assert.is_false(step(1))
+        assert.same({ 'espera', 'resposta' }, out)
+    end)
+
+    it('resposta já na fila antes de a de espera ser processada: sai só a resposta, e a ordem das outras falas segue', function()
+        local serial = Voice.Serial.new(12)
+        local out = {}
+        serial:push(1, { data = { name = 'espera' }, filler = true, audio = AUDIO })
+        serial:push(1, { data = { name = 'resposta' }, audio = AUDIO })
+        serial:push(1, { data = { name = 'outra' } })
+        while true do
+            local job = serial:next(1)
+            if not job then break end
+            local act = Voice.process_job(job, serial:size(1), function() return job.audio end)
+            if act.say then out[#out + 1] = job.data.name end
+        end
+        assert.same({ 'resposta', 'outra' }, out)
+        assert.are.equal(0, serial:size(1))
+    end)
+
+    it('fila de cada jogador é separada: a fala de espera de um não mexe na do outro', function()
+        local serial = Voice.Serial.new(12)
+        serial:push(1, { data = {}, filler = true })
+        serial:push(2, { data = {} })
+        serial:push(2, { data = {} })
+        assert.are.equal(1, serial:size(1))
+        assert.are.equal(2, serial:size(2))
+    end)
+
+    it('no cliente: a fala de espera não entra atrás de uma fala longa; a resposta entra sempre e espera o fim da de espera', function()
+        local q = Expression.Lines.new(Expression.TALK_QUEUE_MAX, Expression.TALK_STALE_MS)
+        assert.are.equal(0, q:wait_ms(0))
+        -- a fala de espera de 3 s entra na fila livre (legenda esticada ao áudio, mais a pausa)
+        local parts = Voice.scale_parts({ { text = 'Carlos: Hum, deixa eu ver...', ms = 1500 } }, AUDIO.ms)
+        local filler = { filler = true, name = 'espera', parts = parts }
+        assert.is_false(Voice.filler_too_late(filler, q:wait_ms(0)))
+        assert.is_true(q:push(filler, 0, Expression.parts_ms(parts) + Expression.LINE_GAP_MS))
+        -- a resposta da IA chega com a de espera ainda tocando: entra e começa depois dela (a fila é uma só)
+        local reply = { name = 'resposta', parts = { { text = 'Carlos: Claro.', ms = 1500 } } }
+        assert.is_false(Voice.filler_too_late(reply, q:wait_ms(1000)))
+        assert.is_true(q:push(reply, 1000, 1950))
+        assert.are.equal('espera', q:pop(1000).name)
+        assert.are.equal('resposta', q:pop(1000).name)
+        -- uma fala de espera nova, com a fila ocupada por muito tempo, é descartada
+        local busy = Expression.Lines.new(Expression.TALK_QUEUE_MAX, Expression.TALK_STALE_MS)
+        busy:push({ name = 'longa' }, 0, 9000)
+        assert.is_true(Voice.filler_too_late({ filler = true }, busy:wait_ms(1000)))
+        assert.is_false(Voice.filler_too_late({}, busy:wait_ms(1000)))
+        assert.is_false(Voice.filler_too_late({ filler = true }, Voice.FILLER_MAX_WAIT_MS))
+    end)
+
+    it('o áudio da resposta nunca sobrepõe o da fala de espera (Kokoro atrasado espera o fim dela)', function()
+        local p = Voice.Playback.new()
+        -- fala de espera: legenda e áudio de 3 s começam em 0
+        p:said(1, 0, 3000)
+        -- a resposta (Kokoro pendente) sai na hora em que a legenda dela começa: depois da de espera e da pausa
+        p:said(2, 3700, nil)
+        -- o áudio dela chega em 3900: toca já (a de espera acabou em 3000)
+        assert.are.equal(0, p:late(2, 3900, 2500))
+        -- se chegasse com a de espera ainda tocando (legenda adiantada), esperaria o fim dela
+        local q = Voice.Playback.new()
+        q:said(1, 0, 3000)
+        q:said(2, 500, nil)
+        assert.are.equal(2500, q:late(2, 500, 2000))
+    end)
+
+    it('R1: a fala de espera respeita a voz da resposta anterior ainda tocando', function()
+        local p = Voice.Playback.new()
+        p:said(1, 0, 9000) -- resposta anterior com 9 s de voz
+        assert.are.equal(8000, p:blocked_ms(1000))
+        assert.is_true(Voice.filler_too_late({ filler = true }, p:blocked_ms(1000), p:late_expected(1000)))
+        assert.are.equal(0, p:blocked_ms(9000))
+        assert.is_false(Voice.filler_too_late({ filler = true }, p:blocked_ms(9500), p:late_expected(9500)))
+    end)
+
+    it('R1: com o áudio atrasado da resposta anterior por vir, a fala de espera cai; o áudio atrasado ainda toca', function()
+        local p = Voice.Playback.new()
+        p:said(1, 0, nil, true) -- resposta sem áudio ainda (Kokoro na hora)
+        assert.is_true(p:late_expected(500))
+        assert.is_true(Voice.filler_too_late({ filler = true }, 0, p:late_expected(500)))
+        assert.is_false(Voice.filler_too_late({}, 0, p:late_expected(500))) -- só a fala de espera cai
+        -- se a de espera tocasse mesmo assim, ela não avança o seq: o áudio da resposta 1 não vira "fora de ordem"
+        p:said(2, 600, 2000, false, true)
+        assert.are.equal(1, p.last_seq)
+        local r = p:late(1, 700, 1500)
+        assert.is_number(r)
+        assert.is_false(p:late_expected(700))
+        -- depois do prazo, o áudio que não veio deixa de bloquear
+        local q = Voice.Playback.new()
+        q:said(1, 0, nil, true)
+        assert.is_false(q:late_expected(Voice.PENDING_WAIT_MAX_MS + 1))
+    end)
+
+    it('R1/R4: o servidor marca late_audio e registra o motivo do descarte; o cliente usa a voz anterior', function()
+        local act = Voice.process_job({ data = { name = 'Carlos' } }, 0, function() return nil, { id = 'k', retry_ms = 500, wait_ms = 8000 } end)
+        assert.is_true(act.say)
+        assert.is_true(act.data.late_audio)
+        local srv = io.open('server/voice.lua'):read('a')
+        assert.truthy(srv:find('act.why', 1, true))
+        local cli = io.open('client/talk.lua'):read('a')
+        assert.truthy(cli:find('playback:blocked_ms(', 1, true))
+        assert.truthy(cli:find('playback:late_expected(', 1, true))
+    end)
+
+    it('a ligação: o servidor repassa a marca, descarta sem voz e o cliente confere a fila', function()
+        local talk = io.open('server/talk.lua'):read('a')
+        assert.truthy(talk:find('say.filler', 1, true))
+        assert.truthy(talk:find("'filler_no_voice'", 1, true))
+        local srv = io.open('server/voice.lua'):read('a')
+        assert.truthy(srv:find('Voice.process_job(', 1, true))
+        assert.truthy(srv:find('data.filler = true', 1, true))
+        local cli = io.open('client/talk.lua'):read('a')
+        assert.truthy(cli:find('Voice.filler_too_late(', 1, true))
+    end)
+end)
