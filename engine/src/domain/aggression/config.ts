@@ -32,6 +32,8 @@ export const agrEnvSchema = z.object({
   LW_AGR_FIREARM_P: num(0.02, 0, 1),
   LW_AGR_GRACE_MIN: num(30, 0, 100_000),
   LW_AGR_SCENE_MAX_S: int(90, 1, 3600),
+  LW_AGR_EPISODE_MAX_S: int(900, 30, 86_400),
+  LW_AGR_RESTITUTION_CENTS: int(200_000, 0, 100_000_000),
   // Versão do contrato motor ↔ ponte instalada. A cena só cria o comando com a v0.7 ou mais (§7.1).
   LW_BRIDGE_CONTRACT_VERSION: z.string().regex(/^\d+\.\d+$/).default('0.2'),
   LW_POP_SEED: z.string().min(1).max(64).default('mvp'),
@@ -85,6 +87,10 @@ export interface AggressionConfig {
   firearmP: number;
   graceMin: number;
   sceneMaxS: number;
+  /** Teto REAL do episódio de queda para o fechamento da cena esperar o fim dele (§5.1, AGR-04). */
+  episodeMaxS: number;
+  /** Teto da indenização paga ao jogador pelo domicílio do agressor condenado (§6.4, AGR-04). */
+  restitutionCents: number;
   /** Contrato instalado (major, minor). */
   bridgeContract: { major: number; minor: number };
   /** Semente do mundo (LW_POP_SEED): entra no sorteio de cada degrau. */
@@ -120,6 +126,8 @@ export function loadAggressionConfig(env: Record<string, string | undefined>): A
     firearmP: e.LW_AGR_FIREARM_P,
     graceMin: e.LW_AGR_GRACE_MIN,
     sceneMaxS: e.LW_AGR_SCENE_MAX_S,
+    episodeMaxS: e.LW_AGR_EPISODE_MAX_S,
+    restitutionCents: e.LW_AGR_RESTITUTION_CENTS,
     bridgeContract: { major, minor },
     worldSeed: e.LW_POP_SEED,
     rel: loadRelConfig(env),
