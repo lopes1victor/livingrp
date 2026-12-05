@@ -75,6 +75,7 @@ afterEach(() => {
   delete process.env.FAKE_KOKORO_LOG;
   delete process.env.FAKE_KOKORO_LOAD_MS;
   delete process.env.FAKE_KOKORO_GEN_MS;
+  delete process.env.FAKE_KOKORO_MODE;
 });
 
 /** O worker do Kokoro falso (protocolo de tools/kokoro/kokoro.mjs --serve). */
@@ -244,12 +245,28 @@ describe('Piper persistente', () => {
     const plog = join(dir, 'piper.log');
     const pool = new PiperPool(fakePiper({ FAKE_PIPER_LOG: plog, FAKE_PIPER_MODE: 'hang' }), 2, log, 400);
     const v = piperVoiceFor('citizen:h', MODELS)!;
+    // O processo de cada fala, visto pelo pai (com prazo de 400 ms e a máquina carregada, o filho pode
+    // ser fechado antes de anotar o spawn no log: B9).
+    const procs = (pool as unknown as { procs: Map<string, { child: { pid?: number } | null }> }).procs;
+    const pidNow = async () => {
+      for (let i = 0; i < 400; i++) {
+        const pid = [...procs.values()][0]?.child?.pid;
+        if (pid) return pid;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error('sem processo do Piper');
+    };
     try {
-      await expect(pool.synth(v, 'Travou.', join(dir, 'h.wav'))).rejects.toThrow('piper_timeout');
+      const stuck = pool.synth(v, 'Travou.', join(dir, 'h.wav'));
+      const first = await pidNow();
+      await expect(stuck).rejects.toThrow('piper_timeout');
       delete process.env.FAKE_PIPER_MODE;
-      await pool.synth(v, 'Voltou.', join(dir, 'h2.wav'));
+      const again = pool.synth(v, 'Voltou.', join(dir, 'h2.wav'));
+      const second = await pidNow();
+      await again;
       expect(wavInfo(await readFile(join(dir, 'h2.wav')))?.ms).toBe(7 * 40);
-      expect((await logLines(plog)).filter((l) => l.startsWith('spawn'))).toHaveLength(2);
+      // Outro processo.
+      expect(second).not.toBe(first);
     } finally {
       pool.close();
     }
@@ -430,11 +447,13 @@ describe('VoiceService', () => {
   it('R6: worker que não sobe espera antes de tentar de novo (dobra a cada falha); quando sobe, zera', async () => {
     const klog = join(dir, 'kokoro.log');
     let now = 1_000_000;
-    const w = fakeKokoroWorker({ FAKE_KOKORO_LOG: klog, FAKE_KOKORO_LOAD_MS: '5000' }, { bootTimeoutMs: 150, backoffMs: 15_000, backoffMaxMs: 300_000, now: () => now });
+    // O worker falso anota o spawn e sai com 1 antes do ready (sem depender de tempo: B9). O prazo do
+    // boot é longo; quem falha aqui é a saída antes do ready, que também conta como boot que não subiu.
+    const w = fakeKokoroWorker({ FAKE_KOKORO_LOG: klog, FAKE_KOKORO_MODE: 'no_boot' }, { bootTimeoutMs: 30_000, backoffMs: 15_000, backoffMaxMs: 300_000, now: () => now });
     const out = (n: string) => join(dir, `${n}.wav`);
     const spawns = async () => (await logLines(klog)).filter((l) => l === 'spawn').length;
     try {
-      await expect(w.synth('pf_dora', 'Oi.', out('a'))).rejects.toThrow('kokoro_boot_timeout');
+      await expect(w.synth('pf_dora', 'Oi.', out('a'))).rejects.toThrow('kokoro saiu com 1');
       expect(await spawns()).toBe(1);
       // Na espera: falha na hora, sem abrir outro processo.
       now += 14_999;
@@ -442,17 +461,26 @@ describe('VoiceService', () => {
       expect(await spawns()).toBe(1);
       // Passou: tenta de novo; falhou outra vez, a espera dobra (30 s).
       now += 1;
-      await expect(w.synth('pf_dora', 'Oi.', out('c'))).rejects.toThrow('kokoro_boot_timeout');
+      await expect(w.synth('pf_dora', 'Oi.', out('c'))).rejects.toThrow('kokoro saiu com 1');
       expect(await spawns()).toBe(2);
       now += 29_999;
       await expect(w.synth('pf_dora', 'Oi.', out('d'))).rejects.toThrow('kokoro_boot_backoff');
       // Sobe: a fala sai e a contagem zera (a próxima falha volta a esperar 15 s).
-      process.env.FAKE_KOKORO_LOAD_MS = '0';
+      delete process.env.FAKE_KOKORO_MODE;
       now += 1;
       await w.synth('pf_dora', 'Oi.', out('e'));
       expect(await spawns()).toBe(3);
     } finally {
       w.close();
+    }
+    // O prazo do boot estourado também entra na espera (sem contar spawns: o processo pode nem ter
+    // começado quando o prazo curto vence).
+    const slow = fakeKokoroWorker({ FAKE_KOKORO_LOAD_MS: '60000' }, { bootTimeoutMs: 150, backoffMs: 15_000, now: () => now });
+    try {
+      await expect(slow.synth('pf_dora', 'Oi.', out('f'))).rejects.toThrow('kokoro_boot_timeout');
+      await expect(slow.synth('pf_dora', 'Oi.', out('g'))).rejects.toThrow('kokoro_boot_backoff');
+    } finally {
+      slow.close();
     }
   });
 

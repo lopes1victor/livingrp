@@ -3,6 +3,7 @@
 // de silêncio a 24 kHz (50 ms por caractere) em `out`, depois de FAKE_KOKORO_GEN_MS, e a resposta
 // {"id","ok":true}. "FALHA" no texto responde ok:false; "TRAVA" não responde; "MORRE" sai com 3.
 // FAKE_KOKORO_LOG: cada processo anota "spawn" e cada fala "line <voz> <texto>".
+// FAKE_KOKORO_MODE=no_boot: anota "spawn" e sai com 1 antes do ready (worker que não sobe).
 const fs = require('node:fs');
 const readline = require('node:readline');
 const log = process.env.FAKE_KOKORO_LOG;
@@ -10,6 +11,7 @@ const note = (s) => log && fs.appendFileSync(log, s + '\n');
 const loadMs = Number(process.env.FAKE_KOKORO_LOAD_MS || 0);
 const genMs = Number(process.env.FAKE_KOKORO_GEN_MS || 0);
 note('spawn');
+if (process.env.FAKE_KOKORO_MODE === 'no_boot') process.exit(1);
 
 function silence(chars, rate = 24000) {
   const n = Math.round((rate * chars * 50) / 1000);
