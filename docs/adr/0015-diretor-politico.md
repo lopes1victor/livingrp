@@ -1,6 +1,6 @@
 # ADR 0015 — Diretor político (etapa 5 da frente de IA): NPCs políticos que decidem e agem
 
-- Status: **proposto**. Só documentação; a implementação vem em PRs separados, por fatia (§15).
+- Status: **aceito com os ajustes da revisão do #119** (§19). Só documentação; a implementação vem em PRs separados, por fatia (§15).
 - Data: 2026-12-05.
 - Migração da implementação: **nenhum número reservado**. Cada fatia que precisa de esquema pede o número à guardiã na hora (`docs/MIGRATIONS.md`). A 0053 é da etapa 3 (`npc_interests`); as deste ADR ficam **a reservar, da 0054 em diante** (§13).
 - Origem: plano da guardiã para a frente de IA do governo. A etapa 5 é a que dá aos políticos NPC poder de decidir e agir sozinhos. Critério de aceite do usuário, nas palavras dele:
@@ -12,7 +12,7 @@
   - **etapa 3 da frente de IA** (migração 0053, fora do `main`): tabela `npc_interests (citizen, sector/area, region, weight, ambition)` e o termo de interesse `I(d, b)` na função `S` de `domain/government/vote.ts`. Sem ela, o diretor funciona só com partido e relação (§5.1, DIR-T11).
   - **ADR 0014, Leva 1** (migração 0038 reservada, fora do `main`): o catálogo `lawCatalog.ts` ainda não existe. Até lá, a ação "propor projeto" só usa os três efeitos fiscais do `billEffectSchema` (§6.2).
   - **ADR 0013, fatias AGR-03 a AGR-05** (contrato v0.7, ponte do `npc.confront`, consequências e calibração): só a ação de atentado depende delas (§6.3).
-  - **etapa 4 da frente de IA** (líder do governo na Assembleia, segurada pela guardiã): não bloqueia, mas as duas mexem no lobby entre NPCs (§19, pergunta 3).
+  - **etapa 4 da frente de IA** (líder do governo na Assembleia): não bloqueia. O líder é só mais um ator, com peso `Y` maior, e a etapa 4 parte deste ADR (§19 item 3).
 - Encaixa em: ADR 0004 (agente, `Validator`, ARC-01), ADR 0007 (camadas, `activity_jobs`, plano da camada B §4.5, orçamento `plan`), ADR 0009 (justiça), ADR 0010 (temperamento, relações, compromissos, carma, reputação conhecida), ADR 0011 (governo, função `S`, lobby, opinião), ADR 0013 (agressão autônoma e imersão), ADR 0014 (catálogo de leis, forma comum das funções de decisão).
 
 ## 1. Contexto
@@ -62,7 +62,7 @@ Levantamento no `main` (805add5), conferido no código:
 5. **Catálogo fechado de dez ações** (as nove do pedido e o aviso de aliado), cada uma com pré-condições conferíveis no banco, custo e rastro `caused_by = dir:<act_id>` (§6).
 6. **O atentado é raro, motivado e avisado:** só no nível 5, depois de uma conspiração armada há dias, com aviso de inteligência do chefe da segurança entregue antes, fora da escolta e executado pela física do ADR 0013 (§6.3).
 7. **A IA escolhe entre opções válidas e escreve o texto; a regra valida e executa.** O LLM nunca cria opção, nunca sobe de nível e nunca toca no banco (§7).
-8. **Orçamento e ritmo com teto:** subteto mensal próprio dentro do teto da frente (US$ 15/mês, ajustável), teto de atos por dia virtual e por hora real, e caminho por regras sem LLM que dá o mesmo tipo de resultado (§8).
+8. **Orçamento e ritmo com teto:** o diretor vive dentro dos US$ 2/mês do planejamento (teto global de US$ 20: 15 conversa, 2 planejamento, 3 voz), com escopo próprio `director:global`; teto de atos por dia virtual e por hora real, e caminho por regras sem LLM que dá o mesmo tipo de resultado (§8).
 9. **Desligado por padrão:** `LW_DIR_ENABLED=false`, e o atentado tem flag própria, também desligada (§12).
 
 ## 3. Quando roda
@@ -76,12 +76,12 @@ Levantamento no `main` (805add5), conferido no código:
 | Decreto orçamentário | `fiscal_params` com `caused_by` começando por `decree:` (ação `budget.decree`) | `decree:<fiscal_params.id>` | secretário de cada área cuja fatia caiu ou subiu; deputados dos partidos cuja `preferred_areas` mudou |
 | Revisão da nota de crédito | nova linha em `gov_credit_ratings` com nota ou perspectiva diferente da anterior | `rating:<review_no>` | secretários; deputados de partido com `spend_pref` ou `tax_pref` diferente de 0; o vice |
 | Pesquisa | `opinion_snapshots` de uma semana nova | `poll:<week>` | prefeitos e deputados das regiões cuja aprovação caiu `LW_DIR_POLL_DROP` pontos ou mais; o vice, se a aprovação do estado ficou negativa |
-| Contingenciamento | **não existe ainda** | `contingency:<id>` (reservado) | secretário da área contingenciada; entra quando a ação existir, sem mudar este ADR |
+| Contingenciamento | em desenvolvimento (`feat/contingenciamento`; a tabela sai daquele PR) | evento de domínio com `caused_by` estável (`decree:<id>` ou `freeze:<id>`) e a área | secretário da área contingenciada; o gatilho lê o evento de domínio, nunca a tabela, então entra sem mudar este ADR |
 | Compromisso perto do prazo | `commitments` `open` com devedor = governador e `deadline_virtual` dentro de `LW_DIR_COLLECT_WINDOW_H` | `commitment_due:<id>` | o credor (só para a ação "cobrar", §6.1) |
 | Ato político anterior | `political_acts` de outro NPC que atinge este (convite de conspiração, lobby recebido) | `act:<act_id>` | o NPC atingido (responde ou denuncia) |
 
 - **Leitura por varredura limitada, no tick médio:** o handler `dir.enqueue` (registrado como os do ADR 0007 §4.1) faz só SQL: `INSERT INTO political_triggers ... SELECT ... WHERE NOT EXISTS (...) LIMIT LW_DIR_TRIGGER_BATCH`, uma consulta por fonte, com `ON CONFLICT (source_key) DO NOTHING`, dentro de `withLocalTimeouts` (lock 200 ms, statement 2 s). Nenhuma chamada a LLM, HTTP ou ponte; nenhum loop por NPC com I/O.
-- **Seleção e enfileiramento fora do tick:** cada gatilho novo vira um job `pol_select` de mundo (um por gatilho, `dedupe_key = 'dir:select:<source_key>'`, `citizen_id` = o NPC fixo de sistema do diretor, como o `citizen_id` técnico de outros jobs de mundo; ver §19, pergunta 5). Ele aplica a regra do §4 e insere um `pol_eval` por NPC escolhido.
+- **Seleção e enfileiramento fora do tick:** cada gatilho novo vira um job `pol_select` de mundo (um por gatilho, `dedupe_key = 'dir:select:<source_key>'`, `citizen_id` = o NPC fixo de sistema do diretor, como o `citizen_id` técnico de outros jobs de mundo; aceito pela guardiã, §19 item 5). Ele aplica a regra do §4 e insere um `pol_eval` por NPC escolhido.
 - **Por que não no próprio evento:** `closeBillSession` trava o projeto, e o decreto roda na transação do painel. Pendurar a seleção ali aumentaria essas transações e misturaria ordens de trava. A varredura atrasa no máximo um tick médio (15 min virtuais), o que é aceitável para política.
 
 ### 3.2 Do gatilho ao job (camada B)
@@ -222,7 +222,7 @@ O nível mais alto. Raro, motivado, avisado antes e executado pela física do AD
 3. Conspiração `armed` há pelo menos `LW_DIR_CONSPIRACY_MIN_DAYS` (3 dias virtuais) **e** `LW_DIR_ATTACK_MIN_REAL_H` (24 h reais), com dois ou mais membros.
 4. **Aviso perceptível já entregue:** na transição para `armed`, o motor manda **sempre** o aviso de inteligência do chefe da segurança (§6.4, canal `gov_security`). O N5 só é oferecido se esse SMS foi entregue (resultado `ok` do `phone.send_message`, não só enfileirado) há pelo menos `LW_DIR_WARNING_LEAD_MIN` (60 min reais). Um SMS expirado (`PROACTIVE_DEADLINE_S`) não conta, e a conspiração espera o próximo envio. Além dele, conta qualquer outro sinal já entregue: a ameaça do próprio ator (`POL_THREATEN`) ou um aviso de aliado (`POL_TIP`).
 5. Motivo forte: `Nh ≥ 850`, `temper ≥ 70` e (`grudge` `bitter` ou `anger` `furious`) do mandante sobre o governador; e o sorteio do N5 passou.
-6. **Executor disponível:** cidadão individualizado escolhido por `hash32` entre os da região do governador com `temper ≥ 70`, `warmth ≤ 30`, domicílio em aperto ou desempregado (ADR 0008), sem cargo e fora de custódia. Nenhum ⇒ `blocked_reason = 'no_executor'`.
+6. **Executor disponível (v1, §19 item 4):** um do **conjunto fixo do seed** ("gente que faz esse serviço", NPCs individualizados marcados no seed), escolhido por `hash32` entre os vivos, sem cargo e fora de custódia, e **contratado via intermediário** (também do conjunto, com rastro: o contrato passa por ele, e cada passo grava `dir:<act>:*`). Nenhum ⇒ `blocked_reason = 'no_executor'`. O recrutamento de cidadão comum por regra (região do governador, `temper ≥ 70`, `warmth ≤ 30`, domicílio em aperto ou desempregado, ADR 0008) fica como evolução atrás da flag `LW_DIR_RECRUIT_CITIZENS` (padrão `false`).
 7. **Custo pago:** o domicílio do mandante tem saldo para `LW_DIR_CONTRACT_CENTS`. Sem saldo, não há contrato (`blocked_reason = 'no_funds'`). O pagamento é um job próprio (`dir_contract_pay`, chave `dir:<act>:contract`) depois do COMMIT, como a indenização do ADR 0013 §6.4, pelo ledger (domicílio do mandante → domicílio do executor), com `caused_by = dir:<act>:contract`. Nenhum `issueFromWorld`.
 8. Tetos: `LW_DIR_ATTACK_MAX_PER_4W` (1 por 4 semanas virtuais no mundo), `LW_DIR_ATTACK_MIN_REAL_GAP_H` (72 h reais entre atentados) e os tetos do ADR 0013 §4.5, que continuam valendo por cima (`LW_AGR_MAX_VS_PLAYER_PER_DAY`, `LW_AGR_LETHAL_MAX_PER_WEEK`).
 
@@ -293,8 +293,8 @@ O LLM pode escolher uma opção **menor** que a mais forte oferecida (desescalar
 
 ### 8.1 Orçamento
 
-- **Teto da frente de IA: US$ 15/mês**, ajustável por env. Hoje o código tem `LW_AI_MONTHLY_BUDGET_USD = 10` como padrão (`domain/ai/config.ts`), com plano (2) e voz (3) dentro. Proposta: o padrão do global passa a 15 quando o diretor entrar, e o diretor tem subteto próprio, **`LW_AI_DIRECTOR_MONTHLY_BUDGET_USD` = 2**, que nunca come o da conversa (o mesmo raciocínio do plano no ADR 0007 §4.5). Ver §19, pergunta 1.
-- **Escopos**, na ordem fixa da reserva: `global:<YYYY-MM>` → `director:global:<YYYY-MM>` (novo) → `npc:<id>:<YYYY-MM-DD>`. O `purpose` continua `plan` (o diretor é um plano sem solicitante), e o índice `ai_usage_one_open_plan_per_event` já impede reserva dobrada por evento. O CHECK de `ai_budget_counters.scope` ganha o padrão `director:global` (migração, §13).
+- **Teto global: US$ 20/mês** (decisão do usuário, §19 item 1): 15 para conversa, 2 para planejamento (camada B) e 3 para voz. O padrão de `LW_AI_MONTHLY_BUDGET_USD` em `domain/ai/config.ts` passa de 10 para 20 na DIR-01. O diretor vive **dentro dos 2 do planejamento** (`LW_AI_PLAN_MONTHLY_BUDGET_USD`), com escopo próprio `director:global` (`LW_AI_DIRECTOR_MONTHLY_BUDGET_USD`, padrão 2, nunca acima do teto do planejamento), sem mudar o global e sem comer a conversa (o mesmo raciocínio do plano no ADR 0007 §4.5). Se a calibração (DIR-06) mostrar que não cabe, o ADR registra o número medido e a decisão de aumentar fica com o usuário.
+- **Escopos**, na ordem fixa da reserva: `global:<YYYY-MM>` → `plan:global:<YYYY-MM>` → `director:global:<YYYY-MM>` (novo) → `npc:<id>:<YYYY-MM-DD>`. O `purpose` continua `plan` (o diretor é um plano sem solicitante), e o índice `ai_usage_one_open_plan_per_event` já impede reserva dobrada por evento. O CHECK de `ai_budget_counters.scope` ganha o padrão `director:global` (migração, §13).
 - **Limite suave:** o ADR 0004 prevê `LW_AI_SOFT_LIMIT_PCT` (80% do global), mas ele ainda não existe no código (`domain/ai/` não o lê). Quando existir, o diretor vai para regras acima dele, como o plano. Até lá, valem só os tetos duros dos escopos.
 - **Só chama o LLM quando há escolha:** avaliação com uma única opção além de `NOOP` usa a regra e o template. Com os tetos do §8.3, isso limita as chamadas a no máximo `LW_DIR_MAX_ACTS_PER_DAY` por dia virtual.
 - **Conta de referência:** entrada estimada de 2.500 tokens (persona, faixas, fato, até 6 opções) e saída máxima de 300. Com `LW_TIME_SCALE = 1`, 6 atos por dia dão até 180 chamadas por mês, cerca de 0,5 milhão de tokens. O custo em dólar sai dos preços do env (`LW_LLM_PRICE_IN_PER_MTOK_USD`, `LW_LLM_PRICE_OUT_PER_MTOK_USD`), e o subteto corta antes de passar. Com escala de tempo alta, o teto por hora real do §8.3 segura o número.
@@ -545,15 +545,17 @@ O pedido do usuário fica coberto por inteiro na DIR-05. As fatias DIR-01 a DIR-
 | Deadlock com a sessão, o lobby do jogador ou o consumidor de relações | baixa | ordem global do ADR 0010 §8.3; o dinheiro fora da T2; nenhuma transação existente chama o diretor |
 | Vazamento de fato que o jogador acha injusto | baixa | só fatos verdadeiros, com causa original; o jogador pode responder à repórter |
 
-## 19. Perguntas abertas para a guardiã
+## 19. Decisões da guardiã (revisão do #119, rodada 1)
 
-1. **Teto de US$ 15/mês:** é o novo padrão de `LW_AI_MONTHLY_BUDGET_USD` (o global, com conversa, plano, voz e diretor dentro), ou é só o teto da frente de IA do governo, à parte do global de 10? Este ADR assume o primeiro e propõe o diretor com 2 dentro.
-2. **Leitura de "lei contra mim":** o ADR trata os dois sentidos: lei do governador que fere o NPC (o NPC reage contra) e lei da oposição contra o governador (aliados defendem, inimigos empurram). Confirmar com o usuário que é isso.
-3. **Etapa 4 (líder do governo):** o lobby de apoio do diretor (`POL_LOBBY` de aliado) se sobrepõe ao papel do líder. Proposta: quando a etapa 4 existir, o líder é só mais um ator com peso de `Y` maior, sem regra à parte. A guardiã decide se a DIR-01 espera a etapa 4 ou se a etapa 4 parte daqui.
-4. **Executor do atentado:** cidadão comum escolhido por regra (temperamento e aperto) ou um conjunto fixo de NPCs do seed ("gente que faz esse serviço")? O primeiro é mais emergente; o segundo é mais controlável e mais fácil de calibrar.
-5. **Job de mundo sem cidadão:** o `pol_select` não é de um NPC, mas `activity_jobs.citizen_id` é obrigatório. Opções: um cidadão técnico do diretor (como o seed faz para outras instituições) ou fazer a seleção dentro do próprio `pol_eval` do primeiro candidato. O ADR assume o primeiro.
-6. **Metas da calibração (DIR-06):** proposta: 1 a 4 atos por dia virtual; no máximo 2 campanhas no N3 ou acima ao mesmo tempo; no máximo 1 conspiração por 8 semanas; taxa de aprovação dos projetos do governador entre 40% e 80% com o diretor ligado.
-7. **Contingenciamento:** quando a ação existir (roteiro do estado quebrado), ela grava em qual tabela? O gatilho só precisa de um id estável e da área.
+As perguntas abertas da primeira versão, com as respostas incorporadas no texto:
+
+1. **Orçamento.** O teto global fixado pelo usuário é **US$ 20/mês**: 15 para conversa, 2 para planejamento (camada B) e 3 para voz. O diretor vive **dentro dos 2 do planejamento**, com escopo `director:global`, sem mudar o global (§8.1). O padrão de `LW_AI_MONTHLY_BUDGET_USD` em `config.ts` passa a 20 (na DIR-01). Se a calibração (DIR-06) mostrar que não cabe, o ADR registra o número medido e a decisão de aumentar fica com o usuário.
+2. **"Lei contra mim" vale nos dois sentidos**, como na visão do usuário: o NPC ferido por lei do governador reage; numa lei da oposição contra o governador, os aliados defendem e os inimigos empurram.
+3. **Líder do governo.** É só mais um ator, com peso `Y` maior, sem regra à parte. A DIR-01 **não espera** a etapa 4; a etapa 4 parte deste ADR.
+4. **Executor do atentado.** Na v1, um **conjunto fixo do seed** ("gente que faz esse serviço"), contratado via intermediário com rastro, porque é mais controlável e calibrável (§6.3 item 6). O recrutamento de cidadão comum por temperamento e aperto fica como evolução registrada, atrás de flag (`LW_DIR_RECRUIT_CITIZENS`, padrão `false`).
+5. **Job de mundo.** Aceito o cidadão técnico do diretor, como as outras instituições: o `pol_select` roda com o `citizen_id` dele.
+6. **Calibração (DIR-06).** Metas aceitas: 1 a 4 atos por dia virtual; no máximo 2 campanhas no N3 ou acima ao mesmo tempo; no máximo 1 conspiração a cada 8 semanas virtuais; aprovação dos projetos do governador entre 40% e 80% com o diretor ligado.
+7. **Contingenciamento.** Em desenvolvimento no branch `feat/contingenciamento`; a tabela sai daquele PR. O gatilho do diretor usa o `caused_by` estável (`decree:<id>` ou `freeze:<id>`) e a área, ligado a um **evento de domínio**, nunca à tabela (§3.1).
 
 ## 20. Consequências
 
