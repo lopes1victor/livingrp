@@ -41,6 +41,9 @@ export const agrEnvSchema = z.object({
   // gatilho em pontos e o sorteio do freio no lugar de LW_AGR_LETHAL_P.
   LW_DIR_CONTRACT_P: num(40, 0, 100),
   LW_DIR_CONTRACT_LETHAL_P: num(0.5, 0, 1),
+  // A chave do atentado (o gatilho `contract` só vale com o diretor e o atentado ligados).
+  LW_DIR_ENABLED: bool.default(false),
+  LW_DIR_ATTACK_ENABLED: bool.default(false),
   // Capacidades da ponte (docs/CONTRACT.md, regra da v0.5: extensão nova = capacidade nomeada). A
   // cena só cria o comando com `confront` na lista (ADR 0013 §7, AGR-03).
   LW_BRIDGE_CAPABILITIES: z
@@ -108,6 +111,11 @@ export interface AggressionConfig {
    */
   contractP: number;
   contractLethalP: number;
+  /**
+   * LW_DIR_ENABLED e LW_DIR_ATTACK_ENABLED (DIR-05): o gatilho `contract` só vale com os dois ligados (a
+   * chave de desligar do operador para o contrato em curso, revisão do #136 B3).
+   */
+  contractEnabled: boolean;
   /** A ponte declara a capacidade `confront` (LW_BRIDGE_CAPABILITIES): `npc.confront`, `npc.combat`, `player.health_state`. */
   bridgeConfront: boolean;
   /** Semente do mundo (LW_POP_SEED): entra no sorteio de cada degrau. */
@@ -120,7 +128,7 @@ export interface AggressionConfig {
 
 export function loadAggressionConfig(env: Record<string, string | undefined>): AggressionConfig {
   const e = agrEnvSchema.parse(
-    Object.fromEntries(Object.entries(env).filter(([k, v]) => /^LW_(AGR_|BRIDGE_CAPABILITIES$|POP_SEED$|DIR_CONTRACT_P$|DIR_CONTRACT_LETHAL_P$)/.test(k) && v !== undefined && v !== '')),
+    Object.fromEntries(Object.entries(env).filter(([k, v]) => /^LW_(AGR_|BRIDGE_CAPABILITIES$|POP_SEED$|DIR_CONTRACT_P$|DIR_CONTRACT_LETHAL_P$|DIR_ENABLED$|DIR_ATTACK_ENABLED$)/.test(k) && v !== undefined && v !== '')),
   );
   return {
     enabled: e.LW_AGR_ENABLED,
@@ -148,6 +156,7 @@ export function loadAggressionConfig(env: Record<string, string | undefined>): A
     restitutionCents: e.LW_AGR_RESTITUTION_CENTS,
     contractP: e.LW_DIR_CONTRACT_P,
     contractLethalP: e.LW_DIR_CONTRACT_LETHAL_P,
+    contractEnabled: e.LW_DIR_ENABLED && e.LW_DIR_ATTACK_ENABLED,
     bridgeConfront: e.LW_BRIDGE_CAPABILITIES.includes(AGR_CAPABILITY),
     worldSeed: e.LW_POP_SEED,
     rel: loadRelConfig(env),

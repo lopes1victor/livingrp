@@ -1,9 +1,9 @@
 // Diretor político, DIR-05 (ADR 0015 §6.3): o atentado. POL_ORDER_ATTACK no N5 (só com
 // LW_DIR_ATTACK_ENABLED, a conspiração armada há 3 dias virtuais e 24 h reais, o aviso entregue, o
 // motivo forte, o executor do conjunto fixo e o dinheiro do mandante), o pagamento pelo ledger
-// (`dir_contract_pay`), as tentativas do executor (`pol_strike`: janela, escolta, DRIVE_TO a pé) e a
-// cena do ADR 0013 aberta pelo gatilho `contract`. Cobre DIR-T19, T20, T21, T22 e DIR-A3. Relógio
-// virtual e relógio REAL do teste; sem LLM, sem rede.
+// (`dir_contract_pay`), as tentativas do executor (`pol_strike`: janela, escolta, as duas pernas a pé) e
+// a cena do ADR 0013 aberta pelo gatilho `contract`. Cobre DIR-T19, T20, T21, T22, DIR-A3 e os bloqueios
+// da revisão do #136 (B1 a B4, R1 a R3). Relógio virtual e relógio REAL do teste; sem LLM, sem rede.
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -28,6 +28,7 @@ import { bindPlayerGovernor, CHIEF_PHONE, govOptions, proposeBill, seedGovernmen
 import { seedJusticeFacilities } from '../src/domain/justice/index.js';
 import { ensureOwnerAccount, issueFromWorld, postTransaction } from '../src/domain/ledger/index.js';
 import { attackRoom, payContract, strikeSpot } from '../src/domain/politics/attack.js';
+import { WALK_ARRIVE_RADIUS_M } from '../src/tasks/TaskEngine.js';
 import { DEFAULT_DIR_CONFIG, DIR_FORMULA, enqueueDirector, ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, type DirectorConfig, type DirOption } from '../src/domain/politics/index.js';
 import { CONTRACTORS, contractorId, contractorIds, ensureContractors } from '../src/domain/politics/contractors.js';
 import { chanceMilli, stepCampaign, type CampaignState } from '../src/domain/politics/rules.js';
@@ -73,7 +74,10 @@ describe('DIR-05: regra pura e configuração', () => {
       recruitCitizens: false,
     });
     const a = loadAggressionConfig({});
-    expect(a).toMatchObject({ enabled: false, contractP: 40, contractLethalP: 0.5 });
+    expect(a).toMatchObject({ enabled: false, contractP: 40, contractLethalP: 0.5, contractEnabled: false });
+    // A chave do gatilho `contract` (B3 da revisão do #136): o diretor E o atentado ligados.
+    expect(loadAggressionConfig({ LW_DIR_ATTACK_ENABLED: 'true' }).contractEnabled).toBe(false);
+    expect(loadAggressionConfig({ LW_DIR_ENABLED: 'true', LW_DIR_ATTACK_ENABLED: 'true' }).contractEnabled).toBe(true);
     expect(loadAggressionConfig({ LW_DIR_CONTRACT_P: '70', LW_DIR_CONTRACT_LETHAL_P: '0.25' })).toMatchObject({ contractP: 70, contractLethalP: 0.25 });
     // A escada da fatia continua no N4 sem a flag (o N5 só com LW_DIR_ATTACK_ENABLED).
     expect(DIR_FORMULA.maxLevel).toBe(4);
@@ -155,6 +159,7 @@ describe('DIR-T22: cena aberta por `contract`', () => {
     await seedJusticeFacilities(db.pool);
     agr = {
       ...loadAggressionConfig({ LW_AGR_ENABLED: 'true', LW_BRIDGE_CAPABILITIES: 'confront', LW_AGR_LETHAL_P: '0', LW_DIR_CONTRACT_P: '100', LW_DIR_CONTRACT_LETHAL_P: '1',
+        LW_DIR_ENABLED: 'true', LW_DIR_ATTACK_ENABLED: 'true',
         // Os tetos por NPC, par e dia folgados: só o teto semanal do ramo sem freio importa aqui.
         LW_AGR_NPC_COOLDOWN_H: '0', LW_AGR_PAIR_COOLDOWN_H: '0', LW_AGR_MAX_SCENES_PER_DAY: '9', LW_AGR_MAX_VS_PLAYER_PER_DAY: '9', LW_AGR_MIN_REAL_GAP_MIN: '0' }),
       realNowMs: () => real.t,
@@ -288,6 +293,7 @@ interface World {
   choose: Chooser;
   emitted: ConfrontCommand[];
   bills: number;
+  tasks: TaskEngine;
 }
 
 async function makeWorld(name: string): Promise<World> {
@@ -319,7 +325,10 @@ async function makeWorld(name: string): Promise<World> {
   expect(await ensureContractors(pool)).toBe(0);
 
   const real = { t: Date.now() };
-  const agr: AggressionConfig = { ...loadAggressionConfig({ LW_AGR_ENABLED: 'true', LW_BRIDGE_CAPABILITIES: 'patrol,confront' }), realNowMs: () => real.t };
+  const agr: AggressionConfig = {
+    ...loadAggressionConfig({ LW_AGR_ENABLED: 'true', LW_BRIDGE_CAPABILITIES: 'patrol,confront', LW_DIR_ENABLED: 'true', LW_DIR_ATTACK_ENABLED: 'true' }),
+    realNowMs: () => real.t,
+  };
   const cfg: DirectorConfig = {
     ...DEFAULT_DIR_CONFIG,
     enabled: true,
@@ -338,6 +347,7 @@ async function makeWorld(name: string): Promise<World> {
   const w = { db, pool, governor, vt: PLAY_VT, real, tick: 1n, cfg, agr, choose: () => null, emitted: [], bills: 0 } as unknown as World;
   const stamp = { peek: async () => w.vt, stamp: async () => w.vt } as unknown as VirtualClock;
   const tasks = new TaskEngine({ clock: stamp, logger: SILENT, density: new PhysicalDensity({ maxPerRegion: 1000 }) });
+  w.tasks = tasks;
   const emitter: ConfrontEmitter = { confront: async (_c, cmd) => void w.emitted.push(cmd) };
   w.svc = new ActivityService({
     pool,
@@ -361,7 +371,7 @@ async function cycle(w: World): Promise<void> {
 
 async function govBill(w: World): Promise<void> {
   const r = await withTransaction(w.pool, (c) =>
-    proposeBill(c, GOV, { citizenId: w.governor, title: `Imposto sobre consumo maior (${++w.bills})`, effects: consumption(2000 + w.bills * 100), at: w.vt, causedBy: `event:${randomUUID()}` }),
+    proposeBill(c, GOV, { citizenId: w.governor, title: `Imposto sobre consumo maior (${++w.bills})`, effects: consumption(Math.min(GOV.taxMaxBps, 2000 + w.bills * 100)), at: w.vt, causedBy: `event:${randomUUID()}` }),
   );
   if (!r.ok) throw new Error(`proposta recusada: ${r.reason}`);
 }
@@ -479,6 +489,43 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
         WHERE t.caused_by LIKE $1 ORDER BY e.amount_cents`,
       [`dir:${actId}%`],
     );
+
+  /** Dinheiro novo no domicílio do mandante (um contrato a mais). */
+  const fund = (tag: string) =>
+    issueFromWorld(w.pool, { idempotency_key: `test:dir05:funds:${tag}`, description: 'Fundos do teste', caused_by: 'seed:test:dir05', virtual_time: w.vt, account: { account_id: leaderAcc }, amount_cents: w.cfg.contractCents });
+
+  /** As pernas da tentativa n (espera, aproximação), na ordem do plano. */
+  const legsOf = async (actId: string, n: number) =>
+    (await w.pool.query<{ id: string; type: string; status: string; failure_reason: string | null; assignee_citizen_id: string; requester_citizen_id: string; caused_by: string; start_condition: unknown; params: Record<string, unknown> }>(
+      `SELECT id, type, status, failure_reason, assignee_citizen_id, requester_citizen_id, caused_by, start_condition, params FROM tasks
+        WHERE caused_by = $1 AND (params->'dir_strike'->>'n')::int = $2 ORDER BY chain_seq`,
+      [`dir:${actId}`, n],
+    )).rows;
+
+  /** O comando físico mais recente de uma tarefa (ou null). */
+  const cmdOf = async (taskId: string, type: string) =>
+    (await w.pool.query<{ payload: Record<string, unknown> }>(`SELECT payload FROM bridge_commands WHERE task_id = $1 AND type = $2 ORDER BY seq DESC LIMIT 1`, [taskId, type])).rows[0] ?? null;
+
+  /** Resultado ok de um comando físico, entregue ao motor de tarefas. */
+  const result = (taskId: string, command: 'npc.materialize' | 'npc.drive_to', data: Record<string, unknown> = {}) =>
+    withTransaction(w.pool, (c) => w.tasks.signal(c, taskId, { kind: 'command_result', command, status: 'ok', detail: null, data }, `test:${taskId}:${command}:ok`));
+
+  /** Um npc.entity.state do executor pela ingestão (os ganchos da atividade). */
+  const ingest = (npc: string, taskId: string, state: string, coords: { x: number; y: number; z: number }) =>
+    ingestEvents({ pool: w.pool, registry: w.events, logger: SILENT, clock: { peek: async () => w.vt, stamp: async () => w.vt } as never }, [
+      { id: randomUUID(), type: 'npc.entity.state', occurred_at: new Date().toISOString(), payload: { citizen_id: npc, task_id: taskId, state, coords, heading: 0 } },
+    ]);
+
+  /** A próxima tentativa (ou o fechamento) no dia virtual seguinte, com o governador a pé e visto. */
+  const nextDay = async () => {
+    w.vt = plus(w.vt, DAY);
+    await governorAt(w);
+    await w.pool.query(`UPDATE activity_jobs SET not_before = now() WHERE kind = 'pol_strike' AND status = 'pending'`);
+    await w.svc.worker.drain();
+  };
+
+  const statusOf = async (conspiracyId: string) =>
+    (await w.pool.query<{ status: string; ended_reason: string | null }>(`SELECT status, ended_reason FROM conspiracies WHERE id = $1`, [conspiracyId])).rows[0]!;
 
   beforeAll(async () => {
     w = await makeWorld('dir05_l');
@@ -634,7 +681,7 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
   let escortedAct = '';
   let escortedConspiracy = '';
 
-  it('DIR-T20: o contrato pago pelo ledger (domicílio → domicílio, soma zero, dir:<act>:contract, nada de sys:world); reentregue, não lança de novo', async () => {
+  it('DIR-T20 (R3): o contrato pago pelo ledger em duas pernas (mandante → intermediário → executor, soma zero, dir:<act>:contract, nada de sys:world); reentregue, não lança de novo', async () => {
     // A conspiração do teste anterior continua armada: com escolta viva, o executor nunca acha janela.
     const k = (await w.pool.query<{ id: string }>(`SELECT id FROM conspiracies WHERE status = 'armed'`)).rows[0]!;
     escortedConspiracy = k.id;
@@ -647,16 +694,28 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     await attackCycle();
     const act = (await attackAct(k.id))[0]!;
     escortedAct = act.id;
-    const p = act.option.params as { executor_id: string; cents: number };
+    const p = act.option.params as { executor_id: string; intermediary_id: string; cents: number };
     const tx = (await ledgerOf(act.id)).rows;
-    expect(tx).toHaveLength(2);
-    expect(new Set(tx.map((r) => r.id)).size).toBe(1);
+    expect(tx).toHaveLength(4);
+    const ids = [...new Set(tx.map((r) => r.id))];
+    expect(ids).toHaveLength(2);
     expect(tx.reduce((s, r) => s + Number(r.amount_cents), 0)).toBe(0);
-    expect(tx.every((r) => r.caused_by === `dir:${act.id}:contract` && r.idempotency_key === `dir:${act.id}:contract`)).toBe(true);
-    expect(tx[0]).toMatchObject({ account_id: leaderAcc, amount_cents: String(-p.cents) });
-    const execAcc = (await w.pool.query<{ owner_kind: string; owner_id: string }>(`SELECT owner_kind, owner_id FROM accounts WHERE id = $1`, [tx[1]!.account_id])).rows[0]!;
-    expect(execAcc.owner_kind).toBe('household');
-    expect((await w.pool.query(`SELECT 1 FROM household_members WHERE household_id = $1 AND citizen_id = $2`, [execAcc.owner_id, p.executor_id])).rowCount).toBe(1);
+    expect(tx.every((r) => r.caused_by === `dir:${act.id}:contract`)).toBe(true);
+    const ownerOf = async (account: string) => {
+      const a = (await w.pool.query<{ owner_kind: string; owner_id: string }>(`SELECT owner_kind, owner_id FROM accounts WHERE id = $1`, [account])).rows[0]!;
+      expect(a.owner_kind).toBe('household');
+      return (await w.pool.query<{ citizen_id: string }>(`SELECT citizen_id FROM household_members WHERE household_id = $1 AND left_at IS NULL`, [a.owner_id])).rows.map((r) => r.citizen_id);
+    };
+    // Perna 1 (chave dir:<ato>:contract): o mandante paga o intermediário, que fica com nada no fim.
+    const leg1 = tx.filter((r) => r.idempotency_key === `dir:${act.id}:contract`);
+    expect(leg1.map((r) => Number(r.amount_cents)).sort((a, b) => a - b)).toEqual([-p.cents, p.cents]);
+    expect(leg1.find((r) => Number(r.amount_cents) < 0)!.account_id).toBe(leaderAcc);
+    const midAcc = leg1.find((r) => Number(r.amount_cents) > 0)!.account_id;
+    expect(await ownerOf(midAcc)).toContain(p.intermediary_id);
+    // Perna 2 (chave dir:<ato>:contract:executor): o intermediário repassa ao executor.
+    const leg2 = tx.filter((r) => r.idempotency_key === `dir:${act.id}:contract:executor`);
+    expect(leg2.find((r) => Number(r.amount_cents) < 0)).toMatchObject({ account_id: midAcc, amount_cents: String(-p.cents) });
+    expect(await ownerOf(leg2.find((r) => Number(r.amount_cents) > 0)!.account_id)).toContain(p.executor_id);
     // Nenhuma emissão do mundo com causa do diretor.
     expect(
       await count(
@@ -665,12 +724,12 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
           WHERE a.code = 'sys:world' AND starts_with(t.caused_by, 'dir:')`,
       ),
     ).toBe(0);
-    const paid = (await w.pool.query<{ caused_by: string; detail: { transaction_id: string } }>(`SELECT caused_by, detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'paid'`, [k.id])).rows;
+    const paid = (await w.pool.query<{ caused_by: string; detail: { transaction_ids: string[]; intermediary: string } }>(`SELECT caused_by, detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'paid'`, [k.id])).rows;
     expect(paid).toHaveLength(1);
-    expect(paid[0]!.detail.transaction_id).toBe(tx[0]!.id);
+    expect(paid[0]!.detail).toMatchObject({ transaction_ids: [leg1[0]!.id, leg2[0]!.id], intermediary: p.intermediary_id });
     // O job reentregue (mesmo ato): nenhum lançamento novo, nenhum evento novo.
-    expect(await withTransaction(w.pool, (c) => payContract(c, { actId: act.id, at: w.vt }))).toBe('already_paid');
-    expect((await ledgerOf(act.id)).rows).toHaveLength(2);
+    expect(await withTransaction(w.pool, (c) => payContract(c, { actId: act.id, at: w.vt, cfg: w.cfg, agr: w.agr }))).toBe('already_paid');
+    expect((await ledgerOf(act.id)).rows).toHaveLength(4);
     expect(await count(w.pool, `SELECT count(*) AS n FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'paid'`, [k.id])).toBe(1);
     expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_strike' AND dedupe_key = $1`, [`pol_strike:${act.id}:1`])).toBe(1);
   });
@@ -724,7 +783,7 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     expect(w.emitted).toHaveLength(0);
   });
 
-  it('DIR-A3: sem escolta, o executor ganha o DRIVE_TO a pé, chega perto, recebe o gatilho `contract` e a cena do ADR 0013 começa pelo D1; a conspiração vira executed', async () => {
+  it('DIR-A3 (B4): sem escolta, o executor anda até o ponto escondido, conclui ali e segue a pé a posição viva do governador; o gatilho `contract` sai no fim da aproximação (sem salto), a cena do ADR 0013 começa pelo D1 e a conspiração vira executed', async () => {
     await w.pool.query(`UPDATE motorcades SET state = 'dissolved', ended_virtual = $1, end_reason = 'test' WHERE state = 'following'`, [w.vt]);
     const k = await arm();
     ripen();
@@ -732,33 +791,68 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     const act = (await attackAct(k.conspiracyId))[0]!;
     expect(act).toBeDefined();
     const p = act.option.params as { executor_id: string; intermediary_id: string };
-    // O pagamento e a 1ª tentativa: janela aberta, DRIVE_TO a pé até o ponto escondido.
+    // O pagamento e a 1ª tentativa: janela aberta, as duas pernas a pé.
     const strike = (await w.pool.query<{ detail: { n: number; dispatched: boolean; task_ids: string[] }; caused_by: string }>(
       `SELECT detail, caused_by FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'strike'`,
       [k.conspiracyId],
     )).rows;
     expect(strike).toHaveLength(1);
     expect(strike[0]).toMatchObject({ caused_by: `dir:${act.id}:strike:1`, detail: { n: 1, dispatched: true } });
-    const task = (await w.pool.query<{ id: string; type: string; assignee_citizen_id: string; requester_citizen_id: string; caused_by: string; params: Record<string, unknown> }>(
-      `SELECT id, type, assignee_citizen_id, requester_citizen_id, caused_by, params FROM tasks WHERE id = $1`,
-      [strike[0]!.detail.task_ids[0]],
-    )).rows[0]!;
-    expect(task).toMatchObject({ type: 'DRIVE_TO', assignee_citizen_id: p.executor_id, requester_citizen_id: w.governor, caused_by: `dir:${act.id}` });
-    expect(task.params).toMatchObject({ on_foot: true, dir_strike: { act_id: act.id, n: 1, intermediary: p.intermediary_id }, destination: { kind: 'live_position', citizenid: GOV_QBX } });
-    const spot = (task.params.destination as { coords: { x: number; y: number } }).coords;
+    const [wait, approach] = await legsOf(act.id, 1);
+    expect(strike[0]!.detail.task_ids).toEqual([wait!.id, approach!.id]);
+    expect(wait).toMatchObject({ type: 'DRIVE_TO', status: 'en_route', assignee_citizen_id: p.executor_id, requester_citizen_id: w.governor, caused_by: `dir:${act.id}` });
+    expect(wait!.params).toMatchObject({
+      on_foot: true,
+      complete_on_arrival: true,
+      dir_strike: { act_id: act.id, n: 1, intermediary: p.intermediary_id, leg: 'wait' },
+      destination: { kind: 'live_position', citizenid: GOV_QBX },
+    });
+    expect(approach).toMatchObject({ type: 'DRIVE_TO', status: 'pending', start_condition: { type: 'after_task', task_id: wait!.id, state: 'completed' } });
+    expect(approach!.params).toMatchObject({ on_foot: true, follow_requester: true, dir_strike: { leg: 'approach' } });
+    const spot = (wait!.params.destination as { coords: { x: number; y: number; z: number } }).coords;
     const d = Math.hypot(spot.x - GOV_POS.x, spot.y - GOV_POS.y);
     expect(d).toBeGreaterThanOrEqual(150 - 1e-6);
     expect(d).toBeLessThanOrEqual(450 + 1e-6);
+    // R1: o executor com telefone e o governador com telefone; mesmo assim, nenhum aviso da tarefa sai.
+    await w.pool.query(`UPDATE citizens SET phone_number = '5550500101' WHERE id = $1`, [p.executor_id]);
+    await w.pool.query(`UPDATE citizens SET phone_number = $2 WHERE id = $1 AND phone_number IS NULL`, [w.governor, GOV_PHONE]);
 
-    // Longe ainda (no ponto escondido): nenhum gatilho.
-    const ingest = (state: string, coords: { x: number; y: number; z: number }) =>
-      ingestEvents({ pool: w.pool, registry: w.events, logger: SILENT, clock: { peek: async () => w.vt, stamp: async () => w.vt } as never }, [
-        { id: randomUUID(), type: 'npc.entity.state', occurred_at: new Date().toISOString(), payload: { citizen_id: p.executor_id, task_id: task.id, state, coords, heading: 0 } },
-      ]);
-    await ingest('materialized', { ...spot, z: 30 });
+    // Perna 1: a ponte materializa o executor fora da vista e ele anda (on_foot) até o ponto escondido.
+    expect((await cmdOf(wait!.id, 'npc.materialize'))!.payload).toMatchObject({ citizen_id: p.executor_id, relevant_citizenid: GOV_QBX });
+    await result(wait!.id, 'npc.materialize');
+    const walk1 = (await cmdOf(wait!.id, 'npc.drive_to'))!.payload;
+    expect(walk1).toMatchObject({ on_foot: true, destination: spot, arrive_radius_m: WALK_ARRIVE_RADIUS_M });
+    expect(walk1.target_citizenid).toBeUndefined();
+    await ingest(p.executor_id, wait!.id, 'materialized', spot);
+    // No ponto (150–450 m): nenhum gatilho.
     expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_triggers WHERE npc_citizen_id = $1`, [p.executor_id])).toBe(0);
-    // A pé, chega perto do governador: o gatilho `contract` (P = LW_DIR_CONTRACT_P) e o agr_eval.
-    await ingest('arrived', { x: GOV_POS.x + 4, y: GOV_POS.y, z: 30 });
+
+    // Enquanto ele espera, o governador anda: a aproximação segue a posição viva, não a do despacho.
+    const govNow = { x: GOV_POS.x + 40, y: GOV_POS.y - 25, z: 30 };
+    await governorAt(w, govNow);
+    // Chegou ao ponto: a perna 1 conclui (sem aviso) e a 2 parte com a MESMA entidade (nenhum materialize novo).
+    await result(wait!.id, 'npc.drive_to');
+    const [wait2, approach2] = await legsOf(act.id, 1);
+    expect(wait2!.status).toBe('completed');
+    expect(approach2!.status).toBe('en_route');
+    expect(approach2!.params.physical).toBe('materialized');
+    expect(await cmdOf(approach!.id, 'npc.materialize')).toBeNull();
+    const walk2 = (await cmdOf(approach!.id, 'npc.drive_to'))!.payload;
+    expect(walk2).toMatchObject({ on_foot: true, target_citizenid: GOV_QBX, destination: govNow, arrive_radius_m: WALK_ARRIVE_RADIUS_M });
+    // A caminho (ainda no ponto): nada.
+    await ingest(p.executor_id, approach!.id, 'en_route', spot);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_triggers WHERE npc_citizen_id = $1`, [p.executor_id])).toBe(0);
+    // O fim da aproximação: o executor para no raio de chegada do governador, vindo do ponto (nada injetado
+    // colado nele: é onde a ponte o deixa, a WALK_ARRIVE_RADIUS_M do destino do npc.drive_to).
+    const dest = walk2.destination as { x: number; y: number; z: number };
+    const back = Math.hypot(spot.x - dest.x, spot.y - dest.y);
+    const end = {
+      x: dest.x + ((spot.x - dest.x) / back) * WALK_ARRIVE_RADIUS_M,
+      y: dest.y + ((spot.y - dest.y) / back) * WALK_ARRIVE_RADIUS_M,
+      z: dest.z,
+    };
+    await ingest(p.executor_id, approach!.id, 'arrived', end);
+    await result(approach!.id, 'npc.drive_to', { coords: end, parked: false, distance_m: WALK_ARRIVE_RADIUS_M });
     const trig = (await w.pool.query<{ kind: string; event_id: string; p_milli: number; target_ref: string; caused_by: string }>(
       `SELECT kind, event_id, p_milli, target_ref, caused_by FROM aggression_triggers WHERE npc_citizen_id = $1`,
       [p.executor_id],
@@ -773,8 +867,10 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     expect(scene[0]).toMatchObject({ step: 1, status: 'active', caused_by: `dir:${act.id}`, target_ref: `player:${GOV_QBX}` });
     // O D1 é o último aviso: o primeiro CONFRONT é a ameaça verbal.
     expect(w.emitted.map((c) => c.step)).toEqual(['verbal']);
-    // A aproximação (DRIVE_TO) foi encerrada pela cena.
-    expect((await w.pool.query<{ status: string }>(`SELECT status FROM tasks WHERE id = $1`, [task.id])).rows[0]!.status).toBe('failed');
+    // A aproximação foi encerrada pela cena; nenhum SMS das duas pernas (R1).
+    expect((await legsOf(act.id, 1)).map((t) => t.status)).toEqual(['completed', 'failed']);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM bridge_commands WHERE type = 'phone.send_message' AND task_id = ANY($1::uuid[])`, [[wait!.id, approach!.id]])).toBe(0);
+    const task = approach!;
     expect((await w.pool.query(`SELECT status, scene_id, ended_reason FROM conspiracies WHERE id = $1`, [k.conspiracyId])).rows[0]).toEqual({
       status: 'executed',
       scene_id: scene[0]!.id,
@@ -782,7 +878,7 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     });
     expect(await count(w.pool, `SELECT count(*) AS n FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'executed'`, [k.conspiracyId])).toBe(1);
     // Um gatilho por tentativa: o executor andando perto não dispara outro.
-    await ingest('arrived', { x: GOV_POS.x + 3, y: GOV_POS.y, z: 30 });
+    await ingest(p.executor_id, task.id, 'arrived', { x: GOV_POS.x + 3, y: GOV_POS.y, z: 30 });
     expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_triggers WHERE npc_citizen_id = $1`, [p.executor_id])).toBe(1);
     // Todo efeito com causa `dir:` leva a um ato.
     const acts = new Set((await w.pool.query<{ id: string }>('SELECT id FROM political_acts')).rows.map((r) => r.id));
@@ -800,5 +896,152 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     }
     // Nenhum job do diretor ou da agressão falhou no caminho.
     expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE status = 'dead' OR (last_error IS NOT NULL AND kind IN ('pol_eval', 'pol_strike', 'dir_contract_pay', 'agr_eval'))`)).toBe(0);
+    // Fecha a cena (o resultado da ponte não é o assunto aqui): os cenários B reusam o mundo.
+    await w.pool.query(`UPDATE aggression_scenes SET status = 'closed', closed_virtual = $2, outcome = 'done' WHERE id = $1`, [scene[0]!.id, w.vt]);
   });
+
+  it('B1: o contrato tem fim. Três tentativas despachadas sem gatilho e o fechamento do dia seguinte aborta com `expired` (cancelando a aproximação aberta); fora da aproximação o executor perto do governador não dispara nada; nenhum SMS das pernas (R1)', async () => {
+    await fund('b1');
+    const k = await arm();
+    ripen();
+    await attackCycle();
+    const act = (await attackAct(k.conspiracyId))[0]!;
+    const exec = (act.option.params as { executor_id: string }).executor_id;
+    expect(await statusOf(k.conspiracyId)).toEqual({ status: 'contracted', ended_reason: null });
+    // R1: com telefone dos dois lados, a perna que vence o prazo (falha com aviso) não manda SMS.
+    await w.pool.query(`UPDATE citizens SET phone_number = '5550500102' WHERE id = $1`, [exec]);
+    const [wait1] = await legsOf(act.id, 1);
+    await withTransaction(w.pool, (c) => w.tasks.signal(c, wait1!.id, { kind: 'deadline' }, `test:${wait1!.id}:deadline`));
+    expect((await legsOf(act.id, 1)).map((t) => t.status)).toEqual(['failed', 'cancelled']);
+    // B1 (a): sem perna aberta, o executor é só um morador: perto do governador, nenhum gatilho.
+    await ingest(exec, wait1!.id, 'materialized', { x: GOV_POS.x + 2, y: GOV_POS.y, z: 30 });
+    expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_triggers WHERE npc_citizen_id = $1 AND starts_with(event_id, $2)`, [exec, `dir:${act.id}:`])).toBe(0);
+    // 2ª tentativa no dia seguinte: despacha e vence também.
+    await nextDay();
+    const [wait2] = await legsOf(act.id, 2);
+    expect(wait2!.status).toBe('en_route');
+    await withTransaction(w.pool, (c) => w.tasks.signal(c, wait2!.id, { kind: 'deadline' }, `test:${wait2!.id}:deadline`));
+    // 3ª (a última): despacha; a aproximação fica aberta.
+    await nextDay();
+    expect((await legsOf(act.id, 3)).map((t) => t.status)).toEqual(['en_route', 'pending']);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE dedupe_key = $1 AND status = 'pending'`, [`pol_strike:${act.id}:4`])).toBe(1);
+    // B1 (b): o fechamento no dia seguinte: cancela a aproximação e aborta com `expired`.
+    await nextDay();
+    expect(await statusOf(k.conspiracyId)).toEqual({ status: 'aborted', ended_reason: 'expired' });
+    const aborted = (await w.pool.query<{ caused_by: string; detail: Record<string, unknown> }>(`SELECT caused_by, detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'aborted'`, [k.conspiracyId])).rows;
+    expect(aborted).toEqual([{ caused_by: `dir:${act.id}:strike:4`, detail: { reason: 'expired', act_id: act.id, tries: 3, cancelled: 2 } }]);
+    const legs3 = await legsOf(act.id, 3);
+    expect(legs3.map((t) => t.status)).toEqual(['cancelled', 'cancelled']);
+    expect(legs3[0]!.failure_reason).toBe('contract_ended');
+    expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_strike' AND status = 'pending'`)).toBe(0);
+    // conspiracies_one_active livre: nenhuma conspiração ativa no mundo.
+    expect(await count(w.pool, `SELECT count(*) AS n FROM conspiracies WHERE status IN ('forming', 'armed', 'contracted')`)).toBe(0);
+    // R1: nenhum SMS de nenhuma perna (o prazo da 1ª e da 2ª, o cancelamento da 3ª).
+    expect(await count(w.pool, `SELECT count(*) AS n FROM bridge_commands b JOIN tasks t ON t.id = b.task_id WHERE b.type = 'phone.send_message' AND t.caused_by = $1`, [`dir:${act.id}`])).toBe(0);
+    expect(w.emitted).toHaveLength(1);
+  });
+
+  it('B2 e B3: a comitiva chamada depois do despacho barra a cena na chegada do executor (e no agr_eval); com a chave desligada no meio do contrato pago, a aproximação para e a tentativa seguinte aborta com `disabled`', async () => {
+    await fund('b2');
+    const k = await arm();
+    ripen();
+    await attackCycle();
+    const act = (await attackAct(k.conspiracyId))[0]!;
+    const exec = (act.option.params as { executor_id: string }).executor_id;
+    const [wait, approach] = await legsOf(act.id, 1);
+    await result(wait!.id, 'npc.materialize');
+    await result(wait!.id, 'npc.drive_to');
+    expect((await legsOf(act.id, 1)).map((t) => t.status)).toEqual(['completed', 'en_route']);
+    // O chefe avisou; o governador chama a comitiva DEPOIS do despacho.
+    const rule = (await w.pool.query<{ id: string }>(`SELECT id FROM gov_escort_rules ORDER BY id DESC LIMIT 1`)).rows[0]!;
+    const motorcade = randomUUID();
+    await w.pool.query(
+      `INSERT INTO motorcades (id, principal_office, leader_citizen_id, requester_citizen_id, chief_citizen_id, chain_task_ids, week, rules_id, budget_cents, cars, state, caused_by, created_virtual)
+       VALUES ($1, 'state.governor', $2, $3, $2, ARRAY[$4::uuid], '2027-W02', $5, 0, 1, 'following', 'test:dir05', $6)`,
+      [motorcade, STAFF_IDS.chief, w.governor, randomUUID(), rule.id, w.vt],
+    );
+    // O executor chega ao fim da aproximação: com a comitiva viva, nenhum gatilho, a tentativa fica
+    // bloqueada (uma vez) e ele desiste (a perna é cancelada e a entidade sai).
+    const dest = (await cmdOf(approach!.id, 'npc.drive_to'))!.payload.destination as { x: number; y: number; z: number };
+    const end = { x: dest.x + WALK_ARRIVE_RADIUS_M, y: dest.y, z: dest.z };
+    await ingest(exec, approach!.id, 'arrived', end);
+    await ingest(exec, approach!.id, 'arrived', end);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_triggers WHERE npc_citizen_id = $1 AND starts_with(event_id, $2)`, [exec, `dir:${act.id}:`])).toBe(0);
+    const late = (await w.pool.query<{ detail: Record<string, unknown>; caused_by: string }>(
+      `SELECT detail, caused_by FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'strike' AND detail ? 'late'`,
+      [k.conspiracyId],
+    )).rows;
+    expect(late).toEqual([{ detail: { n: 1, blocked_reason: 'escorted', late: true }, caused_by: `dir:${act.id}:strike:1` }]);
+    const legs1 = await legsOf(act.id, 1);
+    expect(legs1.map((t) => [t.status, t.failure_reason])).toEqual([
+      ['completed', null],
+      ['cancelled', 'contract_ended'],
+    ]);
+    expect(await cmdOf(approach!.id, 'npc.dematerialize')).not.toBeNull();
+    // Um gatilho registrado antes da comitiva chegar também para no agr_eval: a cena nem abre.
+    await withTransaction(w.pool, (c) =>
+      registerTrigger(c, w.agr, { npcId: exec, targetRef: `player:${GOV_QBX}`, kind: 'contract', eventId: `dir:${act.id}:strike:1`, p: w.agr.contractP, virtualTime: w.vt, causedBy: `dir:${act.id}` }),
+    );
+    await w.svc.worker.drain();
+    const ev = (await w.pool.query<{ action: string; blocked_reason: string; inputs: { protected?: string } }>(
+      `SELECT action, blocked_reason, inputs FROM aggression_evaluations WHERE npc_citizen_id = $1 ORDER BY seq DESC LIMIT 1`,
+      [exec],
+    )).rows[0]!;
+    expect(ev).toMatchObject({ action: 'blocked', blocked_reason: 'protected_state', inputs: { protected: 'escorted' } });
+    expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_scenes WHERE npc_citizen_id = $1 AND caused_by = $2`, [exec, `dir:${act.id}`])).toBe(0);
+
+    // A comitiva se desfaz; a 2ª tentativa, no dia seguinte, despacha as pernas de novo.
+    await w.pool.query(`UPDATE motorcades SET state = 'dissolved', ended_virtual = $2, end_reason = 'test' WHERE id = $1`, [motorcade, w.vt]);
+    await nextDay();
+    const [wait2] = await legsOf(act.id, 2);
+    expect(wait2!.status).toBe('en_route');
+    // B3: o operador desliga o atentado (LW_DIR_ATTACK_ENABLED=false) no meio do contrato pago. No
+    // próximo sinal do executor, a aproximação para (R2) e nada dispara, mesmo perto do governador.
+    w.cfg.attackEnabled = false;
+    w.agr.contractEnabled = false;
+    try {
+      await ingest(exec, wait2!.id, 'materialized', { x: GOV_POS.x + 2, y: GOV_POS.y, z: 30 });
+      expect((await legsOf(act.id, 2)).map((t) => [t.status, t.failure_reason])).toEqual([
+        ['cancelled', 'contract_ended'],
+        ['cancelled', 'predecessor_failed'],
+      ]);
+      expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_triggers WHERE npc_citizen_id = $1 AND event_id = $2`, [exec, `dir:${act.id}:strike:2`])).toBe(0);
+      // A tentativa seguinte aborta com `disabled` (o dinheiro já pago fica onde está, sem lançamento novo).
+      await nextDay();
+      expect(await statusOf(k.conspiracyId)).toEqual({ status: 'aborted', ended_reason: 'disabled' });
+      const aborted = (await w.pool.query<{ detail: Record<string, unknown> }>(`SELECT detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'aborted'`, [k.conspiracyId])).rows;
+      expect(aborted).toEqual([
+        { detail: { reason: 'disabled', act_id: act.id, tries: 3, cancelled: 0, dir_enabled: true, attack_enabled: false, agr_enabled: true, bridge_confront: true } },
+      ]);
+      expect((await ledgerOf(act.id)).rows).toHaveLength(4);
+      expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_strike' AND status = 'pending'`)).toBe(0);
+    } finally {
+      w.cfg.attackEnabled = true;
+      w.agr.contractEnabled = true;
+    }
+    expect(w.emitted).toHaveLength(1);
+  });
+
+  it('B3: a chave desligada entre a ordem e o pagamento: aborted `disabled`, nenhum lançamento, nenhum pol_strike', async () => {
+    await fund('b3');
+    const k = await arm();
+    ripen();
+    await govBill(w);
+    w.choose = orderAttack;
+    await governorAt(w);
+    await withTransaction(w.pool, (c) => enqueueDirector({ client: c, virtualTime: w.vt, causedBy: `tick:test:${w.tick}`, tickNo: w.tick++ }, w.cfg, TIMEOUTS));
+    await runUntil(w, async () => (await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'dir_contract_pay' AND status = 'pending'`)) > 0);
+    const act = (await attackAct(k.conspiracyId))[0]!;
+    w.cfg.attackEnabled = false;
+    try {
+      await w.svc.worker.drain();
+    } finally {
+      w.cfg.attackEnabled = true;
+    }
+    expect(await statusOf(k.conspiracyId)).toEqual({ status: 'aborted', ended_reason: 'disabled' });
+    expect((await ledgerOf(act.id)).rows).toHaveLength(0);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_strike' AND caused_by = $1`, [`dir:${act.id}`])).toBe(0);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM tasks WHERE caused_by = $1`, [`dir:${act.id}`])).toBe(0);
+  });
+
 });

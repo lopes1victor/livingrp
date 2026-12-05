@@ -4,7 +4,7 @@ import type { Pool, PoolClient } from '../db.js';
 import type { AiBudget } from '../domain/agent/budget/AiBudget.js';
 import type { EventHandlerRegistry, StoredEvent } from '../events/registry.js';
 import { maybeEncounter, guarded, registerTrigger } from '../domain/aggression/triggers.js';
-import { contractStrikeOf } from '../domain/politics/attack.js';
+import { blockLateEscort, cancelStrikeTasks, contractStrikeOf } from '../domain/politics/attack.js';
 import { playersNear } from '../domain/aggression/context.js';
 import { readPair } from '../domain/relations/repository.js';
 import type { ActivityConfig } from './config.js';
@@ -113,10 +113,8 @@ export class ActivityService {
         const cause = `event:${e.id}`;
         this.record(await promoteToC(ctx.client, p.citizen_id, cause, vt, cfg), p.citizen_id, cause);
         // Gatilho `encounter` da agressão (ADR 0013 §4.2): o NPC chega perto de quem ele odeia.
-        if (cfg.agr.enabled) {
-          await this.encounter(ctx.client, e.id, p.citizen_id, p.coords, vt);
-          await this.contract(ctx.client, p.citizen_id, vt);
-        }
+        if (cfg.agr.enabled) await this.encounter(ctx.client, e.id, p.citizen_id, p.coords, vt);
+        await this.contract(ctx.client, p.citizen_id, vt);
       } else if (p.state === 'dematerialized') {
         // Não rebaixa na hora: a relevância (com histerese) decide (§4.2).
         await ctx.client.query(
@@ -130,22 +128,35 @@ export class ActivityService {
       } else {
         await touchSignal(ctx.client, p.citizen_id, vt);
         // O executor contratado se aproximando a pé (cada sinal com posição confere a distância).
-        if (cfg.agr.enabled && p.state !== 'left_relevance' && p.state !== 'ped_dead') await this.contract(ctx.client, p.citizen_id, vt);
+        if (p.state !== 'left_relevance' && p.state !== 'ped_dead') await this.contract(ctx.client, p.citizen_id, vt);
       }
     });
   }
 
   /**
-   * Gatilho `contract` (ADR 0015 §6.3, DIR-05): o NPC é o executor de uma conspiração `contracted` com
-   * tentativa despachada e chegou perto do governador. O `registerTrigger` confere a distância
-   * (LW_AGR_TRIGGER_RADIUS_M) e enfileira o agr_eval; a cena é a do ADR 0013, sem regra nova.
-   * Um gatilho por tentativa (o evento é `dir:<ato>:strike:<n>`). Falha nunca derruba o evento.
+   * Gatilho `contract` (ADR 0015 §6.3, DIR-05): o NPC é o executor de uma conspiração `contracted`, com
+   * uma perna da tentativa mais recente aberta, e chegou perto do governador. O `registerTrigger`
+   * confere a distância (LW_AGR_TRIGGER_RADIUS_M) e enfileira o agr_eval; a cena é a do ADR 0013, sem
+   * regra nova. Um gatilho por tentativa (o evento é `dir:<ato>:strike:<n>`). Antes dele (revisão do
+   * #136): com a chave do atentado desligada (LW_DIR_ENABLED, LW_DIR_ATTACK_ENABLED, LW_AGR_ENABLED ou a
+   * capacidade `confront`), o executor para de andar (B3); com a comitiva viva, desiste da tentativa
+   * (B2). Falha nunca derruba o evento.
    */
   private async contract(client: PoolClient, npcId: string, vt: Date): Promise<void> {
     const agr = this.deps.cfg.agr;
     await guarded(client, this.deps.logger, async () => {
       const strike = await contractStrikeOf(client, npcId);
       if (!strike) return;
+      const tasks = this.deps.agr?.tasks;
+      if (!agr.enabled || !agr.bridgeConfront || !agr.contractEnabled) {
+        const cancelled = await cancelStrikeTasks(client, { tasks, actId: strike.actId, causedBy: `dir:${strike.actId}:strike:${strike.n}:disabled` });
+        this.deps.logger.info({ act_id: strike.actId, n: strike.n, citizen_id: npcId, cancelled }, 'diretor: atentado desligado; a aproximação parou');
+        return;
+      }
+      if (await blockLateEscort(client, { strike, npcId, tasks, at: vt })) {
+        this.deps.logger.info({ act_id: strike.actId, n: strike.n, citizen_id: npcId }, 'diretor: comitiva viva na chegada do executor; tentativa bloqueada');
+        return;
+      }
       const q = (await client.query<{ q: string | null }>(`SELECT qbox_citizenid AS q FROM citizens WHERE id = $1::uuid`, [strike.targetRef.slice('citizen:'.length)])).rows[0]?.q;
       if (!q) return;
       await registerTrigger(client, agr, {

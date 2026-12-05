@@ -722,7 +722,7 @@ export async function runDirContractPay(worker: WorkerLike, job: JobRow, deps: P
     withTransaction(deps.pool, async (client) => {
       await client.query(DIR_WORLD_LOCK);
       const { actId } = actOfKey(job.dedupe_key);
-      const r = await payContract(client, { actId, at: deps.clock.now() });
+      const r = await payContract(client, { actId, at: deps.clock.now(), cfg: deps.politics.cfg, agr: deps.politics.agr });
       await worker.finish(client, job.id, 'done');
       deps.log.info({ act_id: actId, result: r }, 'diretor: pagamento do contrato');
       return 'done' as const;
@@ -730,7 +730,7 @@ export async function runDirContractPay(worker: WorkerLike, job: JobRow, deps: P
   );
 }
 
-/** Uma tentativa do executor (DIR-T21): janela, escolta e o DRIVE_TO a pé. */
+/** Uma tentativa do executor (DIR-T21): janela, escolta e as duas pernas a pé; ou o fechamento do contrato. */
 export async function runPolStrike(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps): Promise<JobResult> {
   return guarded(worker, job, () =>
     withTransaction(deps.pool, async (client) => {
@@ -745,6 +745,7 @@ export async function runPolStrike(worker: WorkerLike, job: JobRow, deps: Politi
       const contact = await governorContact(client);
       const r = await runStrike(client, {
         cfg: deps.politics.cfg,
+        agr: deps.politics.agr,
         tasks: deps.politics.tasks,
         actId,
         n,
@@ -760,7 +761,9 @@ export async function runPolStrike(worker: WorkerLike, job: JobRow, deps: Politi
           ? { reason: r.reason, aborted: r.aborted, warning: r.warning !== null }
           : r.result === 'dispatched'
             ? { task_ids: r.taskIds }
-            : {};
+            : r.result === 'disabled' || r.result === 'expired'
+              ? { cancelled: r.cancelled }
+              : {};
       deps.log.info({ act_id: actId, n, result: r.result, ...extra }, 'diretor: tentativa do executor');
       return 'done' as const;
     }),

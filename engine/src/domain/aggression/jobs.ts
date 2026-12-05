@@ -7,6 +7,7 @@ import type { Logger } from 'pino';
 import type { PoolClient } from '../../db.js';
 import type { Signal } from '../../tasks/stateMachine.js';
 import type { InsertPlanInput } from '../../tasks/TaskEngine.js';
+import { ESCORT_ACTIVE } from '../government/escort.js';
 import { markContractScene } from '../politics/conspiracy.js';
 import { writeMemory } from '../memory/index.js';
 import { stableUuid } from '../population/random.js';
@@ -149,6 +150,17 @@ export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string }
 
   const prot = await protectedState(client, cfg, npcId, target);
   if (prot.reason) return blocked('protected_state', { protected: prot.reason });
+  // Cena encomendada ainda fechada (revisão do #136): com a chave do atentado desligada (B3) ou a
+  // comitiva do governador viva (B2, ADR 0015 §6.3: "a cena nem abre"), não abre. Gatilho registrado
+  // antes da comitiva chegar também para aqui.
+  if (contract && !scene) {
+    if (!cfg.contractEnabled || !cfg.bridgeConfront) return blocked('contract_disabled');
+    const escort = await client.query(
+      `SELECT 1 FROM motorcades WHERE requester_citizen_id = $1 AND state = ANY($2::text[]) LIMIT 1`,
+      [target.citizenId, [...ESCORT_ACTIVE]],
+    );
+    if ((escort.rowCount ?? 0) > 0) return blocked('protected_state', { protected: 'escorted' });
+  }
 
   const near = await nearness(client, npcId, target, cfg.triggerRadiusM);
   if (!near.near || !near.npc) {

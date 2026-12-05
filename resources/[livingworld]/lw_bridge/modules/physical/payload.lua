@@ -146,6 +146,9 @@ function M.drive_to(p)
     out.park = p.park
     if p.timeout_s ~= nil and not num(p.timeout_s, 5, 3600) then return nil, 'invalid_timeout_s' end
     out.timeout_s = p.timeout_s
+    -- extensão confront (DIR-05): o ped sem carro anda (modules/physical/walk.lua)
+    if p.on_foot ~= nil and type(p.on_foot) ~= 'boolean' then return nil, 'invalid_payload' end
+    out.on_foot = p.on_foot == true or nil
     return out
 end
 

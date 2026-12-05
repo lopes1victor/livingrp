@@ -196,30 +196,110 @@ export async function attackRoom(
 export const contractPayKey = (actId: string) => `dir_contract_pay:${actId}`;
 export const strikeKey = (actId: string, n: number) => `pol_strike:${actId}:${n}`;
 
-/** Enfileira a tentativa n do executor (ids estáveis; reenfileirar não duplica). */
+/**
+ * Enfileira a tentativa n do executor (ids estáveis; reenfileirar não duplica). O índice
+ * `activity_jobs_one_pending_per_kind` admite um `pol_strike` pendente por cidadão: o que sobrou de um
+ * contrato que já acabou (a tentativa seguinte de uma conspiração executada ou abortada, que só daria
+ * `stale`) sai como `skipped` antes, senão o executor recontratado perderia a tentativa calado. Se ainda
+ * assim a tentativa não entrar, é erro (o contrato ficaria sem fim).
+ */
 async function enqueueStrike(client: Q, contract: Contract, n: number, virtualTime: Date): Promise<void> {
+  const key = strikeKey(contract.act_id, n);
+  await client.query(
+    `UPDATE activity_jobs j SET status = 'skipped', finished_at = now()
+      WHERE j.citizen_id = $1 AND j.kind = 'pol_strike' AND j.status = 'pending' AND j.dedupe_key <> $2
+        AND NOT EXISTS (SELECT 1 FROM conspiracy_events e JOIN conspiracies k ON k.id = e.conspiracy_id
+                         WHERE e.kind = 'contracted' AND k.status = 'contracted'
+                           AND starts_with(j.dedupe_key, 'pol_strike:' || (e.detail->>'act_id') || ':'))`,
+    [contract.executor_citizen_id, key],
+  );
   await client.query(
     `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
      VALUES ($1, $2, 'pol_strike', $3, $4) ON CONFLICT DO NOTHING`,
-    [strikeKey(contract.act_id, n), contract.executor_citizen_id, virtualTime, `dir:${contract.act_id}`],
+    [key, contract.executor_citizen_id, virtualTime, `dir:${contract.act_id}`],
   );
+  const ok = await client.query(`SELECT 1 FROM activity_jobs WHERE dedupe_key = $1`, [key]);
+  if ((ok.rowCount ?? 0) === 0) throw new Error(`diretor: ${key} não entrou na fila (outro pol_strike pendente do executor)`);
 }
 
-export type PayResult = 'paid' | 'already_paid' | 'no_funds' | 'stale';
+export type PayResult = 'paid' | 'already_paid' | 'no_funds' | 'stale' | 'disabled';
 
 /**
- * O pagamento do contrato (§6.3 item 7), depois do COMMIT da avaliação: pelo ledger, do domicílio do
- * mandante ao do executor, com `caused_by = dir:<ato>:contract` e a chave `dir:<ato>:contract` (nenhum
- * dinheiro criado). Sem saldo, a conspiração aborta (`no_funds`) e nenhum `pol_strike` nasce. Reentregue,
- * não lança de novo (o evento `paid` e a chave do ledger). O chamador pegou a advisory `dir:world`.
+ * A chave do atentado (revisão do #136, B3): o diretor e o atentado ligados (LW_DIR_ENABLED e
+ * LW_DIR_ATTACK_ENABLED), a agressão ligada (LW_AGR_ENABLED) e a ponte com `confront`. Devolve null com
+ * tudo ligado; senão, o retrato das chaves (vai no detalhe do aborto `disabled`).
  */
-export async function payContract(client: PoolClient, input: { actId: string; at: Date }): Promise<PayResult> {
+export function attackSwitchOff(
+  cfg: Pick<DirectorConfig, 'enabled' | 'attackEnabled'>,
+  agr: Pick<AggressionConfig, 'enabled' | 'bridgeConfront'> | undefined,
+): Record<string, boolean> | null {
+  const s = { dir_enabled: cfg.enabled, attack_enabled: cfg.attackEnabled, agr_enabled: agr?.enabled ?? false, bridge_confront: agr?.bridgeConfront ?? false };
+  return Object.values(s).every(Boolean) ? null : s;
+}
+
+/** A comitiva do governador está viva (ESCORT_ACTIVE)? Com ela por perto, a cena nem abre (§6.3). */
+export async function governorEscorted(client: Q, governorId: string): Promise<boolean> {
+  const r = await client.query(`SELECT 1 FROM motorcades WHERE requester_citizen_id = $1 AND state = ANY($2::text[]) LIMIT 1`, [governorId, [...ESCORT_ACTIVE]]);
+  return (r.rowCount ?? 0) > 0;
+}
+
+/** As pernas ainda abertas das tentativas do ato (só as da tentativa n, com n), na ordem do plano. */
+export async function openStrikeTasks(client: Q, actId: string, n?: number): Promise<string[]> {
+  const { rows } = await client.query<{ id: string }>(
+    `SELECT id FROM tasks
+      WHERE caused_by = $1 AND params ? 'dir_strike' AND ($2::int IS NULL OR (params->'dir_strike'->>'n')::int = $2)
+        AND status NOT IN ('completed', 'failed', 'cancelled')
+      ORDER BY chain_seq NULLS FIRST, created_at, id`,
+    [`dir:${actId}`, n ?? null],
+  );
+  return rows.map((r) => r.id);
+}
+
+/**
+ * O executor para de andar (R2 da revisão do #136): as pernas abertas do ato (ou da tentativa n) são
+ * canceladas com `contract_ended` (a perna com entidade no mundo manda o npc.dematerialize). Sem o
+ * motor de tarefas montado, nada a cancelar daqui (o prazo de 2 h encerra a perna).
+ */
+export async function cancelStrikeTasks(
+  client: PoolClient,
+  input: { tasks: Pick<AgrTaskPort, 'signal'> | undefined; actId: string; causedBy: string; n?: number },
+): Promise<number> {
+  if (!input.tasks) return 0;
+  const ids = await openStrikeTasks(client, input.actId, input.n);
+  for (const id of ids) await input.tasks.signal(client, id, { kind: 'cancel', reason: 'contract_ended' }, input.causedBy);
+  return ids.length;
+}
+
+/**
+ * O pagamento do contrato (§6.3 itens 6 e 7), depois do COMMIT da avaliação: pelo ledger, em duas pernas
+ * com `caused_by = dir:<ato>:contract` (o contrato passa pelo intermediário): do domicílio do mandante
+ * ao do intermediário (chave `dir:<ato>:contract`) e dele ao do executor (chave
+ * `dir:<ato>:contract:executor`). Nenhum dinheiro criado. Sem saldo, a conspiração aborta (`no_funds`)
+ * e nenhum `pol_strike` nasce. Com a chave do atentado desligada, aborta (`disabled`) sem pagar.
+ * Reentregue, não lança de novo (o evento `paid` e as chaves do ledger). O chamador pegou a advisory
+ * `dir:world`.
+ */
+export async function payContract(
+  client: PoolClient,
+  input: {
+    actId: string;
+    at: Date;
+    cfg: Pick<DirectorConfig, 'enabled' | 'attackEnabled'>;
+    agr: Pick<AggressionConfig, 'enabled' | 'bridgeConfront'> | undefined;
+  },
+): Promise<PayResult> {
   const contract = await contractOf(client, input.actId);
   if (!contract) return 'stale';
   const cause = `dir:${input.actId}`;
-  await lockCitizens(client, [contract.leader_citizen_id, contract.executor_citizen_id]);
+  const people = [contract.leader_citizen_id, contract.intermediary_citizen_id, contract.executor_citizen_id];
+  await lockCitizens(client, people);
   const c = await lockConspiracy(client, contract.conspiracy_id);
   if (!c || c.status !== 'contracted') return 'stale';
+  const off = attackSwitchOff(input.cfg, input.agr);
+  if (off) {
+    await abortConspiracy(client, { conspiracyId: c.id, reason: 'disabled', detail: { act_id: input.actId, ...off }, at: input.at, causedBy: `${cause}:contract` });
+    return 'disabled';
+  }
   if (await hasEvent(client, c.id, 'paid')) {
     await enqueueStrike(client, contract, 1, input.at);
     return 'already_paid';
@@ -228,34 +308,47 @@ export async function payContract(client: PoolClient, input: { actId: string; at
   const { rows } = await client.query<{ citizen_id: string; id: string }>(
     `SELECT DISTINCT ON (m.citizen_id) m.citizen_id, h.id FROM household_members m JOIN households h ON h.id = m.household_id
       WHERE m.citizen_id = ANY($1::uuid[]) AND m.left_at IS NULL ORDER BY m.citizen_id, h.id`,
-    [[contract.leader_citizen_id, contract.executor_citizen_id]],
+    [people],
   );
   const hhOf = new Map(rows.map((r) => [r.citizen_id, r.id]));
   const leaderHh = hhOf.get(contract.leader_citizen_id);
+  const midHh = hhOf.get(contract.intermediary_citizen_id);
   const execHh = hhOf.get(contract.executor_citizen_id);
   const abort = async (reason: string, detail: Record<string, unknown>) => {
     await abortConspiracy(client, { conspiracyId: c.id, reason, detail: { act_id: input.actId, ...detail }, at: input.at, causedBy: `${cause}:contract` });
   };
-  if (!leaderHh || !execHh || leaderHh === execHh) {
-    await abort(leaderHh ? 'no_executor' : 'no_funds', { household: leaderHh ? 'executor' : 'leader' });
+  if (!leaderHh || !midHh || !execHh || new Set([leaderHh, midHh, execHh]).size < 3) {
+    await abort(leaderHh ? 'no_executor' : 'no_funds', { household: !leaderHh ? 'leader' : !midHh ? 'intermediary' : !execHh ? 'executor' : 'shared' });
     return 'no_funds';
   }
-  await client.query('SELECT id FROM households WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [[leaderHh, execHh]]);
+  await client.query('SELECT id FROM households WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [[leaderHh, midHh, execHh]]);
   const from = await ensureOwnerAccount(client, { owner_kind: 'household', owner_id: leaderHh });
+  const mid = await ensureOwnerAccount(client, { owner_kind: 'household', owner_id: midHh });
   const to = await ensureOwnerAccount(client, { owner_kind: 'household', owner_id: execHh });
-  await client.query('SELECT id FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [[from.id, to.id]]);
+  await client.query('SELECT id FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [[from.id, mid.id, to.id]]);
   const available = Number((await client.query<{ a: string }>('SELECT lw_account_available_cents($1) AS a', [from.id])).rows[0]!.a);
   if (available < contract.cents) {
     await abort('no_funds', { cents: contract.cents });
     return 'no_funds';
   }
-  const tx = await postTransaction(client, {
+  // Duas pernas, a mesma causa: o mandante paga o intermediário e ele repassa ao executor (§6.3 item 6).
+  const toMid = await postTransaction(client, {
     idempotency_key: `${cause}:contract`,
-    description: 'Contrato do atentado (pago pelo intermediário)',
+    description: 'Contrato do atentado (o mandante paga o intermediário)',
     caused_by: `${cause}:contract`,
     virtual_time: input.at,
     entries: [
       { account_id: from.id, amount_cents: -contract.cents },
+      { account_id: mid.id, amount_cents: contract.cents },
+    ],
+  });
+  const toExec = await postTransaction(client, {
+    idempotency_key: `${cause}:contract:executor`,
+    description: 'Contrato do atentado (o intermediário paga o executor)',
+    caused_by: `${cause}:contract`,
+    virtual_time: input.at,
+    entries: [
+      { account_id: mid.id, amount_cents: -contract.cents },
       { account_id: to.id, amount_cents: contract.cents },
     ],
   });
@@ -263,7 +356,12 @@ export async function payContract(client: PoolClient, input: { actId: string; at
     conspiracyId: c.id,
     kind: 'paid',
     citizenId: contract.executor_citizen_id,
-    detail: { act_id: input.actId, transaction_id: tx.transaction.id, cents: contract.cents, intermediary: contract.intermediary_citizen_id },
+    detail: {
+      act_id: input.actId,
+      transaction_ids: [toMid.transaction.id, toExec.transaction.id],
+      cents: contract.cents,
+      intermediary: contract.intermediary_citizen_id,
+    },
     at: input.at,
     causedBy: `${cause}:contract`,
   });
@@ -277,6 +375,7 @@ export async function payContract(client: PoolClient, input: { actId: string; at
 
 export type StrikeResult =
   | { result: 'stale' | 'already' }
+  | { result: 'disabled' | 'expired'; cancelled: number }
   | { result: 'blocked'; reason: 'escorted' | 'no_window' | 'en_route'; aborted: boolean; warning: EnqueueInput<'phone.send_message'> | null }
   | { result: 'dispatched'; taskIds: string[] };
 
@@ -292,15 +391,22 @@ export function strikeSpot(governor: { x: number; y: number; z: number }, actId:
  * Uma tentativa do executor (§6.3, "A janela e a escolta"), uma por dia virtual, até
  * `LW_DIR_STRIKE_MAX_TRIES`. Com escolta viva, posição velha ou o governador num veículo, fica
  * bloqueada (com escolta, o chefe da segurança avisa de novo, no máximo um aviso por dia virtual); a
- * última bloqueada aborta a conspiração. Com janela, o executor ganha um DRIVE_TO a pé até um ponto
- * escondido perto do governador; o gatilho `contract` nasce quando ele materializa perto (activity).
- * O chamador pegou a advisory `dir:world`; o SMS volta para ser enfileirado por último.
+ * última bloqueada aborta a conspiração. Com janela, o executor ganha duas pernas a pé (revisão do
+ * #136, B4): até um ponto escondido a 150–450 m do governador, onde espera (a perna conclui ao chegar),
+ * e de lá atrás da posição viva dele (a ponte segue o `target_citizenid`). O gatilho `contract` nasce
+ * quando ele chega ao raio da cena (activity), só com a perna desta tentativa aberta.
+ *
+ * O contrato tem fim (B1): a tentativa `LW_DIR_STRIKE_MAX_TRIES + 1` é o fechamento, no dia seguinte à
+ * última, e aborta com `expired` se a conspiração ainda estiver `contracted`. Com a chave do atentado
+ * desligada (B3), qualquer tentativa aborta com `disabled`. Nos dois casos as pernas abertas são
+ * canceladas (R2). O chamador pegou a advisory `dir:world`; o SMS volta para ser enfileirado por último.
  */
 export async function runStrike(
   client: PoolClient,
   input: {
-    cfg: Pick<DirectorConfig, 'strikeMaxTries' | 'msgIntervalS'>;
-    tasks: Pick<AgrTaskPort, 'insertPlan'> | undefined;
+    cfg: Pick<DirectorConfig, 'strikeMaxTries' | 'msgIntervalS' | 'enabled' | 'attackEnabled'>;
+    agr: Pick<AggressionConfig, 'enabled' | 'bridgeConfront'> | undefined;
+    tasks: Pick<AgrTaskPort, 'insertPlan' | 'signal'> | undefined;
     actId: string;
     n: number;
     contact: GovernorContact | null;
@@ -318,11 +424,19 @@ export async function runStrike(
   await lockCitizens(client, [contract.executor_citizen_id, contract.intermediary_citizen_id, governorId, ...(chief ? [chief.citizen_id] : [])]);
   const c = await lockConspiracy(client, contract.conspiracy_id);
   if (!c || c.status !== 'contracted') return { result: 'stale' };
+  const end = async (reason: 'disabled' | 'expired', detail: Record<string, unknown>): Promise<StrikeResult> => {
+    const causedBy = `${cause}:strike:${n}`;
+    const cancelled = await cancelStrikeTasks(client, { tasks: input.tasks, actId, causedBy });
+    await abortConspiracy(client, { conspiracyId: c.id, reason, detail: { act_id: actId, tries: n - (reason === 'expired' ? 1 : 0), cancelled, ...detail }, at, causedBy });
+    return { result: reason, cancelled };
+  };
+  const off = attackSwitchOff(input.cfg, input.agr);
+  if (off) return end('disabled', off);
+  if (n > input.cfg.strikeMaxTries) return end('expired', {});
   if (await hasEvent(client, c.id, 'strike', { n })) return { result: 'already' };
 
   const gov = (await client.query<{ q: string | null }>('SELECT qbox_citizenid AS q FROM citizens WHERE id = $1', [governorId])).rows[0]?.q ?? null;
-  const escorted =
-    ((await client.query(`SELECT 1 FROM motorcades WHERE requester_citizen_id = $1 AND state = ANY($2::text[]) LIMIT 1`, [governorId, [...ESCORT_ACTIVE]])).rowCount ?? 0) > 0;
+  const escorted = await governorEscorted(client, governorId);
   const fresh = gov
     ? (
         await client.query<{ x: number; y: number; z: number; in_vehicle: boolean; observed: Date }>(
@@ -360,6 +474,7 @@ export async function runStrike(
     await event(client, { conspiracyId: c.id, kind: 'strike', citizenId: contract.executor_citizen_id, detail: { n, blocked_reason: blocked, real: now.toISOString() }, at, causedBy: `${cause}:strike:${n}` });
     const aborted = n >= input.cfg.strikeMaxTries;
     if (aborted) {
+      await cancelStrikeTasks(client, { tasks: input.tasks, actId, causedBy: `${cause}:strike:${n}` });
       await abortConspiracy(client, { conspiracyId: c.id, reason: blocked === 'escorted' ? 'escorted' : 'no_window', detail: { act_id: actId, tries: n }, at, causedBy: `${cause}:strike:${n}` });
     } else {
       await enqueueStrike(client, contract, n + 1, new Date(at.getTime() + DAY));
@@ -369,8 +484,15 @@ export async function runStrike(
 
   if (!input.tasks?.insertPlan) throw new Error('diretor: pol_strike sem o motor de tarefas (insertPlan)');
   const spot = strikeSpot(fresh!, actId, n);
+  const observedAt = new Date(fresh!.observed).toISOString();
+  const deadline = new Date(at.getTime() + 2 * HOUR).toISOString();
+  // O solicitante é o governador, como na CONFRONT da agressão (o alvo): a ponte usa o escopo dele
+  // (relevant_citizenid) para materializar o executor e o segue na segunda perna. Nenhum aviso da
+  // tarefa vai para ele (`dir_strike`, R1). O intermediário fica só no rastro.
+  const strike = (leg: 'wait' | 'approach') => ({ act_id: actId, n, intermediary: contract.intermediary_citizen_id, leg });
   const plan = [
     {
+      // Perna 1: a pé até o ponto escondido; conclui ao chegar e passa a entidade à perna 2.
       seq: 0,
       intent_index: 0,
       type: 'DRIVE_TO',
@@ -378,15 +500,32 @@ export async function runStrike(
       initial_status: 'accepted',
       start_condition: null,
       params: {
-        destination: { kind: 'live_position', citizenid: gov!, coords: spot, observed_at: new Date(fresh!.observed).toISOString() },
-        // O solicitante é o governador, como na CONFRONT da agressão (o alvo): a ponte usa o escopo
-        // dele (relevant_citizenid) para materializar o executor. O intermediário fica só no rastro.
+        destination: { kind: 'live_position', citizenid: gov!, coords: spot, observed_at: observedAt },
         requester_citizen_id: governorId,
         on_foot: true,
-        dir_strike: { act_id: actId, n, intermediary: contract.intermediary_citizen_id },
+        complete_on_arrival: true,
+        dir_strike: strike('wait'),
       },
       eta_minutes: 10,
-      deadline_virtual: new Date(at.getTime() + 2 * HOUR).toISOString(),
+      deadline_virtual: deadline,
+    },
+    {
+      // Perna 2: do ponto, atrás da posição viva do governador (sem salto: a mesma entidade, andando).
+      seq: 1,
+      intent_index: 0,
+      type: 'DRIVE_TO',
+      is_movement: true,
+      initial_status: 'pending',
+      start_condition: { type: 'after_task', seq: 0, state: 'completed' },
+      params: {
+        destination: { kind: 'live_position', citizenid: gov!, coords: { x: fresh!.x, y: fresh!.y, z: fresh!.z }, observed_at: observedAt },
+        requester_citizen_id: governorId,
+        on_foot: true,
+        follow_requester: true,
+        dir_strike: strike('approach'),
+      },
+      eta_minutes: 5,
+      deadline_virtual: deadline,
     },
   ] as unknown as PlannedTask[];
   const taskIds = await input.tasks.insertPlan(client, {
@@ -406,25 +545,63 @@ export async function runStrike(
     at,
     causedBy: `${cause}:strike:${n}`,
   });
-  // Se ele não chegar a materializar perto (o governador sai, a tarefa vence), tenta no dia seguinte.
-  if (n < input.cfg.strikeMaxTries) await enqueueStrike(client, contract, n + 1, new Date(at.getTime() + DAY));
+  // Se ele não chegar ao raio da cena (o governador sai, a perna vence), tenta no dia seguinte; depois
+  // da última, o mesmo job do dia seguinte é o fechamento (`expired`, B1).
+  await enqueueStrike(client, contract, n + 1, new Date(at.getTime() + DAY));
   return { result: 'dispatched', taskIds };
 }
 
 /**
  * Gancho do gatilho `contract` (activity, npc.entity.state): o NPC é o executor de uma conspiração
- * `contracted` já despachada? Devolve o ato e a tentativa mais recente; null se não.
+ * `contracted` com a tentativa mais recente despachada E uma perna dela ainda aberta (revisão do #136,
+ * B1: fora da aproximação, o executor é só um morador e nada dispara)? Devolve o ato, a tentativa e o
+ * alvo; null se não.
  */
-export async function contractStrikeOf(client: Q, npcId: string): Promise<{ actId: string; n: number; targetRef: string } | null> {
-  const { rows } = await client.query<{ act_id: string; n: number; target_ref: string }>(
-    `SELECT e.detail->>'act_id' AS act_id, (s.detail->>'n')::int AS n, k.target_ref
+export async function contractStrikeOf(
+  client: Q,
+  npcId: string,
+): Promise<{ actId: string; n: number; targetRef: string; conspiracyId: string } | null> {
+  const { rows } = await client.query<{ act_id: string; n: number; target_ref: string; id: string }>(
+    `SELECT e.detail->>'act_id' AS act_id, (s.detail->>'n')::int AS n, k.target_ref, k.id
        FROM conspiracies k
        JOIN conspiracy_events e ON e.conspiracy_id = k.id AND e.kind = 'contracted'
        JOIN conspiracy_events s ON s.conspiracy_id = k.id AND s.kind = 'strike' AND (s.detail->>'dispatched')::boolean IS TRUE
       WHERE k.status = 'contracted' AND k.executor_citizen_id = $1
+        AND EXISTS (SELECT 1 FROM tasks t
+                     WHERE t.caused_by = 'dir:' || (e.detail->>'act_id') AND t.assignee_citizen_id = $1
+                       AND (t.params->'dir_strike'->>'n')::int = (s.detail->>'n')::int
+                       AND t.status NOT IN ('completed', 'failed', 'cancelled'))
       ORDER BY s.seq DESC LIMIT 1`,
     [npcId],
   );
   const r = rows[0];
-  return r ? { actId: r.act_id, n: Number(r.n), targetRef: r.target_ref } : null;
+  return r ? { actId: r.act_id, n: Number(r.n), targetRef: r.target_ref, conspiracyId: r.id } : null;
+}
+
+/**
+ * A escolta conferida até a cena (revisão do #136, B2): com a comitiva do governador viva quando o
+ * executor chega, a tentativa n fica bloqueada (`strike` com `blocked_reason: escorted` e `late`, uma
+ * vez) e as pernas dela são canceladas; o executor desiste e a próxima tentativa (ou o fechamento) segue
+ * pelo `pol_strike` do dia seguinte. Devolve true quando bloqueou.
+ */
+export async function blockLateEscort(
+  client: PoolClient,
+  input: { strike: { actId: string; n: number; targetRef: string; conspiracyId: string }; npcId: string; tasks: Pick<AgrTaskPort, 'signal'> | undefined; at: Date },
+): Promise<boolean> {
+  const { strike } = input;
+  if (!(await governorEscorted(client, strike.targetRef.slice('citizen:'.length)))) return false;
+  const causedBy = `dir:${strike.actId}:strike:${strike.n}`;
+  if (!(await hasEvent(client, strike.conspiracyId, 'strike', { n: strike.n, blocked_reason: 'escorted', late: true }))) {
+    await event(client, {
+      conspiracyId: strike.conspiracyId,
+      kind: 'strike',
+      citizenId: input.npcId,
+      detail: { n: strike.n, blocked_reason: 'escorted', late: true },
+      at: input.at,
+      causedBy,
+    });
+  }
+  // Causa própria do cancelamento: a do despacho (`dir:<ato>:strike:<n>`) já tem transições nas pernas.
+  await cancelStrikeTasks(client, { tasks: input.tasks, actId: strike.actId, causedBy: `${causedBy}:escorted`, n: strike.n });
+  return true;
 }

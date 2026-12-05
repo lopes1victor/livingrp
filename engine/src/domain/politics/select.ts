@@ -51,10 +51,11 @@ export interface DirectorDeps {
   metrics?: ImmersionMetricsSink;
   /**
    * DIR-05 (§6.3): a configuração da agressão (o atentado exige LW_AGR_ENABLED e `confront`, e usa a
-   * carência do alvo) e o motor de tarefas (o DRIVE_TO do executor). O worker preenche com os dele.
+   * carência do alvo) e o motor de tarefas (as pernas do executor e o cancelamento delas). O worker
+   * preenche com os dele.
    */
   agr?: AggressionConfig;
-  tasks?: Pick<AgrTaskPort, 'insertPlan'>;
+  tasks?: Pick<AgrTaskPort, 'insertPlan' | 'signal'>;
   /** Relógio real (testes); padrão: agora. */
   realNow?: () => Date;
 }

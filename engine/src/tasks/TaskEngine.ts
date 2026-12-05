@@ -58,6 +58,8 @@ import {
 } from './stateMachine.js';
 
 const TERMINAL_SQL = `('completed', 'failed', 'cancelled')`;
+/** Raio de chegada do DRIVE_TO a pé (m): quem anda chega perto, não para a uma vaga de distância. */
+export const WALK_ARRIVE_RADIUS_M = 3;
 
 export interface TaskEngineConfig {
   /** LW_TASK_MAX_ATTEMPTS */
@@ -190,6 +192,20 @@ export interface TaskParams {
    * `materialized` até chegar um `dematerialized` (revisão do #61, B1).
    */
   dematerialize_failed?: { detail: string | null; at: string };
+  /** DRIVE_TO a pé: o ped sem carro anda (`on_foot` no npc.drive_to, extensão `confront` da ponte). */
+  on_foot?: boolean;
+  /**
+   * DRIVE_TO atrás do solicitante jogador: o npc.drive_to leva `target_citizenid` (a ponte segue a
+   * posição viva dele) e o destino sai da posição fresca mais recente na hora do envio.
+   */
+  follow_requester?: boolean;
+  /** DRIVE_TO que conclui ao chegar, sem aviso nem desembarque (a entidade segue na perna seguinte). */
+  complete_on_arrival?: boolean;
+  /**
+   * Tentativa do executor do atentado (ADR 0015 §6.3, DIR-05). O governador é o solicitante só pelo
+   * escopo da ponte: nenhum aviso da tarefa (o SMS do efeito `notice`) vai para ele.
+   */
+  dir_strike?: { act_id: string; n: number; intermediary: string; leg: 'wait' | 'approach' };
 }
 
 interface TaskRow {
@@ -1061,6 +1077,7 @@ export class TaskEngine {
       physical: params.physical ?? 'none',
       retrying: params.retrying === true,
       ...(params.contact ? { contactKind: params.contact.kind } : {}),
+      ...(params.complete_on_arrival === true ? { completeOnArrival: true } : {}),
     };
     let r = transition(view, signal, { maxAttempts: this.cfg.maxAttempts });
     // Sem posição lógica não há materialização: nunca no ponto do jogador nem em (0,0,0).
@@ -1288,16 +1305,21 @@ export class TaskEngine {
       case 'drive_to': {
         const target = this.target(params);
         if (!target) throw new Error(`tarefa ${task.id} sem destino`);
-        const requester = task.type === 'PICKUP_PLAYER' ? await this.qboxId(u.client, task.requester_citizen_id) : null;
+        const follow = task.type === 'PICKUP_PLAYER' || params.follow_requester === true;
+        const requester = follow ? await this.qboxId(u.client, task.requester_citizen_id) : null;
+        // Atrás do solicitante (DIR-05, a aproximação do executor): parte para onde ele está agora; a
+        // ponte segue a posição viva dele pelo target_citizenid.
+        const dest = params.follow_requester === true ? ((await this.requesterXyz(u.client, task)) ?? target.coords) : target.coords;
         u.commands.push({
           type: 'npc.drive_to',
           payload: {
             citizen_id: task.assignee_citizen_id,
             task_id: task.id,
-            destination: target.coords,
-            arrive_radius_m: this.cfg.arriveRadiusM,
+            destination: dest,
+            arrive_radius_m: params.on_foot === true ? WALK_ARRIVE_RADIUS_M : this.cfg.arriveRadiusM,
             driving_style: e.careful ? 'careful' : params.rush ? 'rush' : 'normal',
             ...(requester ? { target_citizenid: requester } : {}),
+            ...(params.on_foot === true ? { on_foot: true } : {}),
           },
           causedBy: `task:${task.id}`,
           idempotencyKey: key(`npc.drive_to:${task.attempts}`),
@@ -1331,6 +1353,9 @@ export class TaskEngine {
         task.params.current_cmd = key('npc.dematerialize');
         return 'dematerialize_sent';
       case 'notice': {
+        // O executor do atentado não fala com o alvo (R1 da revisão do #136): o governador é o
+        // solicitante só pelo escopo da ponte, e nenhum aviso de chegada, atraso ou falha sai.
+        if (params.dir_strike) return physical;
         const npc = await this.npcInfo(u.client, task.assignee_citizen_id, u.vt);
         // Contrato v0.2: phone.send_message exige to_number (número npwd do jogador).
         const to = await this.playerPhone(u.client, task.requester_citizen_id);
