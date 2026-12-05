@@ -12,7 +12,8 @@ const int = (def: number) =>
 const schema = z.object({
   LW_AI_TOKENS_PER_NPC_PER_DAY: int(20_000),
   LW_AI_MONTHLY_TOKENS: int(0),
-  LW_AI_MONTHLY_BUDGET_USD: num(10),
+  // ADR 0015 §8.1 (decisão do usuário): teto global de US$ 20/mês (15 conversa, 2 plano, 3 voz).
+  LW_AI_MONTHLY_BUDGET_USD: num(20),
   LW_AI_PLAN_MONTHLY_BUDGET_USD: num(2),
   LW_AI_PLAN_MONTHLY_TOKENS: int(0),
   LW_VOICE_MONTHLY_BUDGET_USD: num(3),

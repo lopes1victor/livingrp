@@ -8,6 +8,8 @@ import { lockCitizens } from '../domain/relations/repository.js';
 import { runAgrCloseJob, runAgrEvalJob, runLayerA, runLayerC, runRelevance, type AgrRuntime, type JobContext, type JobRow } from './jobs.js';
 import { planDueEventId, RulePlanner, type Planner } from './plan.js';
 import { runLayerBPlan, type PlanHooks } from './planJob.js';
+import { runPolEval, runPolSelect } from './politicsJob.js';
+import type { DirectorDeps } from '../domain/politics/select.js';
 import { PassCache } from './relevance.js';
 import { getActivity, lockCitizen } from './store.js';
 
@@ -25,7 +27,10 @@ import { getActivity, lockCitizen } from './store.js';
 
 export type JobKind = JobRow['kind'];
 
-const PRIORITY: Record<JobKind, number> = { agr_close: 0, agr_eval: 0, agr_restitution: 0, layer_c_step: 0, relevance: 1, layer_a: 2, layer_b_plan: 3 };
+const PRIORITY: Record<JobKind, number> = { agr_close: 0, agr_eval: 0, agr_restitution: 0, layer_c_step: 0, relevance: 1, layer_a: 2, layer_b_plan: 3, pol_select: 3, pol_eval: 3 };
+
+/** Jobs do diretor político (ADR 0015): rodam pelo próprio runner, sem linha de camada do cidadão técnico. */
+const POLITICS_KINDS: readonly JobKind[] = ['pol_select', 'pol_eval'];
 
 /**
  * Jobs curtos (A, C, relevância) reivindicados por vaga de worker numa passada (follow-up do #46).
@@ -68,6 +73,8 @@ export interface WorkerDeps {
   overrideRunners?: Partial<Record<JobKind, (ctx: JobContext) => Promise<void>>>;
   /** Ligações da agressão (motor de tarefas, emissor do comando; ADR 0013). */
   agr?: AgrRuntime;
+  /** Diretor político (ADR 0015); sem ele os jobs pol_* não são reivindicados. */
+  politics?: DirectorDeps;
 }
 
 export class LeaseLost extends Error {
@@ -88,12 +95,19 @@ export class ActivityWorker {
   private stopped = false;
   private loop: Promise<void> | undefined;
   readonly rules = new RulePlanner();
+  private politics: DirectorDeps | undefined;
 
   constructor(
     private readonly deps: WorkerDeps,
     n = 0,
   ) {
     this.workerId = `${deps.cfg.instanceId}:${n}`;
+    this.politics = deps.politics;
+  }
+
+  /** Liga o diretor depois da montagem (o runtime monta o governo depois das camadas). */
+  setPolitics(politics: DirectorDeps | undefined): void {
+    this.politics = politics;
   }
 
   // -------------------------------------------------------------------------
@@ -111,7 +125,7 @@ export class ActivityWorker {
              AND NOT EXISTS (SELECT 1 FROM activity_jobs r
                               WHERE r.citizen_id = p.citizen_id AND r.kind = p.kind AND r.status = 'running')
            ORDER BY CASE p.kind WHEN 'agr_close' THEN 0 WHEN 'agr_eval' THEN 0 WHEN 'agr_restitution' THEN 0 WHEN 'layer_c_step' THEN 0 WHEN 'relevance' THEN 1 WHEN 'layer_a' THEN 2 ELSE 3 END,
-                    p.virtual_time, p.id
+                    CASE p.kind WHEN 'pol_select' THEN 0 ELSE 1 END, p.virtual_time, p.id
            LIMIT $4
            FOR UPDATE SKIP LOCKED)
         RETURNING j.id::text AS id, j.dedupe_key, j.citizen_id, j.kind, j.virtual_time, j.caused_by, j.attempts`,
@@ -155,6 +169,11 @@ export class ActivityWorker {
           ...(this.deps.planHooks ? { hooks: this.deps.planHooks } : {}),
         });
         return r;
+      }
+      if (POLITICS_KINDS.includes(job.kind)) {
+        if (!this.politics) throw new Error(`job ${job.kind}: diretor político não montado`);
+        const deps = { pool: this.deps.pool, clock: this.deps.clock, log, politics: this.politics };
+        return job.kind === 'pol_select' ? await runPolSelect(this, job, deps) : await runPolEval(this, job, deps);
       }
       if (job.kind === 'agr_restitution') {
         // Indenização (ADR 0013 §6.4): sem linha de camada nem advisory da agressão; só o cidadão
@@ -366,6 +385,7 @@ export class ActivityWorker {
       { kinds: ['layer_c_step', 'relevance'], n: w.C, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_a'], n: w.A, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_b_plan'], n: this.deps.cfg.bEnabled ? w.B : 0, perSlot: 1 },
+      { kinds: ['pol_select', 'pol_eval'], n: this.politics?.cfg.enabled ? this.politics.cfg.workers : 0, perSlot: 1 },
     ];
     for (const g of groups) {
       if (g.n <= 0) continue;
@@ -427,18 +447,18 @@ export class ActivityWorker {
   }
 }
 
-const RUNNERS: Record<Exclude<JobKind, 'layer_b_plan'>, (ctx: JobContext) => Promise<void>> & {
-  layer_b_plan: (ctx: JobContext) => Promise<void>;
-} = {
+const viaOwnRunner = (kind: string) => async () => {
+  throw new Error(`${kind} roda pelo próprio runner`);
+};
+
+const RUNNERS: Record<JobKind, (ctx: JobContext) => Promise<void>> = {
   layer_a: runLayerA,
   relevance: runRelevance,
   layer_c_step: runLayerC,
   agr_eval: runAgrEvalJob,
   agr_close: runAgrCloseJob,
-  agr_restitution: async () => {
-    throw new Error('agr_restitution roda pelo ramo próprio do execute');
-  },
-  layer_b_plan: async () => {
-    throw new Error('layer_b_plan roda por runLayerBPlan');
-  },
+  agr_restitution: viaOwnRunner('agr_restitution'),
+  layer_b_plan: viaOwnRunner('layer_b_plan'),
+  pol_select: viaOwnRunner('pol_select'),
+  pol_eval: viaOwnRunner('pol_eval'),
 };
