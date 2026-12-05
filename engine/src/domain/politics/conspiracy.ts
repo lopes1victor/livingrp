@@ -200,6 +200,79 @@ export interface InviteResult {
   commitments: string[];
   /** O aviso de inteligência da transição para `armed` (para enfileirar no fim da transação). */
   warning: EnqueueInput<'phone.send_message'> | null;
+  /** A recusa fechou a conspiração `forming` (todos recusaram: `aborted`, `no_members`). */
+  aborted?: boolean;
+}
+
+/** Convidados do ato que formou a conspiração (detalhe do evento `formed`). */
+async function inviteesOf(client: Q, conspiracyId: string): Promise<string[]> {
+  const { rows } = await client.query<{ invitees: unknown }>(
+    `SELECT detail->'invitees' AS invitees FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'formed'`,
+    [conspiracyId],
+  );
+  const list = rows[0]?.invitees;
+  return Array.isArray(list) ? list.map(String) : [];
+}
+
+/** Todos os convidados recusaram (evento `refused` de cada um) e não há membro além do líder. */
+async function allRefused(client: Q, conspiracyId: string): Promise<boolean> {
+  const invitees = await inviteesOf(client, conspiracyId);
+  if (invitees.length === 0) return false;
+  const { rows } = await client.query<{ refused: string; members: string }>(
+    `SELECT (SELECT count(DISTINCT citizen_id) FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'refused' AND citizen_id = ANY($2::uuid[])) AS refused,
+            (SELECT count(*) FROM conspiracy_members WHERE conspiracy_id = $1 AND role <> 'leader' AND left_at IS NULL) AS members`,
+    [conspiracyId, invitees],
+  );
+  return Number(rows[0]!.refused) === invitees.length && Number(rows[0]!.members) === 0;
+}
+
+/**
+ * R3: a conspiração `forming` vive `LW_DIR_CONSPIRACY_FORMING_TTL_D` dias virtuais. Depois disso o convite
+ * caduca (convidado preso, sem camada de atividade ou que nunca avaliou) e ela é encerrada.
+ */
+export function formingExpired(c: Pick<Conspiracy, 'status' | 'created_virtual'>, cfg: Pick<DirectorConfig, 'conspiracyFormingTtlD'>, at: Date): boolean {
+  return c.status === 'forming' && at.getTime() - new Date(c.created_virtual).getTime() >= cfg.conspiracyFormingTtlD * 86_400_000;
+}
+
+/**
+ * Encerra a conspiração `forming` vencida (`aborted`, `no_members`), em qualquer avaliação do diretor.
+ * Não grava nada com FK de cidadão (o evento não tem citizen_id): nenhuma trava de cidadão.
+ */
+export async function expireForming(
+  client: Q,
+  input: { cfg: Pick<DirectorConfig, 'conspiracyFormingTtlD'>; at: Date; causedBy: string; evaluationSeq: number },
+): Promise<string | null> {
+  const peek = await activeConspiracy(client);
+  if (!peek || !formingExpired(peek, input.cfg, input.at)) return null;
+  const ok = await abortConspiracy(client, {
+    conspiracyId: peek.id,
+    reason: 'no_members',
+    detail: { evaluation_seq: input.evaluationSeq, ttl_d: input.cfg.conspiracyFormingTtlD },
+    at: input.at,
+    causedBy: input.causedBy,
+  });
+  return ok ? peek.id : null;
+}
+
+/**
+ * R2: os cidadãos que o aviso de inteligência toca pela FK de `npc_proactive_messages` (o governador e
+ * o chefe da segurança), quando um aviso PODE sair nesta avaliação: um aceite que pode armar a
+ * conspiração, ou a conspiração `armed` com o último aviso `none` ou `failed`. O chamador os põe no
+ * `lockCitizens` do passo 2 (§10), junto com o ator: nenhuma trava de cidadão depois, aos poucos.
+ */
+export async function warningLockIds(client: Q, input: { contact: GovernorContact | null; accepting: boolean }): Promise<string[]> {
+  if (!input.contact) return [];
+  const c = await activeConspiracy(client);
+  if (!c || c.target_ref !== `citizen:${input.contact.citizen_id}`) return [];
+  let may = false;
+  if (input.accepting && (c.status === 'forming' || c.status === 'armed')) may = true;
+  else if (c.status === 'armed') {
+    const s = await lastWarningState(client, c.id);
+    may = s.state === 'none' || s.state === 'failed';
+  }
+  if (!may) return [];
+  const chief = await securityChief(client);
+  return chief ? [input.contact.citizen_id, chief.citizen_id] : [];
 }
 
 /**
@@ -249,7 +322,14 @@ export async function applyInvite(
       virtual_time: at.toISOString(),
     });
     const c = await lockConspiracy(client, invite.conspiracy.id);
-    if (c) await event(client, { conspiracyId: c.id, kind: 'refused', citizenId: invitee.citizen_id, detail, at, causedBy: cause });
+    if (c) {
+      await event(client, { conspiracyId: c.id, kind: 'refused', citizenId: invitee.citizen_id, detail, at, causedBy: cause });
+      // R3: todos os convidados responderam e ninguém aceitou: a conspiração `forming` não segura o N4.
+      if (c.status === 'forming' && (await allRefused(client, c.id))) {
+        await abortConspiracy(client, { conspiracyId: c.id, reason: 'no_members', detail: { evaluation_seq: input.evaluationSeq, all_refused: true }, at, causedBy: cause });
+        out.aborted = true;
+      }
+    }
     return out;
   }
 
@@ -439,14 +519,17 @@ export interface WarningReady {
 
 /**
  * §6.3 item 4 (a pré-condição do N5 que a DIR-05 chama): algum aviso perceptível já ENTREGUE (resultado
- * `ok` do phone.send_message, não só enfileirado) há pelo menos `warningLeadMin` minutos reais:
+ * `ok` do phone.send_message, não só enfileirado) há pelo menos `warningLeadMin` minutos reais,
+ * registrado DEPOIS da formação desta conspiração (hora virtual do registro ≥ `created_virtual`):
  * o aviso de inteligência desta conspiração (`gov_security`), uma ameaça do próprio líder
- * (`pol_threat`) ou um aviso de aliado (`POL_TIP` pela assessoria, `gov_briefing` `dir:<ato>`) sobre
- * esta conspiração ou sobre o líder. Um SMS que expirou na ponte (`failed`) não conta.
+ * (`pol_threat`) ou o aviso de aliado da variante `conspiracy` do `POL_TIP` (`gov_briefing` `dir:<ato>`)
+ * com `source_act` = o ato que formou a conspiração. Não contam: uma ameaça do líder anterior à
+ * conspiração, o boato de lobby da DIR-01 (`POL_TIP` com `lobbyist` = líder) e um SMS que expirou
+ * na ponte (`failed`).
  */
 export async function attackWarningReady(
   client: Q,
-  input: { conspiracy: Pick<Conspiracy, 'id' | 'leader_citizen_id' | 'target_ref' | 'formed_by_act'>; now: Date; leadMin: number },
+  input: { conspiracy: Pick<Conspiracy, 'id' | 'leader_citizen_id' | 'target_ref' | 'formed_by_act' | 'created_virtual'>; now: Date; leadMin: number },
 ): Promise<WarningReady> {
   const governorId = input.conspiracy.target_ref.slice('citizen:'.length);
   const { rows } = await client.query<{ channel: string; subject: string; completed_at: Date }>(
@@ -455,13 +538,15 @@ export async function attackWarningReady(
        JOIN bridge_commands b ON b.idempotency_key = m.command_key
       WHERE m.to_citizen_id = $1 AND b.status = 'ok'
         AND b.completed_at <= $2::timestamptz - make_interval(mins => $3::int)
+        AND m.virtual_time >= $7::timestamptz
         AND (   (m.channel = 'gov_security' AND starts_with(m.subject_key, 'conspiracy:' || $4 || ':'))
              OR (m.channel = 'pol_threat' AND m.npc_citizen_id = $5)
              OR (m.channel = 'gov_briefing' AND m.subject_key IN (
                    SELECT 'dir:' || a.id FROM political_acts a
-                    WHERE a.kind = 'POL_TIP' AND (a.option->'params'->>'source_act' = $6::text OR a.option->'params'->>'lobbyist' = $5::text))))
+                    WHERE a.kind = 'POL_TIP' AND a.option->'params'->>'variant' = 'conspiracy'
+                      AND a.option->'params'->>'source_act' = $6::text)))
       ORDER BY b.completed_at DESC LIMIT 1`,
-    [governorId, input.now, input.leadMin, input.conspiracy.id, input.conspiracy.leader_citizen_id, input.conspiracy.formed_by_act],
+    [governorId, input.now, input.leadMin, input.conspiracy.id, input.conspiracy.leader_citizen_id, input.conspiracy.formed_by_act, input.conspiracy.created_virtual],
   );
   const r = rows[0];
   return r ? { ready: true, signal: { channel: r.channel, subject: r.subject, completed_at: new Date(r.completed_at) } } : { ready: false, signal: null };

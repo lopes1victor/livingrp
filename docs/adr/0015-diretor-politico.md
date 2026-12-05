@@ -281,12 +281,13 @@ A DIR-04 sobe `DIR_FORMULA.maxLevel` de 3 para 4 e liga o `POL_CONSPIRE`, a resp
   - Tetos (§8.3, §19): nenhuma conspiração ativa no mundo (`forming`, `armed` ou `contracted`; índice parcial na 0058), o que cobre a do próprio ator, e a última criada há mais de `LW_DIR_CONSPIRACY_GAP_D` (56) dias virtuais.
   - Efeitos (`caused_by = dir:<ato>`): a `conspiracies` nasce `forming` com id `stableUuid('dir:conspiracy:' || ato)`, o líder entra como membro e o carma é −8 (`conspire`). Os convidados e o governador são travados num passo só (`lockActCitizens`: `params.targets` e `target_ref`).
 - **O convite é segredo.** A fonte `act` dos gatilhos passa a incluir o `POL_CONSPIRE`.
-  - Só os convidados são candidatos desse gatilho (nenhum outro titular avalia o ato). O cooldown não os segura, porque responder não é ato.
+  - Só os convidados são candidatos desse gatilho (nenhum outro titular avalia o ato). O cooldown não os segura, porque responder não é ato, e o corte de `LW_DIR_MAX_CANDIDATES_PER_EVENT` também não: são no máximo `LW_DIR_CONSPIRACY_INVITES` (até 15), e um convidado cortado nunca responderia.
   - O ato não vira memória pública nem fato de imprensa.
 - **A resposta é a avaliação inteira do convidado.** Ela não tem opções e grava `result = 'noop'`, com `inputs.invite` (o ato, a conspiração, `accept` ou `refuse` e o código do motivo).
   - "Pela mesma conta": o convite não é fato novo sobre o governador, então `D` e `G` são os do último fato que o convidado avaliou (gatilho que não é `act`). A relação, o tom e o temperamento são os de agora.
-  - Aceita com `Nh ≥ 450` e `trust` do par convidado → líder `neutral` ou `trusting`. Os códigos de recusa são `low_hostility` e `distrust_leader`. Um convite de conspiração já encerrada caduca sem gravar nada.
+  - Aceita com `Nh ≥ 450` e `trust` do par convidado → líder `neutral` ou `trusting`. Os códigos de recusa são `low_hostility` e `distrust_leader`. Um convite de conspiração já encerrada, ou `forming` com o prazo vencido, caduca sem gravar nada.
   - As travas seguem o §10: o convidado e o líder no passo 2, os compromissos novos no 4 e a conspiração `FOR UPDATE` no 5.
+  - Quando um aviso de inteligência pode sair na avaliação (um aceite, que pode armar, ou a conspiração `armed` com o último aviso `none` ou `failed`), o governador e o chefe da segurança entram no mesmo `lockCitizens` do passo 2 (`warningLockIds`), no caminho de ato (`lockActCitizens`, `extra`), no `noop` e no bloqueado. O `insert` em `npc_proactive_messages` pega `KEY SHARE` nas duas linhas pela FK, e sem isso fecharia ciclo com uma conversa do governador (a janela do R13). Sem essas travas, o `pendingWarning` não roda.
 - **Aceite.** O membro entra com `joined_by_act` = o convite. Para deputados, nasce o **bloco**: um `vote no` do membro (devedor) com o líder (credor) em cada projeto do governador em `voting`, com chave `dir:<convite>:commitment:<membro>:<PL>` e a causa do convite.
   - Um projeto em que o membro já tem voto comprometido fica de fora.
   - Esses votos contam para a ameaça de obstrução do líder (`blockVotes`).
@@ -294,19 +295,27 @@ A DIR-04 sobe `DIR_FORMULA.maxLevel` de 3 para 4 e liga o `POL_CONSPIRE`, a resp
 - **Recusa.** O convidado ganha a memória `told_by:citizen:<líder>` (predicado `dir_conspiracy`, sujeito o líder, causa do convite) e o evento `refused`.
   - Em qualquer avaliação seguinte, se a relação dele com o governador é `good` ou `admired` e a conspiração ainda está ativa, o `POL_TIP` da conspiração (`params.variant = 'conspiracy'`) é oferecido, uma vez por convite.
   - O aviso vai pela assessoria (`dir:<ato>`, como o boato do lobby) e cita o líder, porque o aliado sabe quem é.
+  - Quando **todos** os convidados (o `invitees` do evento `formed`) recusaram e nenhum entrou, a última recusa encerra a conspiração `forming`: `aborted`, `ended_reason = 'no_members'`, evento `aborted` com `all_refused` e a causa do convite. Sem isso, a única conspiração ativa do mundo seguraria o N4 de todos até o `Nh` do líder cair.
+- **Prazo do `forming`.** Um convidado pode nunca responder (preso, sem camada de atividade, ou o gatilho do convite saiu da janela de coleta). A conspiração `forming` vive `LW_DIR_CONSPIRACY_FORMING_TTL_D` (7) dias virtuais desde `created_virtual`; depois disso, a primeira avaliação do diretor, de qualquer titular, a encerra (`expireForming`): `aborted`, `no_members`, detalhe `ttl_d`, causa o `politics.eval_due` da avaliação. O evento não tem cidadão, então não pede trava de cidadão. O prazo entra em `dirRulesParams`.
 - **Aviso de inteligência.** Na transição para `armed`, o chefe da segurança (`gov_staff`, `chefe_seguranca`) manda o SMS `gov_security` com o assunto `conspiracy:<id>:<n>` e a chave `dir:<ato>:warning:<n>`. O texto do §6.4 não tem nome.
   - O envio respeita o intervalo real do canal (`LW_DIR_MSG_INTERVAL_S`, `lastProactiveAt`) e exige o governador online.
   - Se não sai na hora, sai na próxima avaliação de qualquer titular (`pendingWarning`). O mesmo vale quando o último aviso terminou na ponte sem `ok` (expirou ou foi recusado): o motor manda o seguinte (`n + 1`). Com o último pendente ou entregue, nada.
   - `conspiracies.warnings` e `warning_sent_at` guardam o último.
-- **Pré-condição do N5 (DIR-T15).** `attackWarningReady` é a checagem que a DIR-05 chama antes de oferecer o `POL_ORDER_ATTACK`. Ela exige um sinal com resultado `ok` em `bridge_commands` e `completed_at` há pelo menos `LW_DIR_WARNING_LEAD_MIN` (60) minutos reais. Valem:
+- **Pré-condição do N5 (DIR-T15).** `attackWarningReady` é a checagem que a DIR-05 chama antes de oferecer o `POL_ORDER_ATTACK`. Ela exige um sinal com resultado `ok` em `bridge_commands` e `completed_at` há pelo menos `LW_DIR_WARNING_LEAD_MIN` (60) minutos reais, **registrado depois da formação** (`npc_proactive_messages.virtual_time ≥ conspiracies.created_virtual`). Valem:
   - o aviso desta conspiração (`gov_security`);
-  - uma ameaça do líder (`pol_threat`);
-  - ou um `POL_TIP` (assessoria) sobre esta conspiração ou sobre o líder.
+  - uma ameaça do líder (`pol_threat`) feita depois da formação;
+  - ou o `POL_TIP` da variante `conspiracy` com `source_act` = o ato que formou **esta** conspiração.
+
+  Não valem (revisão da #131, R1): a ameaça antiga do líder (CPI ou obstrução de antes da conspiração), o boato de lobby da DIR-01 (`POL_TIP` com `lobbyist` = líder, que pede votos e não avisa de perigo) e o aviso de aliado de outra conspiração. O "jogador sempre percebe a escalada antes do pior" do §6.4 vale para **esta** escalada.
 
   Na DIR-04 a escada para no N4.
 - **Aborto (DIR-T05).** Numa avaliação de **fato** (não de ato de outro NPC), o líder de conspiração `forming` ou `armed` com `Nh < 650 − histerese` (550) a aborta: `status = 'aborted'`, `ended_reason = 'motive_dropped'`, evento `aborted` com o `Nh` e o limiar, `caused_by` = o `politics.eval_due` da avaliação. O fim é sem volta (trigger da 0058). Os votos `no` já comprometidos seguem como compromissos, e o `verifyVote` confere na sessão.
 - **Histórico.** `conspiracies` muda só por `domain/politics/conspiracy.ts`, sempre com a linha em `conspiracy_events` (`formed`, `joined`, `refused`, `armed`, `warning`, `aborted`; só acréscimo) na mesma transação. A identidade da conspiração é imutável. `dir_conspiracies_active` em `/metrics` conta as ativas.
 - **Para depois:** o membro que perde o motivo não sai sozinho (`left_at` fica para a DIR-05). O projeto do governador que entra em votação depois do aceite não ganha voto do bloco automaticamente. A percepção `informant` de quem recusou (ADR 0009) é da DIR-05.
+- **Anotado na revisão da #131 (baixa prioridade, sem mudança nesta fatia):**
+  - R4: `conspiracyInvitees` usa a **última** avaliação de cada titular, sem janela de tempo, então quem foi hostil há meses ainda pode ser convidado. A correção sugerida é limitar a avaliações recentes (por exemplo `LW_DIR_COLLECT_WINDOW_H` ou um prazo em dias).
+  - R5: com o vice como líder (é ele quem tem o bônus do N4), o `POL_TIP` da conspiração sai pela assessoria do vice (`briefing.ts`, assunto `dir_tip`), e o próprio líder entrega o boato sobre si. Fica para a DIR-05 mandar por outro cargo quando o líder for o vice.
+  - R6: a avaliação do convite roda `stepCampaign` e `persistCampaign` com a base do último fato, então a escada do convidado pode subir ou guardar sorteio sem fato novo. Hoje é aceito, porque a conta é a mesma do último fato; a DIR-05 decide se a resposta ao convite deixa de dar passo.
 
 ## 7. Papel da IA
 
@@ -434,6 +443,7 @@ O LLM pode escolher uma opção **menor** que a mais forte oferecida (desescalar
 | `LW_DIR_MSG_INTERVAL_S` | `900` | §8.3 |
 | `LW_DIR_LOBBY_TARGETS` / `_OBSTRUCT_MIN` / `_COLLECT_WINDOW_H` | `2` / `2` / `24` | §6.1 |
 | `LW_DIR_CONSPIRACY_GAP_D` / `_CONSPIRACY_INVITES` | `56` / `2` | §6.6, §19 (uma conspiração a cada 8 semanas virtuais) |
+| `LW_DIR_CONSPIRACY_FORMING_TTL_D` | `7` | §6.6 (prazo da `forming` sem aceite; depois, `aborted`/`no_members`) |
 | `LW_DIR_ATTACK_ENABLED` | `false` | libera o N5 |
 | `LW_DIR_ATTACK_P` | `0.2` | teto da chance do N5 |
 | `LW_DIR_ATTACK_MAX_PER_4W` / `_ATTACK_MIN_REAL_GAP_H` / `_ATTACK_MIN_REAL_H` | `1` / `72` / `24` | §6.3 |

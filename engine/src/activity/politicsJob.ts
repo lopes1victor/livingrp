@@ -13,11 +13,14 @@ import {
   ambitionOf,
   applyInvite,
   decideInvite,
+  expireForming,
+  formingExpired,
   inviteOf,
   ledConspiracy,
   pendingWarning,
   shouldAbort,
   standingBasis,
+  warningLockIds,
 } from '../domain/politics/conspiracy.js';
 import { ambitionBonus, chooseByRules, motive, rollMilli, sideOf, stepCampaign, supportLevel } from '../domain/politics/rules.js';
 import {
@@ -294,7 +297,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         ? decideInvite({
             net: m.Nh,
             trust: (await readTone(client, rel, citizen, invite.conspiracy.leader_citizen_id, at)).trust,
-            active: invite.conspiracy.status === 'forming' || invite.conspiracy.status === 'armed',
+            active: (invite.conspiracy.status === 'forming' && !formingExpired(invite.conspiracy, cfg, at)) || invite.conspiracy.status === 'armed',
             governorIsPlayer: govIsPlayer && invite.conspiracy.target_ref === `citizen:${governor!.citizen_id}`,
           })
         : null;
@@ -343,16 +346,23 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         options = offered.filter((o) => o.stance !== 'hostile');
         if (options.length === 0 && offered.length > 0) blocked = 'hostile_per_day';
       }
-      // Passo 2 do §10 quando não há ato: o convidado e o líder (resposta ao convite) ou o líder (aborto).
+      // R2: quando um aviso de inteligência pode sair nesta avaliação, o governador e o chefe da
+      // segurança (FKs de npc_proactive_messages) entram no passo 2, junto com o ator.
+      const warnLock = await warningLockIds(client, { contact, accepting: inviteDecision?.accept === true });
+      // Passo 2 do §10 quando não há ato: o convidado e o líder (resposta ao convite) ou o líder
+      // (aborto), mais o governador e o chefe quando o aviso pode sair.
       const lockNonAct = async () => {
-        if (invite) await lockCitizens(client, [citizen, invite.conspiracy.leader_citizen_id]);
-        else if (abort) await lockCitizens(client, [citizen]);
+        if (invite) await lockCitizens(client, [citizen, invite.conspiracy.leader_citizen_id, ...warnLock]);
+        else if (abort || warnLock.length > 0) await lockCitizens(client, [citizen, ...warnLock]);
       };
       // Passo 5 do §10: a conspiração, por id, depois dos cidadãos e dos compromissos.
       const conspiracySteps = async (seq: number): Promise<{ sms: EnqueueInput<'phone.send_message'>[]; extra: Record<string, unknown> }> => {
         const sms: EnqueueInput<'phone.send_message'>[] = [];
         const extra: Record<string, unknown> = {};
         let armedNow = false;
+        // R3: a conspiração `forming` vencida (ninguém aceitou no prazo) é encerrada antes do convite.
+        const expired = await expireForming(client, { cfg, at, causedBy, evaluationSeq: seq });
+        if (expired) extra.expired = expired;
         if (invite && inviteDecision) {
           // O tratamento sai do cadastro (a memória de quem recusa não exige o governador online).
           const govSex = governor?.citizen_id
@@ -373,7 +383,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
           });
           if (r.warning) sms.push(r.warning);
           armedNow = r.armed;
-          Object.assign(extra, { invite: inviteDecision.reason, joined: r.joined, armed: r.armed, bloc: r.commitments.length });
+          Object.assign(extra, { invite: inviteDecision.reason, joined: r.joined, armed: r.armed, bloc: r.commitments.length, ...(r.aborted ? { aborted: true } : {}) });
         }
         if (abort) {
           const ok = await abortConspiracy(client, {
@@ -385,7 +395,8 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
           });
           extra.aborted = ok;
         }
-        if (!armedNow) {
+        // Só com o governador e o chefe já travados (warnLock): nenhuma FK de cidadão depois do passo 2.
+        if (!armedNow && warnLock.length > 0) {
           const w = await pendingWarning(client, { cfg, contact, at, now });
           if (w) sms.push(w);
         }
@@ -407,7 +418,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const decision = validatePlan([intent], options);
       const acting = chosen !== null && decision.outcome === 'accept';
       // Passo 2 do §10 antes de qualquer escrita com FK no ator (campanha, avaliação, decisão, ato).
-      if (acting) await lockActCitizens(client, chosen, citizen);
+      if (acting) await lockActCitizens(client, chosen, citizen, warnLock);
       else await lockNonAct();
       await persistCampaign();
       const seq = await record({ ...base, result: chosen && decision.outcome === 'accept' ? 'act' : 'noop', ...(decision.outcome === 'decline' ? { reason: decision.reasons.join(',') } : {}) });

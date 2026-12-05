@@ -146,10 +146,11 @@ async function governorPartyHolders(client: PoolClient, actorId: string, governo
  * titulares do partido do governador. Nenhuma trava de cidadão é pega depois, aos poucos (o
  * `resolveCommitment` e o `publishFact` reencontram as mesmas linhas já travadas), então este passo
  * não fecha ciclo com uma conversa ou com o `verifyVote` (40P01). Chamado depois da escolha, antes
- * de gravar o ato.
+ * de gravar o ato. `extra`: outros cidadãos do mesmo passo (o governador e o chefe da segurança quando o
+ * aviso de inteligência da conspiração pode sair, R2).
  */
-export async function lockActCitizens(client: PoolClient, option: DirOption, actorId: string): Promise<void> {
-  const ids = [actorId];
+export async function lockActCitizens(client: PoolClient, option: DirOption, actorId: string, extra: readonly string[] = []): Promise<void> {
+  const ids = [actorId, ...extra];
   if (option.target_ref?.startsWith('citizen:')) ids.push(option.target_ref.slice('citizen:'.length));
   const targets = option.params.targets;
   if (Array.isArray(targets)) ids.push(...targets.map(String));

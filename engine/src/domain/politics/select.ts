@@ -338,7 +338,9 @@ export async function selectCandidates(client: PoolClient, deps: DirectorDeps, f
   const ordered = scored
     .filter((c) => !custody.has(c.citizen_id) && !cooldown.has(c.citizen_id))
     .sort((a, b) => b.stake - a.stake || key(a.citizen_id) - key(b.citizen_id) || (a.citizen_id < b.citizen_id ? -1 : 1));
-  const candidates = ordered.slice(0, deps.cfg.maxCandidates);
+  // O convite não passa pelo corte: são só os convidados do ato (até LW_DIR_CONSPIRACY_INVITES, 15), e
+  // um convidado cortado nunca responderia (R3 da revisão da #131).
+  const candidates = invite ? ordered : ordered.slice(0, deps.cfg.maxCandidates);
   return {
     candidates,
     skipped: {

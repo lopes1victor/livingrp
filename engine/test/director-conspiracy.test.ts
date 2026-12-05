@@ -18,6 +18,7 @@ import {
   governorContact,
   govOptions,
   proposeBill,
+  proposeBillAsDeputy,
   seedGovernment,
   seedGovernorStaff,
   setBillPosition,
@@ -34,6 +35,7 @@ import {
   lastWarningState,
   pendingWarning,
   shouldAbort,
+  warningLockIds,
 } from '../src/domain/politics/conspiracy.js';
 import { ambitionBonus, chanceMilli, stepCampaign, type CampaignState } from '../src/domain/politics/rules.js';
 import { politicalHolders, type Holder } from '../src/domain/politics/select.js';
@@ -514,5 +516,241 @@ describe('mundo K: conspiração, convite, bloco, aviso de inteligência e abort
     expect(await withTransaction(w.pool, (c) => conspiracyRoom(c, w.cfg, plus(w.vt, 57 * 24 * HOUR)))).toBe('ok');
     await expect(w.pool.query(`DELETE FROM conspiracy_events WHERE conspiracy_id = $1`, [conspiracyId])).rejects.toThrow();
     await effectsTraceToActs(w.pool);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Revisão da #131 (R1, R3, R7): membro não-deputado, projeto da oposição, todos recusam, prazo do
+// `forming` e sinais anteriores à formação no attackWarningReady.
+// ---------------------------------------------------------------------------------------------
+
+interface Scenario {
+  w: World;
+  leader: Holder;
+  member: Holder;
+  secretary: Holder;
+  bills: { id: string; number: number }[];
+  actId: string;
+  conspiracyId: string;
+}
+
+/**
+ * O mundo K até o POL_CONSPIRE (dois fatos, um dia entre eles), com a confiança do membro e do
+ * secretário no líder escolhida pelo cenário (`trust` em pontos: ≥ 0 aceita, −60 recusa). O secretário
+ * fica tão hostil quanto o líder, para ser convidado e poder aceitar.
+ */
+async function conspiracyScenario(name: string, trust: { member: number; secretary: number }): Promise<Scenario> {
+  const w = await makeWorld(name);
+  const holders = await politicalHolders(w.pool);
+  const market = holders.filter((h) => h.office_kind === 'deputy' && h.party.code === 'mercado');
+  const leader = market[0]!;
+  const member = market[1]!;
+  const secretary = holders.find((h) => h.office_kind === 'secretary')!;
+  for (const h of [leader, member, secretary]) {
+    await setInterests(w.pool, h, [{ sector: 'taxes', stance: -1, weight: 1000 }]);
+    await setPair(w.pool, h.citizen_id, w.governor, -30, w.vt, 95);
+  }
+  await setPair(w.pool, member.citizen_id, leader.citizen_id, trust.member, w.vt);
+  await setPair(w.pool, secretary.citizen_id, leader.citizen_id, trust.secretary, w.vt);
+  await seedCampaign(w, leader.citizen_id, 3, 30);
+  const bills = [await govBill(w, consumption(2500), 'Imposto sobre consumo maior')];
+  w.choose = () => null;
+  await cycle(w);
+  w.vt = plus(w.vt, 25 * HOUR);
+  bills.push(await govBill(w, consumption(2200), 'Imposto sobre consumo maior, de novo'));
+  w.choose = only('POL_CONSPIRE');
+  await cycle(w);
+  w.choose = () => null;
+  const act = (await w.pool.query<{ id: string; option: DirOption }>(`SELECT id, option FROM political_acts WHERE kind = 'POL_CONSPIRE'`)).rows;
+  expect(act).toHaveLength(1);
+  expect(act[0]!.option.params.targets as string[]).toEqual(expect.arrayContaining([member.citizen_id, secretary.citizen_id]));
+  const k = (await w.pool.query<{ id: string; status: string }>(`SELECT id, status FROM conspiracies`)).rows;
+  expect(k).toHaveLength(1);
+  expect(k[0]!.status).toBe('forming');
+  return { w, leader, member, secretary, bills, actId: act[0]!.id, conspiracyId: k[0]!.id };
+}
+
+describe('mundo L: membro não-deputado, projeto da oposição fora do bloco e sinais antigos (R1, R7)', () => {
+  let s: Scenario;
+  let oppo: { id: string; number: number };
+
+  beforeAll(async () => {
+    s = await conspiracyScenario('dir04_l', { member: 30, secretary: 30 });
+    // Projeto da oposição em votação (de outro deputado), sem gatilho (causa `seed:`): não é do governador.
+    const author = (await politicalHolders(s.w.pool)).find(
+      (h) => h.office_kind === 'deputy' && ![s.leader.citizen_id, s.member.citizen_id].includes(h.citizen_id),
+    )!;
+    const r = await withTransaction(s.w.pool, (c) =>
+      proposeBillAsDeputy(c, GOV, { citizenId: author.citizen_id, title: 'Projeto da oposição', effects: consumption(1500), at: s.w.vt, causedBy: 'seed:test:oppo' }),
+    );
+    if (!r.ok) throw new Error(`proposta recusada: ${r.reason}`);
+    oppo = { id: r.bill_id, number: r.number };
+  });
+
+  afterAll(async () => {
+    await s?.w.db.drop();
+  });
+
+  it('o secretário aceita: entra na conspiração sem bloco; o deputado só compromete os projetos do governador', async () => {
+    const { w } = s;
+    // R2: com um aceite que pode armar, o governador e o chefe da segurança entram no passo 2; sem aceite e
+    // sem conspiração armada, ninguém.
+    const lockIds = (accepting: boolean) => withTransaction(w.pool, async (c) => warningLockIds(c, { contact: await governorContact(c), accepting }));
+    expect((await lockIds(true)).sort()).toEqual([w.governor, STAFF_IDS.chief].sort());
+    expect(await lockIds(false)).toEqual([]);
+    w.vt = plus(w.vt, HOUR);
+    await cycle(w);
+    const members = (await w.pool.query<{ citizen_id: string; role: string }>(`SELECT citizen_id, role FROM conspiracy_members WHERE conspiracy_id = $1`, [s.conspiracyId])).rows;
+    expect(members.map((m) => m.citizen_id).sort()).toEqual([s.leader.citizen_id, s.member.citizen_id, s.secretary.citizen_id].sort());
+    expect((await w.pool.query(`SELECT status FROM conspiracies WHERE id = $1`, [s.conspiracyId])).rows[0].status).toBe('armed');
+    // Não-deputado: nenhum compromisso de voto, mesmo com projetos do governador em votação.
+    expect(await count(w.pool, `SELECT count(*) AS n FROM commitments WHERE debtor_ref = $1`, [`citizen:${s.secretary.citizen_id}`])).toBe(0);
+    const joined = (await w.pool.query<{ detail: { commitments: string[] } }>(
+      `SELECT detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'joined' AND citizen_id = $2`,
+      [s.conspiracyId, s.secretary.citizen_id],
+    )).rows;
+    expect(joined).toHaveLength(1);
+    expect(joined[0]!.detail.commitments).toEqual([]);
+    // Deputado: `vote no` só nos projetos do governador; o da oposição fica de fora.
+    const bloc = (await w.pool.query<{ object: { bill_ref: string } }>(`SELECT object FROM commitments WHERE caused_by = $1 AND debtor_ref = $2`, [
+      `dir:${s.actId}`,
+      `citizen:${s.member.citizen_id}`,
+    ])).rows.map((r) => r.object.bill_ref);
+    expect(bloc.sort()).toEqual(s.bills.map((b) => String(b.number)).sort());
+    expect(bloc).not.toContain(String(oppo.number));
+    // Um aviso de inteligência na transição, com o governador e o chefe travados no passo 2 (R2).
+    expect(await count(w.pool, `SELECT count(*) AS n FROM npc_proactive_messages WHERE channel = 'gov_security'`)).toBe(1);
+    // Armada com o aviso pendente: nenhum reenvio possível, nenhuma trava extra; expirado, as duas voltam.
+    expect(await lockIds(false)).toEqual([]);
+    await finishCommand(w.pool, `dir:${s.actId}:warning:1`, 'failed', new Date());
+    expect((await lockIds(false)).sort()).toEqual([w.governor, STAFF_IDS.chief].sort());
+  });
+
+  it('R1: ameaça antiga do líder, boato de lobby e aviso de aliado de outra conspiração não liberam o N5; ameaça nova, sim', async () => {
+    const { w } = s;
+    const k = (await withTransaction(w.pool, (c) => activeConspiracy(c)))!;
+    expect(k.status).toBe('armed');
+    const created = new Date(k.created_virtual);
+    const realNow = new Date();
+    const delivered = new Date(realNow.getTime() - 3 * HOUR);
+    const later = new Date(realNow.getTime() + 2 * HOUR);
+    // Linhas de avaliação sem ato, para pendurar os POL_TIP de teste (evaluation_seq é único).
+    const freeSeqs = (await w.pool.query<{ seq: string }>(
+      `SELECT e.seq FROM political_evaluations e WHERE NOT EXISTS (SELECT 1 FROM political_acts a WHERE a.evaluation_seq = e.seq) ORDER BY e.seq LIMIT 2`,
+    )).rows.map((r) => r.seq);
+    expect(freeSeqs).toHaveLength(2);
+    const tip = async (seq: string, params: Record<string, unknown>): Promise<string> => {
+      const id = randomUUID();
+      await w.pool.query(
+        `INSERT INTO political_acts (id, idempotency_key, evaluation_seq, actor_citizen_id, kind, stance, tier, target_ref, bill_id, option, text, chosen_by, virtual_time, caused_by)
+         VALUES ($1, $2, $3, $4, 'POL_TIP', 'support', 'support', $5, NULL, $6::jsonb, 'boato', 'rules', $7, 'test:r1')`,
+        [id, `test:r1:${id}`, seq, s.secretary.citizen_id, `citizen:${w.governor}`, JSON.stringify({ kind: 'POL_TIP', params }), plus(w.vt, -MIN)],
+      );
+      return id;
+    };
+    /** Um SMS entregue (ok) há 3 h reais, registrado na hora virtual `vt`. */
+    const signal = async (channel: string, npc: string, subject: string, vt: Date): Promise<void> => {
+      const key = `test:r1:${channel}:${randomUUID()}`;
+      await withTransaction(w.pool, (c) =>
+        enqueueCommand(c, {
+          type: 'phone.send_message',
+          payload: { from_number: '5550000001', to_citizenid: GOV_QBX, to_number: GOV_PHONE, text: 'sinal' },
+          causedBy: 'test:r1',
+          idempotencyKey: key,
+          deadline: plus(realNow, HOUR),
+        }),
+      );
+      await finishCommand(w.pool, key, 'ok', delivered);
+      await w.pool.query(
+        `INSERT INTO npc_proactive_messages (channel, npc_citizen_id, to_citizen_id, subject_key, text, command_key, virtual_time, sent_at, caused_by)
+         VALUES ($1, $2, $3, $4, 'sinal', $5, $6, $7, 'test:r1')`,
+        [channel, npc, w.governor, subject, key, vt, delivered],
+      );
+    };
+    const ready = () => withTransaction(w.pool, (c) => attackWarningReady(c, { conspiracy: k, now: later, leadMin: w.cfg.warningLeadMin }));
+    // (a) Ameaça do líder registrada antes da formação (CPI, obstrução de meses atrás).
+    await signal('pol_threat', s.leader.citizen_id, 'test:old_threat', plus(created, -30 * 24 * HOUR));
+    // (b) Boato de lobby da DIR-01 (lobbyist = líder), recente.
+    const lobby = await tip(freeSeqs[0]!, { variant: 'lobby', lobbyist: s.leader.citizen_id });
+    await signal('gov_briefing', s.secretary.citizen_id, `dir:${lobby}`, plus(w.vt, -MIN));
+    // (c) Aviso de aliado da variante conspiracy, mas de outro ato.
+    const other = await tip(freeSeqs[1]!, { variant: 'conspiracy', source_act: randomUUID(), lobbyist: s.leader.citizen_id, conspiracy_id: k.id });
+    await signal('gov_briefing', s.secretary.citizen_id, `dir:${other}`, plus(w.vt, -MIN));
+    expect((await ready()).ready).toBe(false);
+    // Controle: uma ameaça do líder DEPOIS da formação, entregue, vale.
+    await signal('pol_threat', s.leader.citizen_id, 'test:new_threat', plus(created, MIN));
+    const r = await ready();
+    expect(r.ready).toBe(true);
+    expect(r.signal).toMatchObject({ channel: 'pol_threat', subject: 'test:new_threat' });
+  });
+});
+
+describe('mundo M: todos os convidados recusam (R3)', () => {
+  let s: Scenario;
+
+  beforeAll(async () => {
+    s = await conspiracyScenario('dir04_m', { member: -60, secretary: -60 });
+  });
+
+  afterAll(async () => {
+    await s?.w.db.drop();
+  });
+
+  it('a última recusa encerra a conspiração: `aborted`, `no_members`, causa do convite; o N4 do mundo volta a ficar só no teto de 8 semanas', async () => {
+    const { w } = s;
+    w.vt = plus(w.vt, HOUR);
+    await cycle(w);
+    const events = (await w.pool.query<{ kind: string; citizen_id: string | null; caused_by: string; detail: { reason?: string; all_refused?: boolean } }>(
+      `SELECT kind, citizen_id, caused_by, detail FROM conspiracy_events WHERE conspiracy_id = $1 ORDER BY seq`,
+      [s.conspiracyId],
+    )).rows;
+    expect(events.filter((e) => e.kind === 'refused').map((e) => e.citizen_id).sort()).toEqual([s.member.citizen_id, s.secretary.citizen_id].sort());
+    const aborted = events.filter((e) => e.kind === 'aborted');
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0]).toMatchObject({ caused_by: `dir:${s.actId}`, detail: { reason: 'no_members', all_refused: true } });
+    expect(events.at(-1)!.kind).toBe('aborted');
+    const k = (await w.pool.query(`SELECT status, ended_reason, ended_virtual FROM conspiracies WHERE id = $1`, [s.conspiracyId])).rows[0];
+    expect(k).toMatchObject({ status: 'aborted', ended_reason: 'no_members' });
+    expect(new Date(k.ended_virtual).getTime()).toBe(w.vt.getTime());
+    expect(await count(w.pool, `SELECT count(*) AS n FROM conspiracy_members WHERE conspiracy_id = $1 AND role <> 'leader'`, [s.conspiracyId])).toBe(0);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM npc_proactive_messages WHERE channel = 'gov_security'`)).toBe(0);
+    expect(await withTransaction(w.pool, (c) => activeConspiracy(c))).toBeNull();
+    expect(await withTransaction(w.pool, (c) => conspiracyRoom(c, w.cfg, w.vt))).toBe('gap');
+    await effectsTraceToActs(w.pool);
+  });
+});
+
+describe('mundo N: ninguém responde no prazo (R3, LW_DIR_CONSPIRACY_FORMING_TTL_D)', () => {
+  let s: Scenario;
+
+  beforeAll(async () => {
+    s = await conspiracyScenario('dir04_n', { member: 30, secretary: 30 });
+  });
+
+  afterAll(async () => {
+    await s?.w.db.drop();
+  });
+
+  it('o convite sai da janela sem resposta; vencido o prazo, a próxima avaliação encerra a `forming` (`aborted`, `no_members`)', async () => {
+    const { w } = s;
+    expect(w.cfg.conspiracyFormingTtlD).toBe(7);
+    // Oito dias sem ciclo: o gatilho do convite caducou (janela de coleta) e ninguém respondeu.
+    w.vt = plus(w.vt, 8 * 24 * HOUR);
+    expect(await withTransaction(w.pool, (c) => conspiracyRoom(c, w.cfg, w.vt))).toBe('active');
+    s.bills.push(await govBill(w, consumption(2000), 'Imposto sobre consumo, terceira alta'));
+    await cycle(w);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM political_triggers WHERE source_key = $1`, [`act:${s.actId}`])).toBe(0);
+    const k = (await w.pool.query(`SELECT status, ended_reason, ended_virtual FROM conspiracies WHERE id = $1`, [s.conspiracyId])).rows[0];
+    expect(k).toMatchObject({ status: 'aborted', ended_reason: 'no_members' });
+    expect(new Date(k.ended_virtual).getTime()).toBe(w.vt.getTime());
+    const aborted = (await w.pool.query<{ caused_by: string; detail: { reason: string; ttl_d: number } }>(
+      `SELECT caused_by, detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'aborted'`,
+      [s.conspiracyId],
+    )).rows;
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0]!.detail).toMatchObject({ reason: 'no_members', ttl_d: 7 });
+    expect(aborted[0]!.caused_by).toMatch(/^event:/);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM conspiracy_members WHERE conspiracy_id = $1 AND role <> 'leader'`, [s.conspiracyId])).toBe(0);
+    expect(await withTransaction(w.pool, (c) => activeConspiracy(c))).toBeNull();
   });
 });

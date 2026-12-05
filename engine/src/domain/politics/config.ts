@@ -28,6 +28,7 @@ export const dirEnvSchema = z.object({
   LW_DIR_COLLECT_WINDOW_H: int(24, 1, 10_000),
   LW_DIR_CONSPIRACY_GAP_D: int(56, 0, 10_000),
   LW_DIR_CONSPIRACY_INVITES: int(2, 1, 15),
+  LW_DIR_CONSPIRACY_FORMING_TTL_D: int(7, 1, 10_000),
   LW_DIR_WARNING_LEAD_MIN: int(60, 0, 100_000),
   LW_ACTIVITY_WORKERS_DIR: int(1, 0, 16),
 });
@@ -102,6 +103,8 @@ export interface DirectorConfig {
   conspiracyGapD: number;
   /** Titulares convidados por POL_CONSPIRE. */
   conspiracyInvites: number;
+  /** Dias virtuais que uma conspiração `forming` espera um aceite antes de ser encerrada (R3, §6.6). */
+  conspiracyFormingTtlD: number;
   /** Minutos reais entre a entrega do aviso (SMS `ok`) e o N5 (§6.3 item 4). */
   warningLeadMin: number;
   workers: number;
@@ -129,6 +132,7 @@ export function loadDirectorConfig(env: Record<string, string | undefined> = pro
     collectWindowH: e.LW_DIR_COLLECT_WINDOW_H,
     conspiracyGapD: e.LW_DIR_CONSPIRACY_GAP_D,
     conspiracyInvites: e.LW_DIR_CONSPIRACY_INVITES,
+    conspiracyFormingTtlD: e.LW_DIR_CONSPIRACY_FORMING_TTL_D,
     warningLeadMin: e.LW_DIR_WARNING_LEAD_MIN,
     workers: e.LW_ACTIVITY_WORKERS_DIR,
   };
@@ -151,6 +155,7 @@ export function dirRulesParams(cfg: DirectorConfig): Record<string, unknown> {
     collectWindowH: cfg.collectWindowH,
     conspiracyGapD: cfg.conspiracyGapD,
     conspiracyInvites: cfg.conspiracyInvites,
+    conspiracyFormingTtlD: cfg.conspiracyFormingTtlD,
     warningLeadMin: cfg.warningLeadMin,
   };
 }
