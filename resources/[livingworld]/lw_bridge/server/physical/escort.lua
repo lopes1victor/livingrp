@@ -110,7 +110,7 @@ function M.curb_intent(C, entry, leader, p)
         -- fila dupla: quem vai à frente não para no cruzamento; avança até um trecho reto (R6)
         local clear = C.client_call('lw_bridge:physical:clear_node', src, 2000, {
             x = me.coords.x, y = me.coords.y, z = me.coords.z, heading = L.heading, steps = Formation.CLEAR_STEPS_M })
-        intent = Formation.double_park_plan(clear)
+        intent = Formation.double_park_plan(clear, L.heading)
     end
     if intent.op == 'park' then
         local me = Spawn.snapshot(entry.ped, entry.veh)

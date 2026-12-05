@@ -228,9 +228,14 @@ describe('Formation: parada em fila no meio-fio', function()
         -- ainda antes do lugar: vai até o lugar
         local short = Formation.curb_slot('ahead', L, 0.0, 24.0, { x = 0.0, y = 10.0 })
         assert.are.equal(24.0, short.y)
-        -- a SUV de trás parou a 5 m do oficial (lugar: 12 m atrás): fica onde está, sem dar ré
-        local close = Formation.curb_slot('behind', L, 0.0, 12.0, { x = 0.0, y = -5.0 })
-        assert.are.equal(-5.0, close.y)
+        -- a SUV de trás parou a 7 m do oficial (lugar: 12 m atrás): fica onde está, sem dar ré
+        local close = Formation.curb_slot('behind', L, 0.0, 12.0, { x = 0.0, y = -7.0 })
+        assert.are.equal(-7.0, close.y)
+        -- ao lado ou à frente do oficial (along > 0, rodada 2, R3): o lugar fica atrás dele, sem sobrepor
+        local beside = Formation.curb_slot('behind', L, 0.0, 12.0, { x = 2.5, y = 3.0 })
+        assert.are.equal(-Formation.CURB_BEHIND_MIN_M, beside.y)
+        local touching = Formation.curb_slot('behind', L, 0.0, 12.0, { x = 0.0, y = -2.0 })
+        assert.are.equal(-Formation.CURB_BEHIND_MIN_M, touching.y)
         -- ainda longe, atrás: vai até o lugar
         local far = Formation.curb_slot('behind', L, 0.0, 12.0, { x = 0.0, y = -30.0 })
         assert.are.equal(-12.0, far.y)
@@ -262,14 +267,48 @@ describe('Formation: parada em fila no meio-fio', function()
         assert.are.equal('park', Formation.curb_plan({ parked = true, slot = slot, curb = same_side, leader = L, heading = 0.0 }).op)
     end)
 
+    it('o ponto final do encosto fica no lugar, não no nó (rodada 2, B1): nó 9 m antes não leva o carro para trás', function()
+        -- oficial em (0,0) para o norte; SUV da frente parada em y = 20 (vão 12: o lugar é onde ela está)
+        local me = { x = 0.0, y = 20.0, z = 30.0 }
+        local slot = Formation.curb_slot('ahead', L, 0.0, 12.0, me)
+        assert.are.equal(20.0, slot.y)
+        -- o nó mais próximo está 9 m antes, no eixo da faixa, com o heading certo
+        local node = { x = 0.0, y = 11.0, z = 30.0, heading = 0.0 }
+        local curb = Park.curb_point(Park.aligned(node, 0.0))
+        local plan = Formation.curb_plan({ parked = true, slot = slot, curb = curb, leader = L, heading = 0.0 })
+        assert.are.equal('park', plan.op)
+        assert.is_true(math.abs(plan.y - 20.0) < 0.01) -- nunca y = 11 (9 m atrás do carro)
+        assert.is_true(math.abs(plan.x - 3.0) < 0.01)  -- e encostado: 3 m à direita
+        -- o mesmo com a SUV de trás: parada em y = -20, nó 9 m depois (mais perto do oficial)
+        local rme = { x = 0.0, y = -20.0, z = 30.0 }
+        local rslot = Formation.curb_slot('behind', L, 0.0, 12.0, rme)
+        assert.are.equal(-12.0, rslot.y) -- ainda atrás do lugar: vai até ele (para a frente)
+        local rcurb = Park.curb_point(Park.aligned({ x = 0.0, y = -21.0, z = 30.0, heading = 180.0 }, 0.0))
+        local rplan = Formation.curb_plan({ parked = true, slot = rslot, curb = rcurb, leader = L, heading = 0.0 })
+        assert.is_true(math.abs(rplan.y + 12.0) < 0.01)
+        assert.is_true(math.abs(rplan.x - 3.0) < 0.01)
+        -- oficial para o leste (heading 270): o encosto é ao sul (direita de quem vai para +x)
+        local eslot = Formation.curb_slot('ahead', L, 270.0, 12.0, { x = 20.0, y = 0.0 })
+        local ecurb = Park.curb_point(Park.aligned({ x = 13.0, y = 0.0, z = 30.0, heading = 270.0 }, 270.0))
+        local eplan = Formation.curb_plan({ parked = true, slot = eslot, curb = ecurb, leader = L, heading = 270.0 })
+        assert.is_true(math.abs(eplan.x - 20.0) < 0.01)
+        assert.is_true(math.abs(eplan.y + 3.0) < 0.01)
+    end)
+
     it('fila dupla fora do cruzamento (revisão do #129, R6)', function()
         local J, P = RoadNode.FLAG_JUNCTION, 0
         local function n(y, flags) return { x = 0.0, y = y, z = 30.0, heading = 0.0, flags = flags } end
         -- no cruzamento: avança até o primeiro trecho sem a flag JUNCTION
         local clear = RoadNode.first_clear({ { along = 0, node = n(0, J) }, { along = 10, node = n(10, J | 2) }, { along = 20, node = n(20, P) } })
         assert.are.same({ 20, 20.0 }, { clear.along, clear.y })
-        local plan = Formation.double_park_plan(clear)
+        local plan = Formation.double_park_plan(clear, 0.0)
         assert.are.same({ 'park', 20.0, true }, { plan.op, plan.y, plan.hazard })
+        -- fora do eixo da via (rodada 2, R1): 2 m à direita da direção do oficial
+        assert.is_true(math.abs(plan.x - Formation.DOUBLE_PARK_RIGHT_M) < 0.01)
+        -- nó da mão contrária: alinhado ao oficial, continua à direita dele
+        local opp = Formation.double_park_plan({ x = 0.0, y = 20.0, z = 30.0, heading = 180.0, along = 20 }, 0.0)
+        assert.is_true(math.abs(opp.x - Formation.DOUBLE_PARK_RIGHT_M) < 0.01)
+        assert.are.equal(0.0, opp.heading)
         -- já num trecho reto: para onde está
         local here = RoadNode.first_clear({ { along = 0, node = n(0, P) }, { along = 10, node = n(10, P) } })
         assert.are.same({ op = 'stop', hazard = true }, Formation.double_park_plan(here))

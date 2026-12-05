@@ -11,6 +11,7 @@
 --   creep  o líder parado sem destino e o carro ainda não chegou ao lugar dele: vai devagar até lá.
 -- A velocidade é arredondada (SPEED_STEP) para o servidor só republicar quando ela muda de fato.
 local geo = require 'modules.physical.geo'
+local Park = require 'modules.physical.park'
 
 local M = {}
 
@@ -152,11 +153,20 @@ end
 --    está, encostado.
 --  * R6: em fila dupla, quem vai à frente não para num cruzamento; avança até o primeiro trecho sem
 --    a flag JUNCTION (RoadNode.first_clear), com o pisca-alerta.
+-- Rodada 2:
+--  * B1: do nó só vale o deslocamento lateral até o meio-fio (Park.lateral); a posição ao longo da via
+--    é a do lugar. O nó pode estar metros antes ou depois do lugar (os nós do GTA são esparsos), e
+--    encostar no ponto do nó levaria o carro de volta para trás.
+--  * R1: a fila dupla fora do cruzamento para à direita do eixo (o nó fica no meio da via).
+--  * R3: a SUV de trás ao lado ou à frente do oficial (along > 0) não recebe o lugar em cima dele: o
+--    lugar fica pelo menos CURB_BEHIND_MIN_M atrás do oficial.
 M.CURB_SNAP_M = 12.0     -- nó de acostamento mais longe que isto do lugar não vale
 M.CURB_SPEED = 4.0       -- m/s até o lugar
 M.CURB_STOP_RANGE = 2.5
 M.CURB_SIDE_TOL_M = 2.5  -- à esquerda da reta do oficial mais que isto: outra calçada (B1)
 M.CLEAR_STEPS_M = { 0, 10, 20, 30 } -- fila dupla: trechos examinados à frente do carro (R6)
+M.CURB_BEHIND_MIN_M = 6.0 -- lugar de quem vai atrás: no mínimo isto atrás do oficial (um carro)
+M.DOUBLE_PARK_RIGHT_M = 2.0 -- fila dupla fora do cruzamento: à direita do eixo da via
 
 ---Lugar do carro na fila parada, ao longo da direção do oficial: `gap_m` à frente dele (ahead) ou
 ---atrás (behind). Com `me` (onde o carro está), o lugar nunca fica atrás do carro (B2).
@@ -164,6 +174,7 @@ M.CLEAR_STEPS_M = { 0, 10, 20, 30 } -- fila dupla: trechos examinados à frente 
 function M.curb_slot(position, leader, heading, gap_m, me)
     local along = position == 'ahead' and gap_m or -gap_m
     if type(me) == 'table' then along = math.max(along, M.along(leader, heading, me)) end
+    if position ~= 'ahead' then along = math.min(along, -M.CURB_BEHIND_MIN_M) end
     return M.slot_point(leader, heading, along)
 end
 
@@ -181,7 +192,14 @@ function M.curb_plan(o)
             side_ok = (c.x - o.leader.x) * math.cos(rad) + (c.y - o.leader.y) * math.sin(rad) >= -M.CURB_SIDE_TOL_M
         end
         if side_ok then
-            return { op = 'park', x = c.x, y = c.y, z = c.z, heading = c.heading, speed = M.CURB_SPEED,
+            local t = c
+            if type(o.leader) == 'table' and type(o.heading) == 'number' then
+                -- o lugar ao longo da via, com o deslocamento lateral do encosto (B1 da rodada 2)
+                local lat = Park.lateral(o.leader, o.heading, c) - Park.lateral(o.leader, o.heading, o.slot)
+                local r = Park.right_vector(o.heading)
+                t = { x = o.slot.x + r.x * lat, y = o.slot.y + r.y * lat, z = c.z, heading = c.heading }
+            end
+            return { op = 'park', x = t.x, y = t.y, z = t.z, heading = t.heading, speed = M.CURB_SPEED,
                 stop_range = M.CURB_STOP_RANGE }
         end
     end
@@ -190,10 +208,13 @@ end
 
 ---Fila dupla fora do cruzamento (R6): o trecho escolhido por RoadNode.first_clear, à frente do carro.
 ---@param clear? table { x, y, z, heading, along } (nil = sem nó carregado: para onde está)
+---@param ref_heading? number direção do oficial: o nó é alinhado a ela e o carro para à direita do eixo
 ---@return table intenção lw:drive
-function M.double_park_plan(clear)
+function M.double_park_plan(clear, ref_heading)
     if type(clear) ~= 'table' or (tonumber(clear.along) or 0) <= 0 then return { op = 'stop', hazard = true } end
-    return { op = 'park', x = clear.x, y = clear.y, z = clear.z, heading = clear.heading, speed = M.CURB_SPEED,
+    local n = Park.aligned(clear, ref_heading) or clear
+    local t = Park.curb_point(n, M.DOUBLE_PARK_RIGHT_M) or n
+    return { op = 'park', x = t.x, y = t.y, z = t.z, heading = t.heading, speed = M.CURB_SPEED,
         stop_range = M.CURB_STOP_RANGE, hazard = true }
 end
 
