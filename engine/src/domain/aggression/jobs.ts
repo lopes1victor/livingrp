@@ -10,7 +10,6 @@ import { writeMemory } from '../memory/index.js';
 import { stableUuid } from '../population/random.js';
 import { currentTemperament, readPair, writeEntry } from '../relations/repository.js';
 import { ZERO } from '../relations/math.js';
-import { lockCitizens } from '../relations/repository.js';
 import { DEFAULT_JUSTICE_RULES, type JusticeRules } from '../justice/index.js';
 import { contractAtLeast, type AggressionConfig } from './config.js';
 import { AGR_CONSEQUENCES, applySceneConsequences, closeLockIds, sceneEpisode, sceneWitnesses } from './consequences.js';
@@ -57,9 +56,11 @@ export interface AgrJobContext {
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
   /**
    * Cidadãos já travados pelo worker no passo 2 do `agr_close` (NPC, alvo e testemunhas, closeLockIds).
-   * Sem ele, o fechamento trava aqui mesmo, num passo só.
+   * Obrigatório no `agr_close`: sem ele o job falha (travar aqui inverteria a ordem do §10).
    */
   locked?: readonly string[];
+  /** Id do job em execução: torna única a chave do reagendamento do `agr_close`. */
+  jobId?: string;
 }
 
 /** Causa dos efeitos da cena (`caused_by`): `agr:<scene_id>`. */
@@ -331,20 +332,39 @@ export async function recordSceneResult(
     hitsDealt: number;
     hitsTaken: number;
     firstHitBy: 'npc' | 'target' | null;
-    /** Hora REAL da chegada do resultado (o relógio real do motor); padrão: agora. */
-    realAt?: Date;
+    /** Hora REAL da chegada do resultado, pelo relógio injetado (`cfg.realNowMs`). */
+    realAt: Date;
   },
 ): Promise<{ closing: boolean }> {
   const upd = await client.query<{ npc_citizen_id: string; target_ref: string }>(
     `UPDATE aggression_scenes
         SET status = 'closing', outcome = $2, hits_dealt = $3, hits_taken = $4, first_hit_by = $5, result_real = $6
       WHERE id = $1 AND status = 'active' RETURNING npc_citizen_id, target_ref`,
-    [r.sceneId, r.outcome, r.hitsDealt, r.hitsTaken, r.firstHitBy, r.realAt ?? new Date()],
+    [r.sceneId, r.outcome, r.hitsDealt, r.hitsTaken, r.firstHitBy, r.realAt],
   );
   const row = upd.rows[0];
   if (!row) return { closing: false };
   await client.query(`UPDATE activity_jobs SET not_before = now() WHERE citizen_id = $1 AND kind = 'agr_close' AND status = 'pending'`, [row.npc_citizen_id]);
   return { closing: true };
+}
+
+/**
+ * Varredura de cenas órfãs (tick médio): cena `active` ou `closing` sem `agr_close` pendente nem em
+ * execução ganha um job de fechamento novo, que roda já (o próprio job decide se espera). Cobre um
+ * reagendamento perdido; a chave leva o tick, então um tick repetido não duplica.
+ */
+export async function enqueueOrphanAgrClose(client: PoolClient, tick: { tickNo: bigint; virtualTime: Date; causedBy: string }): Promise<number> {
+  const r = await client.query(
+    `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
+     SELECT 'agr_close:' || s.id || ':sweep:' || $1::text, s.npc_citizen_id, 'agr_close', $2, 'agr:' || s.id
+       FROM aggression_scenes s
+      WHERE s.status IN ('active', 'closing')
+        AND NOT EXISTS (SELECT 1 FROM activity_jobs j
+                         WHERE j.citizen_id = s.npc_citizen_id AND j.kind = 'agr_close' AND j.status IN ('pending', 'running'))
+     ON CONFLICT DO NOTHING`,
+    [tick.tickNo.toString(), tick.virtualTime],
+  );
+  return r.rowCount ?? 0;
 }
 
 const MEMORY_TEXT: Record<number, (name: string) => string> = {
@@ -366,12 +386,14 @@ export async function runAgrClose(ctx: AgrJobContext): Promise<{ closed: boolean
   const scene = await openSceneOf(client, npcId);
   if (!scene) return null;
   const realNow = cfg.realNowMs();
-  // Rodou antes da hora (o relógio real do job é o do banco): reagenda para o que falta.
+  // Rodou antes da hora (o relógio real do job é o do banco): reagenda para o que falta. A chave leva
+  // o id do job atual: dois reagendamentos da mesma cena no mesmo segundo não colidem (um job roda
+  // uma vez só, e o INSERT some junto se a transação desfizer).
   const reschedule = async (ms: number) => {
     await client.query(
       `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by, not_before)
        VALUES ($1, $2, 'agr_close', $3, $4, now() + make_interval(secs => $5::float8)) ON CONFLICT DO NOTHING`,
-      [`agr_close:${scene.id}:r${Math.ceil(realNow / 1000)}`, npcId, now, sceneCause(scene.id), Math.max(0, ms) / 1000],
+      [`agr_close:${scene.id}:after:${ctx.jobId ?? `r${realNow}`}`, npcId, now, sceneCause(scene.id), Math.max(0, ms) / 1000],
     );
     return { closed: false };
   };
@@ -392,13 +414,11 @@ export async function runAgrClose(ctx: AgrJobContext): Promise<{ closed: boolean
   }
   // Passo 2 (§10): o NPC, o alvo e as testemunhas, por id, num passo só. Testemunha nova que não
   // estava no passo do worker: reagenda já (a próxima rodada trava todas juntas).
+  // Sem o conjunto travado pelo worker, travar aqui inverteria a ordem do §10 (cena → cidadãos).
+  if (!ctx.locked) throw new Error('agr_close: cidadãos não travados pelo worker (closeLockIds antes da cena)');
   const ids = await closeLockIds(client, npcId);
-  if (ctx.locked) {
-    const locked = new Set(ctx.locked);
-    if (ids.some((id) => !locked.has(id))) return reschedule(0);
-  } else {
-    await lockCitizens(client, ids);
-  }
+  const locked = new Set(ctx.locked);
+  if (ids.some((id) => !locked.has(id))) return reschedule(0);
   const outcome = scene.outcome ?? 'done';
   await client.query(`UPDATE aggression_scenes SET status = 'closed', outcome = $2, closed_virtual = $3 WHERE id = $1`, [scene.id, outcome, now]);
   const cause = sceneCause(scene.id);

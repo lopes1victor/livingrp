@@ -647,6 +647,8 @@ describe('AGR-02: ponte, CONFRONT e fechamento', () => {
     const s = (await scenes(w))[0]!;
     expect(s).toMatchObject({ status: 'closed', outcome: 'target_left', max_step: 2 });
     expect((await rows(w, `SELECT 1 FROM incidents`)).length).toBe(0);
+    // Sem contato, sem carma (§5.1): o D2 sem golpe não grava aggression_d2.
+    expect((await rows(w, `SELECT 1 FROM karma_entries WHERE caused_by = $1`, [`agr:${id}`])).length).toBe(0);
     const mem = await rows<{ content: string; source: string; predicate: string }>(w, `SELECT content, source, predicate FROM memories WHERE citizen_id = $1`, [w.npc]);
     expect(mem).toHaveLength(1);
     expect(mem[0]).toMatchObject({ predicate: 'aggression_scene', source: `witnessed:agr:${id}` });
