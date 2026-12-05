@@ -123,6 +123,41 @@ describe('gov dash: modelo da tela', function()
         assert.are.equal(700, taxes.items[2].next_rate_bps)
     end)
 
+    it('Receita com a crise: a curva de cada imposto chega intacta à NUI, e a 40% estima menos que hoje', function()
+        -- O motor manda a curva (laffer) no item; a NUI estima com html/tax_estimate.js, que o teste do
+        -- motor confere contra o fechamento alíquota a alíquota. Aqui: o que a ponte entrega basta para
+        -- a conta do contrato (CONTRACT.md, bloco taxes) dar a 40% menos que a arrecadação de hoje.
+        local p = deep_copy(P.revenue)
+        local taxes
+        for _, b in ipairs(p.data.blocks) do if b.kind == 'taxes' then taxes = b end end
+        local function factor(rate, l)
+            local d = math.max(0, rate - l.ref_bps)
+            return math.max(l.floor_bps, 10000 - (16 * d * d) // 10000)
+        end
+        -- Medido na revisão: IR em 18% e consumo em 17%, base gravada já encolhida pela curva.
+        local cases = { income = { rate = 1800, ref = 1400 }, consumption = { rate = 1700, ref = 1200 } }
+        for _, it in ipairs(taxes.items) do
+            local c = cases[it.key]
+            local l = { ref_bps = c.ref, base_cents = 100000000, curve = 16, floor_bps = 2500 }
+            it.rate_bps = c.rate
+            it.base_cents = 100000000 * factor(c.rate, l) // 10000
+            it.revenue_cents = it.base_cents * c.rate // 10000
+            it.laffer = l
+        end
+        local ok, err = GovService.validate_panel(p)
+        assert.is_true(ok, tostring(err))
+        assert.is_table(p.data)
+        local vm = View.build(p)
+        for _, it in ipairs(block(vm, 'taxes').items) do
+            local l = it.laffer
+            assert.are.same({ ref_bps = cases[it.key].ref, base_cents = 100000000, curve = 16, floor_bps = 2500 }, l)
+            local est = (l.base_cents * factor(4000, l) // 10000) // 100 * 100 * 4000 // 10000
+            assert.is_true(est < it.revenue_cents, it.key .. ': ' .. est .. ' >= ' .. it.revenue_cents)
+            -- A conta linear (sem a curva) prometia mais que o dobro: é o número que a tela não mostra mais.
+            assert.is_true(it.base_cents * 4000 // 10000 > 2 * it.revenue_cents, it.key)
+        end
+    end)
+
     it('Orçamento: o bloco liga o decreto e as propostas de gasto total e de fatias', function()
         local vm = View.build(P.fiscal)
         local b = block(vm, 'budget')

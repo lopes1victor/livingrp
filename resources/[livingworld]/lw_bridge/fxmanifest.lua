@@ -53,6 +53,7 @@ files {
     'modules/physical/door.lua', -- segurança abre a porta do carro oficial (client/physical/main.lua)
     'html/index.html',
     'html/style.css',
+    'html/tax_estimate.js',
     'html/app.js',
     'modules/voice/voice.lua', -- voz no jogo (client/talk.lua, client/voice.lua)
     'modules/voice/scene.lua', -- escolha aberta e NPC que confirma por voz (client/voice.lua, client/talk.lua)

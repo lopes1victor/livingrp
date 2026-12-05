@@ -214,7 +214,11 @@ describe('quem reconhece (banco)', () => {
       const dep = (
         await c.query<{ id: string; party: string | null }>(
           `SELECT m.holder_citizen_id AS id, m.party_code AS party FROM mandates m JOIN offices o ON o.code = m.office_code
-            WHERE o.kind = 'deputy' AND m.status = 'active' ORDER BY m.holder_citizen_id LIMIT 1`,
+            WHERE o.kind = 'deputy' AND m.status = 'active'
+              -- de oposição: o partido do governador daria "apoia" (escolha determinística, não pelo UUID)
+              AND m.party_code IS DISTINCT FROM (SELECT g.party_code FROM mandates g WHERE g.office_code = 'state.governor' AND g.status = 'active' AND g.holder_citizen_id = $1)
+            ORDER BY m.party_code, m.office_code LIMIT 1`,
+          [governorId],
         )
       ).rows[0]!;
       expect(await publicRoleOf(c, { npcId: dep.id, requesterId: governorId, at: PLAY_VT })).toEqual({ title: 'governador', opinion: 'critica', via: 'cargo' });

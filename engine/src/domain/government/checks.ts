@@ -2,6 +2,7 @@ import type { Logger } from 'pino';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { AREAS } from './options.js';
 import { stateJurisdictionId } from './seed.js';
+import { applyBps } from './math.js';
 import { cohortTaxOf, fiscalParamsFor, initialTreasuryWeek, spendFor } from './treasury.js';
 
 /**
@@ -21,9 +22,17 @@ import { cohortTaxOf, fiscalParamsFor, initialTreasuryWeek, spendFor } from './t
  *  - `gov:tax:income:` / `gov:tax:consumption:`: a retenção no fechamento do domicílio ainda não
  *    existe nesta versão (parte seguinte do ADR 0011); qualquer linha dessas famílias é divergência
  *    até o verificador da fonte (econ:wage:/econ:expense:) entrar com ela.
+ *
+ * Estado quebrado (LW_GOV_FISCAL_CRISIS): numa semana fechada em modo crise (gov_crisis_weeks),
+ * nenhum `gov:spend:`; as contas a pagar de competência W somam, por área, o gasto da linha vigente;
+ * cada `gov:pay:<W>:<id>` paga exatamente a conta <id>, marcada paga em W (e toda conta paga em W
+ * tem o seu); `gov:interest:<W>:<título>` = taxa × principal de cada título anterior a W;
+ * `gov:bond:<W>:<série>` = principal de cada título emitido em W; `gov:opening:` só na primeira
+ * semana da crise, com o valor do marcador. Fora do modo crise, essas famílias são divergência.
  */
 
-const FAMILY_RE = /^gov:(cohort_tax|spend|tax:income|tax:consumption):(\d{4}-W\d{2}):\S/;
+const FAMILY_RE = /^gov:(cohort_tax|spend|pay|interest|bond|opening|tax:income|tax:consumption):(\d{4}-W\d{2}):\S/;
+const CRISIS_FAMILIES = ['pay', 'interest', 'bond', 'opening'];
 
 export interface TreasuryCheck {
   ok: boolean;
@@ -32,6 +41,8 @@ export interface TreasuryCheck {
     bad_family: string[];
     cohort_tax: Array<{ region: string; expected: number; stored: number; ledger: number; reason: string }>;
     spend: Array<{ key: string; expected: number; ledger: number }>;
+    /** Só no modo crise (ou família da crise fora dele): item, esperado e encontrado. */
+    crisis: Array<{ item: string; expected: number; actual: number }>;
     tax_unsupported: string[];
     balance_week: number;
   };
@@ -48,7 +59,7 @@ async function treasuryAccount(client: Pick<PoolClient, 'query'>): Promise<strin
 
 /** Calcula a E6 da semana `week` num retrato aberto pelo chamador (REPEATABLE READ READ ONLY). */
 export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, week: string): Promise<TreasuryCheck> {
-  const detail: TreasuryCheck['detail'] = { week, bad_family: [], cohort_tax: [], spend: [], tax_unsupported: [], balance_week: 0 };
+  const detail: TreasuryCheck['detail'] = { week, bad_family: [], cohort_tax: [], spend: [], crisis: [], tax_unsupported: [], balance_week: 0 };
   const account = await treasuryAccount(client);
   if (!account) return { ok: true, detail };
   const lines = (
@@ -125,11 +136,12 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
   // Gasto: exatamente um por área com valor > 0, com o valor da linha vigente em W (zero só na
   // semana inicial sem receita).
   const expected = fiscal ? spendFor(fiscal, revenue, week === (await initialTreasuryWeek(client))) : null;
+  const crisisWeek = (await client.query('SELECT 1 FROM gov_crisis_weeks WHERE week = $1', [week])).rows.length > 0;
   const spendKeys = new Set<string>();
   for (const a of AREAS) {
     const key = `gov:spend:${week}:${a}`;
     spendKeys.add(key);
-    const exp = expected ? expected[a] : 0;
+    const exp = expected && !crisisWeek ? expected[a] : 0;
     const led = -(ofWeek.get(key) ?? 0);
     if (led !== exp) detail.spend.push({ key, expected: exp, ledger: led });
   }
@@ -137,8 +149,71 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
     if (key.startsWith('gov:spend:') && !spendKeys.has(key)) detail.spend.push({ key, expected: 0, ledger: -amount });
   }
 
-  const ok = detail.bad_family.length === 0 && detail.cohort_tax.length === 0 && detail.spend.length === 0 && detail.tax_unsupported.length === 0;
+  if (crisisWeek) await checkCrisisWeek(client, week, ofWeek, expected, detail.crisis);
+  else {
+    for (const [key, amount] of ofWeek) {
+      if (CRISIS_FAMILIES.includes(key.split(':')[1]!)) detail.crisis.push({ item: key, expected: 0, actual: amount });
+    }
+  }
+
+  const ok =
+    detail.bad_family.length === 0 &&
+    detail.cohort_tax.length === 0 &&
+    detail.spend.length === 0 &&
+    detail.crisis.length === 0 &&
+    detail.tax_unsupported.length === 0;
   return { ok, detail };
+}
+
+/** E6 da semana em modo crise: contas a pagar, pagamentos, juros, títulos e o caixa inicial. */
+async function checkCrisisWeek(
+  client: Pick<PoolClient, 'query'>,
+  week: string,
+  ofWeek: Map<string, number>,
+  expected: Record<(typeof AREAS)[number], number> | null,
+  out: TreasuryCheck['detail']['crisis'],
+): Promise<void> {
+  const seen = new Set<string>();
+  const want = (item: string, exp: number) => {
+    seen.add(item);
+    const actual = ofWeek.get(item) ?? 0;
+    if (actual !== exp) out.push({ item, expected: exp, actual });
+  };
+  // Custeio de W: as contas a pagar de competência W somam o gasto de cada área.
+  const comp = new Map(
+    (
+      await client.query<{ area: string; s: string }>('SELECT area, sum(amount_cents) AS s FROM gov_payables WHERE week = $1 GROUP BY area', [week])
+    ).rows.map((r) => [r.area, Number(r.s)]),
+  );
+  for (const a of AREAS) {
+    const exp = expected ? expected[a] : 0;
+    const got = comp.get(a) ?? 0;
+    if (got !== exp) out.push({ item: `payables:${week}:${a}`, expected: exp, actual: got });
+  }
+  // Pagamentos: cada conta paga em W tem o seu lançamento, com o valor da conta.
+  const paid = (
+    await client.query<{ id: string; amount_cents: string }>('SELECT id, amount_cents FROM gov_payables WHERE paid_week = $1 ORDER BY id', [week])
+  ).rows;
+  for (const p of paid) want(`gov:pay:${week}:${p.id}`, -Number(p.amount_cents));
+  // Juros: cada título anterior a W, taxa gravada × principal.
+  const bonds = (
+    await client.query<{ id: string; series: string; principal_cents: string; rate_bps_week: number; issued_week: string }>(
+      'SELECT id, series, principal_cents, rate_bps_week, issued_week FROM gov_bonds WHERE issued_week <= $1 ORDER BY id',
+      [week],
+    )
+  ).rows;
+  for (const b of bonds) {
+    if (b.issued_week < week) {
+      const amount = applyBps(Number(b.principal_cents), b.rate_bps_week);
+      if (amount > 0) want(`gov:interest:${week}:${b.id}`, -amount);
+    } else want(`gov:bond:${week}:${b.series}`, Number(b.principal_cents));
+  }
+  // Caixa inicial: só na primeira semana da crise, com o valor do marcador.
+  const marker = (await client.query<{ first_week: string; opening_cents: string }>('SELECT first_week, opening_cents FROM gov_fiscal_crisis')).rows[0];
+  if (marker && marker.first_week === week && Number(marker.opening_cents) > 0) want(`gov:opening:${week}:cash`, -Number(marker.opening_cents));
+  for (const [key, amount] of ofWeek) {
+    if (CRISIS_FAMILIES.includes(key.split(':')[1]!) && !seen.has(key)) out.push({ item: key, expected: 0, actual: amount });
+  }
 }
 
 /**
@@ -152,7 +227,7 @@ export async function treasuryWeeksToCheck(client: Pick<PoolClient, 'query'>): P
   // atribuição da chave, uma vez por chamada: o custo não cresce com o resto do ledger.
   const { rows } = await client.query<{ week: string }>(
     `WITH late AS (
-       SELECT substring(x.idempotency_key FROM '^gov:(?:cohort_tax|spend|tax:income|tax:consumption):([0-9]{4}-W[0-9]{2}):') AS week,
+       SELECT substring(x.idempotency_key FROM '^gov:(?:cohort_tax|spend|pay|interest|bond|opening|tax:income|tax:consumption):([0-9]{4}-W[0-9]{2}):') AS week,
               max(x.created_at) AS at
          FROM ledger_entries e JOIN ledger_transactions x ON x.id = e.transaction_id
         WHERE e.account_id = $1

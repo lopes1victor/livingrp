@@ -642,6 +642,16 @@
   }
   /** base × bps / 10000, truncado (mesma regra do motor). Só para estimativas rotuladas. */
   function ofBps(base, bps) { return Math.trunc((base * bps) / 10000); }
+  /**
+   * Arrecadação estimada de um imposto com a alíquota `bps` (html/tax_estimate.js, o mesmo cálculo
+   * do motor). Com a crise ligada, o item traz `laffer` e a estimativa segue a curva da base; sem o
+   * tax_estimate.js, item com curva fica sem número (nunca a conta linear).
+   */
+  function taxEstimate(it, bps) {
+    if (window.LwTaxEstimate) return window.LwTaxEstimate.estimate(it, bps);
+    if (!it || it.laffer || !isNum(it.base_cents)) return null;
+    return ofBps(it.base_cents, bps);
+  }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   /** "9", "9,5", "9.25", "9,5%" -> bps; null se não for número. */
   function parsePct(s) {
@@ -1163,8 +1173,9 @@
       var nb = n('rate_bps'), from = it ? (isNum(it.next_rate_bps) ? it.next_rate_bps : it.rate_bps) : null;
       what.push('O ' + (own(TAX_NAME, a.tax) || 'imposto') + (from !== null ? ' passa de ' + fmtBps(from) : ' vai') + ' para ' + (nb !== null ? fmtBps(nb) : '?') + ' se a Assembleia aprovar.');
       if (it && isNum(it.base_cents) && nb !== null && isNum(it.revenue_cents)) {
-        var est = ofBps(it.base_cents, nb);
-        what.push('Arrecadação estimada: ' + fmtUsd(est) + ' por semana (' + fmtDelta(est - it.revenue_cents, 'cents') + ' sobre ' + (taxes.week || 'a última semana') + '). Estimativa com a base da última semana fechada.');
+        var est = taxEstimate(it, nb);
+        if (est !== null) what.push('Arrecadação estimada: ' + fmtUsd(est) + ' por semana (' + fmtDelta(est - it.revenue_cents, 'cents') + ' sobre ' + (taxes.week || 'a última semana') + '). ' +
+          (it.laffer ? 'Estimativa com a base da última semana fechada e a resposta da economia: acima de ' + fmtBps(it.laffer.ref_bps) + ', a base encolhe.' : 'Estimativa com a base da última semana fechada.'));
       }
       who = lawPath; back = 'Pode ser mudado depois por outra lei. Enquanto estiver em votação, o projeto não pode ser retirado por aqui.';
     } else if (a.action === 'bill.propose' && a.kind === 'set_spending_total') {
@@ -1233,7 +1244,7 @@
       var val = isNum(edits[it.key]) ? edits[it.key] : lawRate;
       var isChanged = val !== lawRate;
       if (isChanged) changed.push({ it: it, a: a, val: val });
-      var est = isNum(it.base_cents) ? ofBps(it.base_cents, val) : null;
+      var est = taxEstimate(it, val);
       if (isNum(it.revenue_cents)) totalNow += it.revenue_cents; else haveAll = false;
       totalEst += isChanged ? (est !== null ? est : (it.revenue_cents || 0)) : (it.revenue_cents || 0);
       function set(v) { v = clamp(v, min, max); if (v === lawRate) delete edits[it.key]; else edits[it.key] = v; render(); }
@@ -1280,7 +1291,9 @@
         changed.length ? h('div', {}, [h('span', { class: 'gov-meta', text: 'Total estimado ' }), h('b', { text: fmtUsd(totalEst) }), h('span', { class: 'gov-delta ' + toneOf(dTotal, 'up'), text: ' ' + fmtDelta(dTotal, 'cents') })]) : null,
       ]),
       changed.length ? h('div', { class: 'gov-note' }, [
-        'Estimativa = base real da última semana fechada × alíquota nova; não prevê a reação da economia nem da opinião. ',
+        items.some(function (x) { return x.laffer; })
+          ? 'Estimativa com a crise: a base da última semana fechada encolhe quando o imposto passa da alíquota de referência, e imposto alto demais arrecada menos. Não prevê a reação da opinião. '
+          : 'Estimativa = base real da última semana fechada × alíquota nova; não prevê a reação da economia nem da opinião. ',
         changed.length > 1 ? 'A lei muda um imposto por projeto: este envia o do ' + first.it.label.toLowerCase() + '; o outro fica aqui para você confirmar depois.' : '',
       ]) : h('div', { class: 'gov-note', text: b.note || 'Use − e + ou digite a alíquota para ver a estimativa.' }),
       h('div', { class: 'gov-form-foot' }, [
