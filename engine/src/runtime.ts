@@ -45,6 +45,8 @@ import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
 import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
+import type { VoiceDeps } from './http/routes/bridge-voice.js';
+import { createVoiceDeps, ensureVoiceSupport } from './voice/index.js';
 
 export interface Engine {
   config: Config;
@@ -312,6 +314,17 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Resposta em linguagem natural (ADR 0004 §6): com LW_LLM_REPLY_ENABLED=true e o LLM ligado, o
   // LlmReplyComposer, sempre sob o ReplyGuard e o ImmersionGuard; senão, só templates.
   const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
+  // Voz no jogo (LW_VOICE_ENABLED, desligada por padrão): fala do NPC em áudio e microfone do jogador.
+  // Sem a capacidade `voice` na ponte, as rotas não existem e o boot grava voice.unsupported.
+  let voice: VoiceDeps | undefined;
+  if (config.LW_VOICE_ENABLED) {
+    if (await ensureVoiceSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) {
+      voice = createVoiceDeps(config, { pool, logger, env: process.env, budget: aiBudget, ...(llmClient ? { llmClient } : {}) });
+      if (!config.LW_VOICE_PIPER_EXE) logger.warn('voz: sem LW_VOICE_PIPER_EXE; só falas pré-geradas ou em cache têm áudio');
+    } else {
+      logger.warn({ alert: 'voice.unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'voz: ponte sem a capacidade voice, desligada');
+    }
+  }
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -459,6 +472,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     metrics,
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
     ...(recognition ? { recognition } : {}),
+    ...(voice ? { voice } : {}),
   });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });
@@ -494,6 +508,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await relationsConsumer.stop();
       outbox.stopExpiry();
       await app.close();
+      voice?.tts.close();
       redis.disconnect();
       await pool.end();
     },

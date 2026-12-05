@@ -345,6 +345,34 @@ export const configFields = z
     LW_POLICE_PATROL_RADIUS_M: z.coerce.number().int().min(80).max(400).default(250),
     // Idade máxima (s reais) do último player.position para o jogador contar como online.
     LW_POLICE_PATROL_PLAYER_FRESH_S: z.coerce.number().int().min(10).max(3600).default(90),
+    // Voz no jogo (capacidade `voice`): o NPC fala com áudio (Piper, voz fixa por NPC; Kokoro pré-gerado
+    // para vozes femininas e falas de roteiro) e o jogador fala no microfone (whisper-server -> texto no
+    // mesmo pipeline do /falar). DESLIGADO por padrão; exige `voice` em LW_BRIDGE_CAPABILITIES (e
+    // `talk` para a conversa). Caminhos só por env: nenhum binário ou modelo vai para o repositório.
+    LW_VOICE_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // piper.exe (ex.: D:/LivingWorld/tts/piper/piper.exe) e a pasta das vozes (.onnx + .onnx.json).
+    LW_VOICE_PIPER_EXE: z.string().min(1).optional(),
+    LW_VOICE_PIPER_VOICES_DIR: z.string().min(1).optional(),
+    // Vozes Piper usadas (nome do arquivo sem .onnx), separadas por vírgula.
+    LW_VOICE_PIPER_VOICES: z
+      .string()
+      .default('pt_BR-faber-medium-v1,pt_BR-cadu-medium-v1')
+      .transform((v) => v.split(',').map((x) => x.trim()).filter((x) => x !== '')),
+    // Processos Piper vivos ao mesmo tempo (um por variação de voz; os menos usados fecham).
+    LW_VOICE_PIPER_MAX_PROCS: z.coerce.number().int().min(1).max(12).default(4),
+    // Cache em disco (hash de voz + texto) e a pasta das falas pré-geradas (Kokoro, voice-pregen).
+    LW_VOICE_CACHE_DIR: z.string().min(1).default('.voice-cache'),
+    LW_VOICE_PREGEN_DIR: z.string().min(1).default('.voice-pregen'),
+    // NPC mulher sem fala pré-gerada: 'none' = só legenda (padrão; as vozes Piper são masculinas) ou 'piper'.
+    LW_VOICE_FEMALE_FALLBACK: z.enum(['none', 'piper']).default('none'),
+    // whisper-server (whisper.cpp) para o microfone: POST {url}/inference.
+    LW_VOICE_WHISPER_URL: urlWithProtocol(['http:', 'https:']).default('http://127.0.0.1:4200'),
+    LW_VOICE_WHISPER_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60_000).default(15_000),
+    // Lote do Kokoro (npm run voice:pregen): comando com {voice}, {text_file} e {out}; só a CLI usa.
+    LW_VOICE_KOKORO_CMD: z.string().min(1).optional(),
     // Versão do contrato da ponte instalada (docs/CONTRACT.md). O motor só emite comandos de uma
     // versão que a ponte entende: o painel do governo (gov.panel) exige 0.5 (ADR 0011 §5.1).
     LW_BRIDGE_CONTRACT_VERSION: z

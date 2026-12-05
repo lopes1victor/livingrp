@@ -20,6 +20,7 @@ import { bridgeCommandsRoutes } from './routes/bridge-commands.js';
 import { bridgeEventsRoutes } from './routes/bridge-events.js';
 import { bridgeNpcNumbersRoutes } from './routes/bridge-npc-numbers.js';
 import { bridgeRecognitionRoutes } from './routes/bridge-recognition.js';
+import { bridgeVoiceRoutes, type VoiceDeps } from './routes/bridge-voice.js';
 import { bridgeRoutes } from './routes/bridge.js';
 import { healthRoutes } from './routes/health.js';
 
@@ -46,6 +47,8 @@ export interface AppDeps {
   physical?: { density: PhysicalDensity; watch?: DensityWatch };
   /** Reconhecimento na rua (capacidade `recognition`): sem isto, as rotas não existem (404). */
   recognition?: RecognitionDeps;
+  /** Voz no jogo (capacidade `voice`): sem isto, as rotas não existem (404). */
+  voice?: VoiceDeps;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
@@ -103,6 +106,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
   await app.register(bridgeCommandsRoutes, { prefix: '/v1/bridge', token, outbox });
   if (deps.recognition) await app.register(bridgeRecognitionRoutes, { prefix: '/v1/bridge', token, deps: deps.recognition });
+  if (deps.voice) await app.register(bridgeVoiceRoutes, { prefix: '/v1/bridge', token, deps: deps.voice });
   if (deps.config.LW_ADMIN_TOKEN) {
     await app.register(adminRoutes, {
       token: deps.config.LW_ADMIN_TOKEN,
