@@ -58,6 +58,8 @@ export const KNOWN_DETAIL_CODES: ReadonlySet<string> = new Set([
   // polícia física, Leva 1 (extensão patrol: npc.patrol, npc.stop_target)
   'target_not_materialized', 'target_fled', 'lost_sight', 'stopped', 'invalid_waypoints', 'invalid_target',
   'invalid_stop_distance_m', 'invalid_flee_distance_m', 'invalid_lose_sight_s', 'invalid_siren', 'reenter_failed',
+  // briga no mundo (capacidade confront: npc.confront, ADR 0013 §7.1)
+  'in_vehicle', 'target_not_found', 'too_far', 'aggression_disabled',
 ]);
 
 /** Sufixos `:<sub>` conhecidos (spawn_error:vehicle, recover:3:skipped) além de dígitos. */
@@ -105,6 +107,13 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
   // params pode trazer texto digitado no painel (parte 2: ementa de projeto): sempre mascarado.
   'gov.action': { show: ['citizenid', 'action'], hide: ['params'] },
   'story.signal': { show: ['citizenid', 'story', 'run_id', 'kind', 'prompt_id', 'option', 'seq'], hide: [] },
+  // capacidade confront (ADR 0013 §7.1): só ids, códigos, números e posições, como o resto do físico.
+  'npc.combat': { show: ['citizen_id', 'task_id', 'scene_id', 'kind', 'by', 'weapon_code', 'coords', 'at'], hide: [] },
+  'player.health_state': {
+    show: ['citizenid', 'state', 'transition_seq', 'attacker_citizen_id', 'weapon_code', 'coords', 'at', 'fee_source'],
+    hide: [],
+  },
+  'npc.perceived': { show: ['observer_citizen_id', 'subject_citizen_id', 'kind', 'scene_id', 'coords', 'at'], hide: [] },
 };
 
 export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
@@ -147,6 +156,11 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   },
   // As operações levam falas e posições da cena: ficam no jogo.
   'story.scene': { show: ['to_citizenid', 'story', 'run_id', 'step', 'seq', 'cut'], hide: ['ops'] },
+  // A fala da cena (bark) fica no jogo (ADR 0013 §8).
+  'npc.confront': {
+    show: ['citizen_id', 'task_id', 'scene_id', 'target', 'step', 'weapon', 'stop_hp', 'max_distance_m', 'timeout_s'],
+    hide: ['bark'],
+  },
 };
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */
@@ -165,6 +179,7 @@ export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
   'npc.patrol': { show: ['coords', 'heading', 'laps'], hide: [] },
   'npc.stop_target': { show: ['outcome', 'coords', 'heading', 'distance_m'], hide: [] },
   'story.scene': { show: ['shown', 'skipped'], hide: [] },
+  'npc.confront': { show: ['outcome', 'hits_dealt', 'hits_taken', 'first_hit_by', 'npc_health'], hide: [] },
 };
 
 /** Envelope do resultado gravado (StoredResult). `detail` aparece só se for código conhecido. */

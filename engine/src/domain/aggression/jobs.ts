@@ -11,7 +11,7 @@ import { stableUuid } from '../population/random.js';
 import { currentTemperament, readPair, writeEntry } from '../relations/repository.js';
 import { ZERO } from '../relations/math.js';
 import { DEFAULT_JUSTICE_RULES, type JusticeRules } from '../justice/index.js';
-import { contractAtLeast, type AggressionConfig } from './config.js';
+import { AGR_CAPABILITY, type AggressionConfig } from './config.js';
 import { AGR_CONSEQUENCES, applySceneConsequences, closeLockIds, sceneEpisode, sceneWitnesses } from './consequences.js';
 import { barkFor, createConfrontTask, physicalInheritance, setConfrontStep, type ConfrontEmitter } from './confront.js';
 import { nearness, protectedState, resolveTarget, worldContext, type TargetInfo } from './context.js';
@@ -66,14 +66,21 @@ export interface AgrJobContext {
 /** Causa dos efeitos da cena (`caused_by`): `agr:<scene_id>`. */
 const sceneCause = (id: string) => `agr:${id}`;
 
-/** Alerta `agr.bridge_unsupported` uma vez por versão do contrato instalada (§7.1, AGR-T17). */
+/**
+ * Alerta `agr.bridge_unsupported` uma vez por situação (sem a capacidade `confront` na ponte, ou sem
+ * emissor) (§7.1, AGR-T17).
+ */
 async function alertBridgeUnsupported(ctx: AgrJobContext): Promise<void> {
   const { client, deps, now } = ctx;
-  const version = `${deps.cfg.bridgeContract.major}.${deps.cfg.bridgeContract.minor}`;
-  const seen = await client.query(`SELECT 1 FROM world_events WHERE type = 'agr.bridge_unsupported' AND payload ->> 'contract' = $1 LIMIT 1`, [version]);
+  const capability = deps.cfg.bridgeConfront;
+  const emitter = deps.emitter !== undefined;
+  const seen = await client.query(
+    `SELECT 1 FROM world_events WHERE type = 'agr.bridge_unsupported' AND payload ->> 'capability' = $1 AND (payload ->> 'confront')::boolean = $2 AND (payload ->> 'emitter')::boolean = $3 LIMIT 1`,
+    [AGR_CAPABILITY, capability, emitter],
+  );
   if ((seen.rowCount ?? 0) > 0) return;
-  await recordAgrEvent(client, 'agr.bridge_unsupported', { contract: version, emitter: deps.emitter !== undefined }, now, `job:agr_eval`);
-  ctx.log.warn({ alert: 'agr.bridge_unsupported', contract: version }, 'agressão: ponte sem o contrato v0.7; nenhuma cena é criada');
+  await recordAgrEvent(client, 'agr.bridge_unsupported', { capability: AGR_CAPABILITY, confront: capability, emitter }, now, `job:agr_eval`);
+  ctx.log.warn({ alert: 'agr.bridge_unsupported', capability: AGR_CAPABILITY, confront: capability, emitter }, 'agressão: ponte sem a capacidade confront; nenhuma cena é criada');
 }
 
 function inputsJson(i: AggressionInputs, t: TriggerRow, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -186,7 +193,7 @@ export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string }
       if (await otherActiveScene(client, npcId)) return blockedBy('scene_active');
       const cd = await startCooldown(client, cfg, npcId, targetRef, now);
       if (cd) return blockedBy(cd);
-      if (!contractAtLeast(cfg, 0, 7) || !deps.emitter) {
+      if (!cfg.bridgeConfront || !deps.emitter) {
         await alertBridgeUnsupported(ctx);
         return blockedBy('bridge_unsupported');
       }
@@ -348,21 +355,45 @@ export async function recordSceneResult(
   return { closing: true };
 }
 
+/** Fechamentos que terminaram `dead` ou `skipped` numa cena aberta antes de a varredura desistir dela. */
+export const AGR_CLOSE_MAX_FAILED = 3;
+
+// Cena aberta sem `agr_close` pendente nem em execução, com quantos fechamentos dela morreram ou foram pulados.
+const ORPHAN_SCENES = `
+  SELECT s.id, s.npc_citizen_id,
+         (SELECT count(*)::int FROM activity_jobs f
+           WHERE f.kind = 'agr_close' AND f.caused_by = 'agr:' || s.id AND f.status IN ('dead', 'skipped')) AS failed
+    FROM aggression_scenes s
+   WHERE s.status IN ('active', 'closing')
+     AND NOT EXISTS (SELECT 1 FROM activity_jobs j
+                      WHERE j.citizen_id = s.npc_citizen_id AND j.kind = 'agr_close' AND j.status IN ('pending', 'running'))`;
+
 /**
  * Varredura de cenas órfãs (tick médio): cena `active` ou `closing` sem `agr_close` pendente nem em
  * execução ganha um job de fechamento novo, que roda já (o próprio job decide se espera). Cobre um
  * reagendamento perdido; a chave leva o tick, então um tick repetido não duplica.
+ *
+ * Um fechamento que morre (`dead`) ou é pulado (`skipped`) volta pela varredura só até
+ * `AGR_CLOSE_MAX_FAILED` vezes por cena (R11 da revisão da AGR-04). Depois disso a cena fica como está e
+ * o alerta `agr.scene_stuck` sai uma vez (enquanto não for reconhecido), para alguém olhar o erro.
  */
 export async function enqueueOrphanAgrClose(client: PoolClient, tick: { tickNo: bigint; virtualTime: Date; causedBy: string }): Promise<number> {
   const r = await client.query(
     `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
-     SELECT 'agr_close:' || s.id || ':sweep:' || $1::text, s.npc_citizen_id, 'agr_close', $2, 'agr:' || s.id
-       FROM aggression_scenes s
-      WHERE s.status IN ('active', 'closing')
-        AND NOT EXISTS (SELECT 1 FROM activity_jobs j
-                         WHERE j.citizen_id = s.npc_citizen_id AND j.kind = 'agr_close' AND j.status IN ('pending', 'running'))
+     SELECT 'agr_close:' || o.id || ':sweep:' || $1::text, o.npc_citizen_id, 'agr_close', $2, 'agr:' || o.id
+       FROM (${ORPHAN_SCENES}) o
+      WHERE o.failed < $3
      ON CONFLICT DO NOTHING`,
-    [tick.tickNo.toString(), tick.virtualTime],
+    [tick.tickNo.toString(), tick.virtualTime, AGR_CLOSE_MAX_FAILED],
+  );
+  await client.query(
+    `INSERT INTO system_alerts (kind, severity, caused_by, detail)
+     SELECT 'agr.scene_stuck', 'warning', 'agr:' || o.id, jsonb_build_object('scene_id', o.id, 'failed', o.failed)
+       FROM (${ORPHAN_SCENES}) o
+      WHERE o.failed >= $1
+        AND NOT EXISTS (SELECT 1 FROM system_alerts a
+                         WHERE a.kind = 'agr.scene_stuck' AND a.caused_by = 'agr:' || o.id AND a.acknowledged_at IS NULL)`,
+    [AGR_CLOSE_MAX_FAILED],
   );
   return r.rowCount ?? 0;
 }

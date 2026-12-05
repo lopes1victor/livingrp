@@ -118,7 +118,7 @@ export interface EpisodeRow {
   fee_source: string | null;
 }
 
-const EPISODE_COLS = `id, citizenid, started_at, ended_at, started_virtual, ended_virtual, last_state, last_seq::int AS last_seq, scene_id,
+const EPISODE_COLS = `id, citizenid, started_at, ended_at, started_virtual, ended_virtual, last_state, last_seq::float8 AS last_seq, scene_id,
   attacker_citizen_id, x, y, z, fee_source`;
 
 /** O episódio atribuído à cena (o mais recente), sem trava. */
@@ -161,8 +161,10 @@ export interface HealthStateResult {
  */
 export async function recordHealthState(client: PoolClient, input: HealthStateInput): Promise<HealthStateResult> {
   const realAt = input.realAt;
-  const last = await client.query<{ s: number | null }>(`SELECT max(last_seq)::int AS s FROM player_down_episodes WHERE citizenid = $1`, [input.citizenid]);
-  if (last.rows[0]?.s !== null && last.rows[0]?.s !== undefined && input.seq <= last.rows[0].s) return { action: 'duplicate', episodeId: null, sceneId: null };
+  // O seq da ponte tem base no relógio em ms (contrato, capacidade confront): passa do int de 32 bits.
+  const last = await client.query<{ s: string | null }>(`SELECT max(last_seq)::text AS s FROM player_down_episodes WHERE citizenid = $1`, [input.citizenid]);
+  const lastSeq = last.rows[0]?.s;
+  if (lastSeq !== null && lastSeq !== undefined && input.seq <= Number(lastSeq)) return { action: 'duplicate', episodeId: null, sceneId: null };
   const open = (
     await client.query<EpisodeRow>(`SELECT ${EPISODE_COLS} FROM player_down_episodes WHERE citizenid = $1 AND ended_at IS NULL FOR UPDATE`, [input.citizenid])
   ).rows[0];
@@ -213,10 +215,14 @@ export async function recordHealthState(client: PoolClient, input: HealthStateIn
   return { action: 'ended', episodeId: open.id, sceneId: open.scene_id };
 }
 
-/** A cena ativa ou em fechamento do NPC contra este jogador (a ponte já conferiu o ped e os 10 s). */
+/**
+ * A cena ativa ou em fechamento do NPC contra este jogador, com contato físico possível (degrau ≥ 2:
+ * empurrão ou briga). A ponte já conferiu o ped, o golpe do NPC, os 4 m e os 10 s; isto é a defesa em
+ * profundidade (B1 da revisão do #133): a queda numa cena só de fala nunca vira agressão do NPC.
+ */
 async function attributableScene(client: Q, npcId: string, citizenid: string): Promise<string | null> {
   const { rows } = await client.query<{ id: string }>(
-    `SELECT id FROM aggression_scenes WHERE npc_citizen_id = $1 AND target_ref = $2 AND status IN ('active', 'closing')
+    `SELECT id FROM aggression_scenes WHERE npc_citizen_id = $1 AND target_ref = $2 AND status IN ('active', 'closing') AND step >= 2
       ORDER BY started_virtual DESC LIMIT 1`,
     [npcId, `player:${citizenid}`],
   );
@@ -241,7 +247,7 @@ export interface Witness {
 export async function sceneWitnesses(client: Q, sceneId: string, exclude: readonly string[]): Promise<Witness[]> {
   const { rows } = await client.query<{ citizen_id: string; kind: 'npc' | 'player'; at: Date }>(
     `SELECT c.id AS citizen_id, c.kind, min(e.virtual_time) AS at
-       FROM world_events e JOIN citizens c ON c.id::text = e.payload->>'citizen_id'
+       FROM world_events e JOIN citizens c ON c.id::text = e.payload->>'observer_citizen_id'
       WHERE e.type = 'npc.perceived' AND e.payload->>'scene_id' = $1 AND e.payload->>'kind' = 'witnessed_act'
         AND c.status = 'alive' AND NOT (c.id = ANY($2::uuid[]))
       GROUP BY c.id, c.kind ORDER BY c.id`,

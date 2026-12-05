@@ -26,6 +26,7 @@ local S = {
     ESCORTING = 'escorting',   -- seguindo outro carro em comboio (npc.escort_follow, extensão escort)
     PATROLLING = 'patrolling', -- viatura rodando a rota da patrulha (npc.patrol, extensão patrol)
     STOPPING = 'stopping',     -- abordagem: indo até o alvo, descendo, a pé (npc.stop_target, extensão patrol)
+    CONFRONTING = 'confronting', -- briga no mundo, a pé (npc.confront, capacidade confront; ADR 0013 §7)
     DESPAWNING = 'despawning', -- esperando ficar escondida para apagar
     FAILED = 'failed',         -- entidade viva mas inutilizada: só dematerialize
 }
@@ -33,13 +34,14 @@ M.S = S
 
 local HAS_ENTITY = {
     stopped = true, driving = true, parking = true, waiting = true, carrying = true, escorting = true,
-    patrolling = true, stopping = true,
+    patrolling = true, stopping = true, confronting = true,
     despawning = true, failed = true,
 }
 -- Estados em que a entidade está viva e utilizável (aceita novos comandos de direção/espera).
+-- A briga (confronting) é a pé: utilizável, mas sem tarefa de direção (fora de MOVING).
 local USABLE = {
     stopped = true, driving = true, parking = true, waiting = true, carrying = true, escorting = true,
-    patrolling = true, stopping = true,
+    patrolling = true, stopping = true, confronting = true,
 }
 -- Estados com tarefa de direção ativa (escolta, patrulha e abordagem também: param na morte e no prazo).
 local MOVING = {
@@ -95,6 +97,12 @@ local COMMANDS = {
     ['npc.stop_target'] = function(state)
         if not USABLE[state] then return not_usable(state) end
         return accept(S.STOPPING)
+    end,
+    -- capacidade confront: o orquestrador confere NPC a pé, alvo online e distância (in_vehicle,
+    -- target_not_found, too_far) antes de aceitar
+    ['npc.confront'] = function(state)
+        if not USABLE[state] then return not_usable(state) end
+        return accept(S.CONFRONTING)
     end,
     ['npc.dematerialize'] = function(state)
         if state == S.IDLE or state == S.SPAWNING then
@@ -171,6 +179,11 @@ local EVENTS = {
     police_done = function(state, detail)
         if state ~= S.PATROLLING and state ~= S.STOPPING then return { next = state } end
         return { next = S.STOPPED, stop = detail ~= 'on_foot' }
+    end,
+    -- fim de um degrau da briga (qualquer desfecho): parado, a pé, sem emitir (o resultado leva o desfecho)
+    confront_done = function(state)
+        if state ~= S.CONFRONTING then return { next = state } end
+        return { next = S.STOPPED }
     end,
     deleted = function(_, detail)
         return { next = S.IDLE, emit = 'dematerialized', detail = detail }

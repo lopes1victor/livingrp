@@ -9,7 +9,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ActivityWorker, loadActivityConfig, type ActivityConfig } from '../src/activity/index.js';
 import type { VirtualClock } from '../src/clock/clock.js';
 import { withTransaction, type PoolClient } from '../src/db.js';
+import { registerActivityTicks, ACTIVITY_TICK_HANDLERS } from '../src/activity/ticks.js';
+import { TickRegistry } from '../src/clock/scheduler.js';
 import {
+  AGR_CLOSE_MAX_FAILED,
   aggressionJusticeHooks,
   authorKarma,
   enqueueOrphanAgrClose,
@@ -76,7 +79,7 @@ async function makeWorld(name: string, env: Record<string, string> = {}): Promis
   await seedJusticeFacilities(db.pool);
   const clock = { t: VT0, now() { return this.t; } };
   const real = { t: Date.now() };
-  const agr: AggressionConfig = { ...loadAggressionConfig({ LW_AGR_ENABLED: 'true', LW_BRIDGE_CONTRACT_VERSION: '0.7', ...env }), realNowMs: () => real.t };
+  const agr: AggressionConfig = { ...loadAggressionConfig({ LW_AGR_ENABLED: 'true', LW_BRIDGE_CAPABILITIES: 'confront', ...env }), realNowMs: () => real.t };
   const cfg: ActivityConfig = { ...loadActivityConfig({}), instanceId: 'agr4-1', bEnabled: false, workers: { A: 4, B: 0, C: 4 }, agr };
   const logger = pino({ level: 'silent' });
   const stampClock = { peek: async () => clock.t, stamp: async () => clock.t } as unknown as VirtualClock;
@@ -137,7 +140,7 @@ async function withJob(w: World, title: string, first = 'Agente'): Promise<strin
 async function perceived(w: World, observer: string, sceneId: string, at = w.clock.t): Promise<void> {
   await w.db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, 'npc.perceived', $2::jsonb, now(), $3)`, [
     randomUUID(),
-    JSON.stringify({ citizen_id: observer, scene_id: sceneId, kind: 'witnessed_act', actor_citizen_id: w.npc }),
+    JSON.stringify({ observer_citizen_id: observer, subject_citizen_id: w.npc, kind: 'witnessed_act', scene_id: sceneId, coords: NPC_POS, at: new Date().toISOString() }),
     at,
   ]);
 }
@@ -450,6 +453,83 @@ describe('AGR-04: carma só com contato, cena órfã e contato sem coordenada', 
     expect(await tx(w, (c) => enqueueOrphanAgrClose(c, { ...tick, tickNo: 44n }))).toBe(0);
   });
 
+  it('varredura com agr_close em execução (running): não cria outro job', async () => {
+    w.clock.t = plus(w.clock.t, 2 * HOUR);
+    w.real.t += 3_600_000;
+    const id = await openScene(w, { maxStep: 3 });
+    await result(w, id);
+    await w.db.pool.query(
+      `UPDATE activity_jobs SET status = 'running', locked_by = 'teste', locked_until = now() + interval '1 hour'
+        WHERE kind = 'agr_close' AND status = 'pending' AND caused_by = $1`,
+      [`agr:${id}`],
+    );
+    const tick = { tickNo: 60n, virtualTime: w.clock.t, causedBy: 'tick:medium:60' };
+    expect(await tx(w, (c) => enqueueOrphanAgrClose(c, tick))).toBe(0);
+    expect(await rows(w, `SELECT status FROM activity_jobs WHERE kind = 'agr_close' AND caused_by = $1 AND status IN ('pending', 'running')`, [`agr:${id}`]))
+      .toEqual([{ status: 'running' }]);
+    // O job volta a pending (como o lease vencido faz) e a cena fecha pelo caminho normal.
+    await w.db.pool.query(
+      `UPDATE activity_jobs SET status = 'pending', locked_by = NULL, locked_until = NULL WHERE kind = 'agr_close' AND status = 'running' AND caused_by = $1`,
+      [`agr:${id}`],
+    );
+    await advance(w, 10_001);
+    expect((await scene(w, id)).status).toBe('closed');
+  });
+
+  it(`R11: a varredura não revive agr_close dead nem skipped além de ${AGR_CLOSE_MAX_FAILED} vezes; depois sai agr.scene_stuck uma vez`, async () => {
+    w.clock.t = plus(w.clock.t, 2 * HOUR);
+    w.real.t += 3_600_000;
+    const id = await openScene(w, { maxStep: 3 });
+    await result(w, id);
+    const cause = `agr:${id}`;
+    const fail = (status: 'dead' | 'skipped') =>
+      w.db.pool.query(
+        `UPDATE activity_jobs SET status = $2, finished_at = now(), last_error = 'teste' WHERE kind = 'agr_close' AND status = 'pending' AND caused_by = $1`,
+        [cause, status],
+      );
+    const sweep = (n: bigint) => tx(w, (c) => enqueueOrphanAgrClose(c, { tickNo: n, virtualTime: w.clock.t, causedBy: `tick:medium:${n}` }));
+    const stuck = () => rows<{ detail: unknown }>(w, `SELECT detail FROM system_alerts WHERE kind = 'agr.scene_stuck' AND caused_by = $1`, [cause]);
+    expect(AGR_CLOSE_MAX_FAILED).toBe(3);
+    // Abaixo do limite (1 e 2 falhas, dead e skipped contam igual): a varredura cria job, sem alerta.
+    await fail('dead');
+    expect(await sweep(70n)).toBe(1);
+    await fail('skipped');
+    expect(await sweep(71n)).toBe(1);
+    expect(await stuck()).toHaveLength(0);
+    // No limite: nenhum job novo, e o alerta sai uma vez só, mesmo com ticks repetidos.
+    await fail('dead');
+    expect(await sweep(72n)).toBe(0);
+    expect(await sweep(73n)).toBe(0);
+    expect(await sweep(74n)).toBe(0);
+    expect(await stuck()).toEqual([{ detail: { scene_id: id, failed: 3 } }]);
+    expect(await rows(w, `SELECT 1 FROM activity_jobs WHERE kind = 'agr_close' AND caused_by = $1 AND status IN ('pending', 'running')`, [cause])).toHaveLength(0);
+    expect((await scene(w, id)).status).not.toBe('closed');
+    // Reconhecido o alerta e mantida a cena presa, o tick seguinte avisa de novo (um por vez).
+    await w.db.pool.query(`UPDATE system_alerts SET acknowledged_at = now() WHERE kind = 'agr.scene_stuck' AND caused_by = $1`, [cause]);
+    expect(await sweep(75n)).toBe(0);
+    expect(await sweep(76n)).toBe(0);
+    expect(await stuck()).toHaveLength(2);
+    // Com as falhas limpas (como a retenção faz), a varredura volta a agir e a cena fecha.
+    await w.db.pool.query(`DELETE FROM activity_jobs WHERE kind = 'agr_close' AND caused_by = $1 AND status IN ('dead', 'skipped')`, [cause]);
+    expect(await sweep(77n)).toBe(1);
+    await advance(w, 10_001);
+    expect((await scene(w, id)).status).toBe('closed');
+  });
+
+  it('R12: o tick activity.agr.sweep só é registrado com a agressão ligada', () => {
+    const names = (enabled: boolean) => {
+      const reg = new TickRegistry();
+      registerActivityTicks(reg, { ...loadActivityConfig({}), agr: { ...w.agr, enabled } });
+      return reg.handlersFor('medium').map((h) => h.name);
+    };
+    expect(names(true)).toContain(ACTIVITY_TICK_HANDLERS.agrSweep);
+    expect(names(false)).not.toContain(ACTIVITY_TICK_HANDLERS.agrSweep);
+    // Sem bloco de agressão nenhum (motor sem a fatia ligada), também não.
+    const reg = new TickRegistry();
+    registerActivityTicks(reg, loadActivityConfig({}));
+    expect(reg.handlersFor('medium').map((h) => h.name)).not.toContain(ACTIVITY_TICK_HANDLERS.agrSweep);
+  });
+
   it('contato sem coordenada (NPC e jogador sem posição): fecha sem incidente, com o alerta agr.incident_no_coords; o carma do contato fica', async () => {
     const saved = { npc: w.npc, player: w.player, qbox: w.qbox };
     w.npc = await insertNpc(w.db.pool, { first_name: 'Sem Lugar' });
@@ -474,6 +554,40 @@ describe('AGR-04: carma só com contato, cena órfã e contato sem coordenada', 
 // ---------------------------------------------------------------------------------------------
 // Denúncia do jogador (§5.2)
 // ---------------------------------------------------------------------------------------------
+
+describe('B1 da revisão do #133: queda numa cena só de fala', () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await makeWorld('agr4_b1');
+  });
+  afterAll(async () => {
+    await w?.db.drop();
+  });
+
+  it('o atacante de uma cena no degrau 1 (fala) não é atribuído: o episódio nasce sem cena e sem NPC', async () => {
+    const id = await openScene(w, { maxStep: 1 });
+    const ls = await health(w, 'last_stand', w.npc);
+    expect(ls).toMatchObject({ action: 'opened', sceneId: null });
+    expect(await rows(w, 'SELECT scene_id, attacker_citizen_id FROM player_down_episodes WHERE id = $1', [ls.episodeId])).toEqual([
+      { scene_id: null, attacker_citizen_id: null },
+    ]);
+    await health(w, 'respawned');
+    await result(w, id, { hitsDealt: 0, hitsTaken: 0, firstHitBy: null });
+    await advance(w, 10_001);
+    expect((await scene(w, id)).status).toBe('closed');
+    expect(await incidentOf(w, id)).toBeUndefined();
+    expect(await rows(w, 'SELECT 1 FROM karma_entries WHERE caused_by = $1', [`agr:${id}`])).toHaveLength(0);
+  });
+
+  it('no degrau 2 (empurrão) a mesma queda é atribuída à cena', async () => {
+    w.clock.t = plus(w.clock.t, 2 * HOUR);
+    w.real.t += 3_600_000;
+    const id = await openScene(w, { maxStep: 2 });
+    const ls = await health(w, 'last_stand', w.npc);
+    expect(ls).toMatchObject({ action: 'opened', sceneId: id });
+    await health(w, 'respawned');
+  });
+});
 
 describe('AGR-T11: o jogador liga para a polícia', () => {
   let w: World;
