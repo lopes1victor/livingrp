@@ -47,6 +47,13 @@ export type Trigger =
   | { kind: 'tick'; elapsedS: number; now: Date }
   | { kind: 'choice'; promptId: string; option: string };
 
+/**
+ * Como ficou a cena de entrada do passo atual (story.scene com a chave do passo): ainda na fila da ponte
+ * (pending), aceita pelo cliente (shown), perdida (missed: failed, expirada, rejeitada ou shown:false) ou
+ * sem cena (none).
+ */
+export type SceneStatus = 'pending' | 'shown' | 'missed' | 'none';
+
 /** Resultado de um gatilho: o próximo passo, 'complete' (a história termina) ou null (fica). */
 export type Next = string | 'complete' | null;
 
@@ -87,6 +94,8 @@ export interface StepEnv {
   /** Operações da cena deste passo (uma story.scene no fim, se houver). */
   ops: SceneOp[];
   services: StoryServices;
+  /** Como ficou a cena de entrada do passo atual (para reenviar só a cena que não chegou). */
+  sceneStatus(): Promise<SceneStatus>;
   /** Outros comandos (ex.: npc.say do motorista), na mesma transação. */
   enqueue: <T extends CommandType>(input: EnqueueInput<T>) => void;
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;

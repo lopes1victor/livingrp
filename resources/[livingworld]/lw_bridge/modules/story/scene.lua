@@ -97,7 +97,9 @@ local PARSE = {
     end,
     outfit = function(o)
         if not is_id(o.preset) then return nil end
-        return { op = 'outfit', preset = o.preset }
+        if o.backup ~= nil and type(o.backup) ~= 'boolean' then return nil end
+        if o.persist ~= nil and type(o.persist) ~= 'boolean' then return nil end
+        return { op = 'outfit', preset = o.preset, backup = o.backup == true, persist = o.persist == true }
     end,
     objective = function(o)
         local out = { op = 'objective' }
@@ -178,13 +180,14 @@ local PARSE = {
 
 ---Valida o payload de story.scene (dado não confiável: vem do motor).
 ---@param p any
----@return table? scene { to_citizenid, story, run_id, step, ops }, string? err código ('invalid_payload') e motivo
+---@return table? scene { to_citizenid, story, run_id, step, seq, ops }, string? err código ('invalid_payload') e motivo
 function M.parse(p)
     if type(p) ~= 'table' then return nil, 'payload' end
     if type(p.to_citizenid) ~= 'string' or #p.to_citizenid > 32 or not p.to_citizenid:match('^%w+$') then return nil, 'to_citizenid' end
     if type(p.story) ~= 'string' or #p.story > 32 or not p.story:match(STORY) then return nil, 'story' end
     if not uuid.is_valid(p.run_id) then return nil, 'run_id' end
     if not is_id(p.step) then return nil, 'step' end
+    if not int_in(p.seq, 0, 2 ^ 31) then return nil, 'seq' end
     if type(p.ops) ~= 'table' or #p.ops < 1 or #p.ops > M.MAX_OPS then return nil, 'ops' end
     local ops = {}
     for i, o in ipairs(p.ops) do
@@ -193,7 +196,7 @@ function M.parse(p)
         if not v then return nil, ('op_%d'):format(i) end
         ops[i] = v
     end
-    return { to_citizenid = p.to_citizenid, story = p.story, run_id = p.run_id:lower(), step = p.step, ops = ops }
+    return { to_citizenid = p.to_citizenid, story = p.story, run_id = p.run_id:lower(), step = p.step, seq = math.floor(p.seq), ops = ops }
 end
 
 ---Componentes de um preset de roupa, com a troca opcional por convar (JSON já decodificado).
@@ -232,12 +235,14 @@ function M.prepare(scene, plan_line, outfit_of)
         elseif o.op == 'outfit' then
             local outfit = outfit_of(o.preset)
             -- Preset desconhecido: a cena segue sem trocar a roupa (o resto não depende dela).
-            if outfit then ops[#ops + 1] = { op = 'outfit', preset = o.preset, components = outfit } end
+            if outfit then
+                ops[#ops + 1] = { op = 'outfit', preset = o.preset, components = outfit, backup = o.backup, persist = o.persist }
+            end
         else
             ops[#ops + 1] = o
         end
     end
-    return { story = scene.story, run_id = scene.run_id, step = scene.step, ops = ops }
+    return { story = scene.story, run_id = scene.run_id, step = scene.step, seq = scene.seq, ops = ops }
 end
 
 ---A convar de pular o prólogo vale para esta cena?

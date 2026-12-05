@@ -19,7 +19,11 @@ import { seedPopulationMvp } from '../src/domain/population/index.js';
 import { stableUuid } from '../src/domain/population/random.js';
 import { ensureProloguePlaces, PROLOGUE_DEF, PROLOGUE_PLACES, StoryRunner } from '../src/domain/story/index.js';
 import { along, arrivalOf, at, CROWD_TOTAL, curbOfPosse, northSide, stepsFootOf, type Anchor } from '../src/domain/story/legionSquare.js';
-import { BOARD_REMINDERS_MAX, DENISE_CALL_S, DENISE_PHONE, LINES, OATH_OPTION, OATH_PROMPT, OATH_READ_MS, STAIRS_HOLD_S } from '../src/domain/story/prologue.js';
+import {
+  ARRIVE_RETRIES_MAX,
+  ARRIVE_RETRY_S,
+  BOARD_REMINDERS_MAX,
+  DENISE_CALL_S, DENISE_PHONE, LINES, OATH_OPTION, OATH_PROMPT, OATH_READ_MS, STAIRS_HOLD_S } from '../src/domain/story/prologue.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { registerReplayableHandlers } from '../src/events/replay-check.js';
@@ -130,10 +134,10 @@ async function run(qbox = GOVERNOR, world = w): Promise<RunRow | undefined> {
   ).rows[0];
 }
 
-async function scenes(runId: string, world = w): Promise<{ step: string; ops: SceneOp[]; key: string }[]> {
+async function scenes(runId: string, world = w): Promise<{ step: string; seq: number; ops: SceneOp[]; key: string }[]> {
   return (
-    await world.pool.query<{ step: string; ops: SceneOp[]; key: string }>(
-      `SELECT payload->>'step' AS step, payload->'ops' AS ops, idempotency_key AS key FROM bridge_commands
+    await world.pool.query<{ step: string; seq: number; ops: SceneOp[]; key: string }>(
+      `SELECT payload->>'step' AS step, (payload->>'seq')::int AS seq, payload->'ops' AS ops, idempotency_key AS key FROM bridge_commands
         WHERE type = 'story.scene' AND payload->>'run_id' = $1 ORDER BY seq`,
       [runId],
     )
@@ -149,6 +153,14 @@ async function placeXyz(code: string, world = w): Promise<Xyz & { heading: numbe
 
 async function taskStatus(id: string): Promise<string> {
   return (await w.pool.query<{ status: string }>('SELECT status FROM tasks WHERE id = $1', [id])).rows[0]!.status;
+}
+
+/** Resultado da ponte para a cena de chave `key` (como o POST de resultado grava). */
+async function finishScene(key: string, status: 'ok' | 'failed', data: Record<string, unknown>, detail: string | null = null): Promise<void> {
+  await w.pool.query(
+    `UPDATE bridge_commands SET status = $2, completed_at = now(), result = $3::jsonb WHERE idempotency_key = $1`,
+    [key, status, JSON.stringify({ status, detail, data, reported_at: new Date().toISOString(), source: 'bridge' })],
+  );
 }
 
 /** Recua a entrada no passo (o relógio real da cena), sem mudar o passo. */
@@ -181,8 +193,11 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     const ops = s[0]!.ops;
     const parking = await placeXyz(PROLOGUE_PLACES.parking);
     expect(opsOf(ops, 'teleport')[0]!.coords).toEqual({ x: parking.x, y: parking.y, z: parking.z });
-    expect(opsOf(ops, 'outfit')[0]!.preset).toBe('governor_suit');
+    // primeira troca da tentativa: a ponte guarda a roupa de antes e grava o terno
+    expect(opsOf(ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit', backup: true, persist: true }]);
+    expect(s[0]!.seq).toBe(0);
     expect(opsOf(ops, 'actors')[0]!.actors.map((a) => a.id)).toEqual(['roberto', 'seg_1', 'seg_2']);
+    expect(opsOf(ops, 'actors')[0]!.actors.map((a) => a.name)).toEqual(['Roberto', 'Tavares', 'Segurança']);
     // a tela escurece ANTES de os peds nascerem e clareia depois (3 s, roteiro P1)
     const order = ops.map((o) => o.op);
     expect(order.indexOf('fade')).toBeLessThan(order.indexOf('actors'));
@@ -190,6 +205,37 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(lines(ops)).toEqual([LINES.robertoBomDia]);
     const tr = (await w.pool.query('SELECT step_seq, from_step, to_step, trigger FROM story_transitions WHERE run_id = $1', [runId])).rows;
     expect(tr).toEqual([{ step_seq: 0, from_step: null, to_step: 'p1_estacionamento', trigger: 'start' }]);
+  });
+
+  it('a abertura não se repete: cena pendente ou aceita fica (o cliente espera a criação do personagem); só a perdida volta, no máximo 2 vezes', async () => {
+    // jogador online (posição recente), longe do estacionamento: ainda criando o personagem
+    await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0 });
+    await age(runId, ARRIVE_RETRY_S + 5);
+    await tick();
+    expect(await scenes(runId)).toHaveLength(1);
+    // jogador offline quando a cena chegou (shown:false): volta, ainda guardando a roupa de antes
+    await finishScene(`story:${runId}:0`, 'ok', { shown: false }, 'player_offline');
+    await tick();
+    let s = await scenes(runId);
+    expect(s.map((x) => [x.step, x.seq])).toEqual([
+      ['p1_estacionamento', 0],
+      ['p1_estacionamento', 1],
+    ]);
+    expect(opsOf(s[1]!.ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit', backup: true, persist: true }]);
+    // sem resposta do cliente (failed): volta mais uma vez
+    await finishScene(s[1]!.key, 'failed', {}, 'client_timeout');
+    await age(runId, ARRIVE_RETRY_S + 5);
+    await tick();
+    s = await scenes(runId);
+    expect(s).toHaveLength(3);
+    // aceita pelo cliente: nada a reenviar, por mais que o jogador demore na criação
+    await finishScene(s[2]!.key, 'ok', { shown: true });
+    await age(runId, ARRIVE_RETRY_S * 4);
+    await tick();
+    expect(await scenes(runId)).toHaveLength(3);
+    const r = (await run())!;
+    expect(r).toMatchObject({ step: 'p1_estacionamento', step_seq: 2 });
+    expect(r.data['arrive_retries']).toBe(ARRIVE_RETRIES_MAX);
   });
 
   it('outro jogador (não governador) não entra na história', async () => {
@@ -268,6 +314,13 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(last.ops[0]).toEqual({ op: 'clear', mode: 'when_hidden' });
     expect(opsOf(last.ops, 'teleport')).toEqual([]);
     expect(opsOf(last.ops, 'objective')[0]!.text).toBe('A caminho da posse');
+    // quem fala da ida é o Carlos, ao volante (o Roberto fica no estacionamento)
+    expect(lines(last.ops)).toEqual([]);
+    const say = (await w.pool.query<{ text: string }>(`SELECT payload->>'text' AS text FROM bridge_commands WHERE type = 'npc.say' AND idempotency_key = $1`, [
+      `story:${runId}:${r.step_seq - 1}:say`, // a fala é do p2_embarcado (o comboio vem encadeado)
+    ])).rows;
+    expect(say).toEqual([{ text: LINES.carlosAcaminho }]);
+    expect((await run())!.data['suit_on']).toBe(true);
   });
 
   it('reconectar retoma no CP1: corte para a chegada à posse, sem o carro (a ida é cancelada)', async () => {
@@ -281,6 +334,8 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     const posse = await placeXyz(PROLOGUE_PLACES.posse);
     const tp = opsOf(last.ops, 'teleport')[0]!;
     expect(Math.hypot(tp.coords.x - posse.x, tp.coords.y - posse.y)).toBeCloseTo(18, 0);
+    // na retomada o terno só é vestido (nem guarda de novo a roupa, nem grava outra vez)
+    expect(opsOf(last.ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit' }]);
     const tr = (await w.pool.query<{ to_step: string; trigger: string }>('SELECT to_step, trigger FROM story_transitions WHERE run_id = $1 ORDER BY step_seq DESC LIMIT 2', [runId])).rows;
     expect(tr).toEqual([
       { to_step: 'p4_legion', trigger: 'chain' },
@@ -317,6 +372,8 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(await run()).toMatchObject({ step: 'p4_legion', checkpoint: 'CP1' });
     const last = (await scenes(r.id)).at(-1)!;
     expect(opsOf(last.ops, 'teleport')).toHaveLength(1);
+    // tentativa nova pulada antes do estacionamento: a primeira troca dela ainda guarda e grava
+    expect(opsOf(last.ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit', backup: true, persist: true }]);
     // P4 pula para o CP2 (a escadaria) e a escadaria para o juramento
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
     expect(await run()).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
@@ -404,7 +461,7 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     const s = await last();
     expect(s.step).toBe('p4_legion');
     // o payload passa no contrato (modelos, ids, limites)
-    commandPayloadSchemas['story.scene'].parse({ to_citizenid: GOVERNOR, story: 'prologo', run_id: runId, step: s.step, ops: s.ops });
+    commandPayloadSchemas['story.scene'].parse({ to_citizenid: GOVERNOR, story: 'prologo', run_id: runId, step: s.step, seq: s.seq, ops: s.ops });
     const order = s.ops.map((o) => o.op);
     expect(order.slice(0, 3)).toEqual(['fade', 'clear', 'teleport']);
     expect(order.lastIndexOf('actors')).toBeLessThan(order.lastIndexOf('fade'));

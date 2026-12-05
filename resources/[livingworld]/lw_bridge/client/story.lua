@@ -1,23 +1,26 @@
 -- lw_bridge (cliente): cenas da história (capacidade story; prólogo "A Posse", roteiro v1 §4).
 -- O servidor manda a cena já validada e preparada (server/story.lua); o cliente confirma na hora e roda as
--- operações em ordem, uma cena por vez:
+-- operações em ordem, uma cena por vez. Cena velha da mesma tentativa (seq menor) é descartada, e a que está
+-- rodando para quando chega um passo depois dela (modules/story/actors.lua, Queue):
 --  * fade: tela escura/clara; teleport: leva o jogador (fora do carro) e espera o chão carregar;
---  * outfit: veste os componentes pelo illenium-appearance (exports) e salva a aparência pelo evento do
---    próprio illenium; sem ele, SetPedComponentVariation (não salva);
+--  * outfit: veste os componentes pelo illenium-appearance (exports) e tira máscara, mochila, colete,
+--    decalques e chapéu. backup: antes, guarda a roupa atual como outfit "Roupa anterior" e avisa; persist:
+--    grava a aparência pelo evento do próprio illenium. Sem illenium, SetPedComponentVariation (não salva);
 --  * actors: peds de cena LOCAIS (não vão para a rede); nascem só com a tela escura ou fora da vista;
 --  * clear: apaga os peds de cena já (now) ou quando o jogador não os vê (when_hidden);
 --  * line: legenda e boca pela fila da conversa presencial (client/talk.lua, evento local);
 --  * walk: o ped de cena anda até um ponto; objective: texto na tela e rota no mapa; prompt: menu do
 --    ox_lib com as opções, a escolha vai ao servidor; wait: pausa.
--- Antes da primeira operação, espera qualquer tela de NUI fechar (criação de personagem, roupa).
+-- Antes da primeira operação, espera a criação do personagem terminar (apartamento e illenium) e a tela
+-- ficar livre de NUI por alguns segundos seguidos (Gate).
 local Scene = require 'modules.story.actors'
 
 local SPAWN_GIVE_UP_MS = 60000
-local NUI_WAIT_MAX_MS = 180000
 
 local actors = {} -- id -> ped
 local hiding = {} -- id -> true (some quando ninguém vê)
-local queue = {}
+local queue = Scene.Queue.new()
+local gate = Scene.Gate.new()
 local running = false
 local objective = { blip = nil, shown = false }
 
@@ -129,23 +132,48 @@ local function teleport(op)
     end
 end
 
+local function clear_props(ped)
+    for _, p in ipairs(Scene.CLEAR_PROPS) do ClearPedProp(ped, p) end
+end
+
+-- Guarda a roupa atual como outfit do illenium ("Roupa anterior"), se ela não for já a da cena.
+local function backup_outfit(ill, ped, comps)
+    local okC, current = pcall(function() return ill:getPedComponents(ped) end)
+    if not okC or Scene.wearing(current, comps) then return end
+    local okP, props = pcall(function() return ill:getPedProps(ped) end)
+    local okM, model = pcall(function() return ill:getPedModel(ped) end)
+    if not okP or not okM or not model then return end
+    TriggerServerEvent('illenium-appearance:server:saveOutfit', Scene.BACKUP_NAME, model, current, props)
+    lib.notify({
+        title = 'Roupa guardada',
+        description = ('Sua roupa de antes ficou salva como "%s" no guarda-roupa.'):format(Scene.BACKUP_NAME),
+        type = 'inform',
+        duration = 8000,
+    })
+end
+
 local function outfit(op)
     local ped = PlayerPedId()
     local female = GetEntityModel(ped) == joaat('mp_f_freemode_01')
     local comps = op.components and (female and op.components.f or op.components.m)
     if type(comps) ~= 'table' then return end
+    local list = Scene.outfit_components(comps)
     if GetResourceState('illenium-appearance') == 'started' then
-        local list = {}
-        for _, c in ipairs(comps) do list[#list + 1] = { component_id = c[1], drawable = c[2], texture = c[3] } end
-        local ok = pcall(function() exports['illenium-appearance']:setPedComponents(ped, list) end)
+        local ill = exports['illenium-appearance']
+        if op.backup then backup_outfit(ill, ped, comps) end
+        local ok = pcall(function() ill:setPedComponents(ped, list) end)
         if ok then
-            local okA, appearance = pcall(function() return exports['illenium-appearance']:getPedAppearance(ped) end)
-            -- Salva pelo próprio evento do illenium: a roupa fica no personagem.
-            if okA and appearance then TriggerServerEvent('illenium-appearance:server:saveAppearance', appearance) end
+            clear_props(ped)
+            if op.persist then
+                -- Grava pelo próprio evento do illenium (uma vez por tentativa; na retomada só veste).
+                local okA, appearance = pcall(function() return ill:getPedAppearance(ped) end)
+                if okA and appearance then TriggerServerEvent('illenium-appearance:server:saveAppearance', appearance) end
+            end
             return
         end
     end
-    for _, c in ipairs(comps) do SetPedComponentVariation(ped, c[1], c[2], c[3], 0) end
+    for _, c in ipairs(list) do SetPedComponentVariation(ped, c.component_id, c.drawable, c.texture, 0) end
+    clear_props(ped)
 end
 
 local function set_objective(op)
@@ -216,14 +244,20 @@ local RUN = {
     wait = function(_, op) Wait(op.ms) end,
 }
 
-local function wait_ready()
-    local limit = GetGameTimer() + NUI_WAIT_MAX_MS
-    while (IsNuiFocused() or not DoesEntityExist(PlayerPedId())) and GetGameTimer() < limit do Wait(250) end
+-- Espera a criação do personagem e a tela livre; false se a cena ficou velha enquanto esperava.
+local function wait_ready(scene)
+    while not gate:ready(GetGameTimer(), IsNuiFocused(), DoesEntityExist(PlayerPedId())) do
+        if queue:stale(scene) then return false end
+        Wait(250)
+    end
+    return not queue:stale(scene)
 end
 
 local function play(scene)
-    wait_ready()
+    if not wait_ready(scene) then return end
     for _, op in ipairs(scene.ops) do
+        -- Chegou um passo depois deste (ou outra tentativa): o resto desta cena não vale mais.
+        if queue:stale(scene) then break end
         local f = RUN[op.op]
         if f then
             local ok, err = pcall(f, scene, op)
@@ -237,17 +271,25 @@ end
 RegisterNetEvent('lw_bridge:story:scene', function(token, scene)
     if type(scene) ~= 'table' or type(scene.ops) ~= 'table' then return end
     TriggerServerEvent('lw_bridge:story:ack', token, true)
-    queue[#queue + 1] = scene
+    if type(scene.seq) ~= 'number' or not queue:push(scene) then return end
     if running then return end
     running = true
     CreateThread(function()
-        while #queue > 0 do
-            local s = table.remove(queue, 1)
+        local s = queue:pop()
+        while s do
             play(s)
+            s = queue:pop()
         end
         running = false
     end)
 end)
+
+-- Criação do personagem: começa na escolha do apartamento (qbx_properties) ou na tela do illenium e
+-- termina quando o illenium devolve o routing bucket (o servidor avisa: server/story.lua).
+local function creating(on) gate:creating(on, GetGameTimer()) end
+RegisterNetEvent('apartments:client:setupSpawnUI', function() creating(true) end)
+RegisterNetEvent('qb-clothes:client:CreateFirstCharacter', function() creating(true) end)
+RegisterNetEvent('lw_bridge:story:creating', function(on) creating(on == true) end)
 
 AddEventHandler('onResourceStop', function(name)
     if name ~= GetCurrentResourceName() then return end

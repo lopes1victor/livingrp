@@ -554,8 +554,10 @@ export const sceneActorSchema = z.object({
 export const sceneOpSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('fade'), dir: z.enum(['out', 'in']), ms: z.number().int().min(0).max(10_000) }),
   z.object({ op: z.literal('teleport'), coords: coordsSchema, heading }),
-  // Roupa por preset (a ponte mapeia o preset em componentes do illenium-appearance e salva).
-  z.object({ op: z.literal('outfit'), preset: storyId }),
+  // Roupa por preset (a ponte mapeia o preset em componentes do illenium-appearance). backup: antes de
+  // trocar, guarda a roupa atual como outfit "Roupa anterior" e avisa o jogador; persist: grava a roupa nova
+  // na aparência do personagem (uma vez por tentativa; na retomada, só veste).
+  z.object({ op: z.literal('outfit'), preset: storyId, backup: z.boolean().optional(), persist: z.boolean().optional() }),
   // Objetivo na tela (texto curto) e, com coords, um marcador no mapa. null limpa.
   z.object({
     op: z.literal('objective'),
@@ -703,6 +705,8 @@ export const commandPayloadSchemas = {
     story: storyCode,
     run_id: z.uuid(),
     step: storyId,
+    // step_seq do passo: o cliente descarta a cena da mesma tentativa com seq menor que a última aceita.
+    seq: z.number().int().min(0),
     ops: z.array(sceneOpSchema).min(1).max(100),
   }),
 } as const;
