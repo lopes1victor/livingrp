@@ -76,6 +76,11 @@ let engine: TaskEngine;
 let escort: GovEscort;
 let events: EventHandlerRegistry;
 let worker: AgentTurnWorker;
+/**
+ * Teto físico do GovEscort registrado na outbox (o que avança a comitiva no próprio resultado). null =
+ * sem teto (admite tudo); um teste que mede o teto real liga o PhysicalDensity aqui.
+ */
+let densityHook: { admit(client: import('pg').PoolClient, req: never, causedBy: string): Promise<AdmitResult> } | null = null;
 
 const RULE = { threshold_a_cents: 200_000, threshold_b_cents: 800_000 };
 
@@ -163,7 +168,12 @@ beforeAll(async () => {
   events = new EventHandlerRegistry();
   const ticks = new TickRegistry();
   engine.register({ events, outbox, ticks });
-  escort = new GovEscort({ clock, logger, capabilities: ['escort'] });
+  escort = new GovEscort({
+    clock,
+    logger,
+    capabilities: ['escort'],
+    density: { admit: async (c, req, by) => (densityHook ? densityHook.admit(c, req as never, by) : { admitted: true, region: 'los_santos' }) },
+  });
   escort.register({ ticks, outbox, tasks: engine });
   const agent = new AgentService({ pool, clock, engine, logger, delegation: escort });
   worker = new AgentTurnWorker({ pool, agent, logger }, { pollMs: 60_000, concurrency: 2 });
@@ -320,10 +330,12 @@ describe('delegação e comitiva', () => {
       task_id: ms[0]!.id,
       ped_model: GUARD_PED_MODEL,
       relevant_citizenid: GOVERNOR,
-      coords: { x: -200.5, y: -900.25, z: 30 },
+      // atrás do Carlos (heading 90 = virado para oeste): o 1º a 35 m, o 2º a 70 m, na direção dele
+      coords: { x: -165.5, y: -900.25, z: 30 },
+      heading: 90,
       vehicle: { model: 'baller', plate: 'SEG 0001' },
     });
-    expect(cmds[1]!.payload).toMatchObject({ citizen_id: STAFF_IDS.guard2, vehicle: { plate: 'SEG 0002' } });
+    expect(cmds[1]!.payload).toMatchObject({ citizen_id: STAFF_IDS.guard2, coords: { x: -130.5, y: -900.25, z: 30 }, vehicle: { plate: 'SEG 0002' } });
     // fora do motor de tarefas: sem bridge_commands.task_id; causa = a comitiva
     expect(cmds.every((c) => c.task_id === null && c.caused_by === `motorcade:${motorcadeId}`)).toBe(true);
     expect(ms.map((x) => x.status)).toEqual(['materialize_sent', 'materialize_sent']);
@@ -332,11 +344,16 @@ describe('delegação e comitiva', () => {
     expect(Number((await pool.query(`SELECT count(*) AS n FROM bridge_commands WHERE idempotency_key LIKE 'escort:%'`)).rows[0].n)).toBe(2);
   });
 
-  it('materializados seguem em comboio: o 1º atrás do Carlos, o 2º atrás do 1º (npc.escort_follow) → following', async () => {
-    for (const c of await currentCommands(motorcadeId)) {
-      expect((await outbox.report(c.id, { status: 'ok', data: { ped_net_id: 1, vehicle_net_id: 2 } })).outcome).toBe('recorded');
-    }
-    expect((await members(motorcadeId)).map((x) => x.status)).toEqual(['materialized', 'materialized']);
+  it('materializados seguem em comboio no próprio resultado: o 1º atrás do Carlos, o 2º atrás do 1º (npc.escort_follow) → following', async () => {
+    const [m1, m2] = await currentCommands(motorcadeId);
+    // o 2º nasce primeiro: espera o resultado do 1º para não furar a fila (seguiria o Carlos)
+    expect((await outbox.report(m2!.id, { status: 'ok', data: { ped_net_id: 3, vehicle_net_id: 4 } })).outcome).toBe('recorded');
+    expect((await members(motorcadeId)).map((x) => x.status)).toEqual(['materialize_sent', 'materialized']);
+    expect((await motorcade(motorcadeId)).state).toBe('forming');
+    // o 1º nasce: os dois recebem o follow no mesmo resultado, sem esperar o tick
+    expect((await outbox.report(m1!.id, { status: 'ok', data: { ped_net_id: 1, vehicle_net_id: 2 } })).outcome).toBe('recorded');
+    expect((await members(motorcadeId)).map((x) => x.status)).toEqual(['follow_sent', 'follow_sent']);
+    expect((await motorcade(motorcadeId)).state).toBe('following');
     // npc.entity.state de um carro de escolta não vira task.signal_ignored
     const ms = await members(motorcadeId);
     await ingestEvents({ pool, registry: events, logger, clock }, [
@@ -382,33 +399,66 @@ describe('delegação e comitiva', () => {
     expect(steps).toEqual(['planned', 'forming', 'following', 'dissolving', 'dissolved']);
   });
 
-  it('carro que perde o líder (escort_follow termina) é apagado e a comitiva continua até a cadeia acabar', async () => {
+  it('com a corrida viva a escolta não se perde: líder sumido com o Carlos no jogo recebe o follow de novo; ficou para trás sai da vista e nasce de novo atrás dele', async () => {
     const ev = await sms(GOVERNOR, 'me busca na prefeitura');
     const d = (await pool.query('SELECT id, outcome FROM agent_decisions WHERE inbound_event_id = $1', [ev])).rows[0];
     expect(d.outcome).toBe('accept');
     const m = (await pool.query('SELECT id, cars, chain_task_ids FROM motorcades WHERE decision_id = $1', [d.id])).rows[0];
     expect(m.cars).toBe(2);
-    // sem npc.entity.state desta cadeia: a âncora é o materialize_anchor da tarefa
-    await pool.query(
-      `UPDATE tasks SET params = params || '{"physical":"materialized","materialize_anchor":{"x":-250,"y":-950,"z":31}}'::jsonb WHERE id = ANY($1::uuid[])`,
-      [m.chain_task_ids],
-    );
+    // sem npc.entity.state desta cadeia: a âncora é o materialize_anchor da tarefa (sem direção: a própria posição)
+    const leaderIn = (on: boolean) =>
+      pool.query(
+        `UPDATE tasks SET params = params || jsonb_build_object('physical', $2::text, 'materialize_anchor', '{"x":-250,"y":-950,"z":31}'::jsonb) WHERE id = ANY($1::uuid[])`,
+        [m.chain_task_ids, on ? 'materialized' : 'dematerialized'],
+      );
+    await leaderIn(true);
     await tick();
     expect((await currentCommands(m.id)).map((c) => c.payload.coords)).toEqual([{ x: -250, y: -950, z: 31 }, { x: -250, y: -950, z: 31 }]);
     for (const c of await currentCommands(m.id)) await outbox.report(c.id, { status: 'ok', data: { ped_net_id: 1 } });
-    await tick(); // escort_follow
     const [f1, f2] = await currentCommands(m.id);
+    expect([f1!.type, f2!.type]).toEqual(['npc.escort_follow', 'npc.escort_follow']);
+
+    // 1) troca de comando do Carlos: a ponte não achou o líder por um instante, mas ele está no jogo →
+    //    o follow vai de novo na hora, preso ao mesmo carro
     await outbox.report(f1!.id, { status: 'ok', detail: 'leader_gone', data: { distance_m: 30 } });
+    const [r1] = await currentCommands(m.id);
+    expect(r1).toMatchObject({ type: 'npc.escort_follow', payload: { citizen_id: STAFF_IDS.guard1, leader_citizen_id: CARLOS, follow_citizen_id: CARLOS } });
+    expect(r1!.id).not.toBe(f1!.id);
+
+    // 2) ficou para trás: sai da vista (when_hidden), volta pendente e nasce de novo atrás do líder
     await outbox.report(f2!.id, { status: 'failed', detail: 'escort_lost' });
-    await tick();
-    expect((await currentCommands(m.id)).map((c) => c.type)).toEqual(['npc.dematerialize', 'npc.dematerialize']);
+    const [, d2] = await currentCommands(m.id);
+    expect(d2).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard2, mode: 'when_hidden' } });
     expect((await motorcade(m.id)).state).toBe('following');
-    for (const c of await currentCommands(m.id)) await outbox.report(c.id, { status: 'ok' });
+    await outbox.report(d2!.id, { status: 'ok', data: { hidden: true } });
+    const [, n2] = await currentCommands(m.id);
+    expect(n2).toMatchObject({ type: 'npc.materialize', payload: { citizen_id: STAFF_IDS.guard2, coords: { x: -250, y: -950, z: 31 } } });
+    await outbox.report(n2!.id, { status: 'ok', data: { ped_net_id: 5 } });
+    const [, g2] = await currentCommands(m.id);
+    expect(g2).toMatchObject({ type: 'npc.escort_follow', payload: { follow_citizen_id: STAFF_IDS.guard1 } });
+    const rejoins = (await pool.query(`SELECT count(*)::int AS n FROM motorcade_transitions WHERE motorcade_id = $1 AND detail = 'rejoin'`, [m.id])).rows[0].n;
+    expect(rejoins).toBe(1);
+
+    // 3) o líder saiu do mundo (viagem abstrata): os carros saem da vista e esperam ele voltar, sem sair da comitiva
+    await leaderIn(false);
+    await outbox.report(r1!.id, { status: 'ok', detail: 'leader_gone' });
+    const [d1] = await currentCommands(m.id);
+    expect(d1).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard1, mode: 'when_hidden' } });
+    await outbox.report(d1!.id, { status: 'ok', data: { hidden: true } });
     await tick();
-    expect((await members(m.id)).map((x) => x.status)).toEqual(['gone', 'gone']);
+    expect((await members(m.id))[0]!.status).toBe('pending');
+    expect(Number((await pool.query(`SELECT count(*) AS n FROM bridge_commands WHERE idempotency_key LIKE $1 AND status = 'pending'`, [`escort:${(await members(m.id))[0]!.id}:%:npc.materialize`])).rows[0].n)).toBe(0);
+    // o Carlos volta ao jogo: o carro nasce de novo atrás dele
+    await leaderIn(true);
+    await tick();
+    expect((await currentCommands(m.id))[0]).toMatchObject({ type: 'npc.materialize', payload: { citizen_id: STAFF_IDS.guard1 } });
     expect((await motorcade(m.id)).state).toBe('following'); // a cadeia do Carlos ainda está viva
+
+    // só o fim da corrida desfaz a escolta
     await withTransaction(pool, (c) => engine.cancelTasks(c, m.chain_task_ids, 'requester_cancel', 'decision:teste'));
     await tick();
+    expect((await motorcade(m.id)).state).toBe('dissolving');
+    for (const c of await currentCommands(m.id)) if (c.type === 'npc.dematerialize') await outbox.report(c.id, { status: 'ok', data: { hidden: true } });
     await tick();
     expect((await motorcade(m.id)).state).toBe('dissolved');
   });
@@ -531,7 +581,7 @@ describe('correções da revisão do #90', () => {
     await outbox.report(c1!.id, { status: 'ok', data: { ped_net_id: 1 } });
     // final incerto do slot 2 (ex.: teto de execução do motor): o membro vai para gone
     await outbox.report(c2!.id, { status: 'failed', detail: 'execution_timeout', data: { uncertain: true } });
-    expect((await members(r.id)).map((x) => x.status)).toEqual(['materialized', 'gone']);
+    expect((await members(r.id)).map((x) => x.status)).toEqual(['follow_sent', 'gone']);
     await finish(r.id);
     expect((await motorcade(r.id)).state).toBe('dissolved');
 
@@ -577,8 +627,9 @@ describe('correções da revisão do #90', () => {
     await outbox.report(d2!.id, { status: 'ok', data: { hidden: true } });
     for (let i = 0; i < ESCORT_PASSENGER_RETRIES; i++) {
       await outbox.report(d1!.id, { status: 'failed', detail: 'passenger_aboard' });
+      // o próximo dematerialize sai no próprio resultado (follow_ended → dematerialize_sent)
       const [m1] = await members(r.id);
-      expect(m1!.status).toBe('follow_ended');
+      expect(m1!.status).toBe('dematerialize_sent');
       expect(await lostAlerts(r.id)).toBe(0);
       await tick();
       const next = (await currentCommands(r.id))[0]!;
@@ -600,14 +651,15 @@ describe('correções da revisão do #90', () => {
     const r = await request();
     await toFollowing(r.id, r.chain);
     const [f1, f2] = await currentCommands(r.id);
-    await outbox.report(f1!.id, { status: 'ok', detail: 'leader_gone' });
+    // os dois ficaram para trás: saem da vista para reagrupar
+    await outbox.report(f1!.id, { status: 'failed', detail: 'escort_lost' });
     await outbox.report(f2!.id, { status: 'failed', detail: 'escort_lost' });
-    await tick();
     const [d1, d2] = await currentCommands(r.id);
     expect([d1!.type, d2!.type]).toEqual(['npc.dematerialize', 'npc.dematerialize']);
     await outbox.report(d1!.id, { status: 'failed', detail: 'passenger_aboard' });
     await outbox.report(d2!.id, { status: 'failed', detail: 'deadline' });
-    expect((await members(r.id)).map((x) => x.status)).toEqual(['follow_ended', 'lost']);
+    // passenger_aboard: outro dematerialize no próprio resultado; deadline: lost com alerta
+    expect((await members(r.id)).map((x) => x.status)).toEqual(['dematerialize_sent', 'lost']);
     expect(await lostAlerts(r.id)).toBe(1);
     await tick();
     expect((await motorcade(r.id)).state).toBe('following');
@@ -716,7 +768,10 @@ describe('correções da revisão do #90', () => {
     await leaderInGame(r.chain);
     const occ = new EscortOccupants(defaultRegionOf);
     const base = (await new PhysicalDensity({}, occ).occupancy(pool)).get('los_santos') ?? 0;
-    const real = new GovEscort({ clock, logger, capabilities: ['escort'], density: new PhysicalDensity({ maxPerRegion: base + 1 }, occ) });
+    const realDensity = new PhysicalDensity({ maxPerRegion: base + 1 }, occ);
+    const real = new GovEscort({ clock, logger, capabilities: ['escort'], density: realDensity });
+    // o resultado avança a comitiva pelo GovEscort registrado: com o mesmo teto
+    densityHook = realDensity as never;
     await tick(real);
     const ms = await members(r.id);
     expect(ms.map((x) => x.status)).toEqual(['materialize_sent', 'pending']);
@@ -729,6 +784,7 @@ describe('correções da revisão do #90', () => {
       { status: 'follow_sent', last_detail: null, released: false },
       { status: 'pending', last_detail: 'region_density_cap', released: false },
     ]);
+    densityHook = null;
     await finish(r.id);
   });
 
@@ -753,8 +809,9 @@ describe('correções da revisão do #90', () => {
     } finally {
       c.release();
     }
-    await outbox.report(c1!.id, { status: 'ok', data: { ped_net_id: 1 } });
+    // a ponte devolve o 2º (capacity) antes de o 1º nascer: liberado, ele sai da comitiva no próprio resultado
     await outbox.report(c2!.id, { status: 'rejected', detail: 'capacity' });
+    await outbox.report(c1!.id, { status: 'ok', data: { ped_net_id: 1 } });
     await tick();
     const ms = (await pool.query('SELECT status, last_detail FROM motorcade_members WHERE motorcade_id = $1 ORDER BY slot', [r.id])).rows;
     expect(ms[1]).toEqual({ status: 'skipped', last_detail: DENSITY_RELEASED });
@@ -768,10 +825,10 @@ describe('correções da revisão do #90', () => {
     const [f1] = await currentCommands(r.id);
     await outbox.report(f1!.id, { status: 'failed', detail: 'deadline' });
     expect((await pool.query('SELECT status, last_detail FROM motorcade_members WHERE motorcade_id = $1 AND slot = 1', [r.id])).rows[0]).toEqual({
-      status: 'materialized',
+      status: 'follow_sent',
       last_detail: 'follow_renewed',
     });
-    await tick();
+    // renovado no próprio resultado, sem esperar o tick
     const [n1] = await currentCommands(r.id);
     expect(n1).toMatchObject({ type: 'npc.escort_follow', payload: { citizen_id: STAFF_IDS.guard1, follow_citizen_id: CARLOS } });
     expect(n1!.id).not.toBe(f1!.id);
@@ -816,7 +873,8 @@ describe('correções da revisão do #90', () => {
       await t;
       for (const x of cmds) await enqueueCommand(b, x);
       await b.query('COMMIT');
-      expect(cmds.map((x) => x.type)).toEqual(['npc.escort_follow']); // o tick viu o membro já materializado
+      // o follow do 1º já saiu no próprio resultado; o tick (depois dele) não tem o que mandar
+      expect(cmds.map((x) => x.type)).toEqual([]);
       // 2) o tick segura tudo; o resultado do outro carro espera e termina depois
       const [, c2] = await currentCommands(r.id);
       await b.query('BEGIN');
@@ -833,7 +891,7 @@ describe('correções da revisão do #90', () => {
       a.release();
       b.release();
     }
-    expect((await members(r.id)).map((x) => x.status)).toEqual(['follow_sent', 'materialized']);
+    expect((await members(r.id)).map((x) => x.status)).toEqual(['follow_sent', 'follow_sent']);
     await finish(r.id);
   });
 

@@ -151,8 +151,29 @@ describe('segurança a pé: máquina (pura)', function()
         assert.are.same({}, g:step(foot(2000)))
     end)
 
-    it('cliente: grupo só quando o governador é o jogador local; lado pelo carro; sai do grupo ao embarcar', function()
-        assert.are.same({ mode = 'group', x = 1.5, y = -1.2 }, Guard.follow_plan(true, 1))
+    it('sentado no carro oficial (embarcou junto com o governador): desce dele, nunca senta pelo servidor (sumiria à vista)', function()
+        local g = on_foot()
+        -- o governador embarca; o segurança foi parar no banco da frente do carro oficial
+        local inside = { gov_on_foot = false, guard_on_foot = false, guard_in_other_vehicle = true }
+        g:step(foot(4000, inside))
+        assert.are.same({ 'exit' }, kinds(g:step(foot(5000, inside))))
+        assert.are.equal(G.ENTERING, g.state)
+        -- continua lá dentro: repete o exit a cada 8 s e nunca o plano B (seat), nem depois de 20 s
+        for t = 6000, 60000, 1000 do
+            local a = kinds(g:step(foot(t, inside)))
+            assert.is_nil(({ seat = true })[a[1]])
+            if #a > 0 then assert.are.same({ 'exit' }, a) end
+        end
+        -- desceu: agora vai para o próprio carro, com o prazo do plano B recomeçando
+        assert.are.same({ 'enter' }, kinds(g:step(foot(61000, { gov_on_foot = false }))))
+        assert.are.same({}, g:step(foot(80000, { gov_on_foot = false })))
+        assert.are.same({ 'seat' }, kinds(g:step(foot(81000, { gov_on_foot = false }))))
+        assert.are.same({ 'escort' }, kinds(g:step(foot(82000, { gov_on_foot = false, guard_in_car = true, guard_on_foot = false }))))
+        assert.are.equal(G.CAR, g.state)
+    end)
+
+    it('cliente: nunca o grupo do jogador (o jogo o embarcaria no carro oficial); lado pelo carro; parado com o governador sentado', function()
+        assert.are.same({ mode = 'offset', x = 1.5, y = -1.2 }, Guard.follow_plan(true, 1))
         assert.are.same({ mode = 'offset', x = -1.5, y = -1.2 }, Guard.follow_plan(false, 2))
         assert.are.same({ mode = 'offset', x = 1.5, y = -1.2 }, Guard.follow_plan(false, 'x'))
         assert.is_true(Guard.should_ungroup(true, false))
@@ -514,10 +535,10 @@ describe('segurança a pé: laço do servidor', function()
 end)
 
 describe('segurança a pé: governador sentado não volta ao grupo (porta do carro oficial)', function()
-    it('follow_plan: jogador local sentado/entrando = hold; a pé = group; remoto = offset', function()
+    it('follow_plan: jogador local sentado/entrando = hold; a pé = offset (nunca group); remoto = offset', function()
         assert.are.equal('hold', Guard.follow_plan(true, 1, true).mode)
-        assert.are.equal('group', Guard.follow_plan(true, 1, false).mode)
-        assert.are.equal('group', Guard.follow_plan(true, 1).mode)
+        assert.are.equal('offset', Guard.follow_plan(true, 1, false).mode)
+        assert.are.equal('offset', Guard.follow_plan(true, 1).mode)
         assert.are.equal('offset', Guard.follow_plan(false, 2, true).mode)
     end)
 end)
