@@ -36,6 +36,29 @@ function M.curb_point(node, offset_m)
     return { x = c.x + r.x * off, y = c.y + r.y * off, z = c.z, heading = h }
 end
 
+-- Carro deixado na faixa (R4, fase C): o segurança desistiu de voltar ao volante (wander_foot) e a
+-- SUV ficou parada onde ele desceu. Se ela está na faixa (longe do ponto de encosto do nó mais
+-- próximo) e o ponto está livre de jogadores, vai para o acostamento num salto, só fora da vista
+-- (quem chama confere). Perto do ponto: já está encostada. Longe demais: fora da via (pátio, calçada).
+M.ABANDON_AT_CURB_M = 1.5
+M.ABANDON_MAX_M = 12.0
+M.ABANDON_CLEAR_M = 5.0
+
+---@param car table coords do carro
+---@param curb? table ponto de encosto (M.curb_point) ou nil
+---@param people? table[] coords dos jogadores
+---@return table? target, string? why 'no_curb' | 'at_curb' | 'off_road' | 'occupied'
+function M.abandoned_target(car, curb, people)
+    if type(car) ~= 'table' or type(curb) ~= 'table' then return nil, 'no_curb' end
+    local d = geo.dist2d(car, curb)
+    if d < M.ABANDON_AT_CURB_M then return nil, 'at_curb' end
+    if d > M.ABANDON_MAX_M then return nil, 'off_road' end
+    for _, p in ipairs(people or {}) do
+        if geo.dist2d(p, curb) < M.ABANDON_CLEAR_M then return nil, 'occupied' end
+    end
+    return curb
+end
+
 ---@param now_ms integer início da fase de estacionar
 ---@param opts? table sobrescreve M.DEFAULTS
 function M.new(now_ms, opts)

@@ -173,10 +173,10 @@ end
 ---Segurança ao lado do governador: segue a entidade dele com deslocamento (lado pelo carro da escolta).
 ---Nunca no grupo do jogador: o jogo embarcaria o segurança no carro do governador (porta da frente do
 ---oficial). Governador (jogador local) já num veículo ou entrando: fica parado.
-local function bodyguard(ped, target, side)
+local function bodyguard(ped, target, side, ring)
     guard_group:protect(ped) -- LW_GUARDS: respeito a jogadores e à polícia
     local seated = Guard.should_ungroup(IsPedInAnyVehicle(cache.ped, false), GetVehiclePedIsTryingToEnter(cache.ped) ~= 0)
-    local plan = Guard.follow_plan(target == cache.ped, side, seated)
+    local plan = Guard.follow_plan(target == cache.ped, side, seated, ring)
     if plan.mode == 'hold' then
         ungroup(ped)
         TaskStandStill(ped, 2000)
@@ -197,6 +197,7 @@ local door_cer = {}       -- net do segurança -> { m, veh, door, stand }
 local door_last_end = {}  -- net do segurança -> GetGameTimer do fim da última cerimônia
 local door_armed = {}     -- net do segurança -> false depois de uma cerimônia, até o governador se afastar
 local door_bad_model = {} -- hash do modelo -> true (sem porta traseira válida)
+local door_alight_rev = {} -- net do segurança -> rev do op alight já atendido (uma cerimônia por intenção)
 
 ---Carro deste cliente: porta de carro de outro dono só vale local (a sincronização sobrescreve).
 local function door_control(veh)
@@ -219,7 +220,7 @@ local function door_end(net, ped)
     applied[net] = nil -- reaplica a intenção vigente (bodyguard, ou o enter do servidor)
 end
 
-local function door_start(net, ped, veh, gov)
+local function door_start(net, ped, veh, gov, mode)
     local vc = GetEntityCoords(veh)
     local door = Door.choose({ x = vc.x, y = vc.y }, GetEntityHeading(veh), GetEntityCoords(gov))
     local bone = GetEntityBoneIndexByName(veh, door.bone)
@@ -234,7 +235,7 @@ local function door_start(net, ped, veh, gov)
         ungroup(ped) -- membro do grupo seguiria o governador em vez de ir à porta
         RequestAnimDict(DOOR_DICT)
     end
-    door_cer[net] = { m = Door.new(GetGameTimer(), valid, dist), veh = veh, door = door, stand = stand }
+    door_cer[net] = { m = Door.new(GetGameTimer(), valid, dist, mode), veh = veh, door = door, stand = stand }
 end
 
 local function door_act(net, ped, c, a)
@@ -260,7 +261,7 @@ CreateThread(function()
         Wait(next(door_cer) and 250 or 500)
         local now = GetGameTimer()
         for net in pairs(door_last_end) do
-            if not tracked[net] then door_last_end[net], door_armed[net] = nil, nil end
+            if not tracked[net] then door_last_end[net], door_armed[net], door_alight_rev[net] = nil, nil, nil end
         end
         for net in pairs(tracked) do
             local ped = entity_from_net(net)
@@ -285,6 +286,16 @@ CreateThread(function()
                 end
                 for _, a in ipairs(c.m:step(s)) do
                     if door_cer[net] then door_act(net, ped, c, a) end
+                end
+            elseif mine and type(Entity(ped).state['lw:drive']) == 'table' and Entity(ped).state['lw:drive'].op == 'alight' then
+                -- fase C: o segurança do banco do passageiro desceu no destino; abre a porta do governador
+                local st = Entity(ped).state['lw:drive']
+                local veh = entity_from_net(st.door_veh)
+                local gov = entity_from_net(st.target)
+                if door_alight_rev[net] ~= st.rev and GetVehiclePedIsIn(ped, false) == 0
+                    and veh ~= 0 and gov ~= 0 and DoesEntityExist(veh) and DoesEntityExist(gov) and door_control(veh) then
+                    door_alight_rev[net] = st.rev
+                    door_start(net, ped, veh, gov, 'alight')
                 end
             elseif mine then
                 local st = Entity(ped).state['lw:drive']
@@ -326,6 +337,9 @@ local function apply(ped, st)
         -- a pé e sem voltar ao carro (saída da ponte, server/physical/main.lua recall_on_foot):
         -- sai andando até ninguém ver, em vez de ficar parado ao lado do carro
         TaskWanderStandard(ped, 10.0, 10)
+        -- o carro deixado sem motorista fica com o pisca-alerta (fila dupla curta) até ir para o
+        -- acostamento ou sumir (R4, fase C)
+        if veh ~= 0 and DoesEntityExist(veh) and GetPedInVehicleSeat(veh, -1) == 0 then hazard(veh, true) end
         return
     end
     if veh == 0 or not DoesEntityExist(veh) then return end
@@ -393,12 +407,20 @@ local function apply(ped, st)
             TaskTurnPedToFaceCoord(ped, st.x + 0.0, st.y + 0.0, st.z + 0.0, -1)
         end
     elseif st.op == 'enter' then
-        TaskEnterVehicle(ped, veh, 20000, -1, 1.0, 1, 0)
+        -- banco do motorista (-1) ou, na fase C, o do ocupante / do segurança do carro oficial
+        -- já entrando neste carro: não recomeça a animação (a ponte repete o enter a cada 10 s)
+        if GetVehiclePedIsTryingToEnter(ped) ~= veh and GetVehiclePedIsIn(ped, false) ~= veh then
+            TaskEnterVehicle(ped, veh, 20000, tonumber(st.seat) or -1, 1.0, 1, 0)
+        end
+    elseif st.op == 'alight' then
+        -- fase C: desce do banco do passageiro do oficial; a cerimônia da porta começa a pé (laço da porta)
+        local cur = GetVehiclePedIsIn(ped, false)
+        if cur ~= 0 then TaskLeaveVehicle(ped, cur, 0) end
     elseif st.op == 'bodyguard' then
         -- capacidade guards: ao lado do governador (st.target = ped dele; st.side = 1 ou 2)
         local target = entity_from_net(st.target)
         if target == 0 or not DoesEntityExist(target) then return false end
-        bodyguard(ped, target, st.side)
+        bodyguard(ped, target, st.side, st.ring)
     end
     -- Viatura do comboio do governador (extensão escort, lights): giroflex ligado com a sirene muda.
     if st.lights == true and IsPedInAnyVehicle(ped, false) then

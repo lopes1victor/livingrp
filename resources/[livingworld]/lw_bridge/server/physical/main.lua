@@ -19,8 +19,11 @@ local Vanish = require 'modules.physical.vanish'
 local Recall = require 'modules.physical.recall'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
+local Park = require 'modules.physical.park'
 local Escort = require 'server.physical.escort'
 local Police = require 'server.physical.police'
+local Riders = require 'server.physical.rider'
+local Guards = require 'server.physical.guards'
 local PolicePayload = require 'modules.physical.police'
 
 local M = {}
@@ -312,6 +315,7 @@ local function run_materialize(entry, job, p)
         end
         entry.ped, entry.veh, entry.has_vehicle, entry.bucket = ents.ped, nil, false, bucket
         entry.board_of = p.board_citizen_id
+        entry.board_seat = p.board_seat
         set_drive(entry, { op = 'hold' }) -- perfil do NPC da ponte, sentado no carro do outro
         entry.last_coords, entry.last_heading = { x = hc.x, y = hc.y, z = hc.z }, GetEntityHeading(host.veh)
         entry.health = Health.new({ orphan_grace_ms = cfg.orphan_grace_ms, idle_ttl_ms = cfg.idle_ttl_ms }, GetGameTimer())
@@ -427,7 +431,11 @@ local function run_wait(entry, job, p) return Drive.run_wait(C, entry, job, p, s
 ---------------------------------------------------------------------------
 -- npc.escort_follow (extensão escort; server/physical/escort.lua)
 ---------------------------------------------------------------------------
-local function run_escort(entry, job, p) return Escort.run_escort(C, entry, job, p) end
+-- position 'aboard' (fase C): o segurança do banco do passageiro do carro oficial (server/physical/rider.lua)
+local function run_escort(entry, job, p)
+    if p.position == 'aboard' then return Riders.run_aboard(C, entry, job, p) end
+    return Escort.run_escort(C, entry, job, p)
+end
 -- npc.patrol / npc.stop_target (extensão patrol; server/physical/police.lua)
 ---------------------------------------------------------------------------
 local function run_patrol(entry, job, p) return Police.run_patrol(C, entry, job, p) end
@@ -524,9 +532,53 @@ local function drive_away(entry, p)
     end
 end
 
+---R4 (fase C): o segurança desistiu do carro (wander_foot) e a SUV ficou sem motorista, parada onde
+---ele desceu. Na faixa, ela vai para o acostamento (o mesmo encosto de 3 m do park) num salto, só
+---com o carro e o ponto fora da vista de todos e sem jogador colado no ponto; até lá fica com o
+---pisca-alerta (o cliente liga no wander_foot), como uma fila dupla curta. Olha a cada 3 s, até 20 vezes.
+local ABANDON_RETRY_MS, ABANDON_TRIES = 3000, 20
+local function curb_abandoned(entry, job)
+    local a = entry.abandoned
+    if not a or a.done then return end
+    local now = GetGameTimer()
+    if now < (a.next_at or 0) then return end
+    a.next_at, a.tries = now + ABANDON_RETRY_MS, (a.tries or 0) + 1
+    if a.tries > ABANDON_TRIES or not Spawn.exists(entry.veh) or GetPedInVehicleSeat(entry.veh, -1) ~= 0 then
+        a.done = true -- desistiu, sumiu ou alguém pegou o volante
+        return
+    end
+    local snap = Spawn.snapshot(nil, entry.veh)
+    if not snap or snap.speed > 0.5 or visible_to_someone(entry, snap.coords) then return end
+    local src = Drive.owner_src(entry)
+    if not src then return end
+    local node = client_call('lw_bridge:physical:park_node', src, 2000, snap.coords)
+    if stale(job) or not Spawn.exists(entry.veh) then return end
+    local people = {}
+    for _, pl in ipairs(players_in_bucket(entry.bucket or 0)) do people[#people + 1] = pl.coords end
+    local target, why = Park.abandoned_target(snap.coords, Park.curb_point(node), people)
+    if why == 'at_curb' or why == 'off_road' then
+        a.done = true
+        return
+    end
+    if not target then return end
+    -- confere de novo logo antes do salto (a sonda leva tempo): ninguém vê a saída nem a chegada
+    if GetPedInVehicleSeat(entry.veh, -1) ~= 0 or visible_to_someone(entry, snap.coords)
+        or visible_to_someone(entry, target) then return end
+    SetEntityCoords(entry.veh, target.x, target.y, target.z + 0.5, false, false, false, false)
+    SetEntityHeading(entry.veh, target.heading or snap.heading)
+    a.done = true
+    log('info', ('%s: carro deixado na faixa foi para o acostamento (%.1f m)'):format(
+        tostring(entry.citizen_id), geo.dist2d(snap.coords, target)))
+end
+
 local function run_dematerialize(entry, job, p)
     local t0 = GetGameTimer()
     local moved_away = false
+    -- Segurança do banco do passageiro do oficial a pé (fase C): volta ao banco se o carro oficial está
+    -- ali parado (some com ele, fora da vista); senão sai andando até ninguém ver.
+    if entry.board_of and not entry.has_vehicle and p.mode ~= 'now' then
+        if Riders.recall(C, entry, job) == nil then return end
+    end
     while not stale(job) do
         local now = GetGameTimer()
         local timed_out = now - t0 >= p.timeout_s * 1000
@@ -594,8 +646,12 @@ local function run_dematerialize(entry, job, p)
             -- segue pelo critério de distância e vista (nunca parado à vista à espera do 'forced').
             local back = recall_on_foot(entry, job)
             if back == nil or stale(job) then return end
-            if back then drive_away(entry, p) end
+            -- ocupantes a pé (fase C: cercavam o governador): voltam aos bancos antes de o carro sair
+            if Guards.recall_crew(C, entry, job) == nil or stale(job) then return end
+            if back then drive_away(entry, p) else entry.abandoned = {} end
         end
+        curb_abandoned(entry, job)
+        if stale(job) then return end
         Wait(1000)
     end
 end
@@ -644,7 +700,12 @@ local function make_handler(cmd_type)
         if cmd_type == 'npc.materialize' and entry.state == Fsm.S.IDLE and count_physical() >= cfg.max_physical then
             return 'rejected', 'capacity'
         end
-        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player' or cmd_type == 'npc.escort_follow')
+        -- position 'aboard' (fase C): sem carro próprio, só quem nasceu no carro do próprio líder
+        local aboard = cmd_type == 'npc.escort_follow' and p.position == 'aboard'
+        if aboard and (entry.has_vehicle or entry.board_of ~= p.leader_citizen_id) then
+            return 'rejected', 'invalid_state'
+        end
+        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player' or (cmd_type == 'npc.escort_follow' and not aboard))
             and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
         end
@@ -862,7 +923,9 @@ C = {
     convoy_of = function(leader_cid)
         local out = {}
         for _, e in pairs(entries) do
-            if e.convoy and e.convoy.leader == leader_cid and e.state == Fsm.S.ESCORTING and e.has_vehicle and Spawn.exists(e.veh) then
+            -- carros da formação e o segurança do banco do passageiro do oficial (position 'aboard')
+            if e.convoy and e.convoy.leader == leader_cid and e.state == Fsm.S.ESCORTING
+                and ((e.has_vehicle and Spawn.exists(e.veh)) or (e.convoy.position == 'aboard' and Spawn.exists(e.ped))) then
                 out[#out + 1] = e
             end
         end

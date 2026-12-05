@@ -45,10 +45,14 @@ export function kindOfSlot(slot: number): MemberKind {
   return slot === FORMATION_SLOTS.police ? 'police' : slot === FORMATION_SLOTS.rider ? 'rider' : 'suv';
 }
 
-/** Posição no comboio do membro: à frente do líder (viatura, SUV da frente) ou atrás. */
-export function positionOf(slot: number): { position: 'ahead' | 'behind'; gap: number | null } {
+/**
+ * Posição no comboio do membro: à frente do líder (viatura, SUV da frente), atrás (SUV de trás) ou
+ * a bordo do carro oficial (o segurança do banco do passageiro, fase C).
+ */
+export function positionOf(slot: number): { position: 'ahead' | 'behind' | 'aboard'; gap: number | null } {
   if (slot === FORMATION_SLOTS.police) return { position: 'ahead', gap: POLICE_GAP_M };
   if (slot === FORMATION_SLOTS.front) return { position: 'ahead', gap: FRONT_GAP_M };
+  if (slot === FORMATION_SLOTS.rider) return { position: 'aboard', gap: null };
   return { position: 'behind', gap: null };
 }
 

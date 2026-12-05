@@ -23,6 +23,8 @@ local Spawn = require 'server.physical.spawn'
 local Guard = require 'modules.physical.guard'
 local Guards = require 'server.physical.guards'
 local Formation = require 'modules.physical.formation'
+local Park = require 'modules.physical.park'
+local Drive = require 'server.physical.drive'
 
 local M = {}
 
@@ -81,6 +83,33 @@ local function ahead_plan(entry, leader, p)
         geo.dist(me.coords, them.coords)
 end
 
+M.CURB_FAR_M = 30.0      -- mais longe que isto do lugar na fila: vai mais depressa até ele
+M.CURB_FAR_SPEED = 12.0
+
+---Intenção da parada em fila (fase C): o lugar do carro na fila do líder parado, encostado no nó de
+---acostamento mais perto (Formation.curb_plan); sem nó ou com o líder em fila dupla, para onde está
+---com o pisca-alerta. A 2ª SUV da fila antiga (segue a 1ª) fica duas distâncias atrás.
+function M.curb_intent(C, entry, leader, p)
+    local L = Spawn.snapshot(leader.ped, leader.veh)
+    if not L then return nil end
+    local gap = p.distance_m
+    if p.position ~= 'ahead' and p.follow_citizen_id ~= p.leader_citizen_id then gap = gap * 2 end
+    local slot = Formation.curb_slot(p.position, L.coords, L.heading, gap)
+    local curb = nil
+    if leader.curb and leader.curb.parked then
+        local src = Drive.owner_src(entry)
+        local node = src and C.client_call('lw_bridge:physical:park_node', src, 2000, slot) or nil
+        curb = Park.curb_point(node)
+    end
+    local intent = Formation.curb_plan({ parked = leader.curb and leader.curb.parked, slot = slot, curb = curb })
+    if intent.op == 'park' then
+        local me = Spawn.snapshot(entry.ped, entry.veh)
+        if me and geo.dist2d(me.coords, intent) > M.CURB_FAR_M then intent.speed = M.CURB_FAR_SPEED end
+    end
+    intent.lights = p.lights or nil
+    return intent
+end
+
 local function result_data(entry, dist)
     local snap = Spawn.snapshot(entry.ped, entry.veh)
     local c = (snap and snap.coords) or entry.last_coords or { x = 0.0, y = 0.0, z = 0.0 }
@@ -107,6 +136,7 @@ function M.run_escort(C, entry, job, p)
     entry.convoy = { leader = p.leader_citizen_id, position = p.position or 'behind', gap = p.distance_m,
         protect = p.protect_citizenid ~= nil }
     local last_plan = nil
+    local curb_id = nil -- chegada do líder em que este carro já parou em fila (fase C)
     -- escolta renovada com o segurança a pé: ele continua ao lado do governador (sem republicar o comboio)
     local guard = p.protect_citizenid and Guard.new(GetGameTimer(), entry.on_foot == true) or nil
     if not (guard and guard:busy()) and not ahead then publish(C, entry, target, p, convoy:speed()) end
@@ -127,12 +157,29 @@ function M.run_escort(C, entry, job, p)
         end
         if guard and Guards.tick(C, entry, p, guard, now) then
             -- de volta ao volante: comboio do zero atrás do carro de agora (ou no lugar dele à frente)
-            target, convoy, last_plan = t, Convoy.new(nil, now), nil
+            target, convoy, last_plan, curb_id = t, Convoy.new(nil, now), nil, nil
             if not ahead then publish(C, entry, target, p, convoy:speed()) end
         end
         local on_foot = guard ~= nil and guard:busy()
         local verdict
-        if ahead then
+        -- Fase C: o líder chegou e encostou (drive.lua, leader.curb): para em fila no meio-fio, no lugar
+        -- da formação; sai da fila quando o líder parte de novo (curb some).
+        local leader = C.entry_of(p.leader_citizen_id)
+        local curb = (not on_foot) and leader and leader.curb or nil
+        if curb then
+            if curb.id ~= curb_id then
+                curb_id = curb.id
+                local intent = M.curb_intent(C, entry, leader, p)
+                if intent then C.set_drive(entry, intent) end
+                last_plan = nil
+            end
+        elseif curb_id then
+            curb_id, convoy, last_plan = nil, Convoy.new(nil, now), nil
+            if not on_foot and not ahead then publish(C, entry, t, p, convoy:speed()) end
+        end
+        if curb then
+            -- parado em fila: nada de comboio nem de "perdido" (o líder está parado ao lado)
+        elseif ahead then
             -- à frente do líder: a velocidade vem do vão; perdido só pela distância (sem 'regroup')
             local plan, dist = nil, nil
             if not on_foot then plan, dist = ahead_plan(entry, t, p) end
@@ -158,7 +205,7 @@ function M.run_escort(C, entry, job, p)
             return C.finish(entry, job, 'failed', 'escort_lost')
         end
         -- carro da frente mudou (saiu do comboio -> líder) ou reagrupar/voltou: republica (rev++)
-        if not on_foot and not ahead and (t ~= target or verdict == 'regroup' or verdict == 'regrouped') then
+        if not on_foot and not curb and not ahead and (t ~= target or verdict == 'regroup' or verdict == 'regrouped') then
             target = t
             publish(C, entry, target, p, convoy:speed())
         end

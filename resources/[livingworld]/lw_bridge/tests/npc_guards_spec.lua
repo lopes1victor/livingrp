@@ -131,7 +131,8 @@ describe('segurança a pé: máquina (pura)', function()
         g:step(foot(5000, { gov_on_foot = false }))
         assert.are.same({ 'seat' }, kinds(g:step(foot(25000, { gov_on_foot = false }))))
         g:defer_seat(25000)
-        assert.are.same({}, g:step(foot(25000 + Guard.SEAT_RETRY_MS - 1, { gov_on_foot = false })))
+        -- até lá, só o enter de sempre (o último foi aos 5 s; R2 da revisão do #127)
+        assert.are.same({ 'enter' }, kinds(g:step(foot(25000 + Guard.SEAT_RETRY_MS - 1, { gov_on_foot = false }))))
         assert.are.same({ 'seat' }, kinds(g:step(foot(25000 + Guard.SEAT_RETRY_MS, { gov_on_foot = false }))))
         -- fora do ENTERING não mexe em nada
         local car = Guard.new(0)
@@ -155,7 +156,7 @@ describe('segurança a pé: máquina (pura)', function()
         g:step(foot(4000, { gov_on_foot = false }))
         g:step(foot(5000, { gov_on_foot = false }))
         assert.are.equal(G.ENTERING, g.state)
-        assert.are.same({}, g:step(foot(24000, { gov_on_foot = false })))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(24000, { gov_on_foot = false })))) -- 10 s sem sentar: enter de novo
         assert.are.same({ 'seat' }, kinds(g:step(foot(25000, { gov_on_foot = false }))))
         assert.are.same({}, g:step(foot(30000, { gov_on_foot = false })))
         assert.are.same({ 'seat' }, kinds(g:step(foot(45000, { gov_on_foot = false }))))
@@ -167,6 +168,20 @@ describe('segurança a pé: máquina (pura)', function()
         assert.are.same({}, again:step(foot(7000, { gov_dist_guard = 50.0 })))
         assert.are.same({ 'bodyguard' }, kinds(again:step(foot(8000))))
         assert.are.equal(G.ON_FOOT, again.state)
+    end)
+
+    it('voltando ao carro: o enter se repete a cada 10 s (a tarefa nativa desiste sozinha; R2 da revisão do #127)', function()
+        local g = on_foot()
+        g:step(foot(4000, { gov_on_foot = false }))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(5000, { gov_on_foot = false }))))
+        local enters = {}
+        for t = 6000, 24000, 1000 do
+            local a = kinds(g:step(foot(t, { gov_on_foot = false })))
+            if a[1] == 'enter' then enters[#enters + 1] = t end
+        end
+        assert.are.same({ 15000 }, enters)
+        assert.are.same({ 'seat' }, kinds(g:step(foot(25000, { gov_on_foot = false }))))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(35000, { gov_on_foot = false }))))
     end)
 
     it('escolta renovada com o segurança a pé: começa ao lado do governador e republica o bodyguard uma vez', function()
@@ -191,7 +206,7 @@ describe('segurança a pé: máquina (pura)', function()
         end
         -- desceu: agora vai para o próprio carro, com o prazo do plano B recomeçando
         assert.are.same({ 'enter' }, kinds(g:step(foot(61000, { gov_on_foot = false }))))
-        assert.are.same({}, g:step(foot(80000, { gov_on_foot = false })))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(80000, { gov_on_foot = false })))) -- 10 s sem sentar
         assert.are.same({ 'seat' }, kinds(g:step(foot(81000, { gov_on_foot = false }))))
         assert.are.same({ 'escort' }, kinds(g:step(foot(82000, { gov_on_foot = false, guard_in_car = true, guard_on_foot = false }))))
         assert.are.equal(G.CAR, g.state)
@@ -569,6 +584,30 @@ describe('segurança a pé: laço do servidor', function()
         -- só a viatura à frente (sem segurança): a SUV de trás abre a porta
         local alone = run_as('behind', { police })
         assert.are.same({ 1, 502 }, { alone.side, alone.door_veh })
+    end)
+
+    it('a pé, o lado acompanha o comboio (R1 da revisão do #127): a SUV da frente volta e desce, a de trás passa ao lado 2 sem porta', function()
+        clock.now = 0
+        local me = car(ME, 1, S.ESCORTING, -12)
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        state.in_veh[GOV_PED] = 2
+        local others = {}
+        local C, job, calls = harness(entries, function(tick, drives)
+            local last = drives[#drives]
+            if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+            if tick == 2 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = -5.0, y = 0.0, z = 30.0 } end
+            -- a SUV da frente renasce (reagrupamento) e o segurança dela desce na mesma parada
+            if tick == 12 then others = { { convoy = { leader = LEADER, position = 'ahead', protect = true } } } end
+            if tick == 20 then others = {} end -- e sai de novo: a de trás volta a abrir a porta
+            if tick == 30 then world[2] = nil end
+        end)
+        C.convoy_of = function() return others end
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV, position = 'behind',
+            distance_m = 12 })))
+        local bg = {}
+        for _, d in ipairs(calls.drives) do if d.op == 'bodyguard' then bg[#bg + 1] = { d.side, d.door_veh or false } end end
+        assert.are.same({ { 1, 502 }, { 2, false }, { 1, 502 } }, bg)
     end)
 
     it('plano B só fora da vista e longe de todos (R3): com alguém perto, adia; livre, senta', function()

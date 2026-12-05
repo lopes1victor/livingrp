@@ -25,9 +25,9 @@ M.NEAR_DEST_M = 30.0     -- o líder a isto do destino: os da frente param no lu
 ---Ordem na rua (da frente para trás) dos papéis do comboio.
 M.ORDER = { 'police', 'front', 'official', 'rear' }
 
----Banco de cada ocupante (o motorista é o -1). SUV: dois seguranças; viatura: o 2º PM; oficial: o
----segurança no banco do passageiro (o governador vai atrás).
-M.SEATS = { suv = { 0, 1 }, police = { 0 }, official = { 0 } }
+---Banco de cada ocupante (o motorista é o -1). SUV: dois seguranças atrás (o carona fica vazio);
+---viatura: o 2º PM; oficial: o segurança no banco do passageiro (o governador vai atrás).
+M.SEATS = { suv = { 1, 2 }, police = { 0 }, official = { 0 } }
 
 ---Distância (m) ao longo da direção do líder: positiva = à frente dele.
 ---@param leader { x: number, y: number }
@@ -88,6 +88,7 @@ M.LEADER_HARD = 0.35
 ---O membro está no lugar dele na formação?
 function M.in_place(m)
     if not m.seated then return false end
+    if m.position == 'aboard' then return true end -- segurança no banco do passageiro do oficial
     if m.position == 'ahead' then
         return m.along >= m.gap * 0.5 and m.dist <= m.gap + M.FORM_SLACK_M
     end
@@ -107,6 +108,7 @@ end
 
 ---Quanto o membro está fora do lugar (m além do esperado; 0 = no lugar).
 function M.lag(m)
+    if m.position == 'aboard' then return 0.0 end -- vai no próprio carro oficial
     if m.position == 'ahead' then
         -- o líder alcançou o carro da frente (vão encolhendo): conta o que falta do vão
         return math.max(0.0, m.gap * 0.5 - m.along, m.dist - m.gap - M.FORM_SLACK_M)
@@ -134,6 +136,31 @@ function M.changed(prev, nxt)
     if (prev.speed or 0) ~= (nxt.speed or 0) then return true end
     if prev.x and nxt.x and geo.dist2d(prev, nxt) > 15.0 then return true end
     return false
+end
+
+-- Parada em fila no meio-fio (fase C): o carro oficial chegou (leader.curb) e encostou. Cada carro
+-- para no lugar dele na fila, ao longo da direção do oficial, no nó de acostamento mais perto desse
+-- lugar (Park.curb_point do nó do cliente dono). Sem nó perto (ou o oficial em fila dupla): fila
+-- dupla curta onde está, com o pisca-alerta.
+M.CURB_SNAP_M = 12.0     -- nó de acostamento mais longe que isto do lugar não vale
+M.CURB_SPEED = 4.0       -- m/s até o lugar
+M.CURB_STOP_RANGE = 2.5
+
+---Lugar do carro na fila parada: `gap_m` à frente do oficial (ahead) ou atrás dele (behind).
+function M.curb_slot(position, leader, heading, gap_m)
+    return M.slot_point(leader, heading, position == 'ahead' and gap_m or -gap_m)
+end
+
+---Intenção da parada em fila.
+---@param o { parked: boolean, slot: table, curb?: table } curb = ponto de acostamento do nó (ou nil)
+---@return table intenção lw:drive (op park ou stop)
+function M.curb_plan(o)
+    local c = o.curb
+    if o.parked and type(c) == 'table' and geo.dist2d(c, o.slot) <= M.CURB_SNAP_M then
+        return { op = 'park', x = c.x, y = c.y, z = c.z, heading = c.heading, speed = M.CURB_SPEED,
+            stop_range = M.CURB_STOP_RANGE }
+    end
+    return { op = 'stop', hazard = true }
 end
 
 return M

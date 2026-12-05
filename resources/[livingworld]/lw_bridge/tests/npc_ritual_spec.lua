@@ -1,0 +1,271 @@
+-- Comboio do governador, fase C: parada em fila no meio-fio, ritual do embarque e do desembarque.
+--  * Rider (modules/physical/rider.lua): o segurança do banco do passageiro do carro oficial;
+--  * Door modo 'alight': a porta aberta para o governador DESCER no destino;
+--  * Guard: o cerco do governador (um lugar por segurança) e a volta dos ocupantes ao carro;
+--  * Formation: o lugar de cada carro na fila parada e a intenção (encostar ou fila dupla);
+--  * payload: position 'aboard' no npc.escort_follow;
+--  * Park.abandoned_target: a SUV deixada na faixa pelo segurança que saiu andando (R4).
+local Rider = require 'modules.physical.rider'
+local Door = require 'modules.physical.door'
+local Guard = require 'modules.physical.guard'
+local Formation = require 'modules.physical.formation'
+local Payload = require 'modules.physical.payload'
+local Park = require 'modules.physical.park'
+
+local function kinds(actions)
+    local out = {}
+    for _, a in ipairs(actions) do out[#out + 1] = a[1] end
+    return out
+end
+
+-- mundo do segurança do banco do passageiro (padrão: sentado, carro parado, governador a pé perto)
+local function world(over)
+    local s = { host_ok = true, host_speed = 0.0, rider_seated = true, rider_on_foot = false, rider_in_other_vehicle = false,
+        gov_present = true, gov_on_foot = true, gov_in_host = false, gov_dist_host = 6.0 }
+    for k, v in pairs(over or {}) do if v == 'NONE' then s[k] = nil else s[k] = v end end
+    return s
+end
+
+local function step(r, now, over)
+    local s = world(over)
+    s.now = now
+    return kinds(r:step(s))
+end
+
+describe('Rider: segurança do banco do passageiro do carro oficial', function()
+    it('embarque: desce com o carro parado e o governador a pé perto, fica ao lado dele e volta ao banco', function()
+        local r = Rider.new(0, true)
+        assert.is_false(r:busy())
+        assert.are.same({}, step(r, 0))
+        assert.are.same({}, step(r, 1000)) -- ainda não: governador a pé há pouco
+        assert.are.same({ 'exit' }, step(r, 2500))
+        assert.is_true(r:busy())
+        assert.are.same({ 'bodyguard' }, step(r, 3500, { rider_seated = false, rider_on_foot = true }))
+        assert.are.equal(Rider.S.ON_FOOT, r.state)
+        -- o governador sentou no carro oficial: volta ao banco do passageiro
+        assert.are.same({}, step(r, 10000, { rider_seated = false, rider_on_foot = true, gov_on_foot = false, gov_in_host = true }))
+        assert.are.same({ 'enter' }, step(r, 11500, { rider_seated = false, rider_on_foot = true, gov_on_foot = false, gov_in_host = true }))
+        assert.are.same({ 'hold' }, step(r, 14000, { gov_on_foot = false, gov_in_host = true }))
+        assert.is_false(r:busy())
+    end)
+
+    it('nunca desce com o carro oficial andando, nem com o governador longe', function()
+        local r = Rider.new(0, true)
+        for t = 0, 10000, 1000 do assert.are.same({}, step(r, t, { host_speed = 8.0 })) end
+        local r2 = Rider.new(0, true)
+        for t = 0, 10000, 1000 do assert.are.same({}, step(r2, t, { gov_dist_host = 60.0 })) end
+    end)
+
+    it('desembarque: chegou ao destino com ele a bordo, parado: desce e abre a porta; ele saiu: fica ao lado', function()
+        local r = Rider.new(0, true)
+        local inside = { gov_on_foot = false, gov_in_host = true, gov_dist_host = 1.0, curb_id = 7 }
+        assert.are.same({}, step(r, 0, inside))
+        assert.are.same({ 'alight' }, step(r, 2000, inside))
+        assert.are.equal(Rider.S.ALIGHTING, r.state)
+        assert.are.same({}, step(r, 4000, { gov_on_foot = false, gov_in_host = true, curb_id = 7, rider_seated = false, rider_on_foot = true }))
+        assert.are.same({ 'bodyguard' }, step(r, 7000, { curb_id = 7, rider_seated = false, rider_on_foot = true }))
+        assert.are.equal(Rider.S.ON_FOOT, r.state)
+    end)
+
+    it('uma cerimônia por chegada: de volta ao banco na mesma chegada, não desce de novo', function()
+        local r = Rider.new(0, true)
+        local inside = { gov_on_foot = false, gov_in_host = true, curb_id = 7 }
+        step(r, 0, inside)
+        assert.are.same({ 'alight' }, step(r, 2000, inside))
+        -- ele ficou no carro: depois do prazo o segurança volta a sentar
+        assert.are.same({ 'enter' }, step(r, 2000 + Rider.ALIGHT_TIMEOUT_MS, { gov_on_foot = false, gov_in_host = true, curb_id = 7, rider_seated = false, rider_on_foot = true }))
+        assert.are.same({ 'hold' }, step(r, 20000, inside))
+        assert.are.same({}, step(r, 25000, inside))
+        -- nova chegada (outro destino), com o carro já parado: de novo
+        assert.are.same({ 'alight' }, step(r, 30000, { gov_on_foot = false, gov_in_host = true, curb_id = 8 }))
+    end)
+
+    it('sem chegada com passageiro (busca): o governador sentado no carro parado não faz descer', function()
+        local r = Rider.new(0, true)
+        for t = 0, 10000, 1000 do assert.are.same({}, step(r, t, { gov_on_foot = false, gov_in_host = true })) end
+    end)
+
+    it('escolta renovada com ele a pé: republica o lado do governador; tirado do banco: volta a sentar', function()
+        local r = Rider.new(0, false)
+        assert.are.same({ 'bodyguard' }, step(r, 0, { rider_seated = false, rider_on_foot = true }))
+        local r2 = Rider.new(0, true)
+        assert.are.same({ 'enter' }, step(r2, 0, { rider_seated = false, rider_on_foot = true, gov_on_foot = false }))
+    end)
+
+    it('sem sentar: manda entrar de novo, nunca teleporta; sentado em outro carro: desce dele antes', function()
+        local r = Rider.new(0, false)
+        r.resume = nil
+        assert.are.same({ 'enter' }, step(r, 0, { rider_seated = false, rider_on_foot = true, gov_present = false }))
+        assert.are.same({}, step(r, 5000, { rider_seated = false, rider_on_foot = true, gov_present = false }))
+        assert.are.same({ 'enter' }, step(r, Rider.ENTER_RETRY_MS + 1, { rider_seated = false, rider_on_foot = true, gov_present = false }))
+        local r2 = Rider.new(0, false)
+        r2.resume = nil
+        assert.are.same({ 'exit' }, step(r2, 0, { rider_seated = false, rider_on_foot = false, rider_in_other_vehicle = true, gov_present = false }))
+        assert.are.same({ 'enter' }, step(r2, 3000, { rider_seated = false, rider_on_foot = true, gov_present = false }))
+    end)
+end)
+
+describe('Door modo alight: a porta aberta para o governador descer', function()
+    local function s(now, over)
+        local x = { now = now, gov_present = true, veh_ok = true, guard_alive = true, gov_in_veh = true, gov_dist_veh = 0.5, guard_dist_stand = 3.0 }
+        for k, v in pairs(over or {}) do x[k] = v end
+        return x
+    end
+
+    it('vai até a porta, abre, espera ele sair e fecha', function()
+        local d = Door.new(0, true, 3.0, 'alight')
+        assert.are.same({ 'go' }, kinds(d:step(s(0))))
+        assert.are.same({ 'face' }, kinds(d:step(s(1000, { guard_dist_stand = 0.5 }))))
+        assert.are.same({ 'open' }, kinds(d:step(s(1000 + Door.OPEN_MS))))
+        assert.are.same({}, kinds(d:step(s(3000))))
+        -- saiu: fecha depois de ALIGHT_CLOSE_MS (não fecha a porta nele)
+        assert.are.same({}, kinds(d:step(s(4000, { gov_in_veh = false, gov_dist_veh = 2.0 }))))
+        assert.are.same({}, kinds(d:step(s(4000 + Door.CLOSE_MS, { gov_in_veh = false }))))
+        assert.are.same({ 'close', 'release' }, kinds(d:step(s(4000 + Door.ALIGHT_CLOSE_MS, { gov_in_veh = false }))))
+        assert.are.equal('ok', d.reason)
+        assert.is_false(d:needs_close())
+    end)
+
+    it('ele ficou no carro: fecha e desiste no prazo; desceu sozinho antes: não atrapalha', function()
+        local d = Door.new(0, true, 3.0, 'alight')
+        d:step(s(0))
+        d:step(s(500, { guard_dist_stand = 0.5 }))
+        d:step(s(500 + Door.OPEN_MS))
+        assert.are.same({ 'close', 'release' }, kinds(d:step(s(500 + Door.OPEN_MS + Door.WAIT_TIMEOUT_MS))))
+        assert.are.equal('timeout', d.reason)
+        local d2 = Door.new(0, true, 3.0, 'alight')
+        assert.are.same({ 'release' }, kinds(d2:step(s(0, { gov_in_veh = false }))))
+        assert.are.equal('ok', d2.reason)
+    end)
+
+    it('o modo padrão continua o do embarque (espera sentar)', function()
+        local d = Door.new(0, true, 3.0)
+        assert.are.equal('board', d.mode)
+        assert.are.same({ 'release' }, kinds(d:step(s(0, { gov_in_veh = true }))))
+    end)
+end)
+
+describe('Guard: cerco do governador e volta dos ocupantes', function()
+    it('um lugar por segurança: motoristas nos lados de antes, ocupantes à frente e atrás', function()
+        assert.are.equal(1, Guard.ring_of(1))
+        assert.are.equal(2, Guard.ring_of(2))
+        assert.are.equal(3, Guard.ring_of(1, 1))
+        assert.are.equal(4, Guard.ring_of(1, 2))
+        assert.are.equal(5, Guard.ring_of(2, 1))
+        assert.are.equal(6, Guard.ring_of(2, 2))
+        local seen = {}
+        for i, r in ipairs(Guard.RING) do
+            local key = r.x .. ':' .. r.y
+            assert.is_nil(seen[key], 'lugar repetido no cerco: ' .. i)
+            seen[key] = true
+        end
+        local p = Guard.follow_plan(false, 1, false, Guard.RIDER_RING)
+        assert.are.same({ 'offset', Guard.RING[7].x, Guard.RING[7].y }, { p.mode, p.x, p.y })
+        -- sem ring: os lados de antes
+        local q = Guard.follow_plan(false, 2, false)
+        assert.are.same({ -Guard.FOLLOW_OFFSET.x, Guard.FOLLOW_OFFSET.y }, { q.x, q.y })
+    end)
+
+    it('voltando ao carro: espera os ocupantes sentarem, no máximo CREW_WAIT_MS', function()
+        local g = Guard.new(0, true)
+        local function st(now, over)
+            local x = { now = now, gov_present = true, gov_on_foot = false, guard_in_car = false, guard_on_foot = true, gov_dist_guard = 3.0 }
+            for k, v in pairs(over or {}) do x[k] = v end
+            return x
+        end
+        assert.are.same({ 'bodyguard' }, kinds(g:step(st(0)))) -- escolta renovada a pé
+        assert.are.same({ 'enter' }, kinds(g:step(st(1000)))) -- o governador ficou num veículo
+        assert.are.equal(Guard.S.ENTERING, g.state)
+        assert.are.same({}, kinds(g:step(st(3000, { guard_in_car = true, guard_on_foot = false, crew_seated = false }))))
+        assert.are.equal(Guard.S.ENTERING, g.state)
+        assert.are.same({ 'escort' }, kinds(g:step(st(4000, { guard_in_car = true, guard_on_foot = false, crew_seated = true }))))
+        -- ocupante que não senta: o carro segue depois do prazo
+        local g2 = Guard.new(0, true)
+        g2:step(st(0)); g2:step(st(1000))
+        assert.are.same({}, kinds(g2:step(st(3000, { guard_in_car = true, guard_on_foot = false, crew_seated = false }))))
+        assert.are.same({ 'escort' }, kinds(g2:step(st(3000 + Guard.CREW_WAIT_MS, { guard_in_car = true, guard_on_foot = false, crew_seated = false }))))
+    end)
+end)
+
+describe('Formation: parada em fila no meio-fio', function()
+    local L = { x = 0.0, y = 0.0, z = 30.0 }
+
+    it('lugar na fila ao longo da direção do carro oficial', function()
+        assert.are.same({ 0.0, 24.0 }, { Formation.curb_slot('ahead', L, 0.0, 24.0).x, Formation.curb_slot('ahead', L, 0.0, 24.0).y })
+        local behind = Formation.curb_slot('behind', L, 0.0, 12.0)
+        assert.are.same({ 0.0, -12.0 }, { behind.x, behind.y })
+    end)
+
+    it('oficial encostado e nó de acostamento perto do lugar: encosta lá; senão fila dupla com pisca-alerta', function()
+        local slot = { x = 0.0, y = 24.0, z = 30.0 }
+        local park = Formation.curb_plan({ parked = true, slot = slot, curb = { x = 3.0, y = 25.0, z = 30.0, heading = 0.0 } })
+        assert.are.same({ 'park', 3.0, 25.0 }, { park.op, park.x, park.y })
+        assert.are.equal(Formation.CURB_SPEED, park.speed)
+        assert.are.same({ op = 'stop', hazard = true }, Formation.curb_plan({ parked = true, slot = slot, curb = { x = 40.0, y = 24.0, z = 30.0 } }))
+        assert.are.same({ op = 'stop', hazard = true }, Formation.curb_plan({ parked = true, slot = slot }))
+        -- o oficial em fila dupla: os outros também, onde estão
+        assert.are.same({ op = 'stop', hazard = true }, Formation.curb_plan({ parked = false, slot = slot, curb = { x = 1.0, y = 24.0, z = 30.0 } }))
+    end)
+
+    it('o segurança do carro oficial entra na formação: no lugar = sentado; não atrasa o ritmo', function()
+        assert.is_true(Formation.in_place({ position = 'aboard', seated = true }))
+        assert.is_false(Formation.in_place({ position = 'aboard', seated = false }))
+        assert.are.equal('wait', Formation.depart({ { position = 'aboard', seated = false } }, 1000))
+        assert.are.equal('go', Formation.depart({ { position = 'aboard', seated = true } }, 1000))
+        assert.are.equal(0.0, Formation.lag({ position = 'aboard', seated = true }))
+        assert.are.equal(20.0, Formation.leader_speed(20.0, { { position = 'aboard', seated = true } }))
+    end)
+end)
+
+describe('payload: position aboard', function()
+    local CID = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000013'
+    local LEADER = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000001'
+    local OTHER = 'aaaaaaaa-bbbb-4ccc-8ddd-000000000011'
+    local function follow(over)
+        local p = { citizen_id = CID, task_id = 't-1', leader_citizen_id = LEADER, follow_citizen_id = LEADER }
+        for k, v in pairs(over or {}) do p[k] = v end
+        return p
+    end
+
+    it('aceita aboard preso ao líder; recusa preso a outro carro', function()
+        local p = assert(Payload.escort_follow(follow({ position = 'aboard', protect_citizenid = 'ABC12345' })))
+        assert.are.equal('aboard', p.position)
+        assert.are.equal('invalid_position', select(2, Payload.escort_follow(follow({ position = 'aboard', follow_citizen_id = OTHER }))))
+    end)
+end)
+
+describe('Park.abandoned_target (R4: SUV deixada na faixa)', function()
+    -- nó com heading 0 (sentido +y): o encosto fica 3 m à direita (+x)
+    local curb = Park.curb_point({ x = 0.0, y = 0.0, z = 30.0, heading = 0.0 })
+
+    it('na faixa e com o ponto livre: vai para o acostamento', function()
+        local t = Park.abandoned_target({ x = 0.0, y = 1.0, z = 30.0 }, curb, { { x = 0.0, y = 40.0, z = 30.0 } })
+        assert.is_table(t)
+        assert.is_true(math.abs(t.x - 3.0) < 0.01)
+        assert.are.equal(0.0, t.heading)
+    end)
+
+    it('já encostada: fica', function()
+        local t, why = Park.abandoned_target({ x = 3.5, y = 0.5, z = 30.0 }, curb, {})
+        assert.is_nil(t)
+        assert.are.equal('at_curb', why)
+    end)
+
+    it('longe da via (pátio, calçada larga): não mexe', function()
+        local t, why = Park.abandoned_target({ x = 20.0, y = 0.0, z = 30.0 }, curb, {})
+        assert.is_nil(t)
+        assert.are.equal('off_road', why)
+    end)
+
+    it('jogador colado no ponto: espera', function()
+        local t, why = Park.abandoned_target({ x = 0.0, y = 0.0, z = 30.0 }, curb, { { x = 4.0, y = 1.0, z = 30.0 } })
+        assert.is_nil(t)
+        assert.are.equal('occupied', why)
+    end)
+
+    it('sem nó do cliente: tenta de novo depois', function()
+        local t, why = Park.abandoned_target({ x = 0.0, y = 0.0, z = 30.0 }, nil, {})
+        assert.is_nil(t)
+        assert.are.equal('no_curb', why)
+    end)
+end)
