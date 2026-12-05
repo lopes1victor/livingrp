@@ -28,6 +28,7 @@ import { createPool, type Pool } from './db.js';
 import { registerLoggingHandlers } from './events/ingest.js';
 import { EventHandlerRegistry } from './events/registry.js';
 import { registerReplayableHandlers } from './events/replay-check.js';
+import { PROLOGUE_DEF, StoryRunner, ensureProloguePlaces, ensureStorySupport } from './domain/story/index.js';
 import { buildApp } from './http/app.js';
 import { createRedis, type Redis } from './redis.js';
 import { AgentService } from './agent/DecisionCommitter.js';
@@ -302,6 +303,29 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       logger.warn({ alert: 'police.patrol_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'patrulha: ponte sem a capacidade patrol, viaturas desligadas');
     }
   }
+  // Prólogo jogável "A Posse" (roteiro v1 §4; LW_STORY_PROLOGUE_ENABLED, desligado por padrão): o motor de
+  // cenas decide o passo e a ponte executa (story.scene). Registrado depois de government.bind_player: no
+  // player.loaded, o vínculo do governador já está gravado. Sem a capacidade `story`, não começa.
+  if (config.LW_STORY_PROLOGUE_ENABLED && !config.LW_GOV_ENABLED) {
+    logger.warn('prólogo: LW_STORY_PROLOGUE_ENABLED exige LW_GOV_ENABLED; desligado');
+  } else if (config.LW_STORY_PROLOGUE_ENABLED) {
+    if (await ensureStorySupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) {
+      await ensureProloguePlaces(pool);
+      new StoryRunner({
+        def: PROLOGUE_DEF,
+        services: {
+          tasks: taskEngine,
+          ...(escort ? { escort } : {}),
+          talk: config.LW_BRIDGE_CAPABILITIES.includes('talk'),
+          timeScale: config.LW_TIME_SCALE,
+        },
+        logger,
+        positionTtlS: config.LW_PLAYER_POSITION_TTL_S,
+      }).register({ events: eventRegistry, ticks: tickRegistry });
+    } else {
+      logger.warn({ alert: 'story.unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'prólogo: ponte sem a capacidade story, desligado');
+    }
+  }
   // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
   // trava de C → linha de camada (src/activity/store.ts), a mesma do gatilho de posição.
   activity?.register(tickRegistry, eventRegistry);
@@ -348,6 +372,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     offerAppoint: config.LW_GOV_OFFER_APPOINT,
     taxMinBps: config.LW_GOV_TAX_MIN_BPS,
     taxMaxBps: config.LW_GOV_TAX_MAX_BPS,
+    freezeMaxBps: config.LW_GOV_FREEZE_MAX_BPS,
     openBillsMax: config.LW_GOV_OPEN_BILLS_MAX,
     worldSeed: config.LW_GOV_WORLD_SEED,
     commitmentDeadlineH: relations.commitmentDefaultDeadlineH,

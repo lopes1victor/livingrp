@@ -94,6 +94,12 @@ const govParams = z
 /** Telefonema para número de NPC (CONTRACT §1; `voice_requested` vem do ADR 0005). */
 export const PHONE_CALL_OUTCOMES = ['auto_declined', 'voice_requested'] as const;
 
+/** Capacidade `story`: o que o jogador ou o admin pode sinalizar numa cena. */
+export const STORY_SIGNAL_KINDS = ['choice', 'skip', 'skip_all', 'restart', 'scene_done'] as const;
+const storyCode = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/, 'story: [a-z0-9_], até 32');
+/** Id curto de passo, ator, prompt ou opção da cena. */
+const storyId = z.string().regex(/^[a-z][a-z0-9_]{0,47}$/, 'id: [a-z0-9_], até 48');
+
 export const eventPayloadSchemas = {
   // Contrato §1 (notas): phone_number sempre presente, "" = sem número → normalizado para
   // null (citizens.phone_number é UNIQUE); coords/heading só quando o ped já existe.
@@ -175,6 +181,29 @@ export const eventPayloadSchemas = {
     action: z.string().max(64).regex(GOV_ACTION_PATTERN, 'action: <grupo>.<verbo> em [a-z_]'),
     params: govParams.default({}),
   }),
+  // Capacidade `story` (prólogo, roteiro v1 §4): o jogador respondeu a um prompt da cena (choice),
+  // ou o admin pulou a cena (skip), a história inteira (skip_all) ou mandou reiniciar (restart, teste).
+  // scene_done: a cena `seq` da tentativa rodou até o fim no cliente, sem ser cortada.
+  // O citizenid é o que o SERVIDOR da ponte resolveu pelo source; run_id só falta no restart e no
+  // skip_all mandado pela convar antes de a cena chegar.
+  'story.signal': z
+    .object({
+      citizenid,
+      story: storyCode,
+      run_id: z.uuid().optional(),
+      kind: z.enum(STORY_SIGNAL_KINDS),
+      prompt_id: storyId.optional(),
+      option: storyId.optional(),
+      seq: z.number().int().min(0).optional(),
+    })
+    .refine((p) => p.kind !== 'choice' || (p.run_id !== undefined && p.prompt_id !== undefined && p.option !== undefined), {
+      message: 'choice exige run_id, prompt_id e option',
+      path: ['option'],
+    })
+    .refine((p) => p.kind !== 'scene_done' || (p.run_id !== undefined && p.seq !== undefined), {
+      message: 'scene_done exige run_id e seq',
+      path: ['seq'],
+    }),
 } as const;
 
 export type EventType = keyof typeof eventPayloadSchemas;
@@ -395,12 +424,30 @@ export const govPanelBlockSchema = z.discriminatedUnion('kind', [
           trend: dTrend.optional(),
           /** Peso do gasto da área na última pesquisa (milésimos de ponto). */
           driver: dInt.optional(),
+          /** Contingenciamento vigente na semana: bps do gasto da área congelados e o valor (só com algo congelado). */
+          frozen_bps: dInt.optional(),
+          frozen_cents: dInt.optional(),
+          /** Gasto efetivo da área na semana: `cents` menos `frozen_cents`. */
+          effective_cents: dInt.optional(),
+          /** Estado do último decreto de contingenciamento, quando ele ainda não vale (vale de `freeze_next_from`). */
+          freeze_next_bps: dInt.optional(),
+          /** Gasto da área pela lei da semana em que um contingenciamento feito agora vale (base do % e da estimativa). */
+          freeze_base_cents: dInt.optional(),
         }),
       )
       .max(8),
     /** Semana em que um decreto feito agora passa a valer, e se ela já tem decreto (um por semana). */
     decree_target: panelLine(16).optional(),
     decree_used: z.boolean().optional(),
+    /** Contingenciamento (budget.freeze): limite por área (bps), semana do próximo decreto e se ela já tem um. */
+    freeze_max_bps: dInt.optional(),
+    freeze_target: panelLine(16).optional(),
+    freeze_used: z.boolean().optional(),
+        // O congelamento custa aprovação (modo crise, que grava a pesquisa semanal); sem ele, não.
+        freeze_opinion: z.boolean().optional(),
+    /** Total congelado na semana corrente e a semana em que o último decreto passa a valer (se ainda não vale). */
+    frozen_total_cents: dInt.optional(),
+    freeze_next_from: panelLine(16).optional(),
     note: panelLine(120).optional(),
   }),
   z.object({ kind: z.literal('bills'), title: panelLine(80), items: z.array(dBill).max(12) }),
@@ -521,6 +568,78 @@ export const vehicleConditionSchema = z.object({
   body_health: z.number().min(0).max(1000).optional(),
 });
 
+// Capacidade `story` (prólogo, roteiro v1 §4): uma cena é uma lista de operações que a ponte executa
+// em ordem no cliente do jogador. O motor decide tudo (passo, falas, objetivo); a ponte não guarda
+// estado de história. Peds de cena são locais do cliente: nascem fora da vista (ou com a tela escura) e
+// somem quando o jogador não os vê.
+const sceneLine = (max: number) => bridgeText(max, { singleLine: true });
+// clap e sign comemoram; boo vaia (gesto e grito); protest vaia com placa na mão.
+export const SCENE_ANIMS = ['idle', 'guard', 'clap', 'boo', 'protest', 'film', 'sign', 'talk', 'wait_car', 'tired'] as const;
+/** Cenários montados que a ponte conhece (objetos, carros parados e peds locais). */
+export const SCENE_KITS = ['posto_fechado', 'obra_parada', 'van_radio'] as const;
+export const SCENE_MAX_ACTORS = 80;
+export const sceneActorSchema = z.object({
+  id: storyId,
+  model: npcModel,
+  coords: coordsSchema,
+  heading,
+  name: sceneLine(64).optional(),
+  anim: z.enum(SCENE_ANIMS).optional(),
+});
+export const sceneOpSchema = z.discriminatedUnion('op', [
+  z.object({ op: z.literal('fade'), dir: z.enum(['out', 'in']), ms: z.number().int().min(0).max(10_000) }),
+  z.object({ op: z.literal('teleport'), coords: coordsSchema, heading }),
+  // Roupa por preset (a ponte mapeia o preset em componentes do illenium-appearance). backup: antes de
+  // trocar, guarda a roupa atual como outfit "Roupa anterior" e avisa o jogador; persist: grava a roupa nova
+  // na aparência do personagem (uma vez por tentativa; na retomada, só veste).
+  z.object({ op: z.literal('outfit'), preset: storyId, backup: z.boolean().optional(), persist: z.boolean().optional() }),
+  // Objetivo na tela (texto curto) e, com coords, um marcador no mapa. null limpa.
+  z.object({
+    op: z.literal('objective'),
+    text: sceneLine(120).nullable(),
+    coords: coordsSchema.optional(),
+    radius_m: z.number().min(1).max(200).optional(),
+  }),
+  z.object({ op: z.literal('actors'), actors: z.array(sceneActorSchema).min(1).max(SCENE_MAX_ACTORS) }),
+  // Sem ids, todos os atores da cena. when_hidden: some quando o jogador não vê (padrão); now: já.
+  z.object({ op: z.literal('clear'), ids: z.array(storyId).max(SCENE_MAX_ACTORS).optional(), mode: z.enum(['when_hidden', 'now']).optional() }),
+  // Fala na fila de legendas da conversa presencial; actor = ped da cena que mexe a boca.
+  z.object({ op: z.literal('line'), actor: storyId.optional(), name: sceneLine(64), text: bridgeText(300), tone: z.enum(SPEECH_TONES) }),
+  z.object({ op: z.literal('walk'), actor: storyId, coords: coordsSchema }),
+  z.object({
+    op: z.literal('prompt'),
+    prompt_id: storyId,
+    title: sceneLine(80),
+    text: bridgeText(300).optional(),
+    options: z.array(z.object({ id: storyId, label: sceneLine(120) })).min(1).max(3),
+  }),
+  z.object({ op: z.literal('wait'), ms: z.number().int().min(0).max(30_000) }),
+  // Espera a fila de falas e legendas (a da conversa presencial) esvaziar, até max_ms: o cartão de uma
+  // decisão só aparece depois das falas que o motivam.
+  z.object({ op: z.literal('wait_lines'), max_ms: z.number().int().min(0).max(60_000) }),
+  // Cenário montado num ponto (coords + heading) ou à frente do jogador, na beira da estrada (ahead_m;
+  // um dos dois). say: fala (legenda) quando o jogador passa perto. Some com clear pelo id.
+  z.object({
+    op: z.literal('set_piece'),
+    id: storyId,
+    kit: z.enum(SCENE_KITS),
+    coords: coordsSchema.optional(),
+    heading: heading.optional(),
+    ahead_m: z.number().min(40).max(400).optional(),
+    say: z.object({ name: sceneLine(64), text: bridgeText(300), tone: z.enum(SPEECH_TONES) }).optional(),
+  }),
+  // Densidade do ambiente (multiplicadores 0..1 por quadro) até a próxima ambient; 1 e 1 devolvem ao normal.
+  // clear: apaga pedestres e carros comuns (não os da cena nem os dos NPCs) num raio.
+  z.object({
+    op: z.literal('ambient'),
+    peds: z.number().min(0).max(1),
+    vehicles: z.number().min(0).max(1),
+    clear: z.object({ coords: coordsSchema, radius_m: z.number().min(1).max(200) }).optional(),
+  }),
+]);
+export type SceneOp = z.infer<typeof sceneOpSchema>;
+export type SceneActor = z.infer<typeof sceneActorSchema>;
+
 export const commandPayloadSchemas = {
   'npc.materialize': z.object({
     citizen_id: z.uuid(),
@@ -637,6 +756,19 @@ export const commandPayloadSchemas = {
       (p) => [p.target_citizen_id, p.target_citizenid, p.coords].filter((v) => v !== undefined).length === 1,
       'npc.stop_target: informe exatamente um alvo (target_citizen_id, target_citizenid ou coords)',
     ),
+  // Capacidade `story`: uma cena do passo `step` da história `story` (run_id) para o jogador.
+  'story.scene': z.object({
+    to_citizenid: cmdCitizenid,
+    story: storyCode,
+    run_id: z.uuid(),
+    step: storyId,
+    // step_seq do passo: o cliente descarta a cena da mesma tentativa com seq menor que a última aceita.
+    seq: z.number().int().min(0),
+    // A cena interrompe a que está rodando no cliente (pulo do admin, retomada). Sem ela, a cena de um
+    // passo seguinte espera a anterior terminar.
+    cut: z.boolean().optional(),
+    ops: z.array(sceneOpSchema).min(1).max(100),
+  }),
 } as const;
 
 export type CommandType = keyof typeof commandPayloadSchemas;
@@ -709,6 +841,8 @@ export const commandResultDataSchemas = {
     heading: heading.optional(),
     distance_m: z.number().nonnegative().optional(),
   }),
+  // skipped: a convar lw_story_skip_prologue mandou pular (a ponte emite story.signal skip_all).
+  'story.scene': z.looseObject({ shown: z.boolean(), skipped: z.boolean().optional() }),
 } as const satisfies Record<CommandType, z.ZodType>;
 
 /** Confere o `data` de um resultado `ok` (só para log). Devolve a descrição do problema ou null. */

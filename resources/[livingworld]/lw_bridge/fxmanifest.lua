@@ -37,6 +37,8 @@ client_scripts {
     'client/clock.lua',
     -- Voz no jogo (capacidade voice): áudio posicional da fala do NPC e microfone (NUI no recurso lw_voice).
     'client/voice.lua',
+    -- Cenas da história (capacidade story; prólogo): fade, teleporte, roupa, peds de cena, falas e objetivo.
+    'client/story.lua',
 }
 
 -- Tela do painel do governador: HTML/CSS/JS puros, sem CDN nem build.
@@ -57,4 +59,5 @@ files {
     'html/app.js',
     'modules/voice/voice.lua', -- voz no jogo (client/talk.lua, client/voice.lua)
     'modules/voice/scene.lua', -- escolha aberta e NPC que confirma por voz (client/voice.lua, client/talk.lua)
+    'modules/story/actors.lua', -- peds de cena: animações e regras de nascer/sumir (client/story.lua)
 }
