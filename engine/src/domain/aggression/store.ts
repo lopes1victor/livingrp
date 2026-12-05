@@ -38,7 +38,7 @@ export interface TriggerRow {
   seq: number;
   npc_citizen_id: string;
   target_ref: string;
-  kind: 'provocation' | 'encounter' | 'scene_step';
+  kind: 'provocation' | 'encounter' | 'scene_step' | 'contract';
   event_id: string;
   p_milli: number;
   virtual_time: Date;

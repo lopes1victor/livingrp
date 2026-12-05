@@ -7,6 +7,7 @@ import { z } from 'zod';
 
 const bool = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
 const int = (def: number, min: number, max: number) => z.coerce.number().int().min(min).max(max).default(def);
+const num = (def: number, min: number, max: number) => z.coerce.number().min(min).max(max).default(def);
 
 export const dirEnvSchema = z.object({
   LW_DIR_ENABLED: bool.default(false),
@@ -31,6 +32,16 @@ export const dirEnvSchema = z.object({
   LW_DIR_CONSPIRACY_INVITES: int(2, 1, 15),
   LW_DIR_CONSPIRACY_FORMING_TTL_D: int(7, 1, 10_000),
   LW_DIR_WARNING_LEAD_MIN: int(60, 0, 100_000),
+  // DIR-05 (§6.3): o atentado. Desligado, a escada nunca passa do N4.
+  LW_DIR_ATTACK_ENABLED: bool.default(false),
+  LW_DIR_ATTACK_P: num(0.2, 0, 1),
+  LW_DIR_ATTACK_MAX_PER_4W: int(1, 0, 100),
+  LW_DIR_ATTACK_MIN_REAL_GAP_H: int(72, 0, 100_000),
+  LW_DIR_ATTACK_MIN_REAL_H: int(24, 0, 100_000),
+  LW_DIR_CONSPIRACY_MIN_DAYS: int(3, 0, 10_000),
+  LW_DIR_CONTRACT_CENTS: int(500_000, 1, 100_000_000),
+  LW_DIR_STRIKE_MAX_TRIES: int(3, 1, 20),
+  LW_DIR_RECRUIT_CITIZENS: bool.default(false),
   LW_ACTIVITY_WORKERS_DIR: int(1, 0, 16),
 });
 
@@ -62,7 +73,10 @@ export const DIR_FORMULA = {
   thresholds: [150, 300, 450, 650, 850],
   /** Apoio: Y para N1 e N2 (sem campanha nem sorteio). */
   support: [150, 300],
-  /** Nível máximo da campanha nesta fatia (DIR-04: até o N4, conspirar; o N5 é da DIR-05). */
+  /**
+   * Nível máximo da campanha sem o atentado (até o N4, conspirar). O N5 só existe com
+   * LW_DIR_ATTACK_ENABLED (DIR-05): o job passa o teto 5 ao `stepCampaign`.
+   */
   maxLevel: 4,
   /** Fecha a campanha no nível 0 depois de tantos dias virtuais com Nh abaixo de thresholds[0] − histerese. */
   closeAfterD: 7,
@@ -72,7 +86,11 @@ export const DIR_FORMULA = {
   /** Fato recente (horas virtuais) para a posição pública sem projeto em votação. */
   positionWindowH: 48,
   /** Carma dos atos do N2 e N3 (ADR 0010 §5.1 e §6.4): vazar, ameaçar, trair. */
-  karma: { leak: -2, threat: -3, broken: -4, conspire: -8 },
+  karma: { leak: -2, threat: -3, broken: -4, conspire: -8, attack: -25 },
+  /** N5 (§6.3 item 5): temperamento mínimo do mandante; e rancor `bitter` ou raiva `furious`. */
+  attackTemper: 70,
+  /** Faixa da distância (m) do ponto escondido do executor ao governador (§6.3, a geometria do standby). */
+  strikeSpotM: [150, 450],
   /**
    * Conspiração (§6.1): o convidado aceita com Nh ≥ thresholds[2] (450); o vice soma ao sorteio do N4
    * trunc(conspireAmb × amb / 1000) por mil (amb = npc_interests.ambition, 0 a 1000).
@@ -110,6 +128,24 @@ export interface DirectorConfig {
   conspiracyFormingTtlD: number;
   /** Minutos reais entre a entrega do aviso (SMS `ok`) e o N5 (§6.3 item 4). */
   warningLeadMin: number;
+  /** DIR-05 (§6.3): libera o N5 (POL_ORDER_ATTACK). Exige também LW_AGR_ENABLED e a capacidade `confront`. */
+  attackEnabled: boolean;
+  /** Teto da chance do N5 (0 a 1): min(teto × 1000, (Nh − 850) × 2) por mil. */
+  attackP: number;
+  /** Atentados (contratos) por 4 semanas virtuais no mundo. */
+  attackMaxPer4w: number;
+  /** Horas reais mínimas entre dois atentados. */
+  attackMinRealGapH: number;
+  /** Horas reais mínimas da conspiração `armed` antes do N5. */
+  attackMinRealH: number;
+  /** Dias virtuais mínimos da conspiração `armed` antes do N5. */
+  conspiracyMinDays: number;
+  /** Preço do contrato, pago pelo domicílio do mandante ao do executor (ledger). */
+  contractCents: number;
+  /** Tentativas do `pol_strike` (uma por dia virtual) antes de a conspiração ser encerrada. */
+  strikeMaxTries: number;
+  /** Recrutar cidadão comum como executor (evolução, §19 item 4). Nesta fatia só o conjunto fixo. */
+  recruitCitizens: boolean;
   workers: number;
 }
 
@@ -138,6 +174,15 @@ export function loadDirectorConfig(env: Record<string, string | undefined> = pro
     conspiracyInvites: e.LW_DIR_CONSPIRACY_INVITES,
     conspiracyFormingTtlD: e.LW_DIR_CONSPIRACY_FORMING_TTL_D,
     warningLeadMin: e.LW_DIR_WARNING_LEAD_MIN,
+    attackEnabled: e.LW_DIR_ATTACK_ENABLED,
+    attackP: e.LW_DIR_ATTACK_P,
+    attackMaxPer4w: e.LW_DIR_ATTACK_MAX_PER_4W,
+    attackMinRealGapH: e.LW_DIR_ATTACK_MIN_REAL_GAP_H,
+    attackMinRealH: e.LW_DIR_ATTACK_MIN_REAL_H,
+    conspiracyMinDays: e.LW_DIR_CONSPIRACY_MIN_DAYS,
+    contractCents: e.LW_DIR_CONTRACT_CENTS,
+    strikeMaxTries: e.LW_DIR_STRIKE_MAX_TRIES,
+    recruitCitizens: e.LW_DIR_RECRUIT_CITIZENS,
     workers: e.LW_ACTIVITY_WORKERS_DIR,
   };
 }
@@ -161,6 +206,14 @@ export function dirRulesParams(cfg: DirectorConfig): Record<string, unknown> {
     conspiracyInvites: cfg.conspiracyInvites,
     conspiracyFormingTtlD: cfg.conspiracyFormingTtlD,
     warningLeadMin: cfg.warningLeadMin,
+    attackEnabled: cfg.attackEnabled,
+    attackP: cfg.attackP,
+    attackMaxPer4w: cfg.attackMaxPer4w,
+    attackMinRealGapH: cfg.attackMinRealGapH,
+    attackMinRealH: cfg.attackMinRealH,
+    conspiracyMinDays: cfg.conspiracyMinDays,
+    contractCents: cfg.contractCents,
+    strikeMaxTries: cfg.strikeMaxTries,
   };
 }
 

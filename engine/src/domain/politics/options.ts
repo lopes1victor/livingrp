@@ -4,7 +4,7 @@
 // DIR-03, o LLM) só aponta o id de uma delas. DIR-01: N1 e N2 e os atos de apoio (POL_POSITION,
 // POL_LOBBY entre NPCs e ao governador, POL_COLLECT e POL_TIP). DIR-02: POL_PROPOSE_BILL e POL_LEAK
 // (N2), POL_THREATEN e POL_BETRAY (N3). DIR-04: POL_CONSPIRE (N4) e o POL_TIP de quem recusou o
-// convite da conspiração.
+// convite da conspiração. DIR-05: POL_ORDER_ATTACK (N5), com as pré-condições do §6.3 (attack.ts).
 import type { PoolClient } from '../../db.js';
 import { openBillsOf } from '../government/bills.js';
 import type { GovernorContact } from '../government/briefing.js';
@@ -24,6 +24,7 @@ import {
 import { sentSubjects } from '../government/proactive.js';
 import { readTone } from '../relations/repository.js';
 import { hash32, stableUuid } from '../population/random.js';
+import { attackRoom, type AttackStrength } from './attack.js';
 import { DIR_FORMULA } from './config.js';
 import { ACTIVE_CONSPIRACY, CONSPIRACY_MEMORY_PREDICATE, conspiracyInvitees, conspiracyRoom } from './conspiracy.js';
 import { counterEffect, counterTitle } from './counter.js';
@@ -71,6 +72,12 @@ export interface OptionInput {
   at: Date;
   /** Chave da avaliação ('dir:<cidadão>:<source_key>'). */
   evalKey: string;
+  /** Relógio real (tempo mínimo real da conspiração e intervalo entre atentados; DIR-05). */
+  now?: Date;
+  /** O motivo do ator sobre o governador (§6.3 item 5; DIR-05). Sem ele, nada de N5. */
+  strength?: AttackStrength;
+  /** Saída: o diagnóstico do N5 (`inputs.attack` da avaliação). */
+  diag?: Record<string, unknown>;
 }
 
 const optionId = (evalKey: string, kind: PolKind, target: string) => stableUuid(`dir:opt:${evalKey}:${kind}:${target}`);
@@ -557,6 +564,46 @@ async function conspireOption(i: OptionInput): Promise<DirOption | null> {
 }
 
 /** As opções válidas, na ordem fixa do catálogo (NOOP sempre existe e não entra na lista). */
+/**
+ * POL_ORDER_ATTACK (§6.1, §6.3): só com LW_DIR_ATTACK_ENABLED, a campanha no N5 (o sorteio do N5 já
+ * passou na escada) e todas as pré-condições do §6.3. O ato não toca ninguém na hora: contrata o
+ * executor pelo intermediário, e o pagamento e as tentativas vêm depois, em jobs próprios.
+ */
+async function orderAttackOption(i: OptionInput): Promise<DirOption | null> {
+  if (!i.deps.cfg.attackEnabled || !i.strength || !i.now) return null;
+  const gov = i.governor?.kind === 'player' ? i.governor.citizen_id : null;
+  if (!gov || !allowed(i, 'hostile', 5)) return null;
+  const q = (await i.client.query<{ q: string | null }>('SELECT qbox_citizenid AS q FROM citizens WHERE id = $1', [gov])).rows[0]?.q ?? null;
+  const room = await attackRoom(i.client, {
+    cfg: i.deps.cfg,
+    agr: i.deps.agr,
+    actorId: i.actor.citizen_id,
+    governor: { citizen_id: gov, qbox_citizenid: q },
+    strength: i.strength,
+    at: i.at,
+    now: i.now,
+  });
+  if (!room.ok) {
+    if (i.diag) i.diag.attack = { offered: false, reason: room.reason };
+    return null;
+  }
+  const p = room.plan;
+  if (i.diag) i.diag.attack = { offered: true, conspiracy_id: p.conspiracy.id, signal: p.signal.channel };
+  return option(i, 'POL_ORDER_ATTACK', `citizen:${gov}`, 'hostile', 5, {
+    target_ref: `citizen:${gov}`,
+    bill_id: null,
+    params: {
+      conspiracy_id: p.conspiracy.id,
+      executor_id: p.executor.citizen_id,
+      intermediary_id: p.intermediary.citizen_id,
+      cents: p.cents,
+      signal: p.signal,
+      members: p.members,
+    },
+    summary: 'mandar, por um intermediário, alguém atacar o governador',
+  });
+}
+
 export async function buildOptions(i: OptionInput): Promise<DirOption[]> {
   const out: DirOption[] = [];
   const pos = await positionOption(i);
@@ -572,6 +619,8 @@ export async function buildOptions(i: OptionInput): Promise<DirOption[]> {
   out.push(...(await betrayOptions(i)));
   const conspire = await conspireOption(i);
   if (conspire) out.push(conspire);
+  const attack = await orderAttackOption(i);
+  if (attack) out.push(attack);
   const tip = await tipOption(i);
   if (tip) out.push(tip);
   const ctip = await conspiracyTipOption(i);

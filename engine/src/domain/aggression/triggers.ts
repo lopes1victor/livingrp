@@ -10,7 +10,8 @@ import { nearness, resolveTarget } from './context.js';
 
 type Q = Pick<PoolClient, 'query'>;
 
-export type TriggerKind = 'provocation' | 'encounter' | 'scene_step';
+/** `contract`: o executor contratado pelo diretor político chega perto do governador (ADR 0015 §6.3). */
+export type TriggerKind = 'provocation' | 'encounter' | 'scene_step' | 'contract';
 
 export interface TriggerInput {
   npcId: string;

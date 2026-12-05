@@ -323,6 +323,8 @@ export interface CloseScene {
   hits_taken: number;
   first_hit_by: 'npc' | 'target' | null;
   started_virtual: Date;
+  /** Causa da cena: `dir:<ato>` na cena encomendada pelo diretor político (ADR 0015 §6.3). */
+  caused_by?: string;
 }
 
 export interface ConsequencesResult {
@@ -384,6 +386,9 @@ export async function applySceneConsequences(
           max_step: scene.max_step,
           fall: episode !== null,
           ...(gravity.author === 'target' ? { legitimate_defense: npc } : {}),
+          // Atentado (ADR 0015 §6.3): o ato que mandou. Só rastro: a polícia NÃO lê este campo para
+          // identificar o mandante (só a percepção chega a ele, como o hospital não identifica o autor).
+          ...(scene.caused_by?.startsWith('dir:') ? { ordered_by_act: scene.caused_by.slice('dir:'.length) } : {}),
         },
       });
       out.incidentId = inc.id;

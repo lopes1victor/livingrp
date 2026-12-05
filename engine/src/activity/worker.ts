@@ -8,7 +8,7 @@ import { lockCitizens } from '../domain/relations/repository.js';
 import { runAgrCloseJob, runAgrEvalJob, runLayerA, runLayerC, runRelevance, type AgrRuntime, type JobContext, type JobRow } from './jobs.js';
 import { planDueEventId, RulePlanner, type Planner } from './plan.js';
 import { runLayerBPlan, type PlanHooks } from './planJob.js';
-import { runPolEval, runPolSelect } from './politicsJob.js';
+import { runDirContractPay, runPolEval, runPolSelect, runPolStrike } from './politicsJob.js';
 import type { DirectorDeps } from '../domain/politics/select.js';
 import { PassCache } from './relevance.js';
 import { getActivity, lockCitizen } from './store.js';
@@ -27,10 +27,25 @@ import { getActivity, lockCitizen } from './store.js';
 
 export type JobKind = JobRow['kind'];
 
-const PRIORITY: Record<JobKind, number> = { agr_close: 0, agr_eval: 0, agr_restitution: 0, layer_c_step: 0, relevance: 1, layer_a: 2, layer_b_plan: 3, pol_select: 3, pol_eval: 3 };
+const PRIORITY: Record<JobKind, number> = {
+  agr_close: 0,
+  agr_eval: 0,
+  agr_restitution: 0,
+  layer_c_step: 0,
+  relevance: 1,
+  layer_a: 2,
+  layer_b_plan: 3,
+  pol_select: 3,
+  pol_eval: 3,
+  pol_strike: 3,
+  dir_contract_pay: 3,
+};
 
-/** Jobs do diretor político (ADR 0015): rodam pelo próprio runner, sem linha de camada do cidadão técnico. */
-const POLITICS_KINDS: readonly JobKind[] = ['pol_select', 'pol_eval'];
+/**
+ * Jobs do diretor político (ADR 0015): rodam pelo próprio runner, sem linha de camada do cidadão
+ * técnico. DIR-05: o pagamento do contrato (o mandante) e as tentativas do executor.
+ */
+const POLITICS_KINDS: readonly JobKind[] = ['pol_select', 'pol_eval', 'pol_strike', 'dir_contract_pay'];
 
 /**
  * Jobs curtos (A, C, relevância) reivindicados por vaga de worker numa passada (follow-up do #46).
@@ -144,6 +159,20 @@ export class ActivityWorker {
     if ((r.rowCount ?? 0) === 0) throw new LeaseLost(`lease do job ${jobId} perdido`);
   }
 
+  /**
+   * Devolve o job a pending para daqui a `seconds` s reais, sem gastar tentativa (a tentativa do
+   * executor que ainda não chegou ao dia virtual dela). Mesma conferência de lease do `finish`.
+   */
+  async defer(client: Pick<PoolClient, 'query'>, jobId: string, seconds: number): Promise<void> {
+    const r = await client.query(
+      `UPDATE activity_jobs SET status = 'pending', not_before = now() + make_interval(secs => $3), attempts = greatest(attempts - 1, 0),
+                                locked_by = NULL, locked_until = NULL
+        WHERE id = $1 AND status = 'running' AND locked_by = $2`,
+      [jobId, this.workerId, seconds],
+    );
+    if ((r.rowCount ?? 0) === 0) throw new LeaseLost(`lease do job ${jobId} perdido`);
+  }
+
   /** Renova o lease (heartbeat) de um job longo. */
   async heartbeat(jobId: string): Promise<boolean> {
     const r = await this.deps.pool.query(
@@ -183,8 +212,18 @@ export class ActivityWorker {
       }
       if (POLITICS_KINDS.includes(job.kind)) {
         if (!this.politics) throw new Error(`job ${job.kind}: diretor político não montado`);
-        const deps = { pool: this.deps.pool, clock: this.deps.clock, log, politics: this.politics };
-        return job.kind === 'pol_select' ? await runPolSelect(this, job, deps) : await runPolEval(this, job, deps);
+        // DIR-05: a agressão (pré-condições do atentado) e o motor de tarefas (DRIVE_TO do executor)
+        // vêm do worker quando o diretor não traz os próprios.
+        const politics: DirectorDeps = {
+          ...this.politics,
+          agr: this.politics.agr ?? this.deps.cfg.agr,
+          ...(this.politics.tasks ?? this.deps.agr?.tasks ? { tasks: this.politics.tasks ?? this.deps.agr!.tasks } : {}),
+        };
+        const deps = { pool: this.deps.pool, clock: this.deps.clock, log, politics };
+        if (job.kind === 'pol_select') return await runPolSelect(this, job, deps);
+        if (job.kind === 'pol_strike') return await runPolStrike(this, job, deps);
+        if (job.kind === 'dir_contract_pay') return await runDirContractPay(this, job, deps);
+        return await runPolEval(this, job, deps);
       }
       const result = await withTransaction(this.deps.pool, async (client) => {
         // Relevância trava por conta própria (só pega a trava de C se for subir; ver runRelevance):
@@ -385,7 +424,7 @@ export class ActivityWorker {
       { kinds: ['layer_c_step', 'relevance'], n: w.C, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_a'], n: w.A, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_b_plan'], n: this.deps.cfg.bEnabled ? w.B : 0, perSlot: 1 },
-      { kinds: ['pol_select', 'pol_eval'], n: this.politics?.cfg.enabled ? this.politics.cfg.workers : 0, perSlot: 1 },
+      { kinds: ['pol_select', 'pol_eval', 'pol_strike', 'dir_contract_pay'], n: this.politics?.cfg.enabled ? this.politics.cfg.workers : 0, perSlot: 1 },
     ];
     for (const g of groups) {
       if (g.n <= 0) continue;
@@ -463,4 +502,6 @@ const RUNNERS: Record<JobKind, (ctx: JobContext) => Promise<void>> = {
   layer_b_plan: viaOwnRunner('layer_b_plan'),
   pol_select: viaOwnRunner('pol_select'),
   pol_eval: viaOwnRunner('pol_eval'),
+  pol_strike: viaOwnRunner('pol_strike'),
+  dir_contract_pay: viaOwnRunner('dir_contract_pay'),
 };

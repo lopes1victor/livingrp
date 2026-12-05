@@ -209,6 +209,29 @@ describe('runner de migrações', () => {
     }
   });
 
+  it('0062 (DIR-05): jobs do atentado, gatilho `contract`, crime `conspiracy` e os eventos da conspiração, com as listas inteiras', async () => {
+    const def = async (name: string) =>
+      (await db.pool.query<{ d: string }>(`SELECT pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE conname = $1`, [name])).rows[0]?.d ?? '';
+    const jobs = await def('activity_jobs_kind_check');
+    for (const k of ['layer_a', 'layer_b_plan', 'layer_c_step', 'relevance', 'agr_eval', 'agr_close', 'pol_select', 'pol_eval', 'pol_strike', 'dir_contract_pay', 'agr_restitution']) {
+      expect(jobs).toContain(`'${k}'`);
+    }
+    for (const c of ['aggression_triggers_kind_check', 'aggression_evaluations_trigger_check']) {
+      for (const k of ['provocation', 'encounter', 'scene_step', 'contract']) expect(await def(c)).toContain(`'${k}'`);
+    }
+    const events = await def('conspiracy_events_kind_check');
+    for (const k of ['formed', 'joined', 'refused', 'armed', 'warning', 'aborted', 'contracted', 'paid', 'strike', 'executed']) expect(events).toContain(`'${k}'`);
+    const ok = async (c: string) => (await db.pool.query<{ ok: boolean }>('SELECT lw_justice_crime_ok($1) AS ok', [c])).rows[0]!.ok;
+    for (const c of ['theft', 'robbery', 'assault', 'kidnapping', 'attempted_homicide', 'homicide', 'corruption', 'abuse_of_power', 'escape', 'conspiracy']) {
+      expect(await ok(c)).toBe(true);
+    }
+    expect(await ok('arson')).toBe(false);
+    // Uma vez por conspiração: contracted, paid e executed; strike repete (uma por tentativa).
+    const once = (await db.pool.query<{ d: string }>(`SELECT indexdef AS d FROM pg_indexes WHERE indexname = 'conspiracy_events_once'`)).rows[0]!.d;
+    for (const k of ['contracted', 'paid', 'executed']) expect(once).toContain(`'${k}'`);
+    expect(once).not.toContain("'strike'");
+  });
+
   it('é reexecutável sem efeito', async () => {
     const before = await db.pool.query('SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version');
     const second = await runMigrations(db.pool);
@@ -262,6 +285,8 @@ describe('runner de migrações', () => {
       await rm(join(dir, '0059_agressao_consequencias.sql'));
       // A 0060 (AGR-03) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
       await rm(join(dir, '0060_agressao_ponte.sql'));
+      // A 0062 (DIR-05) recria lw_justice_crime_ok, da 0026, e os CHECKs da 0059: entra depois delas.
+      await rm(join(dir, '0062_diretor_atentado.sql'));
       await runMigrations(late.pool, { dir });
       await late.pool.query(
         `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
@@ -275,6 +300,7 @@ describe('runner de migrações', () => {
         '0050_historia_efeitos.sql',
         '0059_agressao_consequencias.sql',
         '0060_agressao_ponte.sql',
+        '0062_diretor_atentado.sql',
       ]);
       const shape = async (pool: TestDatabase['pool']) =>
         (
@@ -408,6 +434,8 @@ describe('runner de migrações', () => {
       const no56 = '0056_diretor_politico.sql';
       // A 0058 (conspiração) usa lw_gov_append_only, da 0033, e political_acts, da 0056: sai junto.
       const no58 = '0058_diretor_conspiracao.sql';
+      // A 0062 (atentado) recria CHECKs de conspiracy_events, da 0058: sai junto.
+      const no62 = '0062_diretor_atentado.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
@@ -416,9 +444,9 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60, no62]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60, no62]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
@@ -430,6 +458,8 @@ describe('runner de migrações', () => {
       expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'.*'pol_select'.*'pol_eval'/);
       // A 0059 (AGR-04) parte da lista unida e acrescenta agr_restitution.
       expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'pol_eval'.*'agr_restitution'/);
+      // A 0062 (DIR-05) parte da lista unida e acrescenta os jobs do atentado.
+      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'pol_eval'.*'pol_strike'.*'dir_contract_pay'.*'agr_restitution'/);
     } finally {
       for (const d of dirs) await rm(d, { recursive: true, force: true });
       for (const d of dbs) await d.drop();

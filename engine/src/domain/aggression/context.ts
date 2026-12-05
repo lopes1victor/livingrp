@@ -114,7 +114,9 @@ export async function activeMovementTasks(client: Q, npcId: string): Promise<Mov
     status: t.status,
     physical: typeof t.params.physical === 'string' ? t.params.physical : 'none',
     onFoot: t.params.on_foot === true,
-    involvesPlayer: t.type === 'PICKUP_PLAYER' || t.requester_kind === 'player',
+    // A aproximação do executor contratado (DRIVE_TO com `dir_strike`, ADR 0015 §6.3) tem o governador
+    // de solicitante só pelo escopo da ponte: não é serviço ao jogador e a cena pode encerrá-la.
+    involvesPlayer: (t.type === 'PICKUP_PLAYER' || t.requester_kind === 'player') && t.params.dir_strike === undefined,
   }));
 }
 
@@ -138,24 +140,10 @@ export interface ProtectedResult {
  * Hora real pelo relógio injetado em `cfg.realNowMs`.
  */
 export async function protectedState(client: Q, cfg: AggressionConfig, npcId: string, target: TargetInfo): Promise<ProtectedResult> {
-  const graceMs = cfg.graceMin * 60_000;
-  const realNow = new Date(cfg.realNowMs());
   const cid = target.qboxCitizenid;
   if (cid) {
-    const ep = await client.query<{ open: boolean }>(
-      `SELECT (ended_at IS NULL) AS open FROM player_down_episodes
-        WHERE citizenid = $1 AND (ended_at IS NULL OR ended_at >= $2::timestamptz - make_interval(secs => $3::float8 / 1000))
-        ORDER BY (ended_at IS NULL) DESC, ended_at DESC LIMIT 1`,
-      [cid, realNow, graceMs],
-    );
-    if (ep.rows[0]) return { reason: ep.rows[0].open ? 'target_down' : 'target_recovering', interruptible: [] };
-    const login = await client.query(
-      `SELECT 1 FROM world_events
-        WHERE type = 'player.loaded' AND payload ->> 'citizenid' = $1
-          AND received_at >= $2::timestamptz - make_interval(secs => $3::float8 / 1000) LIMIT 1`,
-      [cid, realNow, graceMs],
-    );
-    if ((login.rowCount ?? 0) > 0) return { reason: 'target_login_grace', interruptible: [] };
+    const reason = await targetProtectedState(client, cfg, cid);
+    if (reason) return { reason, interruptible: [] };
   }
   const tasks = await activeMovementTasks(client, npcId);
   if (tasks.some((t) => t.involvesPlayer)) return { reason: 'npc_task_with_player', interruptible: [] };
@@ -165,6 +153,33 @@ export async function protectedState(client: Q, cfg: AggressionConfig, npcId: st
     return { reason: 'npc_in_vehicle', interruptible: [] };
   }
   return { reason: null, interruptible: tasks };
+}
+
+/**
+ * A parte do alvo nos estados protegidos (§4.5): o jogador num episódio de queda, no hospital ou em
+ * carência (login, respawn). Também é a pré-condição do atentado do diretor (ADR 0015 §6.3 item 2).
+ */
+export async function targetProtectedState(
+  client: Q,
+  cfg: Pick<AggressionConfig, 'graceMin' | 'realNowMs'>,
+  qboxCitizenid: string,
+): Promise<'target_down' | 'target_recovering' | 'target_login_grace' | null> {
+  const graceMs = cfg.graceMin * 60_000;
+  const realNow = new Date(cfg.realNowMs());
+  const ep = await client.query<{ open: boolean }>(
+    `SELECT (ended_at IS NULL) AS open FROM player_down_episodes
+      WHERE citizenid = $1 AND (ended_at IS NULL OR ended_at >= $2::timestamptz - make_interval(secs => $3::float8 / 1000))
+      ORDER BY (ended_at IS NULL) DESC, ended_at DESC LIMIT 1`,
+    [qboxCitizenid, realNow, graceMs],
+  );
+  if (ep.rows[0]) return ep.rows[0].open ? 'target_down' : 'target_recovering';
+  const login = await client.query(
+    `SELECT 1 FROM world_events
+      WHERE type = 'player.loaded' AND payload ->> 'citizenid' = $1
+        AND received_at >= $2::timestamptz - make_interval(secs => $3::float8 / 1000) LIMIT 1`,
+    [qboxCitizenid, realNow, graceMs],
+  );
+  return (login.rowCount ?? 0) > 0 ? 'target_login_grace' : null;
 }
 
 export interface WorldContext {

@@ -49,7 +49,7 @@ import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
-import { ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
+import { ensureContractors, ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
 import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
@@ -198,7 +198,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       logger,
       budget: aiBudget,
       agr: {
-        tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) },
+        tasks: {
+          signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy),
+          // O DRIVE_TO a pé do executor do atentado (ADR 0015 §6.3, DIR-05).
+          insertPlan: (client, input) => taskEngine.insertPlan(client, input),
+        },
         ...(confrontOn ? { emitter: bridgeConfrontEmitter() } : {}),
         ...(justiceOpts?.rules ? { justice: justiceOpts.rules } : {}),
       },
@@ -449,6 +453,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   } else if (dirCfg.enabled && activity) {
     await ensureDirectorCitizen(pool);
     const phones = await ensureDirectorPhones(pool);
+    // DIR-05 (§6.3 item 6): o conjunto fixo de executores e intermediários nasce no boot, só com o
+    // atentado ligado (nunca por migração).
+    if (dirCfg.attackEnabled) {
+      const n = await ensureContractors(pool);
+      if (n > 0) logger.info({ created: n }, 'diretor: executores e intermediários do atentado criados');
+    }
     registerDirectorTicks(tickRegistry, dirCfg, { lockMs: activityCfg.tickLockTimeoutMs, statementMs: activityCfg.tickStatementTimeoutMs });
     // DIR-03 (§7): com LW_DIR_USE_LLM, o escolhedor LLM com o mesmo cliente, modelo e orçamento do
     // parser (subescopo director:global); sem chave ou sem LLM, só a regra.

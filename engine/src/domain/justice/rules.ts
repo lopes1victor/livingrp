@@ -17,6 +17,8 @@ export const CRIMES = [
   'corruption',
   'abuse_of_power',
   'escape',
+  // ADR 0015 §6.3 (DIR-05): mandar atacar o governador; o caso contra o mandante e os membros.
+  'conspiracy',
 ] as const;
 export type Crime = (typeof CRIMES)[number];
 
@@ -140,6 +142,7 @@ export function loadJusticeRules(env: Record<string, string | undefined> = proce
       corruption: 150,
       abuse_of_power: 150,
       escape: 50,
+      conspiracy: 150,
     },
     requestMinScore: 50,
     priorServedWeight: 20,
@@ -188,6 +191,7 @@ export function loadJusticeRules(env: Record<string, string | undefined> = proce
         corruption: [365, 2920],
         abuse_of_power: [180, 1460],
         escape: [180, 730],
+        conspiracy: [730, 2920],
       },
       priorSentenceDays: 90,
       escapePenaltyDays: 180,

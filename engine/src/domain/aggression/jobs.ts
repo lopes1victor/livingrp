@@ -6,6 +6,8 @@
 import type { Logger } from 'pino';
 import type { PoolClient } from '../../db.js';
 import type { Signal } from '../../tasks/stateMachine.js';
+import type { InsertPlanInput } from '../../tasks/TaskEngine.js';
+import { markContractScene } from '../politics/conspiracy.js';
 import { writeMemory } from '../memory/index.js';
 import { stableUuid } from '../population/random.js';
 import { currentTemperament, readPair, writeEntry } from '../relations/repository.js';
@@ -33,6 +35,8 @@ import {
 /** O que os jobs precisam do motor de tarefas (a AGR-02 só encerra o deslocamento e conclui a cena). */
 export interface AgrTaskPort {
   signal(client: PoolClient, taskId: string, signal: Signal, causedBy: string): Promise<unknown>;
+  /** A aproximação do executor do atentado (ADR 0015 §6.3, DIR-05): um DRIVE_TO a pé. */
+  insertPlan?(client: PoolClient, input: InsertPlanInput): Promise<string[]>;
 }
 
 /** Dependências injetadas pelo runtime (no `main`, a ponte e o motor de tarefas já existem). */
@@ -84,7 +88,7 @@ async function alertBridgeUnsupported(ctx: AgrJobContext): Promise<void> {
 }
 
 function inputsJson(i: AggressionInputs, t: TriggerRow, extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return { ...i, trigger_kind: t.kind, trigger_p: t.p_milli / 1000, ...extra };
+  return { ...i, trigger_kind: t.kind, trigger_p: t.p_milli / 1000, ...(t.caused_by.startsWith('dir:') ? { contract: true } : {}), ...extra };
 }
 
 /** Job `agr_eval`. Devolve o que foi decidido (para teste e log), sem efeito além do banco. */
@@ -100,7 +104,11 @@ export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string }
   const scene = await openSceneOf(client, npcId);
   const targetRef = scene?.target_ref ?? chosen.target_ref;
   const sceneId = scene?.id ?? stableUuid(`agr:scene:${chosen.event_id}`);
-  const empty: AggressionInputs = { anger: 0, grudge: 0, affection: 0, provocation: chosen.p_milli / 1000, temper: 0, warmth: 0, witnesses: 0, police: 0, authority: 0, custody: 0 };
+  // Cena encomendada pelo diretor político (gatilho `contract`, causa `dir:<ato>`; ADR 0015 §6.3): o P
+  // do contrato é o piso da provocação em toda avaliação dela, e o freio sorteia com LW_DIR_CONTRACT_LETHAL_P.
+  const contract = scene ? scene.caused_by.startsWith('dir:') : chosen.kind === 'contract';
+  const provocation = contract ? Math.max(chosen.p_milli / 1000, cfg.contractP) : chosen.p_milli / 1000;
+  const empty: AggressionInputs = { anger: 0, grudge: 0, affection: 0, provocation, temper: 0, warmth: 0, witnesses: 0, police: 0, authority: 0, custody: 0 };
 
   const record = (o: {
     action: 'none' | 'start' | 'rise' | 'hold' | 'disengage' | 'blocked';
@@ -160,7 +168,7 @@ export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string }
     anger: pair.axes.anger / 1000,
     grudge: pair.axes.grudge / 1000,
     affection: pair.axes.affection / 1000,
-    provocation: chosen.p_milli / 1000,
+    provocation,
     temper: temp.temper,
     warmth: temp.warmth,
     witnesses: world.witnesses,
@@ -176,7 +184,14 @@ export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string }
       : null,
     sceneId,
     worldSeed: cfg.worldSeed,
-    params: { maxStep: cfg.maxStep, lethalP: cfg.lethalP, firearmP: cfg.firearmP, stepDwellS: cfg.stepDwellS, hysteresis: cfg.hysteresis },
+    params: {
+      maxStep: cfg.maxStep,
+      lethalP: cfg.lethalP,
+      firearmP: cfg.firearmP,
+      unrestrainedP: contract ? cfg.contractLethalP : cfg.lethalP,
+      stepDwellS: cfg.stepDwellS,
+      hysteresis: cfg.hysteresis,
+    },
   });
   const common = { inputs: inputsJson(inputs, chosen), netMilli: d.netMilli, allowedStep: d.allowedStep, rollMilli: d.roll?.milli ?? null };
   const blockedBy = async (reason: string) => {
@@ -278,6 +293,9 @@ async function startScene(
   );
   await emitConfront(ctx, s.sceneId, taskId, 1, false, s.target);
   await recordAgrEvent(client, 'agr.scene_started', { scene_id: s.sceneId, task_id: taskId, step: 1 }, now, sceneCause(s.sceneId));
+  // Atentado (ADR 0015 §6.3): a cena aberta pelo gatilho `contract` executa a conspiração (passo 5
+  // do §10: a conspiração por id, depois do NPC já travado pelo worker).
+  if (s.trigger.kind === 'contract') await markContractScene(client, { sceneId: s.sceneId, npcId, causedBy: s.trigger.caused_by, at: now });
 }
 
 async function riseScene(ctx: AgrJobContext, scene: SceneRow, next: number, newRolls: Record<string, number>, unrestrained: boolean, target: TargetInfo): Promise<void> {
