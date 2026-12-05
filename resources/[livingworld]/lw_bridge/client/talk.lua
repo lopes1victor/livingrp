@@ -6,13 +6,21 @@
 --    client/expression.lua). A fala ambiente em inglês (PlayPedAmbientSpeechNative, escolhida pelo tom) é só
 --    uma dica vocal no início, e só com a convar lw_talk_ambient_speech 1 (padrão 0). Rosto, olhar e virada
 --    vêm do state bag (client/expression.lua).
+-- Voz no jogo (capacidade voice): a fala pode vir com o áudio do NPC (data.audio); a legenda e a boca
+-- passam a durar o áudio, que toca posicionado no ped (client/voice.lua -> recurso lw_voice).
 -- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve. Ele só manda para onde a câmera
 -- aponta (x, y), que o servidor usa para desempatar entre os NPCs que ele mesmo achou no alcance.
 
 local Expression = require 'modules.talk.expression'
+local Voice = require 'modules.voice.voice'
+local Scene = require 'modules.voice.scene'
 
 -- Igual ao alcance do state bag (client/expression.lua): o ped que recebe o rosto também recebe a boca.
 local SPEECH_RANGE_M = 60.0
+
+-- Áudio que chega depois da legenda (Kokoro na hora): em fila, sem sobrepor nem trocar de ordem.
+local playback = Voice.Playback.new()
+local stashed = {} -- seq -> áudio que chegou antes da legenda sair
 
 ---Direção horizontal da câmera do jogo (x, y).
 local function camera_facing()
@@ -51,7 +59,9 @@ end
 local queue = Expression.Lines.new(Expression.TALK_QUEUE_MAX, Expression.TALK_STALE_MS)
 local running = false
 
-local function play(data)
+---O ped de quem fala: pelo net id (no alcance) ou, para um NPC da cena sem ped em rede (ex.: a
+---confirmação de uma escolha por voz), pelo nome da legenda.
+local function speaker_ped(data)
     local ped
     -- Ped de cena (client/story.lua): local deste cliente, sem net id.
     if math.tointeger(data.ped_local) and DoesEntityExist(data.ped_local) then
@@ -62,9 +72,30 @@ local function play(data)
             ped = nil
         end
     end
+    if not ped then
+        local local_ped = Scene.ped_for(data.name)
+        if local_ped and DoesEntityExist(local_ped) then ped = local_ped end
+    end
+    return ped
+end
+
+local function play(data)
+    local ped = speaker_ped(data)
+    local seq = math.tointeger(data.seq)
+    if seq and type(data.audio) ~= 'table' and stashed[seq] then
+        data.audio = stashed[seq]
+        data.parts = Voice.scale_parts(data.parts, data.audio.ms)
+    end
+    if seq then
+        for k in pairs(stashed) do if k <= seq then stashed[k] = nil end end
+    end
+    playback:said(seq, GetGameTimer(), type(data.audio) == 'table' and data.audio.ms or nil)
+    -- O áudio começa junto com a primeira parte da legenda.
+    if type(data.audio) == 'table' then TriggerEvent('lw_bridge:voice:play', data.audio, ped) end
     -- Começa junto com a primeira parte da legenda e dura a soma das partes.
+    -- Com áudio, sem a dica ambiente em inglês por cima da voz.
     if ped then TriggerEvent('lw_bridge:expr:speak', ped, Expression.parts_ms(data.parts), {
-            speech = data.speech, tone = data.tone, mood = data.mood, context = data.context,
+            speech = type(data.audio) ~= 'table' and data.speech or nil, tone = data.tone, mood = data.mood, context = data.context,
         }) end
     for _, part in ipairs(data.parts) do
         if type(part) == 'table' and type(part.text) == 'string' then
@@ -89,9 +120,47 @@ local function pump()
     end)
 end
 
+-- O áudio que chegou depois da legenda (voz do Kokoro sintetizada na hora no motor): toca no ped de
+-- quem falou, com a mesma voz; a legenda já saiu.
+RegisterNetEvent('lw_bridge:talk:audio', function(data)
+    if type(data) ~= 'table' or type(data.audio) ~= 'table' then return end
+    local seq = math.tointeger(data.seq)
+    local r = playback:late(seq, GetGameTimer(), data.audio.ms)
+    if r == 'stash' then
+        stashed[seq] = data.audio
+        return
+    end
+    if not r then return end -- outra fala já saiu, ou a cena seguiu: tocaria fora de ordem
+    CreateThread(function()
+        if r > 0 then Wait(r) end
+        TriggerEvent('lw_bridge:voice:play', data.audio, speaker_ped(data))
+    end)
+end)
+
+-- Falas da história pedidas ao servidor (com voz, client/story.lua): a cena conta como ocupada até elas
+-- chegarem, ou até o prazo (renovado a cada pedido e a cada chegada) passar sem nenhuma.
+-- O prazo: o servidor renderiza uma fala por vez, cada uma em até 3 s (RENDER_TIMEOUT_MS), e manda em
+-- seguida; passou disso sem nenhuma chegar, a cena segue sem esperar (revisão do PR 118, rodada 4).
+local expected, expect_until = 0, 0
+local EXPECT_MS = Voice.RENDER_TIMEOUT_MS + 1500
+
+---@param ms integer? prazo para a fala pedida chegar (padrão: EXPECT_MS)
+LwTalkExpect = function(ms)
+    expected = expected + 1
+    expect_until = math.max(expect_until, GetGameTimer() + (ms or EXPECT_MS))
+end
+
 local function enqueue(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
+    if data.story and expected > 0 then
+        expected = expected - 1
+        expect_until = math.max(expect_until, GetGameTimer() + EXPECT_MS)
+    end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
+    -- Com áudio, as partes duram o áudio (a boca e a legenda terminam junto com a voz).
+    if type(data.audio) == 'table' and math.tointeger(data.audio.ms) then
+        data.parts = Voice.scale_parts(data.parts, data.audio.ms)
+    end
     if not queue:push(data, GetGameTimer(), Expression.parts_ms(data.parts) + Expression.LINE_GAP_MS) then return end -- fila cheia: a fala nova cai
     pump()
 end
@@ -104,4 +173,7 @@ AddEventHandler('lw_bridge:talk:say_local', enqueue)
 
 -- A cena da história (client/story.lua, op wait_lines) espera a fila esvaziar antes de um cartão.
 -- Global do recurso (os client_scripts do lw_bridge dividem o mesmo Lua).
-LwTalkIdle = function() return not running and queue:size() == 0 end
+LwTalkIdle = function()
+    if expected > 0 and GetGameTimer() >= expect_until then expected = 0 end -- não chegou: segue sem ela
+    return not running and queue:size() == 0 and expected == 0
+end

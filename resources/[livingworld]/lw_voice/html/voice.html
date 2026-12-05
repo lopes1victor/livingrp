@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>lw_voice</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; pointer-events: none; }
+  #mic { position: fixed; left: 50%; bottom: 7.5%; transform: translateX(-50%); display: none;
+         font: 600 15px/1 system-ui, sans-serif; color: #fff; background: rgba(15, 15, 18, .72);
+         padding: 8px 14px; border-radius: 16px; letter-spacing: .02em; }
+  #mic::before { content: ''; display: inline-block; width: 9px; height: 9px; margin-right: 8px; border-radius: 50%;
+                 background: #e5484d; vertical-align: 1px; animation: pulse 1s ease-in-out infinite; }
+  #heard { position: fixed; left: 50%; bottom: 12%; transform: translateX(-50%); max-width: 60vw; opacity: 0;
+           font: 500 16px/1.35 system-ui, sans-serif; color: #fff; text-shadow: 0 1px 3px #000; text-align: center;
+           transition: opacity .25s; }
+  #heard.show { opacity: 1; }
+  @keyframes pulse { 50% { opacity: .35; } }
+</style>
+</head>
+<body>
+<div id="mic">Falando…</div>
+<div id="heard"></div>
+<script src="voice.js"></script>
+</body>
+</html>
