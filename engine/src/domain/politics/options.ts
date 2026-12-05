@@ -3,7 +3,8 @@
 // banco, dentro da transação da avaliação (sob a advisory `dir:world`). Quem escolhe (regra ou, na
 // DIR-03, o LLM) só aponta o id de uma delas. DIR-01: N1 e N2 e os atos de apoio (POL_POSITION,
 // POL_LOBBY entre NPCs e ao governador, POL_COLLECT e POL_TIP). DIR-02: POL_PROPOSE_BILL e POL_LEAK
-// (N2), POL_THREATEN e POL_BETRAY (N3).
+// (N2), POL_THREATEN e POL_BETRAY (N3). DIR-04: POL_CONSPIRE (N4) e o POL_TIP de quem recusou o
+// convite da conspiração.
 import type { PoolClient } from '../../db.js';
 import { openBillsOf } from '../government/bills.js';
 import type { GovernorContact } from '../government/briefing.js';
@@ -24,6 +25,7 @@ import { sentSubjects } from '../government/proactive.js';
 import { readTone } from '../relations/repository.js';
 import { hash32, stableUuid } from '../population/random.js';
 import { DIR_FORMULA } from './config.js';
+import { ACTIVE_CONSPIRACY, CONSPIRACY_MEMORY_PREDICATE, conspiracyInvitees, conspiracyRoom } from './conspiracy.js';
 import { counterEffect, counterTitle } from './counter.js';
 import { directionOf, stanceOf, tierOf, type ActStance, type ActTier, type PolKind } from './rules.js';
 import { politicalHolders, type DirectorDeps, type Holder, type Participation, type TriggerFacts } from './select.js';
@@ -227,7 +229,7 @@ async function collectOption(i: OptionInput): Promise<DirOption | null> {
  */
 async function tipOption(i: OptionInput): Promise<DirOption | null> {
   const t = i.facts.trigger;
-  if (t.kind !== 'act' || !i.facts.forced.includes(i.actor.citizen_id)) return null;
+  if (t.kind !== 'act' || t.detail.act_kind === 'POL_CONSPIRE' || !i.facts.forced.includes(i.actor.citizen_id)) return null;
   if (i.governor?.kind !== 'player' || !i.governor.citizen_id) return null;
   if (i.part.band !== 'good' && i.part.band !== 'admired') return null;
   const source = String(t.detail.act_id);
@@ -239,6 +241,35 @@ async function tipOption(i: OptionInput): Promise<DirOption | null> {
     bill_id: i.facts.bill?.id ?? null,
     params: { source_act: source, lobbyist: rows[0].actor, ...(i.facts.bill ? { bill_number: i.facts.bill.number, bill_id: i.facts.bill.id } : {}) },
     summary: 'avisar o governador, pela assessoria, do pedido de votos contra ele',
+  });
+}
+
+/**
+ * POL_TIP da conspiração (§6.4, DIR-T18): um aliado do governador (relação good ou admired) que
+ * SABE da conspiração (memória `told_by` do convite que recusou, predicado `dir_conspiracy`) avisa
+ * o governador pela assessoria em qualquer avaliação seguinte, enquanto a conspiração está ativa. Ele
+ * sabe quem é: o texto cita o líder. Um aviso por convite.
+ */
+async function conspiracyTipOption(i: OptionInput): Promise<DirOption | null> {
+  if (i.governor?.kind !== 'player' || !i.governor.citizen_id) return null;
+  if (i.part.band !== 'good' && i.part.band !== 'admired') return null;
+  const { rows } = await i.client.query<{ act_id: string; leader: string; conspiracy_id: string }>(
+    `SELECT a.id AS act_id, k.leader_citizen_id AS leader, k.id AS conspiracy_id
+       FROM memories m
+       JOIN political_acts a ON 'dir:' || a.id = m.caused_by AND a.kind = 'POL_CONSPIRE'
+       JOIN conspiracies k ON k.formed_by_act = a.id AND k.status = ANY($3::text[]) AND k.target_ref = 'citizen:' || $2
+      WHERE m.citizen_id = $1 AND m.predicate = $4 AND split_part(m.source, ':', 1) = 'told_by' AND NOT m.archived
+        AND NOT EXISTS (SELECT 1 FROM political_acts p WHERE p.kind = 'POL_TIP' AND p.option->'params'->>'source_act' = a.id::text)
+      ORDER BY a.virtual_time DESC, a.id LIMIT 1`,
+    [i.actor.citizen_id, i.governor.citizen_id, ACTIVE_CONSPIRACY, CONSPIRACY_MEMORY_PREDICATE],
+  );
+  const r = rows[0];
+  if (!r) return null;
+  return option(i, 'POL_TIP', `act:${r.act_id}`, 'support', 1, {
+    target_ref: `citizen:${i.governor.citizen_id}`,
+    bill_id: null,
+    params: { variant: 'conspiracy', source_act: r.act_id, lobbyist: r.leader, conspiracy_id: r.conspiracy_id },
+    summary: 'avisar o governador, pela assessoria, de que há uma conspiração contra ele',
   });
 }
 
@@ -463,6 +494,31 @@ async function betrayOptions(i: OptionInput): Promise<DirOption[]> {
   return out;
 }
 
+// ---------------------------------------------------------------------------------------------
+// DIR-04: conspirar (N4)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * POL_CONSPIRE (§6.1): N4 hostil, contra o governador jogador. Exige pelo menos um outro titular com
+ * `Nh ≥ 450` na última avaliação para convidar (até `LW_DIR_CONSPIRACY_INVITES`), nenhuma
+ * conspiração ativa no mundo (o que cobre a do próprio ator) e a última com mais de
+ * `LW_DIR_CONSPIRACY_GAP_D` dias virtuais (§19: uma a cada 8 semanas).
+ */
+async function conspireOption(i: OptionInput): Promise<DirOption | null> {
+  const gov = i.governor?.kind === 'player' ? i.governor.citizen_id : null;
+  if (!gov || !allowed(i, 'hostile', 4)) return null;
+  if ((await conspiracyRoom(i.client, i.deps.cfg, i.at)) !== 'ok') return null;
+  const invitees = await conspiracyInvitees(i.client, i.deps.cfg, i.actor.citizen_id, gov);
+  if (invitees.length === 0) return null;
+  const targets = invitees.map((v) => v.holder.citizen_id);
+  return option(i, 'POL_CONSPIRE', `citizen:${gov}`, 'hostile', 4, {
+    target_ref: `citizen:${gov}`,
+    bill_id: null,
+    params: { targets, target_names: invitees.map((v) => v.holder.name), invitee_nets: invitees.map((v) => v.net), invitee_evaluations: invitees.map((v) => v.evaluation_seq) },
+    summary: 'chamar outros titulares para uma conspiração contra o governador',
+  });
+}
+
 /** As opções válidas, na ordem fixa do catálogo (NOOP sempre existe e não entra na lista). */
 export async function buildOptions(i: OptionInput): Promise<DirOption[]> {
   const out: DirOption[] = [];
@@ -477,7 +533,11 @@ export async function buildOptions(i: OptionInput): Promise<DirOption[]> {
   if (leak) out.push(leak);
   out.push(...(await threatenOptions(i)));
   out.push(...(await betrayOptions(i)));
+  const conspire = await conspireOption(i);
+  if (conspire) out.push(conspire);
   const tip = await tipOption(i);
   if (tip) out.push(tip);
+  const ctip = await conspiracyTipOption(i);
+  if (ctip) out.push(ctip);
   return out;
 }

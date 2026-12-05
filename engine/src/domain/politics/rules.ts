@@ -92,10 +92,11 @@ export function supportLevel(Y: number): number {
  * Chance (por mil) de subir ao nível k (§5.3): N1 e N2 sempre; N3 min(600, (Nh − 450) × 2);
  * N4 min(300, Nh − 650); N5 min(teto × 1000, (Nh − 850) × 2).
  */
-export function chanceMilli(k: number, net: number, attackCapMilli = 200): number {
+export function chanceMilli(k: number, net: number, attackCapMilli = 200, conspireBonusMilli = 0): number {
   if (k <= 2) return 1000;
   if (k === 3) return clamp(Math.min(600, (net - 450) * 2), 0, 1000);
-  if (k === 4) return clamp(Math.min(300, net - 650), 0, 1000);
+  // N4 (conspirar): o vice soma o peso da ambição (§6.1), só com Nh no limiar.
+  if (k === 4) return net < 650 ? 0 : clamp(Math.min(300, net - 650) + conspireBonusMilli, 0, 1000);
   return clamp(Math.min(attackCapMilli, (net - 850) * 2), 0, 1000);
 }
 
@@ -131,7 +132,8 @@ const DAY = 24 * HOUR;
  * - sobe um nível se Nh alcança o limiar do próximo, o nível atual já durou `stepDwellH` horas
  *   virtuais e o sorteio daquele nível (feito uma vez por campanha e reusado) passa;
  * - no nível 0, com Nh abaixo do limiar do N1 menos a histerese por `closeAfterD` dias, fecha.
- * O teto da fatia (`DIR_FORMULA.maxLevel`) limita a subida.
+ * O teto da fatia (`DIR_FORMULA.maxLevel`) limita a subida. `conspireBonusMilli` é o peso da ambição do
+ * vice no sorteio do N4 (`ambitionBonus`); 0 para os outros.
  */
 export function stepCampaign(
   cur: CampaignState | null,
@@ -140,6 +142,7 @@ export function stepCampaign(
   cfg: Pick<DirectorConfig, 'stepDwellH' | 'hysteresis'>,
   roll: (level: number) => number,
   maxLevel: number = DIR_FORMULA.maxLevel,
+  conspireBonusMilli = 0,
 ): CampaignResult {
   const T = DIR_FORMULA.thresholds;
   if (!cur) {
@@ -164,7 +167,7 @@ export function stepCampaign(
   if (next <= Math.min(5, maxLevel) && net >= T[next - 1]! && dwellOk) {
     const stored = cur.rolls[String(next)];
     const milli = stored ?? roll(next);
-    const chance = chanceMilli(next, net);
+    const chance = chanceMilli(next, net, undefined, conspireBonusMilli);
     const rolls = stored === undefined ? { ...cur.rolls, [String(next)]: milli } : cur.rolls;
     if (milli < chance) {
       return { state: { ...cur, level: next, level_since: now, low_since: null, rolls }, step: 'up', roll: { level: next, milli, chance } };
@@ -172,6 +175,12 @@ export function stepCampaign(
     return { state: { ...cur, rolls, low_since: null }, step: 'roll_failed', roll: { level: next, milli, chance } };
   }
   return { state: { ...cur, low_since: k === 0 ? cur.low_since : null }, step: 'hold' };
+}
+
+/** Peso da ambição no sorteio do N4 (§5.1, §6.1): só o vice; trunc(conspireAmb × amb / 1000) por mil. */
+export function ambitionBonus(officeKind: string, ambition: number): number {
+  if (officeKind !== 'vice_governor') return 0;
+  return tdiv(DIR_FORMULA.conspireAmb * clamp(ambition, 0, 1000), 1000);
 }
 
 /** Faixa das métricas (§11) pelo lado e o nível do ato. */

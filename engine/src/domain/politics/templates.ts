@@ -180,3 +180,30 @@ export function betrayVoteText(actor: Holder, position: 'yes' | 'no' | 'abstain'
   const how = position === 'yes' ? 'votar sim' : position === 'no' ? 'votar não' : 'se abster';
   return `${cap(roleOf(actor))} ${actor.name} rompeu o acordo com ${governorRef(honorific)} de ${how} no ${pl(bill)}.`;
 }
+
+// ---------------------------------------------------------------------------------------------
+// DIR-04: conspiração e avisos
+// ---------------------------------------------------------------------------------------------
+
+/** O ato de conspirar (texto do ato; não vai a ninguém e não vira fato público). */
+export function conspireText(actor: Holder, invitees: readonly Pick<Holder, 'name'>[], honorific: string): string {
+  return `${cap(roleOf(actor))} ${actor.name} chamou ${invitees.map((t) => t.name).join(' e ')} para uma conspiração contra ${governorRef(honorific)}.`;
+}
+
+/** A memória de quem recusou o convite (primeira pessoa; fonte told_by do líder). */
+export function conspiracyRefusalText(leader: Pick<Holder, 'name' | 'office_kind' | 'sex'>, honorific: string): string {
+  return `${cap(roleOf(leader))} ${leader.name} me chamou para uma conspiração contra ${governorRef(honorific)}. Eu recusei.`;
+}
+
+/** O boato do aliado que recusou o convite, repassado pelo vice (gov_briefing `dir:<ato>`). Ele sabe quem é. */
+export function conspiracyTipText(tipper: Holder, leader: Pick<Holder, 'name' | 'office_kind' | 'sex'>, honorific: string): string {
+  return `${cap(roleOf(tipper))} ${tipper.name} me contou que ${roleOf(leader)} ${leader.name} está chamando gente para uma conspiração contra ${sir(honorific)}. Achei que ${sir(honorific)} devia saber.`;
+}
+
+/**
+ * O aviso de inteligência do chefe da segurança (`gov_security`, §6.4). Do mundo, sem nome de ninguém:
+ * a segurança não sabe quem é.
+ */
+export function intelWarningSms(honorific: string): string {
+  return `${honorific}, temos informação de que um grupo quer atentar contra ${sir(honorific)} nos próximos dias. Evite sair sem a escolta.`;
+}

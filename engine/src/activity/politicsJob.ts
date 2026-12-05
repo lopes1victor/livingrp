@@ -1,5 +1,5 @@
 import type { Logger } from 'pino';
-import { enqueueCommand } from '../commands/outbox.js';
+import { enqueueCommand, type EnqueueInput } from '../commands/outbox.js';
 import { withTransaction, type Pool, type PoolClient } from '../db.js';
 import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
 import { governorContact } from '../domain/government/briefing.js';
@@ -7,7 +7,22 @@ import { governorNow } from '../domain/government/vote.js';
 import { stableUuid } from '../domain/population/random.js';
 import { actText, applyAct, lockActCitizens } from '../domain/politics/apply.js';
 import { buildOptions, type DirOption } from '../domain/politics/options.js';
-import { chooseByRules, motive, rollMilli, sideOf, stepCampaign, supportLevel } from '../domain/politics/rules.js';
+import { DIR_FORMULA } from '../domain/politics/config.js';
+import {
+  abortConspiracy,
+  ambitionOf,
+  applyInvite,
+  decideInvite,
+  expireForming,
+  formingExpired,
+  inviteOf,
+  ledConspiracy,
+  pendingWarning,
+  shouldAbort,
+  standingBasis,
+  warningLockIds,
+} from '../domain/politics/conspiracy.js';
+import { ambitionBonus, chooseByRules, motive, rollMilli, sideOf, stepCampaign, supportLevel } from '../domain/politics/rules.js';
 import {
   loadTriggerFacts,
   participationOf,
@@ -18,7 +33,7 @@ import {
   type TriggerRow,
 } from '../domain/politics/select.js';
 import { countActs, DIR_WORLD_LOCK, ensureDirRulesVersion, lastDirectorSmsAt, openCampaign, saveCampaign } from '../domain/politics/store.js';
-import { currentTemperament, readTone } from '../domain/relations/repository.js';
+import { currentTemperament, lockCitizens, readTone } from '../domain/relations/repository.js';
 import type { JobRow } from './jobs.js';
 import { uuidv5, validatePlan, type ProposedIntent } from './plan.js';
 import { getActivity } from './store.js';
@@ -37,6 +52,12 @@ import type { LeaseLost as LeaseLostT } from './worker.js';
  *   (sorteio guardado), opções válidas, tetos, escolha pela regra, Validator em modo plan com as
  *   opções oferecidas (R19) → political_evaluations, political_acts, agent_decisions (channel
  *   'plan', parser 'rules', sem solicitante) e os efeitos do ato. O SMS sai por último.
+ *
+ * DIR-04 (conspiração): o gatilho `act:<POL_CONSPIRE>` é o convite; a avaliação do convidado é a
+ *   resposta (sem opções; aceita ou recusa pela regra do §6.1, com a participação do último fato
+ *   que ele avaliou). O líder cujo Nh cai abaixo do N4 menos a histerese aborta a conspiração
+ *   (DIR-T05). Toda avaliação confere o aviso de inteligência pendente da conspiração armada.
+ *   A conspiração é travada por id depois dos cidadãos e dos compromissos (passo 5 do §10).
  */
 
 /** Namespace fixo dos ids de `politics.eval_due` (uuidv5). Mudar quebra a idempotência. */
@@ -233,7 +254,12 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const governor = await governorNow(client);
       const govIsPlayer = governor?.kind === 'player' && governor.citizen_id !== null;
       const contact = govIsPlayer ? await governorContact(client) : null;
-      const part = await participationOf(client, deps.politics, facts, actor, governor, at);
+      let part = await participationOf(client, deps.politics, facts, actor, governor, at);
+      // Convite de conspiração: não é fato novo sobre o governador; a conta usa a participação do
+      // último fato que o convidado avaliou (§6.1, "pela mesma conta").
+      const invite = await inviteOf(client, trigger, citizen);
+      const basis = invite ? await standingBasis(client, citizen) : null;
+      if (basis) part = { ...part, D: basis.D, G: basis.G };
       const tone = governor?.citizen_id ? await readTone(client, rel, citizen, governor.citizen_id, at) : NEUTRAL_TONE;
       const temper = await currentTemperament(client, citizen, rel.rules.temperamentVersion);
       const rec = (await client.query('SELECT 1 FROM custody WHERE citizen_id = $1 LIMIT 1', [citizen])).rowCount ? 1 : 0;
@@ -241,6 +267,8 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const m = motive({ D: part.D, G: part.G, R: part.R, grudge: tone.grudge, anger: tone.anger, temper: temper.temper, warmth: temper.warmth, loyalty: temper.loyalty, same, rec });
       const side = sideOf(m);
 
+      // O vice soma a ambição ao sorteio do N4 (§6.1).
+      const ambBonus = actor.office_kind === 'vice_governor' ? ambitionBonus(actor.office_kind, await ambitionOf(client, citizen)) : 0;
       // Escada da campanha contra o governador jogador (§5.3): um passo por avaliação.
       // O passo é só conta aqui; a campanha é gravada depois das travas (persistCampaign).
       let campaignId: string | null = null;
@@ -251,7 +279,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         const targetRef = `citizen:${governor!.citizen_id}`;
         const cur = await openCampaign(client, citizen, targetRef);
         const id = cur?.id ?? stableUuid(`dir:campaign:${citizen}:${trigger.source_key}`);
-        const s = stepCampaign(cur, m.Nh, at, cfg, (k) => rollMilli(gov.worldSeed, id, k));
+        const s = stepCampaign(cur, m.Nh, at, cfg, (k) => rollMilli(gov.worldSeed, id, k), undefined, ambBonus);
         step = s;
         campaignId = cur || s.state ? id : null;
         hostileLevel = s.state?.level ?? 0;
@@ -263,7 +291,21 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const lastSms = contact ? await lastDirectorSmsAt(client, contact.citizen_id) : null;
       const smsOk = contact !== null && (!lastSms || now.getTime() - lastSms.getTime() >= cfg.msgIntervalS * 1000);
 
-      const offered = await buildOptions({ client, deps: deps.politics, facts, actor, part, governor, contact, side, hostileLevel, supportLevel: supLevel, smsOk, at, evalKey });
+      // A resposta ao convite é a avaliação inteira (nenhuma opção). O líder que perdeu o motivo num
+      // fato novo (não num ato de outro NPC) aborta a conspiração (DIR-T05).
+      const inviteDecision = invite
+        ? decideInvite({
+            net: m.Nh,
+            trust: (await readTone(client, rel, citizen, invite.conspiracy.leader_citizen_id, at)).trust,
+            active: (invite.conspiracy.status === 'forming' && !formingExpired(invite.conspiracy, cfg, at)) || invite.conspiracy.status === 'armed',
+            governorIsPlayer: govIsPlayer && invite.conspiracy.target_ref === `citizen:${governor!.citizen_id}`,
+          })
+        : null;
+      const led = trigger.kind !== 'act' ? await ledConspiracy(client, citizen) : null;
+      const abort = led && shouldAbort(m.Nh, cfg) ? led : null;
+      const offered = invite
+        ? []
+        : await buildOptions({ client, deps: deps.politics, facts, actor, part, governor, contact, side, hostileLevel, supportLevel: supLevel, smsOk, at, evalKey });
       const counts = await countActs(client, at);
       const inputs = {
         trigger: { source_key: trigger.source_key, kind: trigger.kind, stake: trigger.stake },
@@ -287,6 +329,11 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         roll: step?.roll ?? null,
         sms_ok: smsOk,
         counts,
+        ...(ambBonus > 0 ? { conspire_bonus: ambBonus } : {}),
+        ...(invite
+          ? { invite: { act_id: invite.act_id, conspiracy_id: invite.conspiracy.id, basis_seq: basis?.evaluation_seq ?? null, decision: inviteDecision!.accept ? 'accept' : 'refuse', reason: inviteDecision!.reason } }
+          : {}),
+        ...(abort ? { conspiracy_abort: { conspiracy_id: abort.id, threshold: DIR_FORMULA.thresholds[3]! - cfg.hysteresis } } : {}),
       };
       const base = { inputs, options: offered, h: m.H, y: m.Y, net: m.Nh, level: hostileLevel, roll: step?.roll?.milli ?? null, campaign: campaignId };
 
@@ -299,10 +346,71 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         options = offered.filter((o) => o.stance !== 'hostile');
         if (options.length === 0 && offered.length > 0) blocked = 'hostile_per_day';
       }
+      // R2: quando um aviso de inteligência pode sair nesta avaliação, o governador e o chefe da
+      // segurança (FKs de npc_proactive_messages) entram no passo 2, junto com o ator.
+      const warnLock = await warningLockIds(client, { contact, accepting: inviteDecision?.accept === true });
+      // Passo 2 do §10 quando não há ato: o convidado e o líder (resposta ao convite) ou o líder
+      // (aborto), mais o governador e o chefe quando o aviso pode sair.
+      const lockNonAct = async () => {
+        if (invite) await lockCitizens(client, [citizen, invite.conspiracy.leader_citizen_id, ...warnLock]);
+        else if (abort || warnLock.length > 0) await lockCitizens(client, [citizen, ...warnLock]);
+      };
+      // Passo 5 do §10: a conspiração, por id, depois dos cidadãos e dos compromissos.
+      const conspiracySteps = async (seq: number): Promise<{ sms: EnqueueInput<'phone.send_message'>[]; extra: Record<string, unknown> }> => {
+        const sms: EnqueueInput<'phone.send_message'>[] = [];
+        const extra: Record<string, unknown> = {};
+        let armedNow = false;
+        // R3: a conspiração `forming` vencida (ninguém aceitou no prazo) é encerrada antes do convite.
+        const expired = await expireForming(client, { cfg, at, causedBy, evaluationSeq: seq });
+        if (expired) extra.expired = expired;
+        if (invite && inviteDecision) {
+          // O tratamento sai do cadastro (a memória de quem recusa não exige o governador online).
+          const govSex = governor?.citizen_id
+            ? ((await client.query<{ sex: 'f' | 'm' | null }>('SELECT sex FROM citizens WHERE id = $1', [governor.citizen_id])).rows[0]?.sex ?? null)
+            : null;
+          const r = await applyInvite(client, {
+            cfg,
+            rel,
+            invite,
+            invitee: actor,
+            decision: inviteDecision,
+            governor: { citizen_id: governor?.citizen_id ?? '', mandate_id: governor?.mandate_id ?? '', sex: govSex },
+            contact,
+            evaluationSeq: seq,
+            eventId,
+            at,
+            now,
+          });
+          if (r.warning) sms.push(r.warning);
+          armedNow = r.armed;
+          Object.assign(extra, { invite: inviteDecision.reason, joined: r.joined, armed: r.armed, bloc: r.commitments.length, ...(r.aborted ? { aborted: true } : {}) });
+        }
+        if (abort) {
+          const ok = await abortConspiracy(client, {
+            conspiracyId: abort.id,
+            reason: 'motive_dropped',
+            detail: { evaluation_seq: seq, net: m.Nh, threshold: DIR_FORMULA.thresholds[3]! - cfg.hysteresis },
+            at,
+            causedBy,
+          });
+          extra.aborted = ok;
+        }
+        // Só com o governador e o chefe já travados (warnLock): nenhuma FK de cidadão depois do passo 2.
+        if (!armedNow && warnLock.length > 0) {
+          const w = await pendingWarning(client, { cfg, contact, at, now });
+          if (w) sms.push(w);
+        }
+        extra.warnings = sms.length;
+        return { sms, extra };
+      };
+
       if (blocked && offered.length > 0) {
+        await lockNonAct();
         await persistCampaign();
-        await record({ ...base, result: 'blocked_limit', reason: blocked });
-        return close('blocked_limit', { reason: blocked });
+        const seq = await record({ ...base, result: 'blocked_limit', reason: blocked });
+        const cs = await conspiracySteps(seq);
+        for (const s of cs.sms) await enqueueCommand(client, s);
+        return close('blocked_limit', { reason: blocked, ...cs.extra });
       }
 
       const chosen = (deps.politics.choose ?? chooseByRules)(options);
@@ -310,7 +418,8 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const decision = validatePlan([intent], options);
       const acting = chosen !== null && decision.outcome === 'accept';
       // Passo 2 do §10 antes de qualquer escrita com FK no ator (campanha, avaliação, decisão, ato).
-      if (acting) await lockActCitizens(client, chosen, citizen);
+      if (acting) await lockActCitizens(client, chosen, citizen, warnLock);
+      else await lockNonAct();
       await persistCampaign();
       const seq = await record({ ...base, result: chosen && decision.outcome === 'accept' ? 'act' : 'noop', ...(decision.outcome === 'decline' ? { reason: decision.reasons.join(',') } : {}) });
       await client.query(
@@ -319,7 +428,11 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
          ON CONFLICT (inbound_event_id) DO NOTHING`,
         [eventId, citizen, JSON.stringify(decision.outcome === 'decline' ? [intent] : decision.intents), decision.outcome, decision.reasons, at],
       );
-      if (!acting) return close('noop', { options: offered.length });
+      if (!acting) {
+        const cs = await conspiracySteps(seq);
+        for (const s of cs.sms) await enqueueCommand(client, s);
+        return close('noop', { options: offered.length, ...cs.extra });
+      }
 
       const actId = stableUuid(`dir:act:${evalKey}`);
       const ctx = { client, deps: deps.politics, option: chosen, actor, facts, contact, at };
@@ -330,9 +443,23 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         [actId, `dir:${seq}:act`, seq, citizen, chosen.kind, chosen.stance, chosen.tier, chosen.target_ref, chosen.bill_id, JSON.stringify(chosen), text, at, causedBy],
       );
       const effects = await applyAct({ ...ctx, actId, eventId, now }, text);
+      const cs = await conspiracySteps(seq);
       // A outbox por último: o INSERT segura a advisory da ordem até o COMMIT.
       if (effects.sms) await enqueueCommand(client, effects.sms);
-      return close('act', { act_id: actId, kind: chosen.kind, stance: chosen.stance, tier: chosen.tier, memories: effects.memories, lobby: effects.lobby, sms: effects.sms !== null, bill: effects.bill?.number ?? null, broken: effects.broken ?? null });
+      for (const s of cs.sms) await enqueueCommand(client, s);
+      return close('act', {
+        act_id: actId,
+        kind: chosen.kind,
+        stance: chosen.stance,
+        tier: chosen.tier,
+        memories: effects.memories,
+        lobby: effects.lobby,
+        sms: effects.sms !== null,
+        bill: effects.bill?.number ?? null,
+        broken: effects.broken ?? null,
+        conspiracy: effects.conspiracy ?? null,
+        ...cs.extra,
+      });
     }),
   );
 }
