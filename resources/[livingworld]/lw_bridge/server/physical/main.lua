@@ -457,6 +457,12 @@ end
 ---Quem está a pé (segurança da escolta ao lado do governador, policial da abordagem) volta ao
 ---volante antes de a saída seguir dirigindo (modules/physical/recall.lua). true = sentou; false =
 ---desistiu do carro e saiu andando ('wander_foot'); nil = job encerrado.
+local function clear_seat(entry)
+    if Spawn.exists(entry.ped) and Entity(entry.ped).state['lw:seat'] ~= nil then
+        Entity(entry.ped).state:set('lw:seat', nil, true)
+    end
+end
+
 local function recall_on_foot(entry, job)
     if not entry.on_foot then return true end
     local r = Recall.new(GetGameTimer())
@@ -465,9 +471,15 @@ local function recall_on_foot(entry, job)
         local seated = Spawn.exists(entry.ped) and Spawn.exists(entry.veh) and GetPedInVehicleSeat(entry.veh, -1) == entry.ped
         local unseen = nil
         if not seated and Spawn.exists(entry.ped) and Spawn.exists(entry.veh) and r:wants_view(now) then
+            -- o mesmo critério do apagamento: longe de jogadores E fora da vista (o cone da câmera
+            -- sozinho deixaria o segurança sumir para dentro do carro a 2 m de alguém de costas)
             local points = watch_points(entry, Spawn.snapshot(entry.ped, entry.veh))
-            unseen = not Vanish.any_seen(points, function(pt) return visible_to_someone(entry, pt) end)
-            if stale(job) then return nil end
+            unseen = Vanish.all_far(points, function(pt) return not nobody_near(entry, pt) end)
+                and not Vanish.any_seen(points, function(pt) return visible_to_someone(entry, pt) end)
+            if stale(job) then
+                clear_seat(entry)
+                return nil
+            end
         end
         -- prazo do comando: desiste já (o laço da saída aplica o 'deadline')
         if job.cmd and deadline_passed(job) then r.t0 = now - Recall.GIVE_UP_MS end
@@ -478,20 +490,21 @@ local function recall_on_foot(entry, job)
             elseif a == 'seat' then
                 Entity(entry.ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(entry.veh), seat = -1 }, true)
             elseif a == 'wander_foot' then
+                -- sem o plano B pendurado: um cliente que receber o ped depois o sentaria ao volante
+                clear_seat(entry)
                 set_drive(entry, { op = 'wander_foot' })
             end
         end
         if outcome == 'seated' then
             entry.on_foot = nil
-            if Spawn.exists(entry.ped) and Entity(entry.ped).state['lw:seat'] ~= nil then
-                Entity(entry.ped).state:set('lw:seat', nil, true)
-            end
+            clear_seat(entry)
             return true
         elseif outcome == 'gave_up' then
             return false
         end
         Wait(500)
     end
+    clear_seat(entry)
     return nil
 end
 

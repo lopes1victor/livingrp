@@ -104,7 +104,8 @@ function M.run_escort(C, entry, job, p)
     local convoy = Convoy.new(nil, GetGameTimer())
     local ahead = p.position == 'ahead'
     -- o líder lê a formação pelas entradas em escorting (C.convoy_of): posição e vão deste carro
-    entry.convoy = { leader = p.leader_citizen_id, position = p.position or 'behind', gap = p.distance_m }
+    entry.convoy = { leader = p.leader_citizen_id, position = p.position or 'behind', gap = p.distance_m,
+        protect = p.protect_citizenid ~= nil }
     local last_plan = nil
     -- escolta renovada com o segurança a pé: ele continua ao lado do governador (sem republicar o comboio)
     local guard = p.protect_citizenid and Guard.new(GetGameTimer(), entry.on_foot == true) or nil

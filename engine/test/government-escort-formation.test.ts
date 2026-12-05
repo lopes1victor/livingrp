@@ -18,6 +18,7 @@ import { CommandOutbox, enqueueCommand, type EnqueueInput } from '../src/command
 import { withTransaction, type Pool } from '../src/db.js';
 import { getCitizen, positionXyzAt, type Xyz } from '../src/domain/citizens/index.js';
 import {
+  boardRetryS,
   bindPlayerGovernor,
   CHIEF_PHONE,
   ESCORT_POLICE_PED_MODEL,
@@ -284,11 +285,11 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
       expect.objectContaining({ slot: 0, kind: 'police', citizen_id: STAFF_IDS.pm1, vehicle_id: STAFF_IDS.pm1Vehicle, crew: [{ citizen_id: STAFF_IDS.pm2, seat: 0 }] }),
       expect.objectContaining({
         slot: 1, kind: 'suv', citizen_id: STAFF_IDS.guard1, vehicle_id: STAFF_IDS.guard1Vehicle,
-        crew: [{ citizen_id: STAFF_IDS.guard4, seat: 0 }, { citizen_id: STAFF_IDS.guard5, seat: 1 }],
+        crew: [{ citizen_id: STAFF_IDS.guard4, seat: 1 }, { citizen_id: STAFF_IDS.guard5, seat: 2 }],
       }),
       expect.objectContaining({
         slot: 2, kind: 'suv', citizen_id: STAFF_IDS.guard2, vehicle_id: STAFF_IDS.guard2Vehicle,
-        crew: [{ citizen_id: STAFF_IDS.guard6, seat: 0 }, { citizen_id: STAFF_IDS.guard7, seat: 1 }],
+        crew: [{ citizen_id: STAFF_IDS.guard6, seat: 1 }, { citizen_id: STAFF_IDS.guard7, seat: 2 }],
       }),
       expect.objectContaining({ slot: 3, kind: 'rider', citizen_id: STAFF_IDS.guard3, vehicle_id: null, crew: [] }),
     ]);
@@ -315,8 +316,8 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
     expect(front.payload).toMatchObject({
       ped_model: GUARD_PED_MODEL,
       crew: [
-        { citizen_id: STAFF_IDS.guard4, ped_model: GUARD_PED_MODEL, seat: 0 },
-        { citizen_id: STAFF_IDS.guard5, ped_model: GUARD_PED_MODEL, seat: 1 },
+        { citizen_id: STAFF_IDS.guard4, ped_model: GUARD_PED_MODEL, seat: 1 },
+        { citizen_id: STAFF_IDS.guard5, ped_model: GUARD_PED_MODEL, seat: 2 },
       ],
       coords: formationAnchor(at, 90, SPAWN_OFFSET_M[1]!),
     });
@@ -342,7 +343,19 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
     const [, , , rider2] = (await escortCommands(id)) as [Cmd, Cmd, Cmd, Cmd];
     expect(rider2).toMatchObject({ type: 'npc.materialize', payload: { board_citizen_id: CARLOS, board_seat: 0 } });
     expect(rider2.id).not.toBe(rider.id);
-    await outbox.report(rider2.id, { status: 'ok', data: { ped_net_id: 26, seat: 0 } });
+    // recusado de novo (o governador a bordo, carro à vista): a espera dobra (30 s, depois 60 s), em vez
+    // de repetir a cada ~45 s a corrida inteira
+    const wait = async () =>
+      Number((await pool.query('SELECT extract(epoch FROM retry_at - now())::float AS s FROM motorcade_members WHERE id = $1', [mem[3]!.id])).rows[0].s);
+    await outbox.report(rider2.id, { status: 'failed', detail: 'board_visible' });
+    expect(await wait()).toBeGreaterThan(58);
+    expect(await wait()).toBeLessThanOrEqual(60);
+    expect([0, 1, 2, 3, 4, 5].map(boardRetryS)).toEqual([30, 60, 120, 240, 300, 300]);
+    await pool.query('UPDATE motorcade_members SET retry_at = NULL WHERE id = $1', [mem[3]!.id]);
+    await tick();
+    const [, , , rider3] = (await escortCommands(id)) as [Cmd, Cmd, Cmd, Cmd];
+    expect(rider3).toMatchObject({ type: 'npc.materialize', payload: { board_citizen_id: CARLOS, board_seat: 0 } });
+    await outbox.report(rider3.id, { status: 'ok', data: { ped_net_id: 26, seat: 0 } });
 
     const follows = (await escortCommands(id)) as [Cmd, Cmd, Cmd, Cmd];
     expect(follows.map((c) => c.type)).toEqual(['npc.escort_follow', 'npc.escort_follow', 'npc.escort_follow', 'npc.materialize']);
@@ -384,7 +397,7 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
     // a única SUV vai atrás, com os dois seguranças sentados
     expect(mats[1].payload).toMatchObject({
       coords: formationAnchor(at, 90, SPAWN_OFFSET_M[2]!),
-      crew: [{ citizen_id: STAFF_IDS.guard4, seat: 0 }, { citizen_id: STAFF_IDS.guard5, seat: 1 }],
+      crew: [{ citizen_id: STAFF_IDS.guard4, seat: 1 }, { citizen_id: STAFF_IDS.guard5, seat: 2 }],
     });
     for (const c of mats) await outbox.report(c.id, { status: 'ok', data: { ped_net_id: 30 } });
     const f = (await escortCommands(id)) as [Cmd, Cmd, Cmd];

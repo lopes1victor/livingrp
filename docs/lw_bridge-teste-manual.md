@@ -283,7 +283,7 @@ Motor: o mesmo de 3.v item 8 (`LW_GOV_ENABLED`, `LW_GOV_ESCORT_ENABLED`, `LW_GOV
 8. **Patrulha:** com a patrulha ligada, os PMs da escolta nunca aparecem numa viatura de patrulha nem numa operação da justiça.
 9. **Segurança a pé na dissolução:** com um segurança a pé ao seu lado, encerre a corrida ("pode ir embora") e fique olhando para ele: ele volta ao carro (pede de novo a cada 10 s); se você desviar o olhar dele e do carro, ele aparece sentado; se continuar olhando e ele não conseguir entrar em 60 s, sai andando pela calçada e o carro fica estacionado até sumir fora da vista. Em nenhum momento ele fica parado ao seu lado sem motivo. No log da ponte nada de `forced` antes de 600 s.
 10. **Reagrupamento espaçado:** um carro que ficou para trás (`escort_lost`) sai da vista e só nasce de novo depois de uns 10 s (20 s na 2ª vez, 30 s nas seguintes). Banco: `motorcade_members.retry_at` preenchido logo depois do `rejoin` em `motorcade_transitions`.
-11. **Banco:** `motorcade_members` com `kind` (`police` no slot 0, `suv` nos slots 1 e 2, `rider` no slot 3) e `motorcade_crew` com os ocupantes de cada carro (bancos 0 e 1 nas SUVs, banco 0 na viatura); `motorcade_transitions` com `police:crew:1`, `suv:crew:2`, `rider:crew:0`.
+11. **Banco:** `motorcade_members` com `kind` (`police` no slot 0, `suv` nos slots 1 e 2, `rider` no slot 3) e `motorcade_crew` com os ocupantes de cada carro (bancos 1 e 2, os traseiros, nas SUVs, com o carona da frente vazio; banco 0 na viatura); `motorcade_transitions` com `police:crew:1`, `suv:crew:2`, `rider:crew:0`.
 
 ### 3.z Reconhecimento do governador na rua (recognition)
 

@@ -26,8 +26,12 @@ export const FRONT_GAP_M = 12;
  * perto do ponto escondido do carro oficial (a ponte acha o nó escondido mais perto de cada âncora).
  */
 export const SPAWN_OFFSET_M: Record<number, number> = { 0: 40, 1: 20, 2: -20, 3: 0 };
-/** Bancos dos ocupantes (além do motorista). */
-export const CREW_SEATS: Record<MemberKind, number[]> = { police: [0], suv: [0, 1], rider: [] };
+/**
+ * Bancos dos ocupantes (além do motorista). SUV: os dois seguranças atrás (1 = traseiro esquerdo,
+ * 2 = traseiro direito), com o carona da frente vazio: descem direto para o cerco e a porta.
+ * Viatura: a cabo no carona (0).
+ */
+export const CREW_SEATS: Record<MemberKind, number[]> = { police: [0], suv: [1, 2], rider: [] };
 /** Banco do segurança no carro oficial (o governador vai atrás). */
 export const RIDER_SEAT = 0;
 

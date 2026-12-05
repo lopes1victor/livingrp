@@ -131,6 +131,15 @@ export function rejoinDelayS(previousRejoins: number): number {
 const REJOIN_DETAILS = new Set(['leader_gone', 'leader_not_materialized', 'escort_lost']);
 /** Fins de líder sumido: com o motorista ainda no jogo, o follow é reenviado antes de reagrupar. */
 const LEADER_MISSING = new Set(['leader_gone', 'leader_not_materialized']);
+/**
+ * Espera (s reais) antes de o segurança do carro oficial tentar sentar de novo, pela quantidade de
+ * recusas seguidas antes desta: 30, 60, 120, 240 e depois 300 s.
+ */
+export const ESCORT_BOARD_RETRY_S = 30;
+export const ESCORT_BOARD_RETRY_MAX_S = 300;
+export function boardRetryS(previousRefusals: number): number {
+  return Math.min(ESCORT_BOARD_RETRY_MAX_S, ESCORT_BOARD_RETRY_S * 2 ** Math.max(0, previousRefusals));
+}
 /** Segurança do carro oficial que não pôde nascer dentro dele agora (carro à vista, ainda não no mundo): tenta de novo. */
 const BOARD_RETRY = new Set(['board_visible', 'board_not_materialized', 'board_seat_taken']);
 const CITIZENID_RE = /^[A-Za-z0-9]{1,32}$/;
@@ -620,10 +629,19 @@ export class GovEscort implements TurnDelegation {
     switch (ctx.command.type) {
       case 'npc.materialize':
         if (mem.status !== 'materialize_sent') return;
-        if ((status === 'rejected' && detail === 'capacity') || BOARD_RETRY.has(detail ?? '')) {
+        if (status === 'rejected' && detail === 'capacity') {
           // Teto global da ponte (rede de segurança): o carro espera e tenta de novo, sem sair da comitiva.
           await this.setMember(ctx.client, m.id, mem, 'pending', null, 'bridge_capacity', cause, vt);
           await ctx.client.query(`UPDATE motorcade_members SET retry_at = now() + make_interval(secs => $2) WHERE id = $1`, [mem.id, ESCORT_CAPACITY_RETRY_S]);
+          break;
+        }
+        if (BOARD_RETRY.has(detail ?? '')) {
+          // O segurança do carro oficial não pôde sentar agora (o carro à vista, com o governador a
+          // bordo): tenta de novo com espera que dobra a cada recusa seguida (30, 60, 120, 240, 300 s),
+          // em vez de repetir a cada ~45 s a corrida inteira.
+          const delay = boardRetryS(await this.boardRefusals(ctx.client, mem.id));
+          await this.setMember(ctx.client, m.id, mem, 'pending', null, detail, cause, vt);
+          await ctx.client.query(`UPDATE motorcade_members SET retry_at = now() + make_interval(secs => $2) WHERE id = $1`, [mem.id, delay]);
           break;
         }
         await this.setMember(ctx.client, m.id, mem, status === 'ok' ? 'materialized' : 'gone', null, detail, cause, vt);
@@ -734,6 +752,17 @@ export class GovEscort implements TurnDelegation {
   }
 
   /** Quantas transições do membro tiveram este detalhe (renovações do comboio, reenvios do dematerialize). */
+  /** Recusas seguidas do embarque do segurança do carro oficial (desde a última vez que ele nasceu). */
+  private async boardRefusals(client: PoolClient, memberId: string): Promise<number> {
+    const r = await client.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM motorcade_transitions
+        WHERE member_id = $1 AND detail = ANY($2::text[])
+          AND id > coalesce((SELECT max(id) FROM motorcade_transitions WHERE member_id = $1 AND to_state = 'materialized'), 0)`,
+      [memberId, [...BOARD_RETRY]],
+    );
+    return r.rows[0]?.n ?? 0;
+  }
+
   private async countDetail(client: PoolClient, memberId: string, detail: string): Promise<number> {
     const r = await client.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM motorcade_transitions WHERE member_id = $1 AND detail = $2`,
