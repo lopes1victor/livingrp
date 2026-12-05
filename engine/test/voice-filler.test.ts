@@ -129,7 +129,7 @@ describe('banco de falas de espera', () => {
 
 describe('tipo da fala pela mensagem (R3)', () => {
   it('agradecimento e despedida só recebem reconhecimento; pergunta e pedido, pensamento; o primeiro contato, cumprimento', () => {
-    for (const t of ['obrigado!', 'valeu, brigadão', 'muito obrigada pela ajuda', 'tchau, até mais', 'falou, fui']) expect(isAckMessage(t), t).toBe(true);
+    for (const t of ['obrigado!', 'valeu, brigadão', 'muito obrigada pela ajuda', 'tchau, até mais', 'falou, tchau']) expect(isAckMessage(t), t).toBe(true);
     for (const t of ['preciso de uma carona', 'quanto custa a corrida?', 'oi Carlos, tudo bem?']) expect(isAckMessage(t), t).toBe(false);
     expect(fillerKindFor('oi Carlos', true)).toBe('greeting');
     expect(fillerKindFor('preciso de uma carona', false)).toBe('thinking');
@@ -896,6 +896,11 @@ describe('revisão delta: limpeza do cumprimento, reconhecimento e ordem', () =>
       'Salve o número do Carlos aí.',
       'E aí ele disse que não vinha.',
       'Oitenta reais é o preço.',
+      'As ordens, governador, já foram passadas à equipe.',
+      'Fala, governador, com o secretário amanhã.',
+      'Fala, chefe, que eu anoto.',
+      'Pois não, governador, preciso ver isso.',
+      'Salve, chefe, o número do Carlos.',
       'Ei você, venha cá.',
     ]) {
       expect(stripLeadingGreeting(t), t).toBe(t);
@@ -936,6 +941,10 @@ describe('revisão delta: limpeza do cumprimento, reconhecimento e ordem', () =>
       expect(fillerKindFor(t, false), t).toBe('ack');
     }
     expect(isAckMessage('')).toBe(false);
+    for (const x of ['até já', 'valeu pela carona']) expect(isAckMessage(x), x).toBe(true);
+    for (const x of ['fui governador', 'fui ao palácio']) expect(isAckMessage(x), x).toBe(false);
+    // aberturas esticadas e variantes
+    for (const [i, o] of [['Fala aí, governador. O que precisa?', 'O que precisa?'], ['Oiê! Tudo certo?', 'Tudo certo?'], ['Opaa, amigo! Diga.', 'Diga.'], ['Olááá! Pode entrar.', 'Pode entrar.'], ['Eaí, chefe! Quer carona?', 'Quer carona?']] as const) expect(stripLeadingGreeting(i), i).toBe(o);
   });
 
   it('BD2: as frases de reconhecimento não soam como concordância com o que vem depois', () => {

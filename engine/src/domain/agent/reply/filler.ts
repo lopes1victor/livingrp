@@ -230,13 +230,14 @@ export function fillerRegisterFor(input: { tone?: Tone | undefined; served?: boo
 // Agradecimento ou despedida: só quando a MENSAGEM INTEIRA é isso (curta). "O Carlos falou que você me leva",
 // "não sou obrigado a aceitar" e "agradeço se puder me levar" são pedidos e passam pela IA. As palavras são
 // conferidas na mensagem inteira (âncoras), então o fim de palavra com acento ("amanhã") não depende de \b.
-const ACK_CORE = String.raw`(?:(?:muito|mto|mt)\s+)?(?:valeu|obrigad[oa]|obrigad[aã]o|brigad[oa]|brigad[aã]o|tmj|agrade[cç]o)|tchau|adeus|flw|falou|fui|vou nessa|j[aá] vou|at[eé] (?:mais|logo|breve|amanh[aã]|depois)`;
-const ACK_FILL = String.raw`(?:e|mesmo|demais|viu|ok|pela ajuda|por tudo|de novo|chefe|governador[a]?|amigo|amiga|senhor[a]?)`;
+const ACK_CORE = String.raw`(?:(?:muito|mto|mt)\s+)?(?:valeu|obrigad[oa]|obrigad[aã]o|brigad[oa]|brigad[aã]o|tmj|agrade[cç]o)|tchau|adeus|flw|falou|vou nessa|j[aá] vou|at[eé] (?:mais|logo|breve|amanh[aã]|depois|j[aá])`;
+const ACK_FILL = String.raw`(?:e|mesmo|demais|viu|ok|pela ajuda|por tudo|de novo|pela carona|chefe|governador[a]?|amigo|amiga|senhor[a]?)`;
 const ACK_RE = new RegExp(String.raw`^(?:${ACK_FILL}\s+)*(?:${ACK_CORE})(?:\s+(?:${ACK_FILL}|${ACK_CORE}))*$`, 'u');
 
 /** Agradecimento ou despedida curta (a mensagem inteira): o NPC só reconhece, não "pensa". */
 export function isAckMessage(text: string): boolean {
   const t = text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+  if (t === 'fui') return true; // "fui" só sozinho ("fui governador" é história)
   return t.length > 0 && t.length <= 48 && t.split(' ').length <= 6 && ACK_RE.test(t);
 }
 
@@ -289,7 +290,9 @@ export interface FillerSpoken {
 // verbo ou conector ("Fala com o Roberto", "Pois não vou fazer isso", "Salve o número", "E aí ele disse"): a
 // abertura só sai quando vem seguida de pontuação ou do fim do texto, ou de um vocativo seguido de pontuação ou
 // do fim ("Fala, governador." sim; "Fala com" não). Na dúvida, não tira.
-const OPENER = String.raw`(?:oi+|ol[aá]|opa|e a[ií]|eae|fala|salve|ei|hey|hello|bom dia|boa tarde|boa noite|pois n[aã]o|[aà]s ordens)`;
+const OPENER = String.raw`(?:oi+[eê]?|ol[aá]+|opa+|e ?a[ií]|eae|fala(?: a[ií])?|salve|ei|hey|hello|bom dia|boa tarde|boa noite|pois n[aã]o|às ordens)`;
+// Aberturas que também são verbo ou conector: só saem quando o que sobra começa uma frase nova.
+const AMBIGUOUS_RE = /^(?:fala(?: a[ií])?|salve|pois n[aã]o|e ?a[ií]|eae)$/iu;
 const VOC1 = String.raw`(?:amigo|amiga|chefe|governador[a]?|senhor[a]?|cara|meu caro|companheiro|patr[aã]o)`;
 const PUNCT = String.raw`[,!.?…;:\-–]`;
 // o \b do JS é só ASCII ("Olá" não fecha com ele): o fim da palavra é um lookahead de letra
@@ -315,9 +318,16 @@ export function stripLeadingGreeting(text: string, already?: string): string {
     const v = p ? null : VOCATIVE_RE.exec(after);
     const hit = p ?? v;
     if (!hit) break; // "Pois não vou", "Fala com", "Salve o", "E aí ele": é conteúdo
-    rest = after.slice(hit[0].length);
-    const voc = VOCATIVE_RE.exec(rest); // "Opa, amigo! ..." / "Oi, senhor governador, ..."
-    if (voc) rest = rest.slice(voc[0].length);
+    let next = after.slice(hit[0].length);
+    let last = hit[0];
+    const voc = VOCATIVE_RE.exec(next); // "Opa, amigo! ..." / "Oi, senhor governador, ..."
+    if (voc) {
+      next = next.slice(voc[0].length);
+      last = voc[0];
+    }
+    // "Fala, governador, com o secretário" / "Fala, chefe, que eu anoto": a vírgula continua a frase.
+    if (AMBIGUOUS_RE.test(m[0].trim()) && next.trim() !== '' && !/[.!?…]/.test(last) && !/^\p{Lu}/u.test(next.trim())) break;
+    rest = next;
   }
   rest = rest.trim();
   if (rest === text.trim()) return text;
