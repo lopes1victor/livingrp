@@ -21,6 +21,7 @@ import {
   type PollHistory,
   type WeekFacts,
 } from './dashboard.js';
+import { crisisMarker, crisisTaxRefBps, TAX_BASE_CURVE, TAX_BASE_FLOOR_BPS, unresponsiveTaxBase } from './crisis.js';
 import { tdiv } from './math.js';
 import { AREAS, MUNICIPALITIES, POLL_BANDS, STATE_JURISDICTION, type Area, type GovOptions } from './options.js';
 import { statePopulation } from './seed.js';
@@ -487,6 +488,20 @@ const revenue: GovView = {
     const next = (tax: Tax): { next_rate_bps?: number; next_from?: string } =>
       latest && !cur.pending && latest.id !== cur.row.id && rateOf(latest, tax) !== rateOf(cur.row, tax) ? { next_rate_bps: rateOf(latest, tax), next_from: latest.valid_from_week } : {};
     const BASE: Record<Tax, string> = { income: 'Massa salarial', consumption: 'Consumo das famílias' };
+    // Modo crise (revisão do PR 113, B6): a base responde à alíquota. A tela recebe a curva (alíquota
+    // de referência, base sem resposta, curvatura e piso) e estima como o fechamento e o billsView.
+    const crisis = t && lastTax && law.fiscalCrisis ? await crisisMarker(client) : null;
+    const laffer = (tax: Tax) =>
+      crisis && t && lastTax
+        ? {
+            laffer: {
+              ref_bps: crisisTaxRefBps(tax),
+              base_cents: unresponsiveTaxBase(tax, tax === 'income' ? t.income_base : t.consumption_base, tax === 'income' ? t.income_bps : t.consumption_bps, lastTax.week, crisis.first_week),
+              curve: TAX_BASE_CURVE,
+              floor_bps: TAX_BASE_FLOOR_BPS,
+            },
+          }
+        : {};
     const items = TAXES.map((tax) => ({
       key: tax,
       label: TAX_LABEL[tax],
@@ -501,6 +516,7 @@ const revenue: GovView = {
             capped: tax === 'income' ? t.income_capped : t.consumption_capped,
           }
         : {}),
+      ...laffer(tax),
       ...avg4(weeks, (w) => w.tax?.[tax]),
       min_bps: law.taxMinBps,
       max_bps: law.taxMaxBps,

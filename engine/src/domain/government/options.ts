@@ -99,6 +99,11 @@ export interface GovOptions {
   worldSeed: string;
   /** Prazo do `appoint` depois do fechamento da votação (LW_COMMITMENT_DEFAULT_DEADLINE_H). */
   commitmentDeadlineH: number;
+  /**
+   * Estado quebrado (LW_GOV_FISCAL_CRISIS, roteiro v1 §10.1): com o marcador semeado, as semanas a
+   * partir da primeira da crise fecham com juros, contas a pagar, atrasos e revisão da nota.
+   */
+  fiscalCrisis: boolean;
 }
 
 export const DEFAULT_GOV_OPTIONS: GovOptions = {
@@ -118,6 +123,7 @@ export const DEFAULT_GOV_OPTIONS: GovOptions = {
   openBillsMax: 3,
   worldSeed: 'livingworld',
   commitmentDeadlineH: 72,
+  fiscalCrisis: false,
 };
 
 export function govOptions(over: Partial<GovOptions> = {}): GovOptions {
