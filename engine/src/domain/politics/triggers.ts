@@ -81,14 +81,15 @@ const SOURCES: Record<TriggerKind, string> = {
      ORDER BY c.deadline_virtual, c.id
      LIMIT $2::int
     ON CONFLICT (source_key) DO NOTHING`,
-  // Ato político anterior que atinge outro NPC: hoje, o lobby hostil ao governador (quem recebeu o
-  // pedido pode avisar o governador, §6.4).
+  // Ato político anterior que atinge outro NPC: o lobby hostil ao governador (quem recebeu o pedido
+  // pode avisar o governador, §6.4) e o convite da conspiração (o convidado responde, §6.1).
   act: `
     INSERT INTO political_triggers (source_key, kind, bill_id, detail, virtual_time, caused_by)
     SELECT 'act:' || a.id, 'act', a.bill_id, jsonb_build_object('act_id', a.id, 'act_kind', a.kind, 'targets', a.option->'params'->'targets'),
            a.virtual_time, 'dir:' || a.id
       FROM political_acts a
-     WHERE a.kind = 'POL_LOBBY' AND a.stance = 'hostile' AND jsonb_array_length(coalesce(a.option->'params'->'targets', '[]'::jsonb)) > 0
+     WHERE ((a.kind = 'POL_LOBBY' AND a.stance = 'hostile') OR a.kind = 'POL_CONSPIRE')
+       AND jsonb_array_length(coalesce(a.option->'params'->'targets', '[]'::jsonb)) > 0
        AND a.virtual_time <= $1::timestamptz AND a.virtual_time > $1::timestamptz - make_interval(hours => $3::int)
        AND NOT EXISTS (SELECT 1 FROM political_triggers t WHERE t.source_key = 'act:' || a.id)
      ORDER BY a.virtual_time, a.id

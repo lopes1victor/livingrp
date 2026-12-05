@@ -273,7 +273,7 @@ export async function collectMetrics(
   ]);
   // Diretor político (ADR 0015 §11): só contagens por rótulo fixo e a duração da avaliação; nenhum
   // id, nome, texto ou alvo.
-  const [dirTriggers, dirEvals, dirActs, dirChooser, dirDuration] = await Promise.all([
+  const [dirTriggers, dirEvals, dirActs, dirChooser, dirDuration, dirConspiracies] = await Promise.all([
     q<{ kind: string; n: string }>(`SELECT kind, count(*) AS n FROM political_triggers WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
     q<{ result: string; n: string }>(`SELECT result, count(*) AS n FROM political_evaluations WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
     q<{ tier: string; n: string }>(`SELECT tier, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
@@ -283,6 +283,8 @@ export async function collectMetrics(
          FROM political_evaluations WHERE ${win}`,
       [w],
     ),
+    // Conspirações ativas (DIR-04): só a contagem (no máximo 1 no mundo).
+    q<{ n: string }>(`SELECT count(*) AS n FROM conspiracies WHERE status IN ('forming', 'armed', 'contracted')`),
   ]);
 
   const rate = eventRates[0]!;
@@ -409,8 +411,7 @@ export async function collectMetrics(
       dir_acts_total: Object.fromEntries(dirActs.map((r) => [r.tier, num(r.n)])),
       dir_chooser_total: Object.fromEntries(dirChooser.map((r) => [r.chosen_by, num(r.n)])),
       dir_eval_duration_ms: { p50: Math.round(num(dirDuration[0]?.p50)), p95: Math.round(num(dirDuration[0]?.p95)) },
-      // Conspirações chegam na DIR-04.
-      dir_conspiracies_active: 0,
+      dir_conspiracies_active: num(dirConspiracies[0]?.n),
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {
