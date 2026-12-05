@@ -244,7 +244,7 @@ interface CarData {
   escort_tired?: boolean;
   /** P3: o último player.position dizia que o jogador estava num veículo. */
   in_vehicle?: boolean;
-  /** P3 terminou com a ida do carro concluída (o carro parou no desembarque). */
+  /** P3 terminou com o carro parado no desembarque e o jogador dentro (a ida em in_progress). */
   arrived_by_car?: boolean;
   /** P4: esperando o jogador descer do carro no desembarque. */
   dropoff?: boolean;
@@ -580,8 +580,10 @@ const p3Comboio: StepDef = {
     }
     if (t.kind !== 'tick') return null;
     const st = await taskStatus(env, d.drive_task_id);
-    if (st === 'completed') {
-      d.arrived_by_car = true;
+    // Na chegada a ida passa a in_progress com o jogador dentro; só vira completed quando ele desce
+    // (tasks/stateMachine: arrived -> in_progress; player_left_vehicle -> completed). Revisão do PR 116, B6.
+    if (st === 'in_progress' || st === 'completed') {
+      d.arrived_by_car = st === 'in_progress';
       return 'p4_legion';
     }
     if (t.elapsedS >= CONVOY_MAX_S) {
@@ -674,14 +676,16 @@ const p4Legion: StepDef = {
   resume: 'p2_embarcado',
   skip: 'p5_escadaria',
   async enter(env) {
-    await cancelCarTasks(env);
     const d = car(env);
     d.otavio_said = false;
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
-    // Chegou de carro (a ida terminou com ele dentro): a praça monta com ele sentado no carro parado no
+    // Chegou de carro (a ida chegou com ele dentro): a praça monta com ele sentado no carro parado no
     // desembarque, e o objetivo é descer (roteiro P4: "corte para o carro"). Senão (a pé, pulo, retomada),
     // aparece já fora do carro, no começo do corredor.
     const seated = env.via !== 'skip' && env.via !== 'resume' && d.arrived_by_car === true && d.in_vehicle !== false && !d.no_car;
+    // Sentado, a ida fica: cancelar desmaterializaria o carro com ele dentro. Ela termina sozinha quando ele
+    // desce (completed, e o carro vai embora fora da vista).
+    if (!seated) await cancelCarTasks(env);
     d.dropoff = seated;
     d.walk_at_s = 0;
     await legionOps(env, posse, seated ? null : arrivalOf(posse));
@@ -692,7 +696,7 @@ const p4Legion: StepDef = {
     const d = car(env);
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
     if (d.dropoff) {
-      const out = t.kind === 'position' && !t.inVehicle;
+      const out = (t.kind === 'position' && !t.inVehicle) || (t.kind === 'tick' && (await taskStatus(env, d.drive_task_id)) === 'completed');
       const late = t.kind === 'tick' && t.elapsedS >= DISMOUNT_WAIT_S;
       if (!out && !late) return null;
       d.dropoff = false;

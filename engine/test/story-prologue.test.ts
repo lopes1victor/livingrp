@@ -464,6 +464,24 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
   const pos = (coords: Xyz) => ingest('player.position', { citizenid: GOVERNOR, coords, heading: 0 }, b);
   const ageB = (seconds: number) => b.pool.query(`UPDATE story_runs SET step_entered_at = now() - make_interval(secs => $2) WHERE id = $1`, [runId, seconds]);
   const last = async () => (await scenes(runId, b)).at(-1)!;
+  /** A ida chegou ao desembarque com o jogador dentro: arrived -> in_progress (tasks/stateMachine). */
+  const driveArrived = (id: unknown) => b.pool.query(`UPDATE tasks SET status = 'in_progress', updated_at = now() WHERE id = $1`, [id]);
+  const driveStatus = async (id: unknown) => (await b.pool.query<{ status: string }>('SELECT status FROM tasks WHERE id = $1', [id])).rows[0]?.status;
+  /** O jogador desceu do carro: player_left_vehicle -> completed. */
+  const driveLeft = (id: unknown) => b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [id]);
+  /** Do restart ao comboio (P3), com o jogador no carro. */
+  const toConvoy = async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
+    runId = (await run(GOVERNOR, b))!.id;
+    await openingDone(0);
+    await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
+    const r = (await run(GOVERNOR, b))!;
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
+    await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0, in_vehicle_net_id: 77 }, b);
+    return r.data['drive_task_id'];
+  };
   /** A abertura do P1 rodou até o fim no cliente e o passo já durou o mínimo (B4 do PR 115). */
   const openingDone = async (seq: number) => {
     await sceneDone(runId, seq, b);
@@ -541,11 +559,15 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
   });
 
-  it('a ida termina: Legion Square com 60 na multidão (32/11/17), a vaia ao norte, os deputados por partido e o elenco', async () => {
+  it('a ida chega: Legion Square com 60 na multidão (32/11/17), a vaia ao norte, os deputados por partido e o elenco', async () => {
     const r = (await run(GOVERNOR, b))!;
-    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['drive_task_id']]);
+    const drive = r.data['drive_task_id'];
+    // B6 do PR 116: na chegada a ida fica in_progress com o jogador dentro (completed só quando ele desce)
+    await driveArrived(drive);
     await tick(b);
     expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    // sentado, a ida não é cancelada (cancelar desmaterializaria o carro com ele dentro)
+    expect(await driveStatus(drive)).toBe('in_progress');
     const s = await last();
     expect(s.step).toBe('p4_legion');
     // o payload passa no contrato (modelos, ids, limites)
@@ -611,6 +633,7 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     await tick(b);
     expect(await scenes(runId, b)).toHaveLength(n);
     // desceu: Roberto pela esquerda, a caminhada e o objetivo da escadaria (sem teleporte)
+    await driveLeft(drive);
     await pos(curbOfPosse(posse));
     const walk = await last();
     expect(walk.step).toBe('p4_legion');
@@ -727,19 +750,12 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
   });
 
   it('sem descer do carro no desembarque em 45 s, a tela escurece e o jogador aparece fora dele', async () => {
-    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
-    runId = (await run(GOVERNOR, b))!.id;
-    await openingDone(0);
-    await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
-    const r = (await run(GOVERNOR, b))!;
-    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);
-    await tick(b);
-    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
-    await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0, in_vehicle_net_id: 77 }, b);
-    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['drive_task_id']]);
+    const drive = await toConvoy();
+    await driveArrived(drive);
     await tick(b);
     expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
     expect(opsOf((await last()).ops, 'objective')[0]).toMatchObject({ text: 'Desça do carro' });
+    expect(await driveStatus(drive)).toBe('in_progress');
     const n = (await scenes(runId, b)).length;
     await ageB(DISMOUNT_WAIT_S - 5);
     await tick(b);
@@ -753,6 +769,31 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     // o Otávio conta a partir da descida, não da chegada
     await tick(b);
     expect(await scenes(runId, b)).toHaveLength(n + 1);
+  });
+
+  it('desceu do carro sem posição nova: a ida completed (player_left_vehicle) também libera a caminhada', async () => {
+    const drive = await toConvoy();
+    await driveArrived(drive);
+    await tick(b);
+    expect(opsOf((await last()).ops, 'objective')[0]).toMatchObject({ text: 'Desça do carro' });
+    const n = (await scenes(runId, b)).length;
+    await driveLeft(drive);
+    await tick(b);
+    const s = await last();
+    expect(await scenes(runId, b)).toHaveLength(n + 1);
+    expect(s.ops.map((o) => o.op)).toEqual(['line', 'walk', 'objective']);
+    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
+  });
+
+  it('a ida já completed no comboio (desceu antes da praça montar): aparece fora do carro, sem "Desça do carro"', async () => {
+    const drive = await toConvoy();
+    await driveLeft(drive);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    const s = await last();
+    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
+    expect(opsOf(s.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria' });
+    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
   });
 });
 
