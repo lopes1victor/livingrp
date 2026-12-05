@@ -98,6 +98,15 @@ function M.start(deps)
         reply(('pedido enviado: %s'):format(args[1]))
     end, true)
 
+    -- Criação do personagem (illenium-appearance): o cliente só começa a cena depois dela. Os dois eventos
+    -- são do próprio illenium (só a criação do primeiro personagem troca o routing bucket); aqui só escuta.
+    RegisterNetEvent('illenium-appearance:server:ChangeRoutingBucket', function()
+        TriggerClientEvent('lw_bridge:story:creating', source, true)
+    end)
+    RegisterNetEvent('illenium-appearance:server:ResetRoutingBucket', function()
+        TriggerClientEvent('lw_bridge:story:creating', source, false)
+    end)
+
     AddEventHandler('playerDropped', function()
         prompts:forget(source)
     end)

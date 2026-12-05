@@ -541,7 +541,10 @@ export const vehicleConditionSchema = z.object({
 // estado de história. Peds de cena são locais do cliente: nascem fora da vista (ou com a tela escura) e
 // somem quando o jogador não os vê.
 const sceneLine = (max: number) => bridgeText(max, { singleLine: true });
-export const SCENE_ANIMS = ['idle', 'guard', 'clap', 'boo', 'film', 'sign', 'talk', 'wait_car'] as const;
+// clap e sign comemoram; boo vaia (gesto e grito); protest vaia com placa na mão.
+export const SCENE_ANIMS = ['idle', 'guard', 'clap', 'boo', 'protest', 'film', 'sign', 'talk', 'wait_car'] as const;
+/** Cenários montados que a ponte conhece (objetos, carros parados e peds locais). */
+export const SCENE_KITS = ['posto_fechado', 'obra_parada', 'van_radio'] as const;
 export const SCENE_MAX_ACTORS = 80;
 export const sceneActorSchema = z.object({
   id: storyId,
@@ -554,8 +557,10 @@ export const sceneActorSchema = z.object({
 export const sceneOpSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('fade'), dir: z.enum(['out', 'in']), ms: z.number().int().min(0).max(10_000) }),
   z.object({ op: z.literal('teleport'), coords: coordsSchema, heading }),
-  // Roupa por preset (a ponte mapeia o preset em componentes do illenium-appearance e salva).
-  z.object({ op: z.literal('outfit'), preset: storyId }),
+  // Roupa por preset (a ponte mapeia o preset em componentes do illenium-appearance). backup: antes de
+  // trocar, guarda a roupa atual como outfit "Roupa anterior" e avisa o jogador; persist: grava a roupa nova
+  // na aparência do personagem (uma vez por tentativa; na retomada, só veste).
+  z.object({ op: z.literal('outfit'), preset: storyId, backup: z.boolean().optional(), persist: z.boolean().optional() }),
   // Objetivo na tela (texto curto) e, com coords, um marcador no mapa. null limpa.
   z.object({
     op: z.literal('objective'),
@@ -577,6 +582,25 @@ export const sceneOpSchema = z.discriminatedUnion('op', [
     options: z.array(z.object({ id: storyId, label: sceneLine(120) })).min(1).max(3),
   }),
   z.object({ op: z.literal('wait'), ms: z.number().int().min(0).max(30_000) }),
+  // Cenário montado num ponto (coords + heading) ou à frente do jogador, na beira da estrada (ahead_m;
+  // um dos dois). say: fala (legenda) quando o jogador passa perto. Some com clear pelo id.
+  z.object({
+    op: z.literal('set_piece'),
+    id: storyId,
+    kit: z.enum(SCENE_KITS),
+    coords: coordsSchema.optional(),
+    heading: heading.optional(),
+    ahead_m: z.number().min(40).max(400).optional(),
+    say: z.object({ name: sceneLine(64), text: bridgeText(300), tone: z.enum(SPEECH_TONES) }).optional(),
+  }),
+  // Densidade do ambiente (multiplicadores 0..1 por quadro) até a próxima ambient; 1 e 1 devolvem ao normal.
+  // clear: apaga pedestres e carros comuns (não os da cena nem os dos NPCs) num raio.
+  z.object({
+    op: z.literal('ambient'),
+    peds: z.number().min(0).max(1),
+    vehicles: z.number().min(0).max(1),
+    clear: z.object({ coords: coordsSchema, radius_m: z.number().min(1).max(200) }).optional(),
+  }),
 ]);
 export type SceneOp = z.infer<typeof sceneOpSchema>;
 export type SceneActor = z.infer<typeof sceneActorSchema>;
@@ -703,6 +727,8 @@ export const commandPayloadSchemas = {
     story: storyCode,
     run_id: z.uuid(),
     step: storyId,
+    // step_seq do passo: o cliente descarta a cena da mesma tentativa com seq menor que a última aceita.
+    seq: z.number().int().min(0),
     ops: z.array(sceneOpSchema).min(1).max(100),
   }),
 } as const;

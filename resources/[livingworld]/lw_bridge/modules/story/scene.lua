@@ -97,7 +97,9 @@ local PARSE = {
     end,
     outfit = function(o)
         if not is_id(o.preset) then return nil end
-        return { op = 'outfit', preset = o.preset }
+        if o.backup ~= nil and type(o.backup) ~= 'boolean' then return nil end
+        if o.persist ~= nil and type(o.persist) ~= 'boolean' then return nil end
+        return { op = 'outfit', preset = o.preset, backup = o.backup == true, persist = o.persist == true }
     end,
     objective = function(o)
         local out = { op = 'objective' }
@@ -174,17 +176,52 @@ local PARSE = {
         if not int_in(o.ms, 0, 30000) then return nil end
         return { op = 'wait', ms = math.floor(o.ms) }
     end,
+    -- Cenário montado (posto, obra, van): num ponto (coords + heading) ou à frente do jogador (ahead_m).
+    set_piece = function(o)
+        if not is_id(o.id) or Actors.KITS[o.kit] == nil then return nil end
+        local out = { op = 'set_piece', id = o.id, kit = o.kit }
+        if o.coords ~= nil then
+            out.coords, out.heading = coords(o.coords), heading(o.heading or 0)
+            if not out.coords or not out.heading then return nil end
+        elseif not finite(o.ahead_m) or o.ahead_m < 40 or o.ahead_m > 400 then
+            return nil
+        else
+            out.ahead_m = o.ahead_m
+        end
+        if o.say ~= nil then
+            local s = o.say
+            local name = type(s) == 'table' and line_text(s.name, 64) or nil
+            local text = type(s) == 'table' and Text.check(s.text, 300) or nil
+            if not name or not text or not M.TONES[s.tone] then return nil end
+            out.say = { name = name, text = Text.trim(text), tone = s.tone }
+        end
+        return out
+    end,
+    -- Densidade do ambiente (0..1) até a próxima ambient; clear apaga pedestres e carros comuns num raio.
+    ambient = function(o)
+        local function mult(v) return finite(v) and v >= 0 and v <= 1 end
+        if not mult(o.peds) or not mult(o.vehicles) then return nil end
+        local out = { op = 'ambient', peds = o.peds + 0.0, vehicles = o.vehicles + 0.0 }
+        if o.clear ~= nil then
+            local c = type(o.clear) == 'table' and coords(o.clear.coords) or nil
+            local r = type(o.clear) == 'table' and o.clear.radius_m or nil
+            if not c or not finite(r) or r < 1 or r > 200 then return nil end
+            out.clear = { coords = c, radius_m = r }
+        end
+        return out
+    end,
 }
 
 ---Valida o payload de story.scene (dado não confiável: vem do motor).
 ---@param p any
----@return table? scene { to_citizenid, story, run_id, step, ops }, string? err código ('invalid_payload') e motivo
+---@return table? scene { to_citizenid, story, run_id, step, seq, ops }, string? err código ('invalid_payload') e motivo
 function M.parse(p)
     if type(p) ~= 'table' then return nil, 'payload' end
     if type(p.to_citizenid) ~= 'string' or #p.to_citizenid > 32 or not p.to_citizenid:match('^%w+$') then return nil, 'to_citizenid' end
     if type(p.story) ~= 'string' or #p.story > 32 or not p.story:match(STORY) then return nil, 'story' end
     if not uuid.is_valid(p.run_id) then return nil, 'run_id' end
     if not is_id(p.step) then return nil, 'step' end
+    if not int_in(p.seq, 0, 2 ^ 31) then return nil, 'seq' end
     if type(p.ops) ~= 'table' or #p.ops < 1 or #p.ops > M.MAX_OPS then return nil, 'ops' end
     local ops = {}
     for i, o in ipairs(p.ops) do
@@ -193,7 +230,7 @@ function M.parse(p)
         if not v then return nil, ('op_%d'):format(i) end
         ops[i] = v
     end
-    return { to_citizenid = p.to_citizenid, story = p.story, run_id = p.run_id:lower(), step = p.step, ops = ops }
+    return { to_citizenid = p.to_citizenid, story = p.story, run_id = p.run_id:lower(), step = p.step, seq = math.floor(p.seq), ops = ops }
 end
 
 ---Componentes de um preset de roupa, com a troca opcional por convar (JSON já decodificado).
@@ -229,15 +266,24 @@ function M.prepare(scene, plan_line, outfit_of)
         if o.op == 'line' then
             local plan = plan_line(o.text, o.tone, o.name)
             ops[#ops + 1] = { op = 'line', actor = o.actor, tone = o.tone, parts = plan.parts, speech = plan.speech }
+        elseif o.op == 'set_piece' and o.say then
+            -- A fala de quando o jogador passa pelo cenário já vai em partes de legenda.
+            local plan = plan_line(o.say.text, o.say.tone, o.say.name)
+            local p = {}
+            for k, v in pairs(o) do p[k] = v end
+            p.say = { tone = o.say.tone, parts = plan.parts, speech = plan.speech }
+            ops[#ops + 1] = p
         elseif o.op == 'outfit' then
             local outfit = outfit_of(o.preset)
             -- Preset desconhecido: a cena segue sem trocar a roupa (o resto não depende dela).
-            if outfit then ops[#ops + 1] = { op = 'outfit', preset = o.preset, components = outfit } end
+            if outfit then
+                ops[#ops + 1] = { op = 'outfit', preset = o.preset, components = outfit, backup = o.backup, persist = o.persist }
+            end
         else
             ops[#ops + 1] = o
         end
     end
-    return { story = scene.story, run_id = scene.run_id, step = scene.step, ops = ops }
+    return { story = scene.story, run_id = scene.run_id, step = scene.step, seq = scene.seq, ops = ops }
 end
 
 ---A convar de pular o prólogo vale para esta cena?

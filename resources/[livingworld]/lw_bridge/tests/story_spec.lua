@@ -8,7 +8,7 @@ local validate = require 'modules.validate'
 local RUN = '0b6f1f3e-6c2e-4b8a-9d55-3f2a1c7e9b10'
 
 local function scene(ops, extra)
-    local p = { to_citizenid = 'QBX123', story = 'prologo', run_id = RUN, step = 'p1_estacionamento', ops = ops }
+    local p = { to_citizenid = 'QBX123', story = 'prologo', run_id = RUN, step = 'p1_estacionamento', seq = 0, ops = ops }
     for k, v in pairs(extra or {}) do p[k] = v end
     return p
 end
@@ -45,6 +45,9 @@ describe('story.scene: validação', function()
         assert.is_nil(Scene.parse(scene(P1, { to_citizenid = 'QBX-1' })))
         assert.is_nil(Scene.parse(scene(P1, { run_id = 'x' })))
         assert.is_nil(Scene.parse(scene(P1, { step = 'P1' })))
+        assert.is_nil(Scene.parse(scene(P1, { seq = -1 })))
+        assert.is_nil(Scene.parse(scene(P1, { seq = 1.5 })))
+        assert.is_nil(Scene.parse(scene(P1, { seq = false })))
         assert.is_nil(Scene.parse(scene({})))
         local bad = {
             { op = 'explode' },
@@ -53,6 +56,8 @@ describe('story.scene: validação', function()
             { op = 'teleport', coords = { x = 0, y = 20000, z = 0 }, heading = 0 },
             { op = 'teleport', coords = { x = 0 / 0, y = 0, z = 0 }, heading = 0 },
             { op = 'outfit', preset = 'Terno' },
+            { op = 'outfit', preset = 'governor_suit', backup = 'sim' },
+            { op = 'outfit', preset = 'governor_suit', persist = 1 },
             { op = 'actors', actors = {} },
             { op = 'actors', actors = { { id = 'a', model = 'x y', coords = { x = 0, y = 0, z = 0 }, heading = 0 } } },
             { op = 'actors', actors = { { id = 'a', model = 'm', coords = { x = 0, y = 0, z = 0 }, heading = 0, anim = 'dance' } } },
@@ -99,6 +104,18 @@ describe('story.scene: preparo para o cliente', function()
         -- o envelope do cliente não leva o citizenid (o cliente já é o destinatário)
         assert.is_nil(s.to_citizenid)
         assert.are.equal(RUN, s.run_id)
+    end)
+
+    it('seq e as marcas da roupa (backup, persist) chegam ao cliente', function()
+        local s = Scene.prepare(assert(Scene.parse(scene({ { op = 'outfit', preset = 'governor_suit', backup = true, persist = true } }, { seq = 7 }))),
+            plan_line, function(p) return Scene.outfit(p) end)
+        assert.are.equal(7, s.seq)
+        assert.is_true(s.ops[1].backup)
+        assert.is_true(s.ops[1].persist)
+        local only = Scene.prepare(assert(Scene.parse(scene({ { op = 'outfit', preset = 'governor_suit' } }))), plan_line,
+            function(p) return Scene.outfit(p) end)
+        assert.is_false(only.ops[1].backup)
+        assert.is_false(only.ops[1].persist)
     end)
 
     it('preset desconhecido sai da cena sem derrubar o resto', function()
@@ -165,6 +182,34 @@ describe('peds de cena', function()
         assert.is_false(Actors.may_spawn(false, true, 30.0))
         assert.is_true(Actors.may_spawn(false, false, 30.0))
         assert.is_false(Actors.may_spawn(false, false, 1.0))
+        -- longe demais (sem chão carregado) não nasce; longe o bastante, nascer na tela não se nota
+        assert.is_false(Actors.may_spawn(false, false, Actors.SPAWN_NEAR_M + 1))
+        assert.is_true(Actors.may_spawn(false, true, Actors.SPAWN_UNSEEN_M + 1))
+    end)
+
+    it('nascem no chão achado perto do ponto; sem chão (ou chão longe demais), 1 m abaixo do ponto', function()
+        assert.are.equal(30.1, Actors.spawn_z(true, 30.1, 31.0))
+        assert.are.equal(30.0, Actors.spawn_z(false, 0, 31.0))
+        assert.are.equal(30.0, Actors.spawn_z(true, 80.0, 31.0))
+    end)
+
+    it('a vaia vaia: gesto ou placa, e grito; a placa varia por ped e é sempre a mesma para o mesmo id', function()
+        assert.is_true(Actors.ANIMS.boo.jeer)
+        assert.are.equal('table', type(Actors.ANIMS.boo))
+        local seen = {}
+        for i = 0, 10 do
+            local a = Actors.anim_for('protest', 'crowd_boo_' .. i)
+            assert.is_true(a.jeer)
+            assert.truthy(a.prop.model:match('^prop_cs_protest_sign'))
+            assert.are.equal(a, Actors.anim_for('protest', 'crowd_boo_' .. i))
+            seen[a.prop.model] = true
+        end
+        local n = 0
+        for _ in pairs(seen) do n = n + 1 end
+        assert.is_true(n >= 2)
+        -- comemorar não é vaiar
+        assert.are.equal('WORLD_HUMAN_CHEERING', Actors.anim_for('sign', 'x'))
+        assert.are.equal('WORLD_HUMAN_CHEERING', Actors.anim_for('clap', 'x'))
     end)
 
     it('somem fora da tela ou longe', function()
@@ -173,10 +218,159 @@ describe('peds de cena', function()
         assert.is_true(Actors.may_despawn(true, 150.0))
     end)
 
-    it('toda animação aceita tem cenário (ou fica parado)', function()
-        for name, scenario in pairs(Actors.ANIMS) do
-            assert.is_true(scenario == false or scenario:match('^WORLD_HUMAN_[A-Z_]+$') ~= nil, name)
+    it('a roupa da cena tira máscara, mochila, colete e decalques; chapéu é prop', function()
+        local list = Actors.outfit_components({ { 11, 4, 0 }, { 4, 10, 0 }, { 9, 3, 1 } })
+        local by = {}
+        for _, c in ipairs(list) do by[c.component_id] = c end
+        assert.are.same({ component_id = 11, drawable = 4, texture = 0 }, by[11])
+        -- componente que a roupa define não é zerado
+        assert.are.same({ component_id = 9, drawable = 3, texture = 1 }, by[9])
+        for _, id in ipairs({ 1, 5, 10 }) do assert.are.same({ component_id = id, drawable = 0, texture = 0 }, by[id]) end
+        assert.are.same({ 0 }, Actors.CLEAR_PROPS)
+    end)
+
+    it('já de terno (reiniciou o prólogo): não guarda o terno como roupa anterior', function()
+        local suit = { { 11, 4, 0 }, { 4, 10, 0 } }
+        local wearing = { { component_id = 4, drawable = 10, texture = 0 }, { component_id = 11, drawable = 4, texture = 0 }, { component_id = 6, drawable = 1, texture = 0 } }
+        assert.is_true(Actors.wearing(wearing, suit))
+        assert.is_false(Actors.wearing({ { component_id = 4, drawable = 10, texture = 0 }, { component_id = 11, drawable = 4, texture = 2 } }, suit))
+        assert.is_false(Actors.wearing(nil, suit))
+    end)
+
+    it('toda animação aceita tem cenário, animação em laço (dict, clip) ou fica parada', function()
+        for name, a in pairs(Actors.ANIMS) do
+            local ok = a == false or (type(a) == 'string' and a:match('^WORLD_HUMAN_[A-Z_]+$') ~= nil)
+                or (type(a) == 'table' and type(a.dict) == 'string' and type(a.clip) == 'string')
+            assert.is_true(ok, name)
         end
         assert.are.equal(Actors.ANIMS, Scene.ANIMS)
+    end)
+end)
+
+describe('cenários montados e ambiente', function()
+    local function plan_line(text, tone, name) return Speech.plan({ text = text, tone = tone }, name) end
+
+    it('set_piece: num ponto ou à frente (um dos dois, 40..400 m), kit conhecido, fala opcional em legenda', function()
+        local ok = assert(Scene.parse(scene({
+            { op = 'set_piece', id = 'p3_posto', kit = 'posto_fechado', ahead_m = 220, say = { name = 'Carlos', text = 'Mais um posto sem combustível.', tone = 'neutro' } },
+            { op = 'set_piece', id = 'p4_van', kit = 'van_radio', coords = { x = 1, y = 2, z = 3 }, heading = 90 },
+        })))
+        assert.are.equal(220, ok.ops[1].ahead_m)
+        assert.are.same({ x = 1.0, y = 2.0, z = 3.0 }, ok.ops[2].coords)
+        local s = Scene.prepare(ok, plan_line, function(p) return Scene.outfit(p) end)
+        assert.truthy(s.ops[1].say.parts[1].text:find('^Carlos: Mais um posto'))
+        assert.is_nil(s.ops[1].say.text)
+        assert.is_nil(s.ops[2].say)
+        for _, bad in ipairs({
+            { op = 'set_piece', id = 'x', kit = 'circo', ahead_m = 200 },
+            { op = 'set_piece', id = 'x', kit = 'obra_parada' },
+            { op = 'set_piece', id = 'x', kit = 'obra_parada', ahead_m = 10 },
+            { op = 'set_piece', id = 'X', kit = 'obra_parada', ahead_m = 200 },
+            { op = 'set_piece', id = 'x', kit = 'obra_parada', ahead_m = 200, say = { name = 'C', text = 'oi', tone = 'cantar' } },
+        }) do
+            assert.is_nil(Scene.parse(scene({ bad })))
+        end
+    end)
+
+    it('ambient: multiplicadores 0..1 e limpeza num raio', function()
+        local s = assert(Scene.parse(scene({ { op = 'ambient', peds = 0.15, vehicles = 0.25, clear = { coords = { x = 1, y = 2, z = 3 }, radius_m = 70 } } })))
+        assert.are.equal(0.15, s.ops[1].peds)
+        assert.are.equal(70, s.ops[1].clear.radius_m)
+        assert.is_nil(Scene.parse(scene({ { op = 'ambient', peds = 2, vehicles = 1 } })))
+        assert.is_nil(Scene.parse(scene({ { op = 'ambient', peds = 1, vehicles = 1, clear = { coords = { x = 1, y = 2, z = 3 }, radius_m = 500 } } })))
+        assert.is_true(Actors.ambient_active({ peds = 0.15, vehicles = 1 }))
+        assert.is_false(Actors.ambient_active({ peds = 1, vehicles = 1 }))
+    end)
+
+    it('o cenário gira com o heading: com heading 0, right é +x e fwd é +y', function()
+        local list = Actors.kit_layout('van_radio', { x = 10, y = 20, z = 30 }, 0)
+        assert.are.same({ x = 10, y = 20, z = 30 }, list[1].coords)
+        local posto = Actors.kit_layout('posto_fechado', { x = 0, y = 0, z = 0 }, 0)
+        local pump = posto[1]
+        assert.are.equal('object', pump.kind)
+        assert.is_true(math.abs(pump.coords.x - 9) < 1e-9 and math.abs(pump.coords.y + 3) < 1e-9)
+        local turned = Actors.kit_layout('posto_fechado', { x = 0, y = 0, z = 0 }, 90)[1]
+        -- heading 90 (oeste): fwd aponta para -x e right para +y
+        assert.is_true(math.abs(turned.coords.x - 3) < 1e-9 and math.abs(turned.coords.y - 9) < 1e-9)
+        local kinds = {}
+        for _, p in ipairs(posto) do kinds[p.kind] = (kinds[p.kind] or 0) + 1 end
+        assert.are.same({ object = 5, vehicle = 3, ped = 3 }, kinds)
+        assert.is_nil(Actors.kit_layout('circo', { x = 0, y = 0, z = 0 }, 0))
+    end)
+
+    it('na beira da estrada o cenário vira para o sentido de quem vem', function()
+        assert.are.equal(10.0, Actors.road_heading(10, 20))
+        assert.are.equal(190.0, Actors.road_heading(10, 200))
+        assert.are.equal(350.0, Actors.road_heading(350, 5))
+    end)
+end)
+
+describe('fila de cenas do cliente', function()
+    local A, B = 'run-a', 'run-b'
+    local function sc(run, seq, tag) return { run_id = run, seq = seq, tag = tag } end
+
+    it('a mesma tentativa: cena de seq menor que a última aceita é velha e sai', function()
+        local q = Actors.Queue.new()
+        assert.is_true(q:push(sc(A, 2, 'reenvio')))
+        assert.is_false(q:push(sc(A, 1, 'atrasada')))
+        assert.are.equal('reenvio', q:pop().tag)
+        assert.is_nil(q:pop())
+    end)
+
+    it('cena nova tira da fila as anteriores; fala extra do mesmo passo (mesmo seq) fica', function()
+        local q = Actors.Queue.new()
+        q:push(sc(A, 0, 'p1'))
+        q:push(sc(A, 0, 'repete'))
+        q:push(sc(A, 1, 'p1 de novo'))
+        q:push(sc(A, 1, 'repete 2'))
+        assert.are.equal('p1 de novo', q:pop().tag)
+        assert.are.equal('repete 2', q:pop().tag)
+        assert.is_nil(q:pop())
+    end)
+
+    it('a cena rodando fica velha com um passo depois dela ou com outra tentativa', function()
+        local q = Actors.Queue.new()
+        q:push(sc(A, 0))
+        local playing = q:pop()
+        assert.is_false(q:stale(playing))
+        q:push(sc(A, 0, 'extra'))
+        assert.is_false(q:stale(playing))
+        q:push(sc(A, 1))
+        assert.is_true(q:stale(playing))
+        local next_one = q:pop()
+        q:push(sc(B, 0, 'reiniciou'))
+        assert.is_true(q:stale(next_one))
+        assert.are.equal('reiniciou', q:pop().tag)
+    end)
+end)
+
+describe('portão de início da cena', function()
+    it('espera a tela livre de NUI por alguns segundos seguidos', function()
+        local g = Actors.Gate.new()
+        assert.is_false(g:ready(0, false, true))
+        assert.is_false(g:ready(Actors.NUI_FREE_MS - 1, false, true))
+        -- abriu um menu no meio: a contagem recomeça
+        assert.is_false(g:ready(Actors.NUI_FREE_MS, true, true))
+        assert.is_false(g:ready(Actors.NUI_FREE_MS + 100, false, true))
+        assert.is_true(g:ready(2 * Actors.NUI_FREE_MS + 100, false, true))
+        assert.is_false(g:ready(2 * Actors.NUI_FREE_MS + 200, false, false))
+    end)
+
+    it('com a criação do personagem em curso não começa, mesmo com a tela livre (entre o apartamento e o illenium)', function()
+        local g = Actors.Gate.new()
+        g:creating(true, 0)
+        assert.is_false(g:ready(60000, false, true))
+        assert.is_false(g:ready(60000 + Actors.NUI_FREE_MS, false, true))
+        g:creating(false, 70000)
+        assert.is_false(g:ready(70000, false, true))
+        assert.is_true(g:ready(70000 + Actors.NUI_FREE_MS, false, true))
+    end)
+
+    it('criação esquecida aberta não prende a cena para sempre', function()
+        local g = Actors.Gate.new()
+        g:creating(true, 0)
+        assert.is_false(g:ready(Actors.CREATION_MAX_MS - 1, false, true))
+        assert.is_false(g:ready(Actors.CREATION_MAX_MS, false, true))
+        assert.is_true(g:ready(Actors.CREATION_MAX_MS + Actors.NUI_FREE_MS, false, true))
     end)
 end)

@@ -7,7 +7,17 @@ import type { Pool, PoolClient } from '../../db.js';
 type Db = Pool | PoolClient;
 import type { EventHandlerRegistry } from '../../events/registry.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
-import { STORY_CAPABILITY, type EnterVia, type Next, type StepEnv, type StoryDef, type StoryRun, type StoryServices, type Trigger } from './types.js';
+import {
+  STORY_CAPABILITY,
+  type EnterVia,
+  type Next,
+  type SceneStatus,
+  type StepEnv,
+  type StoryDef,
+  type StoryRun,
+  type StoryServices,
+  type Trigger,
+} from './types.js';
 
 type Enqueue = <T extends CommandType>(input: EnqueueInput<T>) => void;
 type Log = Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
@@ -164,7 +174,7 @@ export class StoryRunner {
     if (extra) env.data['emits'] = Number(run.data['emits'] ?? 0) + 1;
     await ctx.client.query('UPDATE story_runs SET data = $2::jsonb, updated_at = now() WHERE id = $1', [run.id, JSON.stringify(env.data)]);
     run.data = env.data;
-    this.emit(ctx, run, run.step, env.ops, `story:${run.id}:${run.step_seq}${extra}`);
+    this.emit(ctx, run, run.step, run.step_seq, env.ops, `story:${run.id}:${run.step_seq}${extra}`);
     if (next === 'complete') await this.finish(ctx, run, 'completed', t.kind);
     else if (next) await this.transition(ctx, run, next, t.kind === 'position' ? 'arrived' : t.kind, 'advance');
   }
@@ -198,7 +208,7 @@ export class StoryRunner {
     const next = await step.enter(env);
     await ctx.client.query('UPDATE story_runs SET data = $2::jsonb WHERE id = $1', [run.id, JSON.stringify(env.data)]);
     run.data = env.data;
-    this.emit(ctx, run, to, env.ops, `story:${run.id}:${seq}`);
+    this.emit(ctx, run, to, seq, env.ops, `story:${run.id}:${seq}`);
     ctx.log.info({ run_id: run.id, story: this.story, step: to, seq, trigger, via, caused_by: ctx.causedBy }, 'história: passo');
     if (next === 'complete') await this.finish(ctx, run, 'completed', 'chain');
     else if (next) {
@@ -222,15 +232,15 @@ export class StoryRunner {
     );
     run.status = status;
     run.step_seq = seq;
-    this.emit(ctx, run, run.step, env.ops, `story:${run.id}:${seq}`);
+    this.emit(ctx, run, run.step, seq, env.ops, `story:${run.id}:${seq}`);
     ctx.log.info({ run_id: run.id, story: this.story, status, trigger, caused_by: ctx.causedBy }, 'história: encerrada');
   }
 
-  private emit(ctx: Ctx, run: StoryRun, step: string, ops: StepEnv['ops'], key: string): void {
+  private emit(ctx: Ctx, run: StoryRun, step: string, seq: number, ops: StepEnv['ops'], key: string): void {
     if (ops.length === 0) return;
     ctx.enqueue({
       type: 'story.scene',
-      payload: { to_citizenid: run.qbox_citizenid, story: this.story, run_id: run.id, step, ops },
+      payload: { to_citizenid: run.qbox_citizenid, story: this.story, run_id: run.id, step, seq, ops },
       causedBy: ctx.causedBy,
       idempotencyKey: key,
     });
@@ -246,6 +256,7 @@ export class StoryRunner {
       data: { ...run.data },
       ops: [],
       services: this.deps.services,
+      sceneStatus: () => sceneStatus(ctx.client, `story:${run.id}:${run.step_seq}`),
       enqueue: ctx.enqueue,
       log: ctx.log,
     };
@@ -305,6 +316,18 @@ async function governorCitizen(client: PoolClient, qbox: string): Promise<string
     [qbox, GOVERNOR_OFFICE],
   );
   return rows[0]?.id ?? null;
+}
+
+/** Como terminou a story.scene de chave `key` (o resultado da ponte fica em result.data). */
+export async function sceneStatus(client: PoolClient, key: string): Promise<SceneStatus> {
+  const { rows } = await client.query<{ status: string; shown: boolean | null }>(
+    `SELECT status, (result->'data'->>'shown')::boolean AS shown FROM bridge_commands WHERE idempotency_key = $1`,
+    [key],
+  );
+  const r = rows[0];
+  if (!r) return 'none';
+  if (r.status === 'pending') return 'pending';
+  return r.status === 'ok' && r.shown === true ? 'shown' : 'missed';
 }
 
 async function vtOf(client: PoolClient, vt: Date | null): Promise<Date> {

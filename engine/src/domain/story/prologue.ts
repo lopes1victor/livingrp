@@ -6,7 +6,7 @@ import type { PlannedTask, ResolvedLocation } from '../agent/validate/types.js';
 import { stableUuid } from '../population/random.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
 import type { SpeechTone } from '../agent/reply/speech.js';
-import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, type Deputy } from './legionSquare.js';
+import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, vanOf, type Deputy } from './legionSquare.js';
 import { SEED_IDS } from '../../seed/carlos.js';
 import { choiceOf, choose, flagOf, openDecision, promptOp, setFlag, type DecisionDef } from './decisions.js';
 import { basicTransitionReport } from './report.js';
@@ -32,6 +32,8 @@ export const PROLOGUE = 'prologo';
 export const PROLOGUE_PLACES = {
   parking: 'story:tribunal_estacionamento',
   posse: 'story:posse_legion_square',
+  /** Onde o carro oficial para na posse: atrás da multidão, fora da praça (ajustável). */
+  dropoff: 'story:posse_desembarque',
 } as const;
 
 interface PlaceSeed {
@@ -71,6 +73,24 @@ export const PROLOGUE_PLACE_SEED: PlaceSeed[] = [
     source: 'prólogo A Posse (roteiro v1 §4 P4): Legion Square; validar in-game',
   },
 ];
+
+// O desembarque parte do lugar da posse (atrás da multidão, no eixo): o admin acerta para a rua mais
+// próxima fora da praça, onde o carro e a escolta param sem entrar no meio do povo.
+{
+  const posse = PROLOGUE_PLACE_SEED[1]!;
+  const c = curbOfPosse({ coords: { x: posse.x, y: posse.y, z: posse.z }, heading: posse.heading });
+  PROLOGUE_PLACE_SEED.push({
+    id: stableUuid('place:story:posse_desembarque'),
+    code: PROLOGUE_PLACES.dropoff,
+    name: 'Legion Square (desembarque da posse)',
+    kind: 'landmark',
+    x: c.x,
+    y: c.y,
+    z: c.z,
+    heading: posse.heading,
+    source: 'prólogo A Posse (roteiro v1 §4 P3/P4): onde o carro oficial para, fora da multidão; validar in-game',
+  });
+}
 
 /** Cria os lugares da cena que faltam (idempotente; não mexe no que o admin ajustou). */
 export async function ensureProloguePlaces(db: Db): Promise<number> {
@@ -125,7 +145,11 @@ export const ARRIVE_RADIUS_M = 40;
 /** Roberto repete o pedido a cada 30 s sem embarque (roteiro P2), no máximo 3 vezes. */
 export const BOARD_REMINDER_S = 30;
 export const BOARD_REMINDERS_MAX = 3;
-/** Sem o player.position no estacionamento em 45 s, a cena é mandada de novo (no máximo 2 vezes). */
+/**
+ * Sem o player.position no estacionamento em 45 s E com a cena perdida (falhou, expirou ou o cliente não a
+ * aceitou), a cena é mandada de novo (no máximo 2 vezes). Cena aceita não se reenvia: o cliente pode estar
+ * esperando a criação do personagem terminar.
+ */
 export const ARRIVE_RETRY_S = 45;
 export const ARRIVE_RETRIES_MAX = 2;
 /** Busca que falhou ou foi cancelada: replaneja até 2 vezes; depois, o jogador vai por conta própria. */
@@ -138,7 +162,7 @@ const CHIEF_MODEL = 's_m_m_highsec_02';
 export function parkingActors(p: Place): SceneActor[] {
   return [
     { id: 'roberto', model: CHIEF_MODEL, coords: offset(p, 1.6, 0.9), heading: norm(p.heading + 180), name: 'Roberto', anim: 'talk' },
-    { id: 'seg_1', model: GUARD_MODEL, coords: offset(p, 8.5, 2.2), heading: norm(p.heading + 180), name: 'Segurança', anim: 'guard' },
+    { id: 'seg_1', model: GUARD_MODEL, coords: offset(p, 8.5, 2.2), heading: norm(p.heading + 180), name: 'Tavares', anim: 'guard' },
     { id: 'seg_2', model: GUARD_MODEL, coords: offset(p, 8.5, -2.2), heading: norm(p.heading), name: 'Segurança', anim: 'guard' },
   ];
 }
@@ -162,8 +186,8 @@ export const LINES = {
   carlosBomDia: 'Bom dia, governador. O caminho tá aberto.',
   segCabeca: 'Cabeça baixa, senhor.',
   robertoRepete: 'Senhor, precisamos ir. O carro está esperando.',
-  robertoSemCarro: 'O carro não vai chegar a tempo, senhor. Vamos por conta própria até a Legion Square.',
-  robertoAcaminho: 'A caminho da posse, senhor. Uns minutos até a Legion Square.',
+  robertoSemCarro: 'O carro não vai chegar a tempo, senhor. Melhor o senhor seguir direto para a Legion Square; eu aviso o cerimonial.',
+  carlosAcaminho: 'Segura aí, governador. Uns minutos até a Legion Square.',
   // P3
   deniseImproviso: 'Nada de improviso no discurso.',
   deniseOtavio: 'O Otávio ligou de novo. Das dívidas de campanha a gente fala depois da posse.',
@@ -180,6 +204,9 @@ export const LINES = {
     'Juro manter a Constituição do Estado de San Andreas, cumprir e fazer cumprir as leis, e governar com igual respeito a Los Santos, Sandy Shores e Paleto Bay, prestando contas à Assembleia e ao povo.',
   juro: 'Juro.',
   ademarEmpossado: 'Declaro empossado o Governador do Estado de San Andreas.',
+  // P3, pelo caminho (o motorista comenta o que o carro passa)
+  carlosPosto: 'Mais um posto sem combustível, governador. Tem fila aí desde ontem.',
+  carlosObra: 'Essa obra parou faz dois meses. Dizem que o Estado não pagou a empreiteira.',
   // P7
   robertoGabinete: 'Gabinete em vinte minutos, senhor.',
   helenaRelatorio: 'Governador, o relatório de transição. São três páginas.',
@@ -202,12 +229,25 @@ interface CarData {
   reminders?: number;
   last_reminder_s?: number;
   arrive_retries?: number;
+  /** O terno já foi vestido e gravado nesta tentativa (na retomada, só veste). */
+  suit_on?: boolean;
   driver_id?: string;
   driver_name?: string;
   denise_called?: boolean;
+  posto_shown?: boolean;
+  obra_shown?: boolean;
   otavio_said?: boolean;
 }
 const car = (env: StepEnv) => env.data as CarData;
+
+/**
+ * Terno do governador. Na primeira troca da tentativa, a ponte guarda a roupa atual ("Roupa anterior") e
+ * grava o terno; depois (retomada, reenvio de cena já vista), só veste.
+ */
+function suitOp(env: StepEnv): SceneOp {
+  const first = car(env).suit_on !== true;
+  return { op: 'outfit', preset: 'governor_suit', ...(first ? { backup: true, persist: true } : {}) };
+}
 
 async function driverOf(client: PoolClient): Promise<{ id: string; first_name: string } | null> {
   const { rows } = await client.query<{ id: string; first_name: string }>(
@@ -351,7 +391,7 @@ const p1Estacionamento: StepDef = {
       { op: 'fade', dir: 'out', ms: 800 },
       { op: 'clear', mode: 'now' },
       { op: 'teleport', coords: parking.coords, heading: parking.heading },
-      { op: 'outfit', preset: 'governor_suit' },
+      suitOp(env),
       { op: 'actors', actors: parkingActors(parking) },
       { op: 'wait', ms: 600 },
       { op: 'fade', dir: 'in', ms: 3000 },
@@ -363,7 +403,9 @@ const p1Estacionamento: StepDef = {
     const parking = await place(env.client, PROLOGUE_PLACES.parking);
     if (t.kind === 'position') return dist2d(t.coords, parking.coords) <= ARRIVE_RADIUS_M ? 'p1_carro' : null;
     if (t.kind === 'tick' && t.elapsedS >= ARRIVE_RETRY_S) {
-      // A cena não chegou (cliente carregando, ponte reiniciou): manda de novo, poucas vezes.
+      // A cena não chegou (falhou, expirou, jogador offline): manda de novo, poucas vezes. Cena aceita fica:
+      // o cliente só a roda depois da criação do personagem e com a tela livre.
+      if ((await env.sceneStatus()) !== 'missed') return null;
       const d = car(env);
       const n = d.arrive_retries ?? 0;
       if (n >= ARRIVE_RETRIES_MAX) return null;
@@ -381,8 +423,12 @@ const p1Carro: StepDef = {
   async enter(env) {
     const parking = await place(env.client, PROLOGUE_PLACES.parking);
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
+    // Chegou ao estacionamento: a cena com o terno rodou.
+    car(env).suit_on = true;
     await cancelCarTasks(env);
-    if (!(await planCar(env, parking, curbOf(parking), posse, curbOfPosse(posse)))) {
+    // O carro para no desembarque (fora da multidão), não no lugar da posse.
+    const drop = await place(env.client, PROLOGUE_PLACES.dropoff);
+    if (!(await planCar(env, parking, curbOf(parking), drop, drop.coords))) {
       car(env).no_car = true;
       return 'p2_embarcado';
     }
@@ -390,7 +436,7 @@ const p1Carro: StepDef = {
     env.ops.push(
       { op: 'walk', actor: 'roberto', coords: offset(parking, 8.5, 0.9) },
       line('roberto', 'Roberto', LINES.robertoCarro),
-      line('seg_1', 'Segurança', LINES.segArea, 'concordar'),
+      line('seg_1', 'Tavares', LINES.segArea, 'concordar'),
       { op: 'objective', text: 'Aguarde o carro oficial no meio-fio', coords: curb, radius_m: 6 },
     );
     return null;
@@ -420,7 +466,7 @@ const p2Porta: StepDef = {
     } else {
       env.ops.push(line(undefined, driverName, LINES.carlosBomDia, 'saudacao'));
     }
-    env.ops.push(line('seg_1', 'Segurança', LINES.segCabeca), { op: 'objective', text: 'Entre no carro', coords: curbOf(parking), radius_m: 8 });
+    env.ops.push(line('seg_1', 'Tavares', LINES.segCabeca), { op: 'objective', text: 'Entre no carro', coords: curbOf(parking), radius_m: 8 });
   },
   async react(env, t) {
     if (t.kind !== 'tick') return null;
@@ -455,7 +501,19 @@ const p2Embarcado: StepDef = {
     if (d.no_car) {
       env.ops.push(line('roberto', 'Roberto', LINES.robertoSemCarro), { op: 'objective', text: 'Siga para a Legion Square', coords: posse.coords, radius_m: 15 });
     } else {
-      env.ops.push(line(undefined, 'Roberto', LINES.robertoAcaminho), { op: 'objective', text: 'A caminho da posse', coords: posse.coords, radius_m: 15 });
+      // Quem fala é o Carlos, ao volante (o Roberto fica no estacionamento e some quando ninguém vê).
+      const driverName = d.driver_name ?? 'Carlos';
+      if (env.services.talk && d.driver_id) {
+        env.enqueue({
+          type: 'npc.say',
+          payload: { npc_citizen_id: d.driver_id, to_citizenid: env.run.qbox_citizenid, text: LINES.carlosAcaminho, tone: 'neutro', speaker_name: driverName },
+          causedBy: env.causedBy,
+          idempotencyKey: `story:${env.run.id}:${env.run.step_seq}:say`,
+        });
+      } else {
+        env.ops.push(line(undefined, driverName, LINES.carlosAcaminho));
+      }
+      env.ops.push({ op: 'objective', text: 'A caminho da posse', coords: posse.coords, radius_m: 15 });
     }
     return 'p3_comboio';
   },
@@ -463,6 +521,13 @@ const p2Embarcado: StepDef = {
 
 /** A ligação da Denise vem uns segundos depois da saída (roteiro P3). */
 export const DENISE_CALL_S = 10;
+/** O posto e a obra do caminho aparecem a estes segundos da saída, montados esta distância à frente. */
+export const POSTO_AT_S = 22;
+export const OBRA_AT_S = 55;
+export const SET_PIECE_AHEAD_M = 220;
+/** Menos gente comum na praça: a cena já põe uns 100 peds (perto do limite do jogo). */
+export const LEGION_AMBIENT = { peds: 0.15, vehicles: 0.25, clearRadiusM: 70 } as const;
+
 /** Comboio que não chega (trânsito, carro preso): corta para a posse depois de 10 min reais. */
 export const CONVOY_MAX_S = 600;
 
@@ -476,7 +541,9 @@ const p3Comboio: StepDef = {
   },
   async react(env, t) {
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
-    if (t.kind === 'position') return dist2d(t.coords, posse.coords) <= ARRIVE_RADIUS_M ? 'p4_legion' : null;
+    // Chegar perto vale a pé (ficou sem carro); de carro, a praça só monta quando a ida termina, para a
+    // multidão não nascer em volta do carro andando.
+    if (t.kind === 'position') return !t.inVehicle && dist2d(t.coords, posse.coords) <= ARRIVE_RADIUS_M ? 'p4_legion' : null;
     if (t.kind !== 'tick') return null;
     const d = car(env);
     const st = await taskStatus(env, d.drive_task_id);
@@ -493,6 +560,17 @@ const p3Comboio: StepDef = {
     if (!d.denise_called && t.elapsedS >= DENISE_CALL_S) {
       d.denise_called = true;
       env.ops.push(line(undefined, DENISE_PHONE, LINES.deniseImproviso), line(undefined, DENISE_PHONE, LINES.deniseOtavio));
+    }
+    // Pelo caminho (roteiro P3): um posto sem combustível e uma obra parada, montados à frente do carro, e
+    // o motorista comenta quando passam.
+    const driver = d.driver_name ?? 'Carlos';
+    if (!d.posto_shown && t.elapsedS >= POSTO_AT_S) {
+      d.posto_shown = true;
+      env.ops.push({ op: 'set_piece', id: 'p3_posto', kit: 'posto_fechado', ahead_m: SET_PIECE_AHEAD_M, say: { name: driver, text: LINES.carlosPosto, tone: 'neutro' } });
+    }
+    if (!d.obra_shown && t.elapsedS >= OBRA_AT_S) {
+      d.obra_shown = true;
+      env.ops.push({ op: 'set_piece', id: 'p3_obra', kit: 'obra_parada', ahead_m: SET_PIECE_AHEAD_M, say: { name: driver, text: LINES.carlosObra, tone: 'reclamar' } });
     }
     return null;
   },
@@ -515,12 +593,19 @@ async function deputies(client: PoolClient): Promise<Deputy[]> {
 async function legionOps(env: StepEnv, posse: Place, where: Vec3): Promise<void> {
   const crowd = crowdActors(posse);
   const stage = [...deputyActors(posse, await deputies(env.client)), ...castActors(posse)];
+  const van = vanOf(posse);
   env.ops.push(
     { op: 'fade', dir: 'out', ms: 800 },
     { op: 'clear', mode: 'now' },
     { op: 'teleport', coords: where, heading: posse.heading },
+    { op: 'ambient', peds: LEGION_AMBIENT.peds, vehicles: LEGION_AMBIENT.vehicles, clear: { coords: posse.coords, radius_m: LEGION_AMBIENT.clearRadiusM } },
+    { op: 'set_piece', id: 'p4_van', kit: 'van_radio', coords: van.coords, heading: van.heading },
   );
-  if (env.via === 'skip' || env.via === 'resume') env.ops.push({ op: 'outfit', preset: 'governor_suit' });
+  // Pulo ou retomada: veste o terno (guarda a roupa anterior e grava só se for a primeira troca da tentativa).
+  if (env.via === 'skip' || env.via === 'resume') {
+    env.ops.push(suitOp(env));
+    car(env).suit_on = true;
+  }
   env.ops.push({ op: 'actors', actors: crowd }, { op: 'actors', actors: stage }, { op: 'wait', ms: 600 }, { op: 'fade', dir: 'in', ms: 2000 });
 }
 
@@ -714,11 +799,12 @@ const p7Saida: StepDef = {
     const to = await palace(env.client);
     await cancelCarTasks(env);
     env.ops.push({ op: 'clear', mode: 'when_hidden' }, line(undefined, 'Roberto', LINES.robertoGabinete));
-    if (!(await planCar(env, posse, curbOfPosse(posse), to, to.coords))) {
+    const drop = await place(env.client, PROLOGUE_PLACES.dropoff);
+    if (!(await planCar(env, drop, drop.coords, to, to.coords))) {
       car(env).no_car = true;
       return 'p7_relatorio';
     }
-    env.ops.push({ op: 'objective', text: 'Vá até o carro', coords: curbOfPosse(posse), radius_m: 8 });
+    env.ops.push({ op: 'objective', text: 'Vá até o carro', coords: drop.coords, radius_m: 8 });
     return null;
   },
   async react(env, t) {
@@ -779,6 +865,11 @@ export const PROLOGUE_DEF: StoryDef = {
   ),
   async finish(env, status) {
     await cancelCarTasks(env);
-    env.ops.push({ op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' }, { op: 'objective', text: null }, { op: 'fade', dir: 'in', ms: 500 });
+    env.ops.push(
+      { op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' },
+      { op: 'objective', text: null },
+      { op: 'ambient', peds: 1, vehicles: 1 },
+      { op: 'fade', dir: 'in', ms: 500 },
+    );
   },
 };
