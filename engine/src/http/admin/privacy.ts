@@ -145,7 +145,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
     hide: [],
   },
   // As operações levam falas e posições da cena: ficam no jogo.
-  'story.scene': { show: ['to_citizenid', 'story', 'run_id', 'step'], hide: ['ops'] },
+  'story.scene': { show: ['to_citizenid', 'story', 'run_id', 'step', 'seq'], hide: ['ops'] },
 };
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */
