@@ -4,6 +4,7 @@ import type { IntentKind } from '../intent.js';
 import type { Decision, NotifyTopic, ReasonCode, SocialAnswer } from '../validate/types.js';
 import { safeLabel, type ImmersionMetricsSink } from './ImmersionGuard.js';
 import { checkReply, formatBrl, type ReplyViolation } from './ReplyGuard.js';
+import { allFillerTexts } from './filler.js';
 import { allGuardTexts, GUARD_FIXED, GUARD_SMALL_TALK, principalRef, type ReplyVoice } from './voice.js';
 import {
   ACCEPT_GOV,
@@ -405,6 +406,8 @@ export function allTemplateTexts(): string[] {
     out.push(fill(n.plain, vars));
     if (n.withEta) out.push(fill(n.withEta, vars));
   }
+  // Falas de espera (VOZ-02): já expandidas para cada rótulo do cargo.
+  out.push(...allFillerTexts());
   out.push(fill('{place}', { place: 'aí' }));
   addList(DECLINE.R04_NPC_UNAVAILABLE?.map((t): Template => (typeof t === 'function' ? (v) => t({ ...v, sleeping: 'sim' }) : t)));
   return out;

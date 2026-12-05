@@ -25,6 +25,7 @@ export { checkReply } from './reply/ReplyGuard.js';
 export * from './reply/templates.js';
 export * from './reply/compose.js';
 export * from './reply/voice.js';
+export * from './reply/filler.js';
 export * from './reply/ImmersionGuard.js';
 export * from './budget/AiBudget.js';
 export * from './social/acts.js';

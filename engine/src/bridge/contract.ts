@@ -766,6 +766,9 @@ export const commandPayloadSchemas = {
     // Nome de quem fala (o primeiro nome do NPC no motor): a ponte usa na legenda quando o NPC não está
     // no diretório dela. Opcional; ponte antiga ignora.
     speaker_name: bridgeText(64, { singleLine: true }).optional(),
+    // Fala de espera (VOZ-02, capacidade `voice`): frase curta e pré-gerada que cobre a latência da IA. A ponte
+    // só a fala com o áudio pronto na hora (sem ele, descarta, nunca atrasa a resposta). Ponte antiga ignora.
+    filler: z.literal(true).optional(),
   }),
   // v0.1: sugere o contato do NPC no celular (o jogador confirma no app Contatos).
   'phone.suggest_contact': z.object({

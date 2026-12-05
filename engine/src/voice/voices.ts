@@ -185,3 +185,23 @@ export const spokenText = (text: string) => text.replace(/\s+/g, ' ').trim();
 export function audioId(v: VoiceChoice, text: string): string {
   return createHash('sha256').update(`${voiceKey(v)}\n${spokenText(text)}`).digest('hex').slice(0, 40);
 }
+
+/**
+ * Toda voz que o elenco pode ter (sem repetição): as variações do Faber e do Cadu configurados, a Dora e o
+ * Alex e o Santa do Kokoro. É o que o lote das falas de espera gera (npm run voice:pregen -- --fillers).
+ */
+export function castVoices(models: readonly string[]): VoiceChoice[] {
+  const all: VoiceChoice[] = [
+    ...faberVoices(models),
+    ...caduVoices(models),
+    { engine: 'kokoro', voice: KOKORO_FEMALE },
+    ...KOKORO_STREET.map((voice) => ({ engine: 'kokoro' as const, voice })),
+  ];
+  const seen = new Set<string>();
+  return all.filter((v) => {
+    const k = voiceKey(v);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}

@@ -562,6 +562,12 @@ end
 
 function Lines:size() return #self.items end
 
+---Quanto falta (ms) para a fala que entrar agora poder começar: o fim projetado das que já estão na fila (e da
+---que toca). 0 com a fila livre. A fala de espera (VOZ-02) usa para não entrar atrás de uma fala longa.
+function Lines:wait_ms(now)
+    return math.max(0, self.tail - (now or 0))
+end
+
 M.Lines = Lines
 
 ---Linha do tempo de falas em sequência: cada uma começa depois do fim da anterior mais a pausa.

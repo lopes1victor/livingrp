@@ -154,6 +154,8 @@ function M.parse_say(payload)
         text = M.sanitize(Text.trim(text)),
         tone = payload.tone,
         speaker_name = speaker and M.speaker_name(Text.trim(speaker)) or nil,
+        -- Fala de espera (VOZ-02): só vale como true literal; qualquer outra coisa é fala normal.
+        filler = payload.filler == true or nil,
     }
 end
 

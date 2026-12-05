@@ -75,6 +75,7 @@ import { readReplyContext } from './ReplyContext.js';
 import type { TurnDelegate, TurnDelegation } from './delegation.js';
 import { applyOfferEffects, loadPendingOffers } from './offers.js';
 import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
+import type { FillerPlanner } from './filler.js';
 
 /** Classe da chave do advisory lock por NPC (forma de 2 chaves: não colide com as de 1 chave). */
 const NPC_LOCK_CLASS = 4100;
@@ -125,6 +126,14 @@ export interface AgentConfig {
    * compositor. 0 = sem resumo. Só vale com `civic`.
    */
   briefChars: number;
+  /**
+   * Fala de espera (VOZ-02, LW_VOICE_FILLER_ENABLED + capacidade `voice` da ponte): ao receber a mensagem
+   * presencial para um NPC com nome, enfileira antes do turno uma frase curta e pré-gerada (`npc.say` com
+   * `filler`). Só vale com o parser LLM (com as regras a resposta já sai na hora) e com `deps.filler`.
+   */
+  fillerEnabled: boolean;
+  /** LW_VOICE_FILLER_DEADLINE_MS: prazo para a ponte começar a falar a frase de espera. */
+  fillerDeadlineMs: number;
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -137,6 +146,8 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   civic: false,
   memoryTokens: 0,
   briefChars: 0,
+  fillerEnabled: false,
+  fillerDeadlineMs: 5000,
 };
 
 /** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
@@ -252,6 +263,8 @@ export interface AgentDeps {
    * governador em exercício promete no máximo o teto real de LW_GOV_DRIVER_MAX_ETA_S.
    */
   standby?: { forRequest(client: PoolClient, executorId: string, requesterId: string): Promise<NpcSnapshot['standby'] | null> };
+  /** Planejador das falas de espera (VOZ-02); ausente = nenhuma fala de espera. */
+  filler?: FillerPlanner | null;
   /**
    * Presença do governador (b): se o NPC reconhece quem fala como o governador (fama cara a cara,
    * mandato ou porque escreveu para ele) e o que acha do governo. Vai para a resposta e para o
@@ -347,6 +360,9 @@ type Prepared = Extract<Routed, { kind: 'turn' }> & {
   requesterId: string;
   /** Tom do par lido na fase 1b (com o resumo do mundo): a regra do pedido político reaproveita. */
   tone?: Tone;
+  /** Rótulo que o NPC dá a quem fala e se o serve (governador em exercício), para o registro da fala de espera. */
+  requesterLabel?: string;
+  served?: boolean;
 };
 
 /** Texto do contato sem as frases meta (ADR 0013 §3.2); vazio se só havia pergunta meta. */
@@ -523,6 +539,8 @@ export class AgentService {
       if (isTransientError(err)) throw err;
       return this.fail(eventId, route.msg, route.npcId, err);
     }
+    // Fala de espera (VOZ-02): sai antes do parse, que é o que demora; nunca atrapalha o turno.
+    await this.emitFiller(eventId, prep);
     let turn: ParsedTurn;
     try {
       turn = await this.parseWithDeadline(prep.context, eventId);
@@ -804,6 +822,66 @@ export class AgentService {
     return choice ?? undefined;
   }
 
+  /**
+   * Fala de espera (VOZ-02): enfileira, antes do parse, uma frase curta e pré-gerada na voz do NPC
+   * (`npc.say` com `filler`), para esconder a latência da IA. A resposta do turno vem depois, pelo mesmo
+   * caminho de sempre (e a ponte a toca só quando a frase termina). Só com o canal presencial, o parser
+   * LLM e o planejador ligados; pergunta meta (resposta fixa, sem IA) não tem. Sem áudio pronto, o
+   * planejador pula. Erro aqui nunca derruba o turno (a frase é cosmética): fica no log.
+   * Chave 'event:<id>:filler': repetir o turno não repete a frase.
+   */
+  private async emitFiller(eventId: string, prep: Prepared): Promise<void> {
+    const planner = this.deps.filler;
+    if (!planner || !this.cfg.fillerEnabled || this.channelOf(prep.msg) !== 'presencial' || this.parser.name !== 'llm') return;
+    const meta = splitMeta(prep.msg.text);
+    if (meta.hadMeta && meta.empty) return;
+    try {
+      const npc = await withTransaction(this.deps.pool, async (client) => {
+        const vt = await this.deps.clock.peek(client);
+        const { rows } = await client.query<{ first_name: string }>('SELECT first_name FROM citizens WHERE id = $1', [prep.npcId]);
+        const tone = prep.tone ?? (await this.toneOf(client, prep.npcId, prep.requesterId, vt));
+        return { name: speakerLabel(rows[0]?.first_name), tone };
+      });
+      const planned = await planner.plan({
+        npcId: prep.npcId,
+        npcName: npc.name ?? undefined,
+        playerKey: prep.msg.from_citizenid,
+        label: prep.requesterLabel,
+        tone: npc.tone,
+        served: prep.served,
+        civicRole: prep.civic?.civic.role,
+        seed: eventId,
+      });
+      if ('skip' in planned) {
+        this.deps.logger.debug({ event_id: eventId, citizen_id: prep.npcId, skip: planned.skip }, 'agente: fala de espera pulada');
+        return;
+      }
+      const { plan } = planned;
+      await withTransaction(this.deps.pool, (client) =>
+        this.send(client, {
+          type: 'npc.say',
+          payload: {
+            npc_citizen_id: prep.npcId,
+            to_citizenid: prep.msg.from_citizenid,
+            text: sanitizeCaption(plan.text),
+            tone: plan.tone,
+            ...(npc.name ? { speaker_name: npc.name } : {}),
+            filler: true,
+          },
+          causedBy: `event:${eventId}`,
+          idempotencyKey: `event:${eventId}:filler`,
+          deadline: new Date(Date.now() + this.cfg.fillerDeadlineMs),
+        }),
+      );
+      this.deps.logger.debug(
+        { event_id: eventId, citizen_id: prep.npcId, kind: plan.kind, register: plan.register, line_id: plan.line_id },
+        'agente: fala de espera enfileirada',
+      );
+    } catch (err) {
+      this.deps.logger.warn({ err, event_id: eventId, caused_by: `event:${eventId}` }, 'agente: fala de espera falhou; o turno segue sem ela');
+    }
+  }
+
   /** Fase 1a: roteamento, deduplicação, destinatário e ordem por NPC (transação curta). */
   private async route(client: PoolClient, eventId: string): Promise<Routed> {
     const ev = await this.lockInbound(client, eventId);
@@ -958,7 +1036,7 @@ export class AgentService {
           }
         : {}),
     });
-    return { ...route, context, civic, requesterId, ...(brief.tone ? { tone: brief.tone } : {}) };
+    return { ...route, context, civic, requesterId, requesterLabel: req.label, served: Boolean(served), ...(brief.tone ? { tone: brief.tone } : {}) };
   }
 
   /**

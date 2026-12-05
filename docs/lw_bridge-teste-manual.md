@@ -371,6 +371,20 @@ No motor: `LW_VOICE_ENABLED=true`, `voice` (e `talk`) em `LW_BRIDGE_CAPABILITIES
 6. **Voz no prólogo:** com a voz ligada, rode o prólogo (`/lw_prologo reiniciar`). Esperado: as falas da cena (Roberto, Carlos, seguranças, a fala dos cenários na estrada) saem com voz e legenda juntas, na ordem, e a cena espera a última antes do próximo cartão. Na escolha do juramento, o menu abre e o microfone também vale: diga a opção (ou "sim" depois da pergunta do NPC que falou por último na cena) e o menu fecha sozinho, como no clique. "Não quero <opção>" não escolhe nem pergunta por ela: o NPC pergunta "Então qual é a sua escolha?". Clicar no menu depois de falar (ou o contrário) não aplica duas vezes.
 7. **Motor fora:** pare o motor e fale com um NPC. Esperado: a fala sai só com legenda (aviso uma vez no log da ponte), sem travar a fila.
 
+### 3.o2 Fala de espera que esconde a latência da IA (VOZ-02, `LW_VOICE_FILLER_ENABLED`)
+
+Pré-requisitos: tudo do 3.o funcionando (voz, Piper, Kokoro, microfone), o LLM ligado (`LW_LLM_ENABLED=true`: com o parser de regras não há fala de espera) e `LW_VOICE_FILLER_ENABLED=true` no `engine.env`. Rode UMA vez, com a voz ligada, `npm run voice:pregen -- --fillers` (680 áudios: leva uns 10 a 20 minutos e disputa CPU com o jogo; rode antes de abrir o GTA). Guarde o relatório: `failed` tem de ser `[]` e `outside_range` lista as frases cujo áudio saiu fora de 0,7 a 5 s (anote qual e a voz). Sem o lote, só o Piper (Carlos e os secretários, Cadu da rua) enche sozinho, uma frase por vez, e o Kokoro (Dora, Alex, Santa) não tem fala de espera.
+
+1. **Cumprimento no primeiro contato:** chegue perto do Carlos (ou de um secretário) e fale com o microfone ("bom dia, tudo bem?"). Esperado: assim que você solta a tecla, antes de a IA responder, ele diz uma frase de uns 3 s na voz dele com a legenda ("Fala, governador! Tudo bem por aí?" na rua, "Que bom encontrar o governador por aqui." para a equipe), e só depois vem a resposta. A resposta não corta a frase nem toca por cima.
+2. **Pensamento nas falas seguintes:** responda ao Carlos logo em seguida. Esperado: agora a frase é de quem pensa ("Hum, deixa eu ver...", "Um momento, governador, deixe-me verificar."), nunca outro cumprimento. Fale cinco vezes seguidas: nenhuma frase repete duas vezes seguidas. Espere mais de 5 minutos sem falar e volte: o cumprimento volta.
+3. **Resposta pronta antes do fim da frase:** use uma pergunta curta ("tudo bem?"). Esperado: a resposta espera a frase de espera terminar (legenda e voz), com a pausa curta de sempre entre as duas, sem sobrepor áudio.
+4. **Registro frio:** com um NPC que está mal com você (insulte o NPC antes, ou use um que o diretor político deixou hostil), fale com ele. Esperado: frase seca e curta ("Hum. Fala.", "O que você quer?").
+5. **Mulher (Dora) e rua (Alex, Santa):** fale com uma. Com o lote rodado, a frase sai na hora na voz certa. Sem o lote, nenhuma frase, e a resposta sai como no 3.o item 3 (legenda na hora, voz 2 a 4 s depois). Esperado: nunca a frase de espera atrasa a resposta.
+6. **Pedestre de rua (`/falar` com o diálogo de roteiro, `ambient_talk`):** nenhuma fala de espera.
+7. **IA fora:** pare o LLM (ou tire a chave) e fale com o Carlos. Esperado: a frase de espera sai e depois a resposta de sempre do motor (a resposta neutra ou a das regras), sem erro no F8.
+8. **Voz da ponte desligada (`lw_voice_enabled 0`):** nenhuma frase aparece (sem voz, uma frase de espera só em legenda não esconde nada); o log da ponte mostra `filler_dropped` no resultado do comando.
+9. **Motor lento:** com o motor demorando mais de 1 s para entregar o áudio, a frase some em silêncio e a resposta sai sem atraso.
+
 ### 3.s Estado quebrado: caixa, dívida e nota de crédito (LW_GOV_FISCAL_CRISIS)
 
 No motor: `LW_GOV_ENABLED=true`, `LW_ECON_ENABLED=true` e `LW_GOV_FISCAL_CRISIS=true`, com o governo semeado (`npm run seed -- --gov`). Não precisa de nada novo na ponte: o painel só ganha seções, um bloco de indicadores no Gabinete v2 e uma ação.

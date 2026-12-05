@@ -161,6 +161,9 @@ local function enqueue(data)
     if type(data.audio) == 'table' and math.tointeger(data.audio.ms) then
         data.parts = Voice.scale_parts(data.parts, data.audio.ms)
     end
+    -- Fala de espera (VOZ-02): não entra atrás de uma fala que ainda demora a acabar (a resposta da IA seria
+    -- empurrada para depois dela, e a espera já terá passado). A resposta que chega depois dela espera o fim.
+    if Voice.filler_too_late(data, queue:wait_ms(GetGameTimer())) then return end
     if not queue:push(data, GetGameTimer(), Expression.parts_ms(data.parts) + Expression.LINE_GAP_MS) then return end -- fila cheia: a fala nova cai
     pump()
 end

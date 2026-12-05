@@ -11,6 +11,14 @@ local M = {}
 M.CAPABILITY = 'voice'
 -- O motor tem até isto para devolver o áudio de uma fala; depois, a fala sai só com legenda.
 M.RENDER_TIMEOUT_MS = 3000
+-- Fala de espera (VOZ-02, npc.say com filler): existe para esconder a latência da IA, nunca para criar mais.
+-- O áudio já vem pré-gerado do motor: pedido com prazo curto, e sem áudio a tempo (ou com voz do Kokoro ainda
+-- em síntese) a fala é DESCARTADA, sem legenda e sem esperar. Também é descartada se a resposta da IA já está
+-- na fila do jogador atrás dela, ou se no cliente ela só começaria depois de FILLER_MAX_WAIT_MS (a fila de
+-- falas ainda está ocupada com outra fala). A resposta que chega com a de espera ainda tocando espera o fim
+-- dela (a fila única do cliente toca uma fala por vez); a de espera nunca é cortada.
+M.FILLER_RENDER_TIMEOUT_MS = 1000
+M.FILLER_MAX_WAIT_MS = 1500
 -- Voz do Kokoro em síntese no motor (reason 'pending'): a legenda sai na hora e a ponte pede o áudio de
 -- novo a cada retry_ms (entre os limites abaixo) até wait_ms, o prazo que o motor estima pela posição da
 -- fala na fila (revisão do PR 118, B5); sem ele, PENDING_MAX_MS. Chegou, toca no ped (talk:audio).
@@ -70,6 +78,53 @@ function M.render_request(speaker, text)
         if speaker.sex == 'm' or speaker.sex == 'f' then s.sex = speaker.sex end
     end
     return { speaker = s, text = text }
+end
+
+---Prazo do pedido de áudio da fala: curto para a fala de espera.
+---@param job { filler?: boolean }
+function M.render_timeout(job)
+    return job and job.filler and M.FILLER_RENDER_TIMEOUT_MS or M.RENDER_TIMEOUT_MS
+end
+
+---A fala de espera já perdeu a hora antes de pedir o áudio? Sim se a resposta da IA já está na fila do
+---jogador atrás dela (nada a esconder: a resposta sai já).
+---@param job { filler?: boolean }
+---@param queued_after integer quantas falas esperam atrás desta
+---@return boolean
+function M.filler_stale(job, queued_after)
+    return job ~= nil and job.filler == true and (math.tointeger(queued_after) or 0) > 0
+end
+
+---Depois do pedido: a fala de espera só segue com o áudio na mão; sem ele (inclusive pendente), cai.
+---@param job { filler?: boolean }
+---@param audio table? o áudio de parse_render
+---@return boolean drop
+function M.filler_without_audio(job, audio)
+    return job ~= nil and job.filler == true and audio == nil
+end
+
+---Um trabalho da fila por jogador (server/voice.lua, drain): decide o que sai ao cliente. Pura: o pedido do
+---áudio vem como função (a rede fica no servidor).
+---@param job { data: table, filler?: boolean }
+---@param queued_after integer falas esperando atrás deste trabalho
+---@param render fun(timeout_ms: integer): table?, table? pede o áudio (audio, pending); pode lançar erro
+---@return { say: boolean, why?: string, data?: table, late?: table } late = áudio do Kokoro ainda em síntese
+function M.process_job(job, queued_after, render)
+    if M.filler_stale(job, queued_after) then return { say = false, why = 'reply_waiting' } end
+    local ok, audio, pending = pcall(render, M.render_timeout(job))
+    if not ok then audio, pending = nil, nil end
+    if M.filler_without_audio(job, audio) then return { say = false, why = 'no_audio' } end
+    local data = job.data
+    if audio then data.audio = audio end
+    return { say = true, data = data, late = (not audio and type(pending) == 'table') and pending or nil }
+end
+
+---No cliente: a fala de espera não entra atrás de uma fala que ainda vai demorar a acabar.
+---@param data { filler?: boolean }
+---@param wait_ms integer quanto falta para a fila livrar (Lines:wait_ms)
+---@return boolean
+function M.filler_too_late(data, wait_ms)
+    return type(data) == 'table' and data.filler == true and (tonumber(wait_ms) or 0) > M.FILLER_MAX_WAIT_MS
 end
 
 ---Resposta do /voice/render. Dado não confiável (vem do motor).
@@ -322,6 +377,12 @@ function Serial:next(key)
         self.q[key] = nil
     end
     return job
+end
+
+---Quantas falas esperam na fila da chave (sem contar a que está sendo processada).
+function Serial:size(key)
+    local q = self.q[key]
+    return q and #q or 0
 end
 
 function Serial:forget(key)

@@ -53,6 +53,7 @@ import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.j
 import { TaskEngine } from './tasks/TaskEngine.js';
 import type { VoiceDeps } from './http/routes/bridge-voice.js';
 import { createVoiceDeps, ensureVoiceSupport } from './voice/index.js';
+import { FillerPlanner } from './agent/filler.js';
 
 export interface Engine {
   config: Config;
@@ -383,6 +384,17 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       logger.warn({ alert: 'voice.unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'voz: ponte sem a capacidade voice, desligada');
     }
   }
+  // Fala de espera (VOZ-02, LW_VOICE_FILLER_ENABLED): só com a voz ligada (o áudio vem do VoiceService), `talk`
+  // na ponte (a fala sai por npc.say) e o parser LLM (com as regras a resposta já sai na hora).
+  let filler: FillerPlanner | null = null;
+  if (config.LW_VOICE_FILLER_ENABLED) {
+    if (voice && config.LW_BRIDGE_CAPABILITIES.includes('talk')) {
+      filler = new FillerPlanner(voice.tts, { conversationGapMs: config.LW_VOICE_FILLER_CONVERSATION_GAP_S * 1000 });
+      if (parser.name !== 'llm') logger.warn({ parser: parser.name }, 'voz: fala de espera sem o parser LLM não faz nada (a resposta já sai na hora)');
+    } else {
+      logger.warn({ voice: voice !== undefined, talk: config.LW_BRIDGE_CAPABILITIES.includes('talk') }, 'voz: LW_VOICE_FILLER_ENABLED exige a voz ligada e `talk` na ponte; fala de espera desligada');
+    }
+  }
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -483,6 +495,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     ...(provocation ? { provocation } : {}),
     ...(escort ? { delegation: escort } : {}),
     ...(standby ? { standby } : {}),
+    ...(filler ? { filler } : {}),
     // Presença do governador (b): cara a cara, o cidadão pode reconhecer o governador pela fama.
     ...(config.LW_GOV_ENABLED && config.LW_GOV_PRESENCE_ENABLED ? { publicRole: publicRoleOf } : {}),
     config: {
@@ -494,6 +507,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       civic: config.LW_GOV_ENABLED,
       memoryTokens: config.LW_AGENT_MEMORY_TOKENS,
       briefChars: config.LW_AGENT_BRIEF_CHARS,
+      fillerEnabled: filler !== null,
+      fillerDeadlineMs: config.LW_VOICE_FILLER_DEADLINE_MS,
       validator: {
         ...DEFAULT_VALIDATOR_CONFIG,
         // Apressar só com a flag E a capacidade `rush` da ponte (a ponte antiga recusa o estilo).

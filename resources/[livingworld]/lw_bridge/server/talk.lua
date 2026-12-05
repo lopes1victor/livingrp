@@ -50,6 +50,8 @@ function M.start(deps)
         if not say then return 'rejected', 'invalid_payload:' .. tostring(err) end
         local src = deps.get_source(say.to_citizenid)
         if not src then return 'ok', 'player_offline', { shown = false } end
+        -- Fala de espera (VOZ-02): só existe com a voz da ponte ligada; sem ela, não há o que esconder.
+        if say.filler and not deps.deliver then return 'ok', 'filler_no_voice', { shown = false, spoke = false } end
         local ped_net = deps.ped_net_of(say.npc_citizen_id)
         local entry = deps.directory:by_citizen(say.npc_citizen_id)
         -- Nome na legenda: o do diretório; fora dele, o que o motor mandou (speaker_name).
@@ -74,8 +76,10 @@ function M.start(deps)
             expressed = expressed,
         }
         -- Voz no jogo: a entrega pede o áudio ao motor antes (sem bloquear o comando); sem ela, só legenda.
+        -- A fala de espera sem voz ligada, ou sem áudio pronto a tempo, é descartada (server/voice.lua).
         if deps.deliver then
-            deps.deliver(src, data, { citizen_id = say.npc_citizen_id, name = name }, say.text)
+            local delivered = deps.deliver(src, data, { citizen_id = say.npc_citizen_id, name = name }, say.text, say.filler)
+            if say.filler and delivered == false then return 'ok', 'filler_dropped', { shown = false, spoke = false } end
         else
             TriggerClientEvent('lw_bridge:talk:say', src, data)
         end
