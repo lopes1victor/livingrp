@@ -255,7 +255,9 @@ describe('projetos da oposição e GOV-07 (sessão determinística)', () => {
         const status = (await pool.query<{ s: string }>('SELECT status AS s FROM bills WHERE number = $1', [n])).rows[0]!.s;
         expect(status).toBe((t.yes ?? 0) > (t.no ?? 0) ? 'passed' : 'rejected');
       }
-      // "Mais saúde": popular a favor, mercado contra, renova neutra → empate 5 × 5 → rejeitado.
+      // "Mais saúde": popular a favor, mercado contra. A renova fica neutra: a mudança de 20% na saúde
+      // e de 17% na segurança é moderada, e o termo I (emenda 3 do ADR 0011, escalado pelo tamanho
+      // da mudança) não tira ninguém da abstenção → empate 5 × 5 → rejeitado.
       const tie = (await pool.query<{ status: string; detail: { tally: Record<string, number> } }>(
         `SELECT b.status, e.detail FROM bills b JOIN bill_events e ON e.bill_id = b.id AND e.status = b.status WHERE b.number = 1`,
       )).rows[0]!;
@@ -313,7 +315,9 @@ describe('lobby por conversa e posse adiada (§4.3, §4.4)', () => {
     const v = (await voteOf(bill.id, dep))!;
     expect(v.vote).toBe('yes');
     expect(v.inputs).toMatchObject({ P: -1000, R: 500, g: 1, A: 500, rel_band: 'good', deals_counted: [vote.id], deals_void: [] });
-    expect(v.inputs.B).toBe(Math.trunc((400 * -1000) / 1000) + Math.trunc((300 * 500) / 1000) + Math.trunc((300 * v.inputs.O) / 1000));
+    expect(v.inputs.B).toBe(
+      Math.trunc((400 * -1000) / 1000) + Math.trunc((300 * 500) / 1000) + Math.trunc((300 * v.inputs.O) / 1000) + Math.trunc((250 * v.inputs.I) / 1000),
+    );
     expect(v.inputs.S).toBe(v.inputs.B + 500 + v.inputs.eps);
 
     // Posse: deputado em licença, suplente na cadeira, secretário ativo.
@@ -604,7 +608,7 @@ describe('ações do painel, leis na mesma semana e sucessão (§3.4, §5.3, §6
 
   it('GOV-21 (leis): duas leis sancionadas na mesma semana: duas linhas de fiscal_params com a mesma semana; vale a de maior id, com os efeitos das duas', async () => {
     // Pesos zerados e θ = 0: todos votam yes (S = 0 ≥ θ), e os dois projetos passam.
-    const all: GovOptions = { ...GOV, voteWeights: { party: 0, gov: 0, base: 0, deal: 0, theta: 0, epsilon: 0 } };
+    const all: GovOptions = { ...GOV, voteWeights: { party: 0, gov: 0, base: 0, interest: 0, deal: 0, theta: 0, epsilon: 0 } };
     const t0 = plus(T1, 23 * DAY);
     const lawA = await withTransaction(pool, (c) =>
       openBill(c, all, { authorRef: 'party:popular', title: 'Consumo a 7%', effects: [{ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 700 }], at: t0, causedBy: `event:${randomUUID()}` }),
