@@ -104,6 +104,11 @@ export interface GovOptions {
    * partir da primeira da crise fecham com juros, contas a pagar, atrasos e revisão da nota.
    */
   fiscalCrisis: boolean;
+  /**
+   * Contingenciamento por decreto (budget.freeze, LW_GOV_FREEZE_MAX_BPS): quanto do gasto de cada
+   * área (bps do gasto da área pela lei vigente) o governador pode congelar.
+   */
+  freezeMaxBps: number;
 }
 
 export const DEFAULT_GOV_OPTIONS: GovOptions = {
@@ -124,6 +129,7 @@ export const DEFAULT_GOV_OPTIONS: GovOptions = {
   worldSeed: 'livingworld',
   commitmentDeadlineH: 72,
   fiscalCrisis: false,
+  freezeMaxBps: 3000,
 };
 
 export function govOptions(over: Partial<GovOptions> = {}): GovOptions {

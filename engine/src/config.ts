@@ -258,6 +258,12 @@ export const configFields = z
     // vigente, em bps por área, e o limite de ações de mudança por jogador (defesa do motor; a
     // ponte corta antes com lw_gov_action_rate), no formato "<n>/<s>s".
     LW_GOV_DECREE_SHIFT_BPS: z.coerce.number().int().min(0).max(10_000).default(500),
+    // Contingenciamento por decreto (budget.freeze): parte do gasto semanal de cada área, em bps do
+    // gasto da área pela lei vigente, que o governador pode congelar sem a Assembleia. O congelado
+    // fica no tesouro; no modo crise, a área perde aprovação a cada semana congelada.
+    // Até 4000: o contingenciamento sai só da parte de fornecedor (a folha da crise é 60% do gasto).
+    // 0 desliga (o painel não oferece a ação).
+    LW_GOV_FREEZE_MAX_BPS: z.coerce.number().int().min(0).max(4000).default(3000),
     LW_GOV_ACTION_RATE: z
       .string()
       .default('5/10s')

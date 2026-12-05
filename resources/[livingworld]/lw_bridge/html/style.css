@@ -386,6 +386,11 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
 .gov-dec-row { display: grid; grid-template-columns: 190px minmax(0, 1fr) 150px 120px; gap: 14px; align-items: center; padding: 10px; margin: 0 -10px; border-bottom: 1px solid var(--line); border-radius: 8px; }
 .gov-dec-name { all: unset; cursor: pointer; display: flex; align-items: center; gap: 4px; }
 .gov-dec-name:hover .gov-strong { color: var(--accent); }
+/* Contingenciamento: o nome não abre a pasta; corte em vermelho. */
+.gov-frz-row .gov-dec-name { cursor: default; }
+.gov-frz-row .gov-dec-name:hover .gov-strong { color: inherit; }
+.gov-dec-money .gov-strong.bad, .gov-freeze-sum b.bad { color: var(--bad); }
+.gov-freeze-sum { margin-top: 0; padding-top: 8px; border-top: 1px solid var(--line); }
 .gov-segs { display: grid; grid-template-columns: repeat(10, 1fr); gap: 3px; }
 .gov-seg-cell { all: unset; cursor: pointer; height: 16px; border-radius: 3px; background: var(--panel-2); overflow: hidden; position: relative; }
 .gov-seg-cell i { position: absolute; left: 0; top: 0; bottom: 0; }
