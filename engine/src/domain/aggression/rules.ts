@@ -60,6 +60,11 @@ export interface StepParams {
   weapon?: 'none' | 'blade' | 'firearm';
   lethalP: number;
   firearmP: number;
+  /**
+   * Chance do ramo sem freio (o sorteio da entrada do D3). Padrão: `lethalP`. Na cena encomendada
+   * pelo diretor (gatilho `contract`, ADR 0015 §6.3), LW_DIR_CONTRACT_LETHAL_P; a escada não muda.
+   */
+  unrestrainedP?: number;
 }
 
 /** Teto efetivo: min(LW_AGR_MAX_STEP, arma disponível). */
@@ -158,7 +163,7 @@ export function decide(d: DecideInput): RuleDecision {
   let unrestrainedRoll: RuleDecision['unrestrainedRoll'] = null;
   if (next === 3 && !scene.unrestrainedDrawn) {
     const m = rollMilli(d.worldSeed, d.sceneId, 'unrestrained');
-    unrestrainedRoll = { milli: m, passed: rollPasses(m, d.params.lethalP) };
+    unrestrainedRoll = { milli: m, passed: rollPasses(m, d.params.unrestrainedP ?? d.params.lethalP) };
   }
   return { ...base, decidedStep: next, action: 'rise', roll, unrestrainedRoll };
 }

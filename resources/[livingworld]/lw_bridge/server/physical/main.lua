@@ -27,6 +27,7 @@ local Riders = require 'server.physical.rider'
 local Guards = require 'server.physical.guards'
 local PolicePayload = require 'modules.physical.police'
 local Confronts = require 'server.physical.confront'
+local Walk = require 'modules.physical.walk'
 
 local M = {}
 
@@ -419,7 +420,11 @@ end
 ---------------------------------------------------------------------------
 -- npc.drive_to / npc.wait_for_player (server/physical/drive.lua)
 ---------------------------------------------------------------------------
-local function run_drive(entry, job, p) return Drive.run_drive(C, entry, job, p) end
+local function run_drive(entry, job, p)
+    -- a pé (on_foot, extensão confront): o ped sem carro anda até o ponto ou atrás do jogador
+    if Walk.runner(p) == 'walk' then return Drive.run_walk(C, entry, job, p) end
+    return Drive.run_drive(C, entry, job, p)
+end
 
 ---Banco do jogador src no carro do NPC (nil se não está nele).
 local function seat_of(entry, src)
@@ -721,7 +726,11 @@ local function make_handler(cmd_type)
         if aboard and (entry.has_vehicle or entry.board_of ~= p.leader_citizen_id) then
             return 'rejected', 'invalid_state'
         end
-        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player' or (cmd_type == 'npc.escort_follow' and not aboard))
+        -- drive_to a pé (on_foot, extensão confront): só o ped sem carro (modules/physical/walk.lua)
+        if cmd_type == 'npc.drive_to' then
+            local why = Walk.drive_check(p, entry.has_vehicle)
+            if why then return 'rejected', why end
+        elseif (cmd_type == 'npc.wait_for_player' or (cmd_type == 'npc.escort_follow' and not aboard))
             and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
         end

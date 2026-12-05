@@ -13,7 +13,7 @@ import { writeMemory } from '../memory/repository.js';
 import { resolveCommitment } from '../relations/commitments.js';
 import { lockCitizens, writeEntry, writeKarma } from '../relations/repository.js';
 import { DIR_FORMULA } from './config.js';
-import { formConspiracy } from './conspiracy.js';
+import { contractConspiracy, formConspiracy } from './conspiracy.js';
 import type { DirOption } from './options.js';
 import { politicalHolders, type DirectorDeps, type Holder, type TriggerFacts } from './select.js';
 import {
@@ -24,6 +24,7 @@ import {
   leakText,
   lobbyGovernorSms,
   lobbyText,
+  orderAttackText,
   positionText,
   promiseLabel,
   proposeText,
@@ -95,6 +96,9 @@ export async function actText(c: Omit<ActContext, 'actId' | 'eventId' | 'now'>):
     case 'POL_CONSPIRE':
       text = conspireText(c.actor, ((p.target_names as string[] | undefined) ?? []).map((name) => ({ name })), honorific);
       break;
+    case 'POL_ORDER_ATTACK':
+      text = orderAttackText(c.actor, honorific);
+      break;
     case 'POL_PROPOSE_BILL':
       text = proposeText(c.actor, String(p.title), Number(p.against_bill));
       break;
@@ -114,7 +118,7 @@ export async function actText(c: Omit<ActContext, 'actId' | 'eventId' | 'now'>):
           : leakText(c.actor, p.fact as LeakFact, honorific, victimOf(p));
       break;
     default:
-      throw new Error(`diretor: ato ${o.kind} fora das DIR-01, DIR-02 e DIR-04`);
+      throw new Error(`diretor: ato ${o.kind} fora do catálogo das DIR-01 a DIR-05`);
   }
   return text.length > 280 ? `${text.slice(0, 279)}…` : text;
 }
@@ -132,6 +136,8 @@ export interface ActEffects {
   broken?: string | null;
   /** Conspiração formada (POL_CONSPIRE). */
   conspiracy?: string | null;
+  /** Contrato do atentado (POL_ORDER_ATTACK): a conspiração e o executor. */
+  contract?: { conspiracy_id: string; executor_id: string } | null;
 }
 
 /** O ato torna público um fato (vazamento ou segredo): mexe na relação dos titulares do partido do governador. */
@@ -158,6 +164,9 @@ export async function lockActCitizens(client: PoolClient, option: DirOption, act
   if (option.target_ref?.startsWith('citizen:')) ids.push(option.target_ref.slice('citizen:'.length));
   const targets = option.params.targets;
   if (Array.isArray(targets)) ids.push(...targets.map(String));
+  // POL_ORDER_ATTACK: o executor e o intermediário (o evento `contracted` e a FK do executor).
+  if (typeof option.params.executor_id === 'string') ids.push(option.params.executor_id);
+  if (typeof option.params.intermediary_id === 'string') ids.push(option.params.intermediary_id);
   if (publishes(option)) ids.push(...(await governorPartyHolders(client, actorId, option.target_ref ?? '')).map((h) => h.citizen_id));
   await lockCitizens(client, ids);
 }
@@ -357,6 +366,30 @@ export async function applyAct(c: ActContext, text: string, template: string = t
       at: c.at,
     });
     await karma(c, 'conspire', DIR_FORMULA.karma.conspire, cause);
+    return out;
+  }
+
+  if (o.kind === 'POL_ORDER_ATTACK') {
+    // §6.3: a conspiração `armed` vira `contracted` com o executor; o pagamento é um job próprio depois
+    // do COMMIT (dir_contract_pay, pelo ledger) e as tentativas vêm dele (pol_strike). Nenhum dinheiro
+    // se move aqui. Já não `armed` (abortada, outro contrato): throw e a avaliação inteira é desfeita.
+    const ok = await contractConspiracy(c.client, {
+      conspiracyId: String(p.conspiracy_id),
+      actId: c.actId,
+      executorId: String(p.executor_id),
+      intermediaryId: String(p.intermediary_id),
+      cents: Number(p.cents),
+      at: c.at,
+      now: c.now,
+    });
+    if (!ok) throw new Error('diretor: a conspiração do atentado já não está armada; avaliação desfeita');
+    await karma(c, 'attack', DIR_FORMULA.karma.attack, cause);
+    await c.client.query(
+      `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
+       VALUES ($1, $2, 'dir_contract_pay', $3, $4) ON CONFLICT DO NOTHING`,
+      [`dir_contract_pay:${c.actId}`, c.actor.citizen_id, c.at, cause],
+    );
+    out.contract = { conspiracy_id: String(p.conspiracy_id), executor_id: String(p.executor_id) };
     return out;
   }
 

@@ -37,6 +37,13 @@ export const agrEnvSchema = z.object({
   LW_AGR_SCENE_MAX_S: int(90, 1, 3600),
   LW_AGR_EPISODE_MAX_S: int(900, 30, 86_400),
   LW_AGR_RESTITUTION_CENTS: int(200_000, 0, 100_000_000),
+  // DIR-05 (ADR 0015 §6.3): a cena encomendada pelo diretor político (gatilho `contract`). P do
+  // gatilho em pontos e o sorteio do freio no lugar de LW_AGR_LETHAL_P.
+  LW_DIR_CONTRACT_P: num(40, 0, 100),
+  LW_DIR_CONTRACT_LETHAL_P: num(0.5, 0, 1),
+  // A chave do atentado (o gatilho `contract` só vale com o diretor e o atentado ligados).
+  LW_DIR_ENABLED: bool.default(false),
+  LW_DIR_ATTACK_ENABLED: bool.default(false),
   // Capacidades da ponte (docs/CONTRACT.md, regra da v0.5: extensão nova = capacidade nomeada). A
   // cena só cria o comando com `confront` na lista (ADR 0013 §7, AGR-03).
   LW_BRIDGE_CAPABILITIES: z
@@ -98,7 +105,21 @@ export interface AggressionConfig {
   episodeMaxS: number;
   /** Teto da indenização paga ao jogador pelo domicílio do agressor condenado (§6.4, AGR-04). */
   restitutionCents: number;
-  /** A ponte declara a capacidade `confront` (LW_BRIDGE_CAPABILITIES): `npc.confront`, `npc.combat`, `player.health_state`. */
+  /**
+   * Cena encomendada (ADR 0015 §6.3, DIR-05): P do gatilho `contract` (pontos), que vale como piso da
+   * provocação em toda avaliação da cena, e a chance do ramo sem freio no lugar de `lethalP`.
+   */
+  contractP: number;
+  contractLethalP: number;
+  /**
+   * LW_DIR_ENABLED e LW_DIR_ATTACK_ENABLED (DIR-05): o gatilho `contract` só vale com os dois ligados (a
+   * chave de desligar do operador para o contrato em curso, revisão do #136 B3).
+   */
+  contractEnabled: boolean;
+  /**
+   * A ponte declara a capacidade `confront` (LW_BRIDGE_CAPABILITIES): `npc.confront`, o `npc.drive_to` a pé
+   * (`on_foot`, a aproximação do executor da DIR-05), `npc.combat` e `player.health_state`.
+   */
   bridgeConfront: boolean;
   /** Semente do mundo (LW_POP_SEED): entra no sorteio de cada degrau. */
   worldSeed: string;
@@ -109,7 +130,9 @@ export interface AggressionConfig {
 }
 
 export function loadAggressionConfig(env: Record<string, string | undefined>): AggressionConfig {
-  const e = agrEnvSchema.parse(Object.fromEntries(Object.entries(env).filter(([k, v]) => /^LW_(AGR_|BRIDGE_CAPABILITIES$|POP_SEED$)/.test(k) && v !== undefined && v !== '')));
+  const e = agrEnvSchema.parse(
+    Object.fromEntries(Object.entries(env).filter(([k, v]) => /^LW_(AGR_|BRIDGE_CAPABILITIES$|POP_SEED$|DIR_CONTRACT_P$|DIR_CONTRACT_LETHAL_P$|DIR_ENABLED$|DIR_ATTACK_ENABLED$)/.test(k) && v !== undefined && v !== '')),
+  );
   return {
     enabled: e.LW_AGR_ENABLED,
     maxStep: e.LW_AGR_MAX_STEP,
@@ -134,6 +157,9 @@ export function loadAggressionConfig(env: Record<string, string | undefined>): A
     sceneMaxS: e.LW_AGR_SCENE_MAX_S,
     episodeMaxS: e.LW_AGR_EPISODE_MAX_S,
     restitutionCents: e.LW_AGR_RESTITUTION_CENTS,
+    contractP: e.LW_DIR_CONTRACT_P,
+    contractLethalP: e.LW_DIR_CONTRACT_LETHAL_P,
+    contractEnabled: e.LW_DIR_ENABLED && e.LW_DIR_ATTACK_ENABLED,
     bridgeConfront: e.LW_BRIDGE_CAPABILITIES.includes(AGR_CAPABILITY),
     worldSeed: e.LW_POP_SEED,
     rel: loadRelConfig(env),
@@ -152,6 +178,8 @@ export function rulesParams(cfg: AggressionConfig): Record<string, unknown> {
     hysteresis: cfg.hysteresis,
     lethalP: cfg.lethalP,
     firearmP: cfg.firearmP,
+    contractP: cfg.contractP,
+    contractLethalP: cfg.contractLethalP,
     triggerRadiusM: cfg.triggerRadiusM,
     witnessRadiusM: cfg.witnessRadiusM,
     policeRadiusM: cfg.policeRadiusM,

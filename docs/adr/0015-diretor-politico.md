@@ -223,13 +223,13 @@ O nível mais alto. Raro, motivado, avisado antes e executado pela física do AD
 4. **Aviso perceptível já entregue:** na transição para `armed`, o motor manda **sempre** o aviso de inteligência do chefe da segurança (§6.4, canal `gov_security`). O N5 só é oferecido se esse SMS foi entregue (resultado `ok` do `phone.send_message`, não só enfileirado) há pelo menos `LW_DIR_WARNING_LEAD_MIN` (60 min reais). Um SMS expirado (`PROACTIVE_DEADLINE_S`) não conta, e a conspiração espera o próximo envio. Além dele, conta qualquer outro sinal já entregue: a ameaça do próprio ator (`POL_THREATEN`) ou um aviso de aliado (`POL_TIP`).
 5. Motivo forte: `Nh ≥ 850`, `temper ≥ 70` e (`grudge` `bitter` ou `anger` `furious`) do mandante sobre o governador; e o sorteio do N5 passou.
 6. **Executor disponível (v1, §19 item 4):** um do **conjunto fixo do seed** ("gente que faz esse serviço", NPCs individualizados marcados no seed), escolhido por `hash32` entre os vivos, sem cargo e fora de custódia, e **contratado via intermediário** (também do conjunto, com rastro: o contrato passa por ele, e cada passo grava `dir:<act>:*`). Nenhum ⇒ `blocked_reason = 'no_executor'`. O recrutamento de cidadão comum por regra (região do governador, `temper ≥ 70`, `warmth ≤ 30`, domicílio em aperto ou desempregado, ADR 0008) fica como evolução atrás da flag `LW_DIR_RECRUIT_CITIZENS` (padrão `false`).
-7. **Custo pago:** o domicílio do mandante tem saldo para `LW_DIR_CONTRACT_CENTS`. Sem saldo, não há contrato (`blocked_reason = 'no_funds'`). O pagamento é um job próprio (`dir_contract_pay`, chave `dir:<act>:contract`) depois do COMMIT, como a indenização do ADR 0013 §6.4, pelo ledger (domicílio do mandante → domicílio do executor), com `caused_by = dir:<act>:contract`. Nenhum `issueFromWorld`.
+7. **Custo pago:** o domicílio do mandante tem saldo para `LW_DIR_CONTRACT_CENTS`. Sem saldo, não há contrato (`blocked_reason = 'no_funds'`). O pagamento é um job próprio (`dir_contract_pay`, chave `dir:<act>:contract`) depois do COMMIT, como a indenização do ADR 0013 §6.4, pelo ledger, passando pelo intermediário (domicílio do mandante → do intermediário → do executor, duas pernas), com `caused_by = dir:<act>:contract`. Nenhum `issueFromWorld`.
 8. Tetos: `LW_DIR_ATTACK_MAX_PER_4W` (1 por 4 semanas virtuais no mundo), `LW_DIR_ATTACK_MIN_REAL_GAP_H` (72 h reais entre atentados) e os tetos do ADR 0013 §4.5, que continuam valendo por cima (`LW_AGR_MAX_VS_PLAYER_PER_DAY`, `LW_AGR_LETHAL_MAX_PER_WEEK`).
 
 **A janela e a escolta:**
 
 - O contrato vira o job `pol_strike` do executor, tentado até `LW_DIR_STRIKE_MAX_TRIES` (3) vezes, uma por dia virtual. Cada tentativa confere a **janela**: o governador online, com posição fresca (≤ 30 s, como o `STANDBY_POSITION_TTL_S`), a pé ou fora de veículo, e **sem comitiva viva** (nenhuma linha em `motorcades` com `requester_citizen_id` = governador e `state IN ESCORT_ACTIVE`). Com escolta, a tentativa fica `blocked_reason = 'escorted'`. Assim a verba de segurança (`securityBudget`, `escortCars`) protege de verdade: mais verba, mais vezes o governador anda escoltado, menos janelas.
-- Com janela, o executor ganha uma tarefa `DRIVE_TO` até um ponto escondido a 150–450 m do governador (a mesma geometria do `standbySpot`), desce a pé (`params.on_foot = true`) e, ao materializar a até `LW_AGR_TRIGGER_RADIUS_M`, recebe o gatilho novo **`contract`** em `aggression_triggers` (`P = LW_DIR_CONTRACT_P`, padrão 40).
+- Com janela, o executor ganha duas pernas `DRIVE_TO` a pé (`params.on_foot = true`): a espera, até um ponto escondido a 150–450 m do governador (a mesma geometria do `standbySpot`), e a aproximação, que segue a posição viva do governador e para a 3 m dele, sem teleporte. Com a aproximação aberta e a até `LW_AGR_TRIGGER_RADIUS_M`, recebe o gatilho novo **`contract`** em `aggression_triggers` (`P = LW_DIR_CONTRACT_P`, padrão 40). O detalhe fica em "A aproximação", na implementação abaixo.
 - **Daí em diante é o ADR 0013 sem mudança de regra:** `agr_eval`, `N = I − C`, escada D1 → D3 com um degrau por avaliação e tempo mínimo, `npc.confront`, freio de HP. A contenção `C` já conta testemunhas, polícia e `Pub`. A única mudança é a do ramo sem freio: numa cena aberta por `contract`, o sorteio do freio usa `LW_DIR_CONTRACT_LETHAL_P` (padrão 0,5) no lugar de `LW_AGR_LETHAL_P`, ainda dentro de `LW_AGR_LETHAL_MAX_PER_WEEK`. Com `LW_AGR_MAX_STEP = 3`, o atentado do MVP é uma surra que pode derrubar; arma branca e arma de fogo só com a AGR-06 e a AGR-08.
 - **Seguranças a pé** (Task E, `GUARDS_CAPABILITY`): com eles por perto, a cena nem abre, porque a janela exige estar sem comitiva. A defesa física pelos seguranças (eles reagirem ao executor) fica para depois (§16).
 - **O D1 é o último aviso:** a cena do ADR 0013 sempre começa pela ameaça verbal, e o jogador pode fugir, chamar a polícia ou reagir.
@@ -316,6 +316,64 @@ A DIR-04 sobe `DIR_FORMULA.maxLevel` de 3 para 4 e liga o `POL_CONSPIRE`, a resp
   - R4: `conspiracyInvitees` usa a **última** avaliação de cada titular, sem janela de tempo, então quem foi hostil há meses ainda pode ser convidado. A correção sugerida é limitar a avaliações recentes (por exemplo `LW_DIR_COLLECT_WINDOW_H` ou um prazo em dias).
   - R5: com o vice como líder (é ele quem tem o bônus do N4), o `POL_TIP` da conspiração sai pela assessoria do vice (`briefing.ts`, assunto `dir_tip`), e o próprio líder entrega o boato sobre si. Fica para a DIR-05 mandar por outro cargo quando o líder for o vice.
   - R6: a avaliação do convite roda `stepCampaign` e `persistCampaign` com a base do último fato, então a escada do convidado pode subir ou guardar sorteio sem fato novo. Hoje é aceito, porque a conta é a mesma do último fato; a DIR-05 decide se a resposta ao convite deixa de dar passo.
+
+### 6.7 Como a DIR-05 fechou o atentado
+
+A DIR-05 liga o `POL_ORDER_ATTACK`, o pagamento do contrato, as tentativas do executor e a cena encomendada, só por regras e templates. A migração 0062 é a parte da DIR-05 na migração B (§13). Tudo fica atrás de `LW_DIR_ATTACK_ENABLED` (padrão `false`), além de `LW_DIR_ENABLED` e `LW_AGR_ENABLED`.
+
+- **A escada.** `DIR_FORMULA.maxLevel` continua 4. O job passa o teto 5 ao `stepCampaign` só com `LW_DIR_ATTACK_ENABLED`, e a chance do N5 é `min(LW_DIR_ATTACK_P × 1000, (Nh − 850) × 2)` por mil. Sem a flag, nada muda nas campanhas.
+- **A opção.** O `POL_ORDER_ATTACK` (`orderAttackOption`) é oferecido com a campanha no N5 e o `attackRoom` inteiro passando, na ordem do §6.3. A avaliação do ator grava o diagnóstico em `inputs.attack`: `{offered: false, reason}` ou `{offered: true, conspiracy_id, signal}`. Os motivos são `unsupported`, `not_player`, `protected`, `custody`, `no_conspiracy`, `too_soon`, `members`, `no_warning`, `weak`, `attack_cap`, `attack_gap`, `no_executor` e `no_funds`.
+  - `unsupported` (sem a agressão ou sem `confront`) grava o alerta `dir.attack_unsupported` uma vez (deduplicado enquanto não reconhecido).
+  - `protected` reusa a checagem do alvo da agressão (`targetProtectedState`: queda, recuperação, carência do login), pelo relógio real injetado. `custody` olha a custódia do governador (`booking`, `remand`, `serving`, `escaped`).
+  - `too_soon` usa as duas idades: `armed_at` (dias virtuais) e `detail.armed_real` do evento `armed` (horas reais). O evento `armed` passou a gravar `armed_real`.
+  - `no_warning` é o `attackWarningReady` da DIR-04: só os sinais **desta** conspiração (R1 da #131).
+  - `attack_cap` e `attack_gap` contam os eventos `contracted` (28 dias virtuais e o `detail.real` do último). Um contrato que depois abortou ainda conta.
+- **O conjunto fixo (v1, §19 item 4).** São cinco NPCs: três executores e dois intermediários (`domain/politics/contractors.ts`), com ids `stableUuid('dir:contractor:<chave>:<sal>')`. Cada um tem domicílio próprio e `demotion_locked_reason = 'dir_contractor'`.
+  - Nascem no boot (`ensureContractors`, idempotente), **só com `LW_DIR_ATTACK_ENABLED`**, e nunca por migração (regra 7).
+  - O `traits` dos cidadãos é estrito, então eles não levam temperamento nem papel no `traits`. O papel vem da lista de ids, e o temperamento é o derivado do id (`deriveTemperament`, v1). O sal foi escolhido para cada executor ter `temper ≥ 80` e `warmth ≤ 25`.
+  - `pickContractor` escolhe por `hash32('dir:<papel>:<conspiração>:<id>')` entre os vivos, sem mandato ativo e fora de custódia. O intermediário nunca é o executor.
+- **O ato.** O `POL_ORDER_ATTACK` trava o executor e o intermediário com os outros cidadãos do ato (`lockActCitizens`, num passo só) e chama `contractConspiracy`. A conspiração vai para `contracted`, com `executor_citizen_id`, e ganha o evento `contracted` (`act_id`, `intermediary`, `cents`, `real`). O carma é −25 (`attack`).
+  - O texto do ato é o template "mandou, por um intermediário, alguém atacar o governador", sem o nome do executor nem o valor.
+  - O ato não toca ninguém na hora: só enfileira o `dir_contract_pay` (chave `dir_contract_pay:<ato>`, cidadão = o mandante).
+- **O pagamento (`dir_contract_pay`).** Roda sob a advisory `dir:world`. A ordem das travas segue o §10: os cidadãos, depois a conspiração por id, depois os domicílios (`FOR UPDATE`) e por fim as contas, por id.
+  - Sai pelo ledger em duas pernas com o mesmo `caused_by` `dir:<ato>:contract` (o contrato passa pelo intermediário, item 6): do domicílio do mandante ao do intermediário (chave `dir:<ato>:contract`) e dele ao do executor (chave `dir:<ato>:contract:executor`). Nenhum `issueFromWorld`.
+  - Sem saldo na hora do pagamento: `aborted`, `no_funds`. Intermediário ou executor sem domicílio próprio: `aborted`, `no_executor`.
+  - Com a chave do atentado desligada (abaixo), `aborted`, `disabled`, sem pagar.
+  - Reentregue, o job não lança de novo (`already_paid`). Pago, grava o evento `paid` (com os ids das duas transações) e enfileira o `pol_strike` `pol_strike:<ato>:1` (cidadão = o executor).
+- **As tentativas (`pol_strike`).** Uma por dia virtual, até `LW_DIR_STRIKE_MAX_TRIES` (3). Um job que acorda antes da hora virtual dele volta para a fila (`defer`, 60 s). Cada tentativa confere a janela, nesta ordem:
+  - `escorted`: comitiva viva do governador;
+  - `no_window`: sem posição fresca (≤ 30 s reais) ou dentro de veículo;
+  - `en_route`: o executor ainda tem uma aproximação aberta deste ato.
+
+  Bloqueada, a tentativa grava o evento `strike` com o motivo. Com escolta, o chefe da segurança avisa de novo (`sendIntelWarning`, `n + 1`), **no máximo uma vez por dia virtual** (o último evento `warning` da conspiração). Na última tentativa bloqueada, a conspiração aborta (`escorted` ou `no_window`).
+- **A aproximação (revisão do #136, B4).** Com janela, o executor ganha duas pernas `DRIVE_TO` a pé (`on_foot`; na ponte, o `npc.drive_to` a pé da extensão `confront`, o ped sem carro andando), com prazo de 2 h virtuais:
+  - **espera:** até um ponto escondido a 150–450 m do governador, estável por ato e tentativa (`strikeSpot`, por hash). A ponte o materializa fora da vista e ele anda até lá; a perna conclui ao chegar (`complete_on_arrival`), sem aviso nem desembarque;
+  - **aproximação:** começa quando a espera conclui (`after_task completed`), com a mesma entidade (nada nasce de novo, nada salta) e `follow_requester`: o destino sai da posição fresca mais recente do governador e a ponte o segue pelo `target_citizenid`, até 3 m (`WALK_ARRIVE_RADIUS_M`).
+
+  A tentativa grava `strike` com `dispatched` e os ids das duas pernas, e enfileira a seguinte para o dia seguinte. Se ele não chegar ao raio da cena, a próxima tenta de novo.
+  - O solicitante das pernas é o **governador**, como na `CONFRONT` da agressão (o alvo): a ponte usa o escopo dele (`relevant_citizenid`) para materializar o executor e o segue na aproximação. O intermediário fica em `params.dir_strike`, só como rastro.
+  - Por isso `activeMovementTasks` não conta uma tarefa com `dir_strike` como "tarefa com o jogador": a cena pode encerrá-la.
+  - Nenhum aviso das pernas (o efeito `notice` da tarefa: chegada, atraso, falha) vai ao governador por SMS (R1).
+- **O fim do contrato (B1).** A tentativa `LW_DIR_STRIKE_MAX_TRIES + 1` é o fechamento, no dia virtual seguinte à última despachada: com a conspiração ainda `contracted`, cancela as pernas abertas e aborta com `expired`. Assim a conspiração sai de `conspiracies_one_active`.
+- **A chave de desligar (B3).** O pagamento, cada tentativa e o gatilho conferem `LW_DIR_ENABLED`, `LW_DIR_ATTACK_ENABLED`, `LW_AGR_ENABLED` e a capacidade `confront`. Com qualquer um desligado no meio do contrato, o gancho do executor cancela as pernas abertas no próximo sinal dele (`contract_ended`), e o `pol_strike` seguinte aborta com `disabled` (detalhe com as quatro chaves), sem esperar a hora virtual dele. Os jobs `pol_strike` e `dir_contract_pay` rodam mesmo com `LW_DIR_ENABLED` desligado, só para isso: sem o diretor, o runtime monta no worker só esses dois, com a configuração desligada (`directorMount` = `contract_only`; revisão delta, R1).
+- **`tries` no detalhe do `aborted`** (revisão delta, R6): é sempre o número de tentativas feitas (despachadas ou bloqueadas). O aborto no pagamento (`disabled`, `no_funds`, `no_executor`) grava 0; o fechamento (`expired`) e a chave desligada no meio (`disabled`) gravam `n − 1`, porque a tentativa n não chegou a acontecer; o aborto pela última tentativa bloqueada (`escorted`, `no_window`) grava `n`.
+- **O gatilho `contract`.** No `npc.entity.state` do executor (materializado, ou qualquer estado fora `left_relevance` e `ped_dead`), `contractStrikeOf` acha a tentativa despachada mais recente da conspiração `contracted` **com uma perna dela ainda aberta** (B1: fora da aproximação, o executor é só um morador). Com a comitiva do governador viva (B2), a tentativa fica bloqueada (`strike` com `blocked_reason = 'escorted'` e `late`, uma vez), as pernas dela são canceladas e nada dispara. Senão, o gatilho é registrado com o raio de sempre (`LW_AGR_TRIGGER_RADIUS_M`), `P = LW_DIR_CONTRACT_P`, evento `dir:<ato>:strike:<n>` (um por tentativa) e causa `dir:<ato>`. O `agr_eval` confere de novo antes de abrir a cena encomendada: comitiva viva dá `protected_state` (`escorted`), e a chave desligada dá `contract_disabled`. Se esse `agr_eval` não abre a cena (bloqueio, `none`, longe), o executor desiste da tentativa: `strike` com `abandoned` e o motivo (uma vez) e as pernas abertas canceladas, sem ficar parado a 3 m do governador até o prazo de 2 h (revisão delta, R3).
+- **A cena.** É o ADR 0013 sem mudança de escada: começa pelo D1 (a ameaça verbal é o último aviso), um degrau por avaliação, com o tempo mínimo de cada degrau. Numa cena encomendada (aberta por `contract`, causa `dir:`) mudam só duas coisas:
+  - a provocação tem piso `LW_DIR_CONTRACT_P`;
+  - o sorteio do freio usa `LW_DIR_CONTRACT_LETHAL_P` (`unrestrainedP`), ainda dentro de `LW_AGR_LETHAL_MAX_PER_WEEK`.
+
+  Ao abrir a cena, `markContractScene` passa a conspiração para `executed`, com `scene_id` e `ended_reason = 'scene'`, e grava o evento `executed`. No fechamento, `incidents.details.ordered_by_act` recebe o ato. Só o fechamento da cena (`consequences.ts`) escreve esse campo, e nenhum código o lê (teste estático).
+- **Justiça.** O crime `conspiracy` entra em `CRIMES`, em `lw_justice_crime_ok` (0062), no peso e na faixa de pena. Abrir o caso contra o mandante pela percepção (quem recusou, o executor preso) fica para a fatia da investigação.
+- **A 0062.** Recria, com as listas inteiras:
+  - o CHECK de `activity_jobs.kind` (com `agr_restitution`);
+  - `aggression_triggers.kind` e `aggression_evaluations.trigger` (com `contract`);
+  - `lw_justice_crime_ok`;
+  - `conspiracy_events.kind`;
+  - o índice de uma vez por conspiração.
+- **Para depois:**
+  - os seguranças a pé ainda não defendem (§16);
+  - o recrutamento de cidadão comum (`LW_DIR_RECRUIT_CITIZENS`) continua só na configuração;
+  - o membro que perde o motivo ainda não sai (`left_at`).
 
 ## 7. Papel da IA
 
@@ -535,7 +593,7 @@ conspiracy_members  (conspiracy_id uuid, citizen_id uuid, joined_by_act uuid, le
 - **Na DIR-04, a 0058** criou `conspiracies` (com `warnings`, `ended_reason`, `ended_virtual`, `formed_by_act` e `updated_virtual` além do esboço), `conspiracy_members` (com `role` e `joined_virtual`) e `conspiracy_events` (só acréscimo). Os dois itens abaixo ficam para a migração da DIR-05.
 - `aggression_triggers.kind` aceita `contract` (CHECK reescrito).
 - `lw_justice_crime_ok` aceita `conspiracy` (função recriada com a lista inteira).
-- `tasks`: nenhum tipo novo (a aproximação usa `DRIVE_TO`).
+- `tasks`: nenhum tipo novo (as duas pernas da aproximação usam `DRIVE_TO` a pé).
 - Nenhuma das duas insere NPC (regra 7 do `MIGRATIONS.md` não se aplica).
 
 ## 14. Testes de aceitação

@@ -164,6 +164,7 @@ const CRIME_PT: Record<Crime, string> = {
   corruption: 'um caso de corrupção',
   abuse_of_power: 'um abuso de poder',
   escape: 'uma fuga da cadeia',
+  conspiracy: 'uma conspiração',
 };
 
 function memoryOf(p: z.output<typeof perceptionSchema>, crime: Crime): { content: string; source: string } {

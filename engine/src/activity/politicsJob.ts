@@ -7,8 +7,9 @@ import { governorContact } from '../domain/government/briefing.js';
 import { governorNow } from '../domain/government/vote.js';
 import { stableUuid } from '../domain/population/random.js';
 import { actText, applyAct, lockActCitizens } from '../domain/politics/apply.js';
+import { attackSwitchOff, payContract, runStrike } from '../domain/politics/attack.js';
 import { buildOptions, type DirOption } from '../domain/politics/options.js';
-import { DIR_FORMULA } from '../domain/politics/config.js';
+import { DIR_FORMULA, type DirectorConfig } from '../domain/politics/config.js';
 import { directorBands, directorChoiceInput, fallbackOutcome, guardDirectorText, type ChooserOutcome, type LlmTextViolation } from '../domain/politics/llm.js';
 import {
   abortConspiracy,
@@ -68,6 +69,12 @@ import type { LeaseLost as LeaseLostT } from './worker.js';
  *   que ele avaliou). O líder cujo Nh cai abaixo do N4 menos a histerese aborta a conspiração
  *   (DIR-T05). Toda avaliação confere o aviso de inteligência pendente da conspiração armada.
  *   A conspiração é travada por id depois dos cidadãos e dos compromissos (passo 5 do §10).
+ *
+ * DIR-05 (atentado, §6.3): com LW_DIR_ATTACK_ENABLED a escada vai até o N5 e o líder da conspiração
+ *   armada pode ganhar o POL_ORDER_ATTACK (pré-condições em domain/politics/attack.ts). O ato contrata
+ *   o executor; o dir_contract_pay (o mandante) paga pelo ledger depois do COMMIT e enfileira o
+ *   pol_strike (o executor), que confere a janela uma vez por dia virtual e manda o DRIVE_TO a pé. O
+ *   ataque é a cena do ADR 0013, aberta pelo gatilho `contract` (activity/index.ts).
  */
 
 /** Namespace fixo dos ids de `politics.eval_due` (uuidv5). Mudar quebra a idempotência. */
@@ -81,12 +88,16 @@ export interface PoliticsJobDeps {
   clock: { now(): Date };
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
   politics: DirectorDeps;
-  /** Relógio real (intervalo dos SMS, teto por hora real). Padrão: agora. */
+  /** Relógio real (intervalo dos SMS, teto por hora real). Padrão: o do diretor, ou agora. */
   realNow?: () => Date;
 }
 
+const realNowOf = (deps: PoliticsJobDeps) => (deps.realNow ?? deps.politics.realNow ?? (() => new Date()))();
+
 interface WorkerLike {
   finish(client: Pick<PoolClient, 'query'>, jobId: string, status: 'done' | 'skipped'): Promise<void>;
+  /** Devolve o job a pending para daqui a `seconds` s reais, sem contar tentativa (pol_strike adiantado). */
+  defer?(client: Pick<PoolClient, 'query'>, jobId: string, seconds: number): Promise<void>;
   fail(job: JobRow, err: unknown): Promise<'failed' | 'dead'>;
   /** Renova o lease durante a chamada ao LLM (§8.2); false: o lease já é de outro. */
   heartbeat?(jobId: string): Promise<boolean>;
@@ -177,8 +188,11 @@ async function pendingTrigger(client: PoolClient, citizenId: string): Promise<Pe
 /** Intervalo do heartbeat do lease durante a chamada ao LLM. */
 const LLM_HEARTBEAT_MS = 5_000;
 
-/** O ato cujo texto é o próprio fato público (POL_LEAK e o segredo do POL_BETRAY): só template. */
-const publicFactAct = (o: DirOption) => o.kind === 'POL_LEAK' || (o.kind === 'POL_BETRAY' && o.params.variant === 'secret');
+/**
+ * O ato cujo texto é só o do template: o fato público (POL_LEAK e o segredo do POL_BETRAY) e o
+ * POL_ORDER_ATTACK, que é um registro interno sem fala, SMS nem memória (o texto do LLM não tem onde ir).
+ */
+const templateOnlyAct = (o: DirOption) => o.kind === 'POL_LEAK' || o.kind === 'POL_ORDER_ATTACK' || (o.kind === 'POL_BETRAY' && o.params.variant === 'secret');
 
 /** A primeira passada achou uma escolha para o LLM: desfaz a transação e leva a entrada para fora. */
 class NeedChoice extends Error {
@@ -299,7 +313,7 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
     // avaliação só lê, e todo o diretor está serializado pela advisory.
     await client.query(DIR_WORLD_LOCK);
     const at = deps.clock.now();
-    const now = (deps.realNow ?? (() => new Date()))();
+    const now = realNowOf(deps);
 
     const trigger = await pendingTrigger(client, citizen);
     if (!trigger) {
@@ -403,7 +417,8 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
       const targetRef = `citizen:${governor!.citizen_id}`;
       const cur = await openCampaign(client, citizen, targetRef);
       const id = cur?.id ?? stableUuid(`dir:campaign:${citizen}:${trigger.source_key}`);
-      const s = stepCampaign(cur, m.Nh, at, cfg, (k) => rollMilli(gov.worldSeed, id, k), undefined, ambBonus);
+      // DIR-05: o N5 só com LW_DIR_ATTACK_ENABLED, com a chance limitada por LW_DIR_ATTACK_P.
+      const s = stepCampaign(cur, m.Nh, at, cfg, (k) => rollMilli(gov.worldSeed, id, k), cfg.attackEnabled ? 5 : undefined, ambBonus, Math.round(cfg.attackP * 1000));
       step = s;
       campaignId = cur || s.state ? id : null;
       hostileLevel = s.state?.level ?? 0;
@@ -427,9 +442,27 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
       : null;
     const led = trigger.kind !== 'act' ? await ledConspiracy(client, citizen) : null;
     const abort = led && shouldAbort(m.Nh, cfg) ? led : null;
+    const diag: Record<string, unknown> = {};
     const offered = invite
       ? []
-      : await buildOptions({ client, deps: deps.politics, facts, actor, part, governor, contact, side, hostileLevel, supportLevel: supLevel, smsOk, at, evalKey });
+      : await buildOptions({
+          client,
+          deps: deps.politics,
+          facts,
+          actor,
+          part,
+          governor,
+          contact,
+          side,
+          hostileLevel,
+          supportLevel: supLevel,
+          smsOk,
+          at,
+          evalKey,
+          now,
+          strength: { net: m.Nh, temper: temper.temper, grudge: tone.grudge, anger: tone.anger },
+          diag,
+        });
     const counts = await countActs(client, at);
     const inputs = {
       trigger: { source_key: trigger.source_key, kind: trigger.kind, stake: trigger.stake },
@@ -458,6 +491,7 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
         ? { invite: { act_id: invite.act_id, conspiracy_id: invite.conspiracy.id, basis_seq: basis?.evaluation_seq ?? null, decision: inviteDecision!.accept ? 'accept' : 'refuse', reason: inviteDecision!.reason } }
         : {}),
       ...(abort ? { conspiracy_abort: { conspiracy_id: abort.id, threshold: DIR_FORMULA.thresholds[3]! - cfg.hysteresis } } : {}),
+      ...(diag.attack ? { attack: diag.attack } : {}),
     };
     const base = { inputs, options: offered, h: m.H, y: m.Y, net: m.Nh, level: hostileLevel, roll: step?.roll?.milli ?? null, campaign: campaignId };
 
@@ -598,9 +632,10 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
     if (ctx) {
       template = await actText(ctx);
       text = template;
-      if (trace?.by === 'llm' && publicFactAct(ctx.option)) {
+      if (trace?.by === 'llm' && templateOnlyAct(ctx.option)) {
         // O vazamento e o segredo do POL_BETRAY são o fato público (imprensa, assessoria, memórias):
-        // o texto é sempre o do template, e o do LLM não tem onde ir (R1 da revisão da #134).
+        // o texto é sempre o do template, e o do LLM não tem onde ir (R1 da revisão da #134). O
+        // POL_ORDER_ATTACK também: não tem fala nem SMS.
         trace.text = 'template';
       } else if (trace?.by === 'llm') {
         const worldNames = (await politicalHolders(client)).map((h) => h.name);
@@ -664,8 +699,86 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
       bill: effects.bill?.number ?? null,
       broken: effects.broken ?? null,
       conspiracy: effects.conspiracy ?? null,
+      ...(effects.contract ? { contract: effects.contract } : {}),
       ...(trace ? { chooser: trace.outcome ?? trace.by } : {}),
       ...cs.extra,
     });
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// DIR-05: dir_contract_pay e pol_strike (§6.3)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Como o runtime monta o diretor no worker (revisão delta do #136, R1): `full` com LW_DIR_ENABLED, o
+ * governo e as camadas; sem o diretor, mas com as camadas, `contract_only`: só os jobs do contrato em
+ * curso (pol_strike, dir_contract_pay), com a configuração desligada, para abortarem com `disabled`.
+ * Sem as camadas não há worker (`none`).
+ */
+export function directorMount(cfg: Pick<DirectorConfig, 'enabled'>, env: { gov: boolean; activity: boolean }): 'full' | 'contract_only' | 'none' {
+  if (!env.activity) return 'none';
+  return cfg.enabled && env.gov ? 'full' : 'contract_only';
+}
+
+/** O ato do job pela chave (`dir_contract_pay:<ato>` ou `pol_strike:<ato>:<n>`). */
+function actOfKey(dedupeKey: string): { actId: string; n: number } {
+  const parts = dedupeKey.split(':');
+  return { actId: parts[1] ?? '', n: Number(parts[2] ?? 0) };
+}
+
+/** O pagamento do contrato do atentado, depois do COMMIT da avaliação (o mandante; DIR-T19, DIR-T20). */
+export async function runDirContractPay(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps): Promise<JobResult> {
+  return guarded(worker, job, () =>
+    withTransaction(deps.pool, async (client) => {
+      await client.query(DIR_WORLD_LOCK);
+      const { actId } = actOfKey(job.dedupe_key);
+      const r = await payContract(client, { actId, at: deps.clock.now(), cfg: deps.politics.cfg, agr: deps.politics.agr });
+      await worker.finish(client, job.id, 'done');
+      deps.log.info({ act_id: actId, result: r }, 'diretor: pagamento do contrato');
+      return 'done' as const;
+    }),
+  );
+}
+
+/** Uma tentativa do executor (DIR-T21): janela, escolta e as duas pernas a pé; ou o fechamento do contrato. */
+export async function runPolStrike(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps): Promise<JobResult> {
+  return guarded(worker, job, () =>
+    withTransaction(deps.pool, async (client) => {
+      await client.query(DIR_WORLD_LOCK);
+      const at = deps.clock.now();
+      const { actId, n } = actOfKey(job.dedupe_key);
+      // Uma tentativa por dia virtual: a seguinte nasce com a hora virtual dela e espera chegar. Com a
+      // chave do atentado desligada não espera: aborta já com `disabled` (revisão delta do #136, R1).
+      const off = attackSwitchOff(deps.politics.cfg, deps.politics.agr);
+      if (!off && at.getTime() < new Date(job.virtual_time).getTime() && worker.defer) {
+        await worker.defer(client, job.id, 60);
+        return 'done' as const;
+      }
+      const contact = await governorContact(client);
+      const r = await runStrike(client, {
+        cfg: deps.politics.cfg,
+        agr: deps.politics.agr,
+        tasks: deps.politics.tasks,
+        actId,
+        n,
+        contact,
+        at,
+        now: realNowOf(deps),
+      });
+      // A outbox por último: o INSERT segura a advisory da ordem até o COMMIT.
+      if (r.result === 'blocked' && r.warning) await enqueueCommand(client, r.warning);
+      await worker.finish(client, job.id, 'done');
+      const extra =
+        r.result === 'blocked'
+          ? { reason: r.reason, aborted: r.aborted, warning: r.warning !== null }
+          : r.result === 'dispatched'
+            ? { task_ids: r.taskIds }
+            : r.result === 'disabled' || r.result === 'expired'
+              ? { cancelled: r.cancelled }
+              : {};
+      deps.log.info({ act_id: actId, n, result: r.result, ...extra }, 'diretor: tentativa do executor');
+      return 'done' as const;
+    }),
+  );
 }

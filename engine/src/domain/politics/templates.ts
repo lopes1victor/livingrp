@@ -227,6 +227,14 @@ export function conspireText(actor: Holder, invitees: readonly Pick<Holder, 'nam
   return `${cap(roleOf(actor))} ${actor.name} chamou ${invitees.map((t) => t.name).join(' e ')} para uma conspiração contra ${governorRef(honorific)}.`;
 }
 
+/**
+ * O registro do POL_ORDER_ATTACK (DIR-05): fica só em political_acts (não vira memória, fala nem SMS).
+ * Sem o nome do executor nem do intermediário, e sem o valor.
+ */
+export function orderAttackText(actor: Holder, honorific: string): string {
+  return `${cap(roleOf(actor))} ${actor.name} mandou, por um intermediário, alguém atacar ${governorRef(honorific)}.`;
+}
+
 /** A memória de quem recusou o convite (primeira pessoa; fonte told_by do líder). */
 export function conspiracyRefusalText(leader: Pick<Holder, 'name' | 'office_kind' | 'sex'>, honorific: string): string {
   return `${cap(roleOf(leader))} ${leader.name} me chamou para uma conspiração contra ${governorRef(honorific)}. Eu recusei.`;

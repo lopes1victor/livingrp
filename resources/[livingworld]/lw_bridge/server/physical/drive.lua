@@ -15,6 +15,7 @@ local Arrival = require 'modules.physical.arrival'
 local Drift = require 'modules.physical.drift'
 local SpawnPick = require 'modules.physical.spawnpick'
 local Formation = require 'modules.physical.formation'
+local Walk = require 'modules.physical.walk'
 
 local M = {}
 
@@ -390,6 +391,67 @@ function M.run_drive(C, entry, job, p)
                     entry.drive_intent.speed = want
                     republish(C, entry)
                 end
+            end
+        end
+        Wait(1000)
+    end
+end
+
+---------------------------------------------------------------------------
+-- npc.drive_to a pé (on_foot, extensão confront; ADR 0015 §6.3, DIR-05)
+---------------------------------------------------------------------------
+---O ped sem carro anda até o destino ou, com target_citizenid, atrás do jogador: o cliente dono segue a
+---entidade dele (op 'walk') e o servidor renova o destino a cada 5 s se ele andou. Chega a
+---arrive_radius_m (do jogador vivo, ou do ponto), para encarando e responde ok como o drive_to sem
+---estacionar. O jogador seguido saindo do servidor falha com player_dropped; o prazo, com deadline.
+function M.run_walk(C, entry, job, p)
+    local src = p.target_citizenid and C.get_source(p.target_citizenid) or nil
+    if p.target_citizenid and not src then return C.apply_event(entry, 'player_dropped') end
+    entry.target_src = src
+    local function target_net()
+        if not src then return nil end
+        local tped = GetPlayerPed(src)
+        if not tped or tped == 0 or not DoesEntityExist(tped) then return nil end
+        return NetworkGetNetworkIdFromEntity(tped)
+    end
+    local dest = p.destination
+    C.set_drive(entry, Walk.intent(dest, target_net(), p.arrive_radius_m))
+    local timeout_at = p.timeout_s and (GetGameTimer() + p.timeout_s * 1000) or nil
+    local last_emit, last_follow = -math.huge, GetGameTimer()
+    while not C.stale(job) do
+        local now = GetGameTimer()
+        if C.deadline_passed(job) or (timeout_at and now >= timeout_at) then
+            return C.apply_event(entry, 'deadline')
+        end
+        local goal = dest
+        if src then
+            if C.get_source(p.target_citizenid) ~= src then return C.apply_event(entry, 'player_dropped') end
+            local c = C.player_coords(src)
+            if c then
+                goal = c
+                if now - last_follow >= Walk.FOLLOW_EVERY_MS and Walk.moved(dest, c) then
+                    last_follow = now
+                    dest = c
+                    C.set_drive(entry, Walk.intent(dest, target_net(), p.arrive_radius_m))
+                end
+            end
+        end
+        local snap = Spawn.snapshot(entry.ped, nil)
+        if snap then
+            local remaining = geo.dist(snap.coords, goal)
+            if Walk.arrived(remaining, p.arrive_radius_m) then
+                C.apply_event(entry, 'arrived', nil, { distance_remaining_m = geo.round(remaining, 1) })
+                C.set_drive(entry, Walk.halt(target_net(), snap.coords))
+                return C.finish(entry, job, 'ok', nil, {
+                    coords = round3(snap.coords),
+                    heading = geo.round(snap.heading, 1),
+                    parked = false,
+                    distance_m = geo.round(remaining, 1),
+                })
+            end
+            if now - last_emit >= C.position_interval_ms then
+                last_emit = now
+                C.emit_state(entry, 'en_route', nil, { distance_remaining_m = geo.round(remaining, 1) })
             end
         end
         Wait(1000)

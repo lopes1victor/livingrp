@@ -27,6 +27,11 @@ export interface TaskView {
   retrying?: boolean;
   /** NOTIFY_CONTACT: destinatário jogador (comando) ou NPC (memória, sem ponte). */
   contactKind?: 'player' | 'npc';
+  /**
+   * DRIVE_TO que termina ao chegar (params.complete_on_arrival): a perna de espera do executor do
+   * atentado (DIR-05) conclui no ponto e passa a entidade à perna seguinte, sem aviso nem desembarque.
+   */
+  completeOnArrival?: boolean;
 }
 
 export type FailureReason =
@@ -237,7 +242,9 @@ function arrived(t: TaskView): TransitionResult {
   if (!isMovement(t) || t.status !== 'en_route') return { ignored: `arrived em ${t.type}/${t.status}` };
   return t.type === 'PICKUP_PLAYER'
     ? { steps: ['arrived', 'in_progress'], effects: [{ kind: 'notice', notice: 'pickup_arrived' }, { kind: 'wait_for_player' }] }
-    : { steps: ['arrived', 'in_progress'], effects: [{ kind: 'notice', notice: 'destination_arrived' }] };
+    : t.completeOnArrival
+      ? { steps: ['arrived', 'in_progress', 'completed'], effects: [] }
+      : { steps: ['arrived', 'in_progress'], effects: [{ kind: 'notice', notice: 'destination_arrived' }] };
 }
 
 function pickupBoarded(t: TaskView): TransitionResult {

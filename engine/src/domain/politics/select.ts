@@ -3,6 +3,8 @@
 import type { PoolClient } from '../../db.js';
 import type { DirectorChooser } from '../agent/plan/chooser.js';
 import type { ImmersionMetricsSink } from '../agent/reply/ImmersionGuard.js';
+import type { AggressionConfig } from '../aggression/config.js';
+import type { AgrTaskPort } from '../aggression/jobs.js';
 import { AREAS, type Area, type GovOptions } from '../government/options.js';
 import { interestsOf, interestTermStates, type Interest } from '../government/interests.js';
 import {
@@ -47,6 +49,15 @@ export interface DirectorDeps {
   llm?: DirectorChooser;
   /** Conta as rejeições do texto do LLM (immersion_guard_rejections_total{surface="director"}). */
   metrics?: ImmersionMetricsSink;
+  /**
+   * DIR-05 (§6.3): a configuração da agressão (o atentado exige LW_AGR_ENABLED e `confront`, e usa a
+   * carência do alvo) e o motor de tarefas (as pernas do executor e o cancelamento delas). O worker
+   * preenche com os dele.
+   */
+  agr?: AggressionConfig;
+  tasks?: Pick<AgrTaskPort, 'insertPlan' | 'signal'>;
+  /** Relógio real (testes); padrão: agora. */
+  realNow?: () => Date;
 }
 
 export interface TriggerRow {

@@ -50,7 +50,8 @@ import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
-import { ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
+import { directorMount } from './activity/politicsJob.js';
+import { ensureContractors, ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
 import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 import type { VoiceDeps } from './http/routes/bridge-voice.js';
@@ -201,7 +202,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       logger,
       budget: aiBudget,
       agr: {
-        tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) },
+        tasks: {
+          signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy),
+          // O DRIVE_TO a pé do executor do atentado (ADR 0015 §6.3, DIR-05).
+          insertPlan: (client, input) => taskEngine.insertPlan(client, input),
+        },
         ...(confrontOn ? { emitter: bridgeConfrontEmitter() } : {}),
         ...(justiceOpts?.rules ? { justice: justiceOpts.rules } : {}),
       },
@@ -469,11 +474,25 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Diretor político (ADR 0015): gatilhos no tick médio (só SQL) e os jobs pol_select / pol_eval no
   // worker das camadas. Exige o governo e as camadas; desligado por padrão (LW_DIR_ENABLED).
   const dirCfg = loadDirectorConfig(process.env);
-  if (dirCfg.enabled && (!config.LW_GOV_ENABLED || !activity)) {
+  const dirMount = directorMount(dirCfg, { gov: config.LW_GOV_ENABLED, activity: activity !== null });
+  const dirOn = dirMount === 'full';
+  if (dirCfg.enabled && !dirOn) {
     logger.warn({ gov: config.LW_GOV_ENABLED, activity: activity !== null }, 'diretor: LW_DIR_ENABLED exige LW_GOV_ENABLED e as camadas de atividade; diretor desligado');
-  } else if (dirCfg.enabled && activity) {
+  }
+  if (dirMount === 'contract_only' && activity) {
+    // A chave de desligar (revisão delta do #136, R1): com o diretor desligado, o worker ainda monta os
+    // jobs do contrato em curso (pol_strike, dir_contract_pay) com a configuração desligada, e eles
+    // abortam com `disabled` e cancelam a aproximação. pol_select e pol_eval não rodam (enabled=false).
+    activity.worker.setPolitics({ cfg: { ...dirCfg, enabled: false }, gov: govOpts, rel: relations, metrics });
+  } else if (dirOn && activity) {
     await ensureDirectorCitizen(pool);
     const phones = await ensureDirectorPhones(pool);
+    // DIR-05 (§6.3 item 6): o conjunto fixo de executores e intermediários nasce no boot, só com o
+    // atentado ligado (nunca por migração).
+    if (dirCfg.attackEnabled) {
+      const n = await ensureContractors(pool);
+      if (n > 0) logger.info({ created: n }, 'diretor: executores e intermediários do atentado criados');
+    }
     registerDirectorTicks(tickRegistry, dirCfg, { lockMs: activityCfg.tickLockTimeoutMs, statementMs: activityCfg.tickStatementTimeoutMs });
     // DIR-03 (§7): com LW_DIR_USE_LLM, o escolhedor LLM com o mesmo cliente, modelo e orçamento do
     // parser (subescopo director:global); sem chave ou sem LLM, só a regra.

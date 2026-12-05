@@ -808,3 +808,23 @@ describe('follow-up do #37: alerta end_position_unknown', () => {
     expect(ev.rowCount).toBe(0);
   });
 });
+
+describe('revisão delta do #136 (R2): DRIVE_TO a pé', () => {
+  it('on_foot materializa o NPC sem o carro dele e o npc.drive_to sai a pé; sem on_foot, o carro vai junto', async () => {
+    const walker = await newNpc(); // tem carro (asea)
+    const [w] = await insertPlan(walker, [
+      driveTo(0, { initial_status: 'accepted', start_condition: null, params: { destination: HOSPITAL, requester_citizen_id: playerId, on_foot: true } as never }),
+    ]);
+    const mat = await lastCommand(w!, 'npc.materialize');
+    expect(mat.payload).not.toHaveProperty('vehicle');
+    await outbox.report(mat.id, { status: 'ok', data: {} });
+    expect((await lastCommand(w!, 'npc.drive_to')).payload).toMatchObject({ on_foot: true });
+
+    const driver = await newNpc();
+    const [d] = await insertPlan(driver, [driveTo(0, { initial_status: 'accepted', start_condition: null })]);
+    const mat2 = await lastCommand(d!, 'npc.materialize');
+    expect(mat2.payload).toHaveProperty('vehicle');
+    await outbox.report(mat2.id, { status: 'ok', data: {} });
+    expect((await lastCommand(d!, 'npc.drive_to')).payload).not.toHaveProperty('on_foot');
+  });
+});

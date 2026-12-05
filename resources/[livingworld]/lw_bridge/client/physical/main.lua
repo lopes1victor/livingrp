@@ -344,6 +344,23 @@ local function apply(ped, st)
         if veh ~= 0 and DoesEntityExist(veh) and GetPedInVehicleSeat(veh, -1) == 0 then hazard(veh, true) end
         return
     end
+    if st.op == 'walk' then
+        -- a pé, sem carro (npc.drive_to on_foot, extensão confront; modules/physical/walk.lua): atrás
+        -- do ped do jogador se ele estiver no escopo deste cliente, senão até o ponto; ao chegar
+        -- (st.stop), para onde está e encara o jogador
+        local target = st.target and entity_from_net(st.target) or 0
+        local has_target = target ~= 0 and DoesEntityExist(target)
+        if st.stop then
+            ClearPedTasks(ped)
+            if has_target then TaskTurnPedToFaceEntity(ped, target, -1) end
+        elseif has_target then
+            TaskGoToEntity(ped, target, -1, (tonumber(st.distance) or 3.0) + 0.0, (tonumber(st.speed) or 1.0) + 0.0, 1073741824, 0)
+        else
+            TaskFollowNavMeshToCoord(ped, st.x + 0.0, st.y + 0.0, st.z + 0.0, (tonumber(st.speed) or 1.0) + 0.0, -1,
+                (tonumber(st.distance) or 3.0) + 0.0, 0, 0.0)
+        end
+        return
+    end
     if veh == 0 or not DoesEntityExist(veh) then return end
     -- Rádio do carro do NPC nasce DESLIGADO (bug 10), uma vez por carro: o passageiro pode ligar
     -- depois pela roda de rádio e a próxima intenção de direção não o desliga de novo.

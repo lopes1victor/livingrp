@@ -35,9 +35,14 @@ export interface Conspiracy {
   warnings: number;
   formed_by_act: string;
   created_virtual: Date;
+  /** DIR-05: o executor contratado (status `contracted` em diante) e a cena do ADR 0013 (`executed`). */
+  executor_citizen_id: string | null;
+  scene_id: string | null;
 }
 
-const COLUMNS = 'id, leader_citizen_id, target_ref, status, armed_at, warning_sent_at, warnings, formed_by_act, created_virtual';
+const COLUMNS = 'id, leader_citizen_id, target_ref, status, armed_at, warning_sent_at, warnings, formed_by_act, created_virtual, executor_citizen_id, scene_id';
+
+export type ConspiracyEventKind = 'formed' | 'joined' | 'refused' | 'armed' | 'warning' | 'aborted' | 'contracted' | 'paid' | 'strike' | 'executed';
 
 /** O id da conspiração que um POL_CONSPIRE forma. */
 export const conspiracyIdOf = (actId: string) => stableUuid(`dir:conspiracy:${actId}`);
@@ -50,7 +55,7 @@ export async function activeConspiracy(client: Q, forUpdate = false): Promise<Co
   return rows[0] ?? null;
 }
 
-async function lockConspiracy(client: Q, id: string): Promise<Conspiracy | null> {
+export async function lockConspiracy(client: Q, id: string): Promise<Conspiracy | null> {
   const { rows } = await client.query<Conspiracy>(`SELECT ${COLUMNS} FROM conspiracies WHERE id = $1 FOR UPDATE`, [id]);
   return rows[0] ?? null;
 }
@@ -111,9 +116,9 @@ export async function conspiracyInvitees(
     .slice(0, cfg.conspiracyInvites);
 }
 
-async function event(
+export async function event(
   client: Q,
-  e: { conspiracyId: string; kind: 'formed' | 'joined' | 'refused' | 'armed' | 'warning' | 'aborted'; citizenId?: string | null; detail: Record<string, unknown>; at: Date; causedBy: string },
+  e: { conspiracyId: string; kind: ConspiracyEventKind; citizenId?: string | null; detail: Record<string, unknown>; at: Date; causedBy: string },
 ): Promise<void> {
   await client.query(
     `INSERT INTO conspiracy_events (conspiracy_id, kind, citizen_id, detail, virtual_time, caused_by) VALUES ($1, $2, $3, $4::jsonb, $5, $6)`,
@@ -375,7 +380,8 @@ export async function applyInvite(
   );
   if (c.status === 'forming' && members >= 2) {
     await client.query(`UPDATE conspiracies SET status = 'armed', armed_at = $2, updated_virtual = $2 WHERE id = $1`, [c.id, at]);
-    await event(client, { conspiracyId: c.id, kind: 'armed', detail: { members, evaluation_seq: input.evaluationSeq }, at, causedBy: cause });
+    // A hora REAL da transição (`armed_real`): o N5 exige LW_DIR_ATTACK_MIN_REAL_H horas reais de `armed`.
+    await event(client, { conspiracyId: c.id, kind: 'armed', detail: { members, evaluation_seq: input.evaluationSeq, armed_real: input.now.toISOString() }, at, causedBy: cause });
     out.armed = true;
     // Na transição para armed, o chefe da segurança avisa SEMPRE (§6.3 item 4); sem o governador
     // online ou dentro do intervalo do canal, o aviso sai na próxima avaliação (pendingWarning).
@@ -385,7 +391,7 @@ export async function applyInvite(
 }
 
 /** O chefe da segurança do governador (gov_staff), com o número. Null sem ele. */
-async function securityChief(client: Q): Promise<{ citizen_id: string; phone: string } | null> {
+export async function securityChief(client: Q): Promise<{ citizen_id: string; phone: string } | null> {
   const { rows } = await client.query<{ citizen_id: string; phone: string | null }>(
     `SELECT s.citizen_id, c.phone_number AS phone FROM gov_staff s JOIN citizens c ON c.id = s.citizen_id
       WHERE s.principal_office = 'state.governor' AND s.role = 'chefe_seguranca' AND s.valid_to IS NULL AND c.status = 'alive'
@@ -419,7 +425,7 @@ export async function lastWarningState(client: Q, conspiracyId: string): Promise
  * segurança), sem nome de ninguém. Exige o governador online e o intervalo real do canal. A
  * conspiração deve estar travada pelo chamador. Devolve o comando para enfileirar por último.
  */
-async function sendIntelWarning(
+export async function sendIntelWarning(
   client: Q,
   input: { cfg: Pick<DirectorConfig, 'msgIntervalS'>; conspiracy: Conspiracy; contact: GovernorContact | null; at: Date; now: Date },
 ): Promise<EnqueueInput<'phone.send_message'> | null> {
@@ -476,8 +482,8 @@ export async function pendingWarning(
 }
 
 /**
- * A conspiração ativa liderada por este cidadão (forming ou armed), sem trava. A DIR-05 cuida da
- * `contracted`.
+ * A conspiração ativa liderada por este cidadão (forming ou armed), sem trava. A `contracted` (o N5
+ * já aplicado) não volta atrás pelo motivo do líder: o contrato segue pelo `pol_strike` (DIR-05).
  */
 export async function ledConspiracy(client: Q, leaderId: string): Promise<Conspiracy | null> {
   const { rows } = await client.query<Conspiracy>(
@@ -495,14 +501,15 @@ export function shouldAbort(net: number, cfg: Pick<DirectorConfig, 'hysteresis'>
 /**
  * Aborta a conspiração (DIR-T05): `aborted`, com o motivo e a avaliação que o mediu. O chamador travou
  * o líder (passo 2); a conspiração é travada aqui (passo 5). Os votos `no` do bloco já comprometidos
- * seguem como compromissos (o `verifyVote` confere na sessão).
+ * seguem como compromissos (o `verifyVote` confere na sessão). DIR-05: a `contracted` também acaba
+ * aqui (`no_funds`, `escorted`, `no_window`), pelo `dir_contract_pay` e pelo `pol_strike`.
  */
 export async function abortConspiracy(
   client: Q,
   input: { conspiracyId: string; reason: string; detail: Record<string, unknown>; at: Date; causedBy: string },
 ): Promise<boolean> {
   const c = await lockConspiracy(client, input.conspiracyId);
-  if (!c || (c.status !== 'forming' && c.status !== 'armed')) return false;
+  if (!c || (c.status !== 'forming' && c.status !== 'armed' && c.status !== 'contracted')) return false;
   await client.query(
     `UPDATE conspiracies SET status = 'aborted', ended_reason = $2, ended_virtual = $3, updated_virtual = $3 WHERE id = $1`,
     [c.id, input.reason, input.at],
@@ -550,4 +557,95 @@ export async function attackWarningReady(
   );
   const r = rows[0];
   return r ? { ready: true, signal: { channel: r.channel, subject: r.subject, completed_at: new Date(r.completed_at) } } : { ready: false, signal: null };
+}
+
+// ---------------------------------------------------------------------------------------------
+// DIR-05: o atentado (§6.3)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * POL_ORDER_ATTACK aplicado: a conspiração `armed` vira `contracted`, com o executor, e o evento
+ * `contracted` (o intermediário, o valor e a hora real, que conta no intervalo entre atentados). O
+ * chamador travou o líder, o governador, o executor e o intermediário (passo 2); a conspiração é
+ * travada aqui (passo 5). Devolve false se ela já não está `armed` (o chamador desfaz a avaliação).
+ */
+export async function contractConspiracy(
+  client: Q,
+  input: { conspiracyId: string; actId: string; executorId: string; intermediaryId: string; cents: number; at: Date; now: Date },
+): Promise<boolean> {
+  const c = await lockConspiracy(client, input.conspiracyId);
+  if (!c || c.status !== 'armed') return false;
+  const cause = `dir:${input.actId}`;
+  await client.query(
+    `UPDATE conspiracies SET status = 'contracted', executor_citizen_id = $2, updated_virtual = $3 WHERE id = $1`,
+    [c.id, input.executorId, input.at],
+  );
+  await event(client, {
+    conspiracyId: c.id,
+    kind: 'contracted',
+    citizenId: input.executorId,
+    detail: { act_id: input.actId, intermediary: input.intermediaryId, cents: input.cents, real: input.now.toISOString() },
+    at: input.at,
+    causedBy: cause,
+  });
+  return true;
+}
+
+/** O contrato de um ato POL_ORDER_ATTACK (o evento `contracted` com a causa do ato). */
+export interface Contract {
+  conspiracy_id: string;
+  act_id: string;
+  leader_citizen_id: string;
+  executor_citizen_id: string;
+  intermediary_citizen_id: string;
+  target_ref: string;
+  cents: number;
+}
+
+export async function contractOf(client: Q, actId: string): Promise<Contract | null> {
+  const { rows } = await client.query<{ conspiracy_id: string; leader: string; executor: string; detail: { intermediary: string; cents: number }; target_ref: string }>(
+    `SELECT e.conspiracy_id, k.leader_citizen_id AS leader, e.citizen_id AS executor, e.detail, k.target_ref
+       FROM conspiracy_events e JOIN conspiracies k ON k.id = e.conspiracy_id
+      WHERE e.kind = 'contracted' AND e.caused_by = $1`,
+    [`dir:${actId}`],
+  );
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    conspiracy_id: r.conspiracy_id,
+    act_id: actId,
+    leader_citizen_id: r.leader,
+    executor_citizen_id: r.executor,
+    intermediary_citizen_id: String(r.detail.intermediary),
+    target_ref: r.target_ref,
+    cents: Number(r.detail.cents),
+  };
+}
+
+/** Já houve um evento deste tipo na conspiração (com o filtro do detalhe, opcional)? */
+export async function hasEvent(client: Q, conspiracyId: string, kind: ConspiracyEventKind, detail?: Record<string, unknown>): Promise<boolean> {
+  const { rowCount } = await client.query(
+    `SELECT 1 FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = $2 AND ($3::jsonb IS NULL OR detail @> $3::jsonb) LIMIT 1`,
+    [conspiracyId, kind, detail ? JSON.stringify(detail) : null],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/**
+ * A cena do ADR 0013 aberta pelo gatilho `contract` (causa `dir:<ato>`): a conspiração `contracted`
+ * desse ato vira `executed`, com a cena e o evento `executed`. O `agr_eval` chama dentro da transação
+ * dele, com o executor já travado; a conspiração é travada aqui por id. Reprocessar não muda nada.
+ */
+export async function markContractScene(client: Q, input: { sceneId: string; npcId: string; causedBy: string; at: Date }): Promise<boolean> {
+  if (!input.causedBy.startsWith('dir:')) return false;
+  const contract = await contractOf(client, input.causedBy.slice('dir:'.length));
+  if (!contract || contract.executor_citizen_id !== input.npcId) return false;
+  const c = await lockConspiracy(client, contract.conspiracy_id);
+  if (!c || c.status !== 'contracted') return false;
+  await client.query(
+    `UPDATE conspiracies SET status = 'executed', scene_id = $2, ended_reason = 'scene', ended_virtual = $3, updated_virtual = $3 WHERE id = $1`,
+    [c.id, input.sceneId, input.at],
+  );
+  await event(client, { conspiracyId: c.id, kind: 'executed', citizenId: input.npcId, detail: { scene_id: input.sceneId }, at: input.at, causedBy: input.causedBy });
+  return true;
 }

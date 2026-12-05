@@ -732,6 +732,8 @@ export const commandPayloadSchemas = {
     passenger_citizenid: cmdCitizenid.optional(),
     park: z.boolean().optional(),
     timeout_s: z.number().min(5).max(3600).optional(),
+    // Extensão `confront` (DIR-05): o ped sem carro anda até o destino ou atrás do target_citizenid.
+    on_foot: z.boolean().optional(),
   }),
   'npc.wait_for_player': z.object({
     citizen_id: z.uuid(),

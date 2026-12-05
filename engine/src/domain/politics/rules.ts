@@ -133,7 +133,8 @@ const DAY = 24 * HOUR;
  *   virtuais e o sorteio daquele nível (feito uma vez por campanha e reusado) passa;
  * - no nível 0, com Nh abaixo do limiar do N1 menos a histerese por `closeAfterD` dias, fecha.
  * O teto da fatia (`DIR_FORMULA.maxLevel`) limita a subida. `conspireBonusMilli` é o peso da ambição do
- * vice no sorteio do N4 (`ambitionBonus`); 0 para os outros.
+ * vice no sorteio do N4 (`ambitionBonus`); 0 para os outros. `attackCapMilli` é o teto da chance do N5
+ * (LW_DIR_ATTACK_P × 1000; DIR-05), que só conta com `maxLevel` 5.
  */
 export function stepCampaign(
   cur: CampaignState | null,
@@ -143,6 +144,7 @@ export function stepCampaign(
   roll: (level: number) => number,
   maxLevel: number = DIR_FORMULA.maxLevel,
   conspireBonusMilli = 0,
+  attackCapMilli = 200,
 ): CampaignResult {
   const T = DIR_FORMULA.thresholds;
   if (!cur) {
@@ -167,7 +169,7 @@ export function stepCampaign(
   if (next <= Math.min(5, maxLevel) && net >= T[next - 1]! && dwellOk) {
     const stored = cur.rolls[String(next)];
     const milli = stored ?? roll(next);
-    const chance = chanceMilli(next, net, undefined, conspireBonusMilli);
+    const chance = chanceMilli(next, net, attackCapMilli, conspireBonusMilli);
     const rolls = stored === undefined ? { ...cur.rolls, [String(next)]: milli } : cur.rolls;
     if (milli < chance) {
       return { state: { ...cur, level: next, level_since: now, low_since: null, rolls }, step: 'up', roll: { level: next, milli, chance } };
