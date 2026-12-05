@@ -3,8 +3,8 @@
 -- seguranças de posto fixo (portão, porta, jardim) que NÃO são os da escolta: o comboio escolhe só
 -- role = 'seguranca' (escort.ts), então um papel à parte não entra na formação do comboio, na
 -- prontidão do motorista nem no chat da equipe da escolta. Só o CHECK do papel é recriado (lista
--- ampliada); nenhuma linha existente muda. O slot (1 a 9) é o número do posto na residência.
+-- ampliada, com o papel policial_escolta da 0051); nenhuma linha existente muda. O slot (1 a 9) é o número do posto na residência.
 ALTER TABLE gov_staff DROP CONSTRAINT gov_staff_role_check;
 ALTER TABLE gov_staff
   ADD CONSTRAINT gov_staff_role_check
-    CHECK (role IN ('chefe_seguranca', 'seguranca', 'motorista', 'seguranca_residencia'));
+    CHECK (role IN ('chefe_seguranca', 'seguranca', 'motorista', 'policial_escolta', 'seguranca_residencia'));

@@ -663,6 +663,14 @@ export const commandPayloadSchemas = {
         condition: vehicleConditionSchema.optional(),
       })
       .optional(),
+    // Extensão `escort`, comboio em formação (fase B): ocupantes sentados desde o nascimento (bancos 0
+    // a 2, com carro) e o ped que nasce no banco de outro NPC no mundo (sem carro próprio).
+    crew: z
+      .array(z.object({ citizen_id: z.uuid(), ped_model: npcModel, seat: z.number().int().min(0).max(2) }))
+      .max(3)
+      .optional(),
+    board_citizen_id: z.uuid().optional(),
+    board_seat: z.number().int().min(0).max(2).optional(),
   }),
   'npc.drive_to': z.object({
     citizen_id: z.uuid(),
@@ -732,6 +740,10 @@ export const commandPayloadSchemas = {
     // Capacidade `guards` (Task E): citizenid do Qbox do governador; com ele, o segurança desce do
     // carro quando o governador anda a pé, segue ao lado dele e volta ao carro quando ele embarca.
     protect_citizenid: cmdCitizenid.optional(),
+    // Comboio em formação (fase B): 'ahead' = à frente do líder (só seguindo o líder), a distance_m;
+    // lights = giroflex ligado com a sirene muda (a viatura da PM).
+    position: z.enum(['behind', 'ahead']).optional(),
+    lights: z.boolean().optional(),
   }),
   // extensão patrol (polícia física, Leva 1): viatura que patrulha uma rota em volta do jogador...
   'npc.patrol': z.object({
@@ -808,6 +820,8 @@ export const commandResultDataSchemas = {
     coords: coordsSchema.optional(),
     heading: heading.optional(),
     snapped_m: z.number().nonnegative().optional(),
+    crew: z.number().int().nonnegative().optional(),
+    seat: seat.optional(),
   }),
   'npc.drive_to': z.looseObject({
     coords: coordsSchema,

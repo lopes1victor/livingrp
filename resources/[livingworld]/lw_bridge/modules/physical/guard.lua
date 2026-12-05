@@ -11,7 +11,9 @@
 -- Ações:
 --   { 'exit' } | { 'bodyguard' } | { 'enter' } | { 'escort' } (republicar o comboio)
 --   { 'seat' } (plano B: sentar pelo servidor depois de ENTER_TIMEOUT_MS; nunca com o segurança
---              sentado em OUTRO carro: o teleporte o tiraria de lá à vista. Antes, { 'exit' } dele)
+--              sentado em OUTRO carro: o teleporte o tiraria de lá à vista. Antes, { 'exit' } dele.
+--              O servidor só senta com ped e carro longe de jogadores e fora da vista de todos; se
+--              não der, chama :defer_seat e o pedido volta em SEAT_RETRY_MS)
 --   { 'warn' } ("Governador, não se afaste", a pé e longe demais)
 --   { 'alert', intruder = { key, src? } } (alguém a menos de ALERT_RADIUS_M do governador)
 local M = {}
@@ -25,6 +27,7 @@ M.REMOUNT_AFTER_MS = 1000   -- governador num veículo há pelo menos isto
 M.LOST_RADIUS_M = 80.0      -- a pé, governador mais longe que isto: o segurança volta ao carro
 M.EXIT_TIMEOUT_MS = 8000    -- não conseguiu descer: volta a dirigir
 M.ENTER_TIMEOUT_MS = 20000  -- não conseguiu entrar: senta pelo servidor (lw:seat)
+M.SEAT_RETRY_MS = 3000      -- plano B adiado (alguém perto ou vendo): pede de novo depois disto
 M.WARN_RADIUS_M = 30.0      -- a pé, governador mais longe que isto: avisa
 M.WARN_COOLDOWN_MS = 20000
 M.ALERT_RADIUS_M = 3.0      -- alguém mais perto que isto do governador: alerta
@@ -66,6 +69,29 @@ end
 
 function M:to(state, now)
     self.state, self.since = state, now
+end
+
+---O servidor não sentou (alguém perto ou vendo o ped ou o carro): o plano B volta em SEAT_RETRY_MS,
+---e o 'enter' segue valendo até lá.
+function M:defer_seat(now)
+    if self.state == M.S.ENTERING then self.since = now - M.ENTER_TIMEOUT_MS + M.SEAT_RETRY_MS end
+end
+
+---Lado no cerco e se este segurança abre a porta do carro oficial.
+---  * 'ahead' (formação, fase B): lado 1 e a porta;
+---  * seguindo outro carro (fila de antes, o 2º): lado 2, sem porta;
+---  * atrás do líder: lado 2 sem porta quando há um carro com segurança (protect) à frente do líder
+---    (a SUV da frente da formação); sem ele (1º carro da fila, ou só a SUV de trás), lado 1 e a porta.
+---Assim dois seguranças nunca ficam no mesmo lugar nem abrem a mesma porta.
+---@param position string? 'ahead' | 'behind' | nil (nil = 'behind')
+---@param first boolean segue o líder (follow_citizen_id == leader_citizen_id)
+---@param guard_ahead boolean outro carro do comboio, à frente do líder, com segurança
+---@return integer side, boolean door
+function M.side_of(position, first, guard_ahead)
+    if position == 'ahead' then return 1, true end
+    if not first then return 2, false end
+    if guard_ahead then return 2, false end
+    return 1, true
 end
 
 local function forget_old(self, now)

@@ -52,11 +52,40 @@ function M.retag(ent, task_id, command_id)
     Entity(ent).state:set('lw:command_id', command_id, false)
 end
 
----Apaga ped e veículo (o que existir).
-function M.delete(ped, veh)
+---Apaga ped, ocupantes (crew: { { ped } }) e veículo (o que existir).
+function M.delete(ped, veh, crew)
     if exists(ped) then DeleteEntity(ped) end
+    for _, c in ipairs(crew or {}) do
+        if exists(c.ped) then DeleteEntity(c.ped) end
+    end
     if exists(veh) then DeleteEntity(veh) end
 end
+
+---Senta o ped no banco (RPC com 1 nova tentativa; depois a alternativa 'lw:seat' do cliente dono).
+---@return string? err nil = sentado
+local function seat_ped(ped, veh, seat, alive)
+    local function lost()
+        if not exists(ped) then return 'spawn_error:ped' end
+        if not exists(veh) then return 'spawn_error:vehicle' end
+        return nil
+    end
+    local seated = function() return lost() == nil and GetPedInVehicleSeat(veh, seat) == ped end
+    for _ = 1, 2 do
+        if lost() then return lost() end
+        SetPedIntoVehicle(ped, veh, seat)
+        if wait_until(seated, 3000, alive) then return nil end
+        if not alive() then return 'cancelled' end
+    end
+    if lost() then return lost() end
+    Entity(ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(veh), seat = seat }, true)
+    local done = wait_until(seated, 3000, alive)
+    if not alive() then return 'cancelled' end
+    if lost() then return lost() end
+    if not done then return 'spawn_error:seat' end
+    Entity(ped).state:set('lw:seat', nil, true)
+    return nil
+end
+M.seat_ped = seat_ped
 
 ---Placa já pertence a um veículo de jogador (qbx_vehicles / player_vehicles)?
 ---@return boolean? exists nil = não foi possível checar
@@ -82,7 +111,7 @@ end
 ---Etapas da criação. `h` guarda os handles criados (para o M.create apagar se algo lançar erro).
 local function create_steps(o, h)
     local function fail(detail)
-        M.delete(h.ped, h.veh)
+        M.delete(h.ped, h.veh, h.crew)
         return nil, detail
     end
     local x, y, z, hd = o.coords.x, o.coords.y, o.coords.z, o.heading
@@ -178,22 +207,43 @@ local function create_steps(o, h)
         if lost() then return fail(lost()) end
         if not done then return fail('spawn_error:seat') end
         Entity(ped).state:set('lw:seat', nil, true)
+
+        -- 4. ocupantes (comboio do governador, fase B): sentados desde o nascimento, nunca a pé
+        for _, c in ipairs(o.crew or {}) do
+            local cp = CreatePed(PED_TYPE_CIVMALE, joaat(c.ped_model), x, y, z + 1.0, hd, true, true)
+            h.crew[#h.crew + 1] = { citizen_id = c.citizen_id, ped = cp, seat = c.seat }
+            if not wait_until(function() return in_bucket(cp, o.bucket) end, 3000, o.alive) then
+                if not o.alive() then return fail('cancelled') end
+                return fail('spawn_error:crew')
+            end
+            SetEntityOrphanMode(cp, 2)
+            tag(cp, o) -- marca do dono do carro (a limpeza do start acha pelo crew_nets do registro)
+            Entity(cp).state:set('lw:crew', c.citizen_id, true)
+            local serr = seat_ped(cp, veh, c.seat, o.alive)
+            if serr then return fail(serr == 'cancelled' and serr or (serr == 'spawn_error:ped' and 'spawn_error:crew' or serr)) end
+            -- perfil do NPC da ponte (não reage, não é arrastado, fica no banco), aplicado por qualquer dono
+            M.set_drive(cp, veh, { op = 'hold' }, 1)
+        end
+    elseif o.board then
+        -- ped sem carro, sentado no carro de outro NPC (o segurança no banco do passageiro do oficial)
+        local serr = seat_ped(ped, o.board.veh, o.board.seat, o.alive)
+        if serr then return fail(serr) end
     end
     if not exists(ped) then return fail('spawn_error:ped') end
-    return { ped = ped, veh = exists(veh) and veh or nil }
+    return { ped = ped, veh = exists(veh) and veh or nil, crew = h.crew }
 end
 
 ---Cria veículo (+ ped no banco do motorista) em etapas confirmadas (ADR 0002 §3.1).
 ---Precisa rodar numa thread. Em qualquer falha apaga o que já criou — inclusive quando uma etapa
 ---lança erro Lua: apaga o parcial e repassa o erro (o orquestrador responde bridge_internal_error
 ---com o texto em data.error), para não deixar carro sem dono no mundo.
----@param o { citizen_id: string, task_id: string, command_id: string, ped_model: string, vehicle?: table, vehicle_type?: string, coords: table, heading: number, bucket: integer, alive: fun(): boolean }
----@return table? ents { ped, veh? }, string? err 'spawn_error:<vehicle|plate|ped|seat>' | 'cancelled'
+---@param o { citizen_id: string, task_id: string, command_id: string, ped_model: string, vehicle?: table, vehicle_type?: string, crew?: table[], board?: { veh: integer, seat: integer }, coords: table, heading: number, bucket: integer, alive: fun(): boolean }
+---@return table? ents { ped, veh?, crew }, string? err 'spawn_error:<vehicle|plate|ped|seat|crew>' | 'cancelled'
 function M.create(o)
-    local h = { ped = 0, veh = 0 }
+    local h = { ped = 0, veh = 0, crew = {} }
     local ok, ents, err = pcall(create_steps, o, h)
     if not ok then
-        pcall(M.delete, h.ped, h.veh)
+        pcall(M.delete, h.ped, h.veh, h.crew)
         error(ents, 0)
     end
     return ents, err

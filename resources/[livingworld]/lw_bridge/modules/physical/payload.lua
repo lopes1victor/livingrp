@@ -7,6 +7,15 @@ local style = require 'modules.physical.style'
 
 local M = {}
 
+M.CREW_MAX = 3 -- ocupantes além do motorista (bancos 0 a 2)
+
+---Banco de passageiro 0..2 (inteiro): o número ou nil.
+function M.seat(v)
+    local n = math.tointeger(v)
+    if not n or n < 0 or n > 2 then return nil end
+    return n
+end
+
 local function citizenid(v) -- citizenid do Qbox (jogador)
     return type(v) == 'string' and #v >= 1 and #v <= 32 and v:match('^%w+$') ~= nil
 end
@@ -84,6 +93,32 @@ function M.materialize(p, cfg)
             veh.condition = { fuel_pct = cond.fuel_pct, engine_health = cond.engine_health, body_health = cond.body_health }
         end
         out.vehicle = veh
+    end
+    -- Comboio do governador (fase B, extensão escort): ocupantes sentados desde o nascimento (crew) e
+    -- o segurança que nasce no banco de outro NPC (board_citizen_id + board_seat; sem carro próprio).
+    if p.crew ~= nil then
+        if not out.vehicle or type(p.crew) ~= 'table' or #p.crew > M.CREW_MAX then return nil, 'invalid_crew' end
+        local seen, crew, seats = { [out.citizen_id] = true }, {}, {}
+        for _, c in ipairs(p.crew) do
+            if type(c) ~= 'table' or not uuid.is_valid(c.citizen_id) then return nil, 'invalid_crew' end
+            local cid = c.citizen_id:lower()
+            local seat = M.seat(c.seat)
+            if seen[cid] or not seat or seats[seat] then return nil, 'invalid_crew' end
+            local m = model(c.ped_model, cfg.ped_models)
+            if not m then return nil, 'model_not_allowed' end
+            seen[cid], seats[seat] = true, true
+            crew[#crew + 1] = { citizen_id = cid, ped_model = m, seat = seat }
+        end
+        out.crew = crew
+    end
+    if p.board_citizen_id ~= nil then
+        if out.vehicle or not uuid.is_valid(p.board_citizen_id) then return nil, 'invalid_board' end
+        out.board_citizen_id = p.board_citizen_id:lower()
+        if out.board_citizen_id == out.citizen_id then return nil, 'invalid_board' end
+        out.board_seat = M.seat(p.board_seat)
+        if not out.board_seat then return nil, 'invalid_board' end
+    elseif p.board_seat ~= nil then
+        return nil, 'invalid_board'
     end
     return out
 end
@@ -165,6 +200,13 @@ function M.escort_follow(p)
         if not citizenid(p.protect_citizenid) then return nil, 'invalid_protect_citizenid' end
         out.protect_citizenid = p.protect_citizenid
     end
+    -- formação (fase B): 'ahead' = à frente do líder (viatura da PM, SUV da frente); padrão atrás
+    local pos = p.position or 'behind'
+    if pos ~= 'behind' and pos ~= 'ahead' then return nil, 'invalid_position' end
+    if pos == 'ahead' and out.follow_citizen_id ~= out.leader_citizen_id then return nil, 'invalid_position' end
+    out.position = pos
+    if p.lights ~= nil and type(p.lights) ~= 'boolean' then return nil, 'invalid_lights' end
+    out.lights = p.lights == true
     return out
 end
 

@@ -322,6 +322,12 @@ local function apply(ped, st)
     SetPedConfigFlag(ped, 32, false) -- não sair pelo para-brisa
     SetDriverAbility(ped, tonumber(st.ability) or 1.0)
     SetDriverAggressiveness(ped, tonumber(st.aggressiveness) or 0.0)
+    if st.op == 'wander_foot' then
+        -- a pé e sem voltar ao carro (saída da ponte, server/physical/main.lua recall_on_foot):
+        -- sai andando até ninguém ver, em vez de ficar parado ao lado do carro
+        TaskWanderStandard(ped, 10.0, 10)
+        return
+    end
     if veh == 0 or not DoesEntityExist(veh) then return end
     -- Rádio do carro do NPC nasce DESLIGADO (bug 10), uma vez por carro: o passageiro pode ligar
     -- depois pela roda de rádio e a próxima intenção de direção não o desliga de novo.
@@ -364,7 +370,7 @@ local function apply(ped, st)
             tonumber(st.flags) or 786603, (tonumber(st.distance) or 12.0) + 0.0, 0, 20.0)
     elseif st.op == 'stop' then
         TaskVehicleTempAction(ped, veh, 27, 10000) -- frear até parar
-        hazard(veh, true)                          -- pisca-alerta
+        hazard(veh, st.hazard ~= false)            -- pisca-alerta (o comboio parado em fila não liga)
     -- Abordagem a pé (extensão patrol): descer, ir até o alvo (entidade se estiver no escopo, senão o ponto),
     -- virar para ele; e voltar ao volante para patrulhar de novo.
     elseif st.op == 'exit' then
@@ -393,6 +399,11 @@ local function apply(ped, st)
         local target = entity_from_net(st.target)
         if target == 0 or not DoesEntityExist(target) then return false end
         bodyguard(ped, target, st.side)
+    end
+    -- Viatura do comboio do governador (extensão escort, lights): giroflex ligado com a sirene muda.
+    if st.lights == true and IsPedInAnyVehicle(ped, false) then
+        SetVehicleHasMutedSirens(veh, true)
+        SetVehicleSiren(veh, true)
     end
     -- 'hold': só o perfil do ped (recém-materializado, parado)
 end

@@ -22,6 +22,7 @@ import {
   seedGovernorStaff,
   seedResidenceGuards,
   STAFF_IDS,
+  STAFF_SEED,
 } from '../src/domain/government/index.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
@@ -92,8 +93,8 @@ describe('seed dos seguranças da residência', () => {
 
   it('não mistura com a escolta: o seed da equipe não pega os da residência e vice-versa', async () => {
     const staff = await seedGovernorStaff(pool, RULES);
-    expect(staff.inserted.staff).toBe(4); // chefe, 2 seguranças da escolta e o motorista; nada da residência
-    expect(await count(`SELECT count(*) AS n FROM gov_staff WHERE role = 'seguranca'`)).toBe(2);
+    expect(staff.inserted.staff).toBe(STAFF_SEED.length + 1); // a equipe da escolta e do comboio (#127) e o motorista; nada da residência
+    expect(await count(`SELECT count(*) AS n FROM gov_staff WHERE role = 'seguranca'`)).toBe(STAFF_SEED.filter((s) => s.role === 'seguranca').length);
     expect(await count(`SELECT count(*) AS n FROM gov_staff WHERE role = 'seguranca' AND citizen_id = ANY($1::uuid[])`, [GUARD_IDS])).toBe(0);
     expect(await count(`SELECT count(*) AS n FROM gov_staff WHERE role = $1 AND citizen_id = ANY($2::uuid[])`, [RESIDENCE_ROLE, [STAFF_IDS.guard1, STAFF_IDS.guard2]])).toBe(0);
     // Os carros da escolta continuam só dos 2 seguranças dela (a residência não tem carro).

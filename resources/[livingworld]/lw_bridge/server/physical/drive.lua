@@ -14,6 +14,7 @@ local Spawn = require 'server.physical.spawn'
 local Arrival = require 'modules.physical.arrival'
 local Drift = require 'modules.physical.drift'
 local SpawnPick = require 'modules.physical.spawnpick'
+local Formation = require 'modules.physical.formation'
 
 local M = {}
 
@@ -193,6 +194,45 @@ function M.drive_flags(p)
     return M.is_pickup(p) and Style.avoid_highways(st.flags) or st.flags
 end
 
+---Leitura da formação do comboio deste líder (C.convoy_of): um item por carro de escolta no mundo.
+local function formation_view(C, entry, snap)
+    local list = {}
+    if not C.convoy_of or not snap then return list end
+    for _, e in ipairs(C.convoy_of(entry.citizen_id)) do
+        local s = Spawn.snapshot(e.ped, e.veh)
+        if s then
+            list[#list + 1] = {
+                position = e.convoy.position, gap = e.convoy.gap,
+                along = Formation.along(snap.coords, snap.heading, s.coords),
+                dist = geo.dist(snap.coords, s.coords),
+                seated = Spawn.exists(e.veh) and GetPedInVehicleSeat(e.veh, -1) == e.ped,
+            }
+        end
+    end
+    return list
+end
+
+---O carro oficial só parte com a formação montada (Formation.depart): parado no lugar, sem
+---pisca-alerta, até todos estarem no lugar ou o teto da espera vencer. false = job encerrado.
+local function wait_formation(C, entry, job)
+    local t0 = GetGameTimer()
+    local held = false
+    while not C.stale(job) do
+        local snap = Spawn.snapshot(entry.ped, entry.veh)
+        local view = formation_view(C, entry, snap)
+        if #view == 0 or Formation.depart(view, GetGameTimer() - t0) == 'go' then
+            if held then C.log('info', ('%s: comboio montado; partindo (%.0f s)'):format(entry.citizen_id, (GetGameTimer() - t0) / 1000)) end
+            return true
+        end
+        if not held then
+            held = true
+            C.set_drive(entry, { op = 'stop', hazard = false })
+        end
+        Wait(500)
+    end
+    return false
+end
+
 function M.run_drive(C, entry, job, p)
     local st = Style.resolve(p.driving_style)
     local dest = p.destination
@@ -207,6 +247,8 @@ function M.run_drive(C, entry, job, p)
     -- aqui" com o dematerialize freando), não publica o destino velho por cima da parada.
     if C.stale(job) then return end
     local arrival = Arrival.new()
+    -- comboio do governador: espera a formação montar antes de sair (teto curto)
+    if not wait_formation(C, entry, job) then return end
 
     entry.recovery = entry.recovery or Recovery.new()
     entry.recovery:reset_drive() -- novo comando: escada, sondas e saltos do zero
@@ -225,6 +267,7 @@ function M.run_drive(C, entry, job, p)
     end
     local timeout_at = p.timeout_s and (GetGameTimer() + p.timeout_s * 1000) or nil
     local last_emit, last_follow = -math.huge, GetGameTimer()
+    local last_pace = GetGameTimer()
 
     while not C.stale(job) do
         local now = GetGameTimer()
@@ -307,6 +350,16 @@ function M.run_drive(C, entry, job, p)
             if now - last_emit >= C.position_interval_ms then
                 last_emit = now
                 C.emit_state(entry, 'en_route', nil, { distance_remaining_m = geo.round(remaining, 1) })
+            end
+            -- comboio: o líder alivia quando um carro sai do lugar (o servidor dita o vão de cada um)
+            if now - last_pace >= 2000 and entry.drive_intent then
+                last_pace = now
+                local view = formation_view(C, entry, snap)
+                local want = #view > 0 and Formation.leader_speed(st.speed, view) or st.speed
+                if want ~= entry.drive_intent.speed then
+                    entry.drive_intent.speed = want
+                    republish(C, entry)
+                end
             end
         end
         Wait(1000)

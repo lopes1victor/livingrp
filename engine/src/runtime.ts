@@ -39,7 +39,7 @@ import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser, createLlmClient, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createIntentParser, createLlmClient, createPoliticalChooser, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
@@ -134,6 +134,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     promotionsPerDay: config.LW_POP_PROMOTIONS_PER_DAY,
     demotionsPerDay: config.LW_POP_DEMOTIONS_PER_DAY,
     demotionRecentDays: config.LW_POP_DEMOTION_RECENT_DAYS,
+    seed: config.LW_POP_SEED,
   });
   registerPopulation(tickRegistry, {
     flows: {
@@ -241,7 +242,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   let escort: GovEscort | undefined;
   if (escortOn) {
     const guardsOn = config.LW_GOV_GUARDS_ENABLED;
-    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density, guards: guardsOn });
+    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density, guards: guardsOn, formation: config.LW_GOV_CONVOY_FORMATION_ENABLED });
     escort.register({ ticks: tickRegistry, outbox, tasks: taskEngine });
     if (!(await ensureEscortSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID()))) {
       logger.warn({ alert: 'gov.escort_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'escolta: ponte sem a capacidade escort, comitiva sem carros');
@@ -336,6 +337,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Resposta em linguagem natural (ADR 0004 §6): com LW_LLM_REPLY_ENABLED=true e o LLM ligado, o
   // LlmReplyComposer, sempre sob o ReplyGuard e o ImmersionGuard; senão, só templates.
   const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
+  // Pedido político (governo ligado): a IA escolhe a resposta dentro das opções da regra (mesmo orçamento).
+  const politicalChooser = config.LW_GOV_ENABLED ? createPoliticalChooser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) }) : null;
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -417,6 +420,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     rulesParser,
     metrics,
     replyComposer,
+    politicalChooser,
     replyMetrics: metrics,
     relations,
     ...(config.LW_GOV_ENABLED ? { politics: new GovernmentPolitics(relations, govOpts) } : {}),
@@ -430,6 +434,10 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,
       // Conversa presencial (npc.say) só com a capacidade `talk` da ponte.
       talkEnabled: config.LW_BRIDGE_CAPABILITIES.includes('talk'),
+      // Cargo público do NPC no turno (pedido político, registro do governo) e memórias no contexto.
+      civic: config.LW_GOV_ENABLED,
+      memoryTokens: config.LW_AGENT_MEMORY_TOKENS,
+      briefChars: config.LW_AGENT_BRIEF_CHARS,
       validator: {
         ...DEFAULT_VALIDATOR_CONFIG,
         // Apressar só com a flag E a capacidade `rush` da ponte (a ponte antiga recusa o estilo).

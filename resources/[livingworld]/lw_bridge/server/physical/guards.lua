@@ -95,9 +95,31 @@ function M.alert(entry, intruder)
     M.express(net, { kind = 'guard_alert', context = 'guarda', target_src = intruder and intruder.src or nil })
 end
 
+---Lado no cerco e porta (Guard.side_of), olhando os outros carros do comboio deste líder.
+function M.side_of(C, entry, p)
+    local guard_ahead = false
+    for _, e in ipairs(C.convoy_of and C.convoy_of(p.leader_citizen_id) or {}) do
+        if e ~= entry and e.convoy and e.convoy.position == 'ahead' and e.convoy.protect then guard_ahead = true end
+    end
+    return Guard.side_of(p.position, p.follow_citizen_id == p.leader_citizen_id, guard_ahead)
+end
+
+---O ped e o carro estão longe de jogadores e fora da vista de todos (o mesmo critério do apagamento)?
+---Sem as sondas no contexto (testes antigos), vale como livre.
+function M.unseen(C, entry)
+    if not (C.nobody_near and C.visible_to_someone) then return true end
+    for _, ent in ipairs({ entry.ped, entry.veh }) do
+        if Spawn.exists(ent) then
+            local pt = coords(ent)
+            if not C.nobody_near(entry, pt) or C.visible_to_someone(entry, pt) then return false end
+        end
+    end
+    return true
+end
+
 ---Aplica as ações de Guard:step. true = voltou ao volante (o laço republica o comboio).
 function M.apply(C, entry, p, actions, s)
-    local back = false
+    local back, deferred = false, false
     for _, a in ipairs(actions) do
         local k = a[1]
         if k == 'exit' then
@@ -105,20 +127,24 @@ function M.apply(C, entry, p, actions, s)
             C.set_drive(entry, { op = 'exit' })
         elseif k == 'bodyguard' and s.gov_ped then
             entry.on_foot = true
-            local first = p.follow_citizen_id == p.leader_citizen_id
+            local side, door = M.side_of(C, entry, p)
             local leader = C.entry_of and C.entry_of(p.leader_citizen_id) or nil
             C.set_drive(entry, {
                 op = 'bodyguard', target = NetworkGetNetworkIdFromEntity(s.gov_ped),
-                side = first and 1 or 2,
+                side = side,
                 gov_cid = p.protect_citizenid, -- o cliente compara com o citizenid de lw:waiting do carro
-                -- carro oficial (líder do comboio): só o segurança do 1º carro abre a porta dele
-                door_veh = (first and leader and Spawn.exists(leader.veh)) and NetworkGetNetworkIdFromEntity(leader.veh) or nil,
+                -- carro oficial (líder do comboio): um segurança só abre a porta dele (Guard.side_of)
+                door_veh = (door and leader and Spawn.exists(leader.veh)) and NetworkGetNetworkIdFromEntity(leader.veh) or nil,
             })
         elseif k == 'enter' then
             entry.on_foot = true
             C.set_drive(entry, { op = 'enter' })
         elseif k == 'seat' and Spawn.exists(entry.ped) and Spawn.exists(entry.veh) then
-            Entity(entry.ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(entry.veh), seat = -1 }, true)
+            if M.unseen(C, entry) then
+                Entity(entry.ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(entry.veh), seat = -1 }, true)
+            else
+                deferred = true -- alguém perto ou vendo: o salto para o banco espera (Guard:defer_seat)
+            end
         elseif k == 'escort' then
             entry.on_foot = nil
             if Spawn.exists(entry.ped) and Entity(entry.ped).state['lw:seat'] ~= nil then
@@ -131,14 +157,16 @@ function M.apply(C, entry, p, actions, s)
             M.alert(entry, a.intruder)
         end
     end
-    return back
+    return back, deferred
 end
 
 ---Um passo: lê, decide e aplica.
 ---@return boolean back voltou ao volante
 function M.tick(C, entry, p, guard, now)
     local s = M.sense(C, entry, p, now, guard.state == Guard.S.ON_FOOT)
-    return M.apply(C, entry, p, guard:step(s), s)
+    local back, deferred = M.apply(C, entry, p, guard:step(s), s)
+    if deferred then guard:defer_seat(now) end
+    return back
 end
 
 return M

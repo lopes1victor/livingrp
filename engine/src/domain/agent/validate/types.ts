@@ -27,6 +27,107 @@ export interface ResolvedIntent {
   location?: ResolvedLocation | null;
   then_location?: ResolvedLocation | null;
   contact?: ResolvedContact | null;
+  /** Projeto citado num POLITICAL_REQUEST, achado pelo número ou pelo tema (null = não achado). */
+  bill?: ResolvedBill | null;
+  /** Pedido no plural ("os projetos de redução de imposto"): todos os projetos em votação que casam. */
+  bills?: ResolvedBill[];
+  /** POLITICAL_REQUEST: o que pesa para a pessoa (lido pelo motor) e a escolha da IA, se houve. */
+  political?: { stance: PoliticalStance; choice?: PoliticalChoice };
+}
+
+/**
+ * Opções de resposta a um pedido político (a regra monta o conjunto válido; a IA escolhe dentro dele):
+ *  - commit: compromete-se (deputado: o voto; secretário e vice: articular pessoalmente com a bancada);
+ *  - forward: encaminha à bancada da base, sem se comprometer com o resultado;
+ *  - condition: faz, desde que venha a contrapartida;
+ *  - ask_return: antes de entrar, pede a contrapartida;
+ *  - refuse: recusa, com motivo.
+ */
+export const POLITICAL_OPTIONS = ['commit', 'forward', 'condition', 'ask_return', 'refuse'] as const;
+export type PoliticalOption = (typeof POLITICAL_OPTIONS)[number];
+
+/** O que pesa para a pessoa num pedido político (motor), fora o cargo e a relação (CivicSelf). */
+export interface PoliticalStance {
+  /** Interesse da pessoa em que o projeto passe, de −1000 a 1000 (0 = indiferente ou sem projeto). */
+  interest: number;
+  /** De onde vem o interesse, em palavras ("a redução de imposto tira receita das obras"). */
+  interest_why?: string;
+  /** Temperamento (0..100) da persona. */
+  persona?: { loyalty: number; temper: number; warmth: number };
+  /** Só deputado: a conta do voto (função S, com o pedido incluído) dá a posição pedida. */
+  vote_ok?: boolean;
+  /** O que a pessoa pediria em troca, em palavras e sem número ("mais verba para a Infraestrutura"). */
+  counterpart?: string;
+  /**
+   * Pedido no plural: os projetos que ela deixou de fora (contra o interesse dela ou com a conta do
+   * voto fechando contra). O pedido, as opções e os efeitos valem só para os que ficaram.
+   */
+  left_out?: Array<{ number: number; title: string }>;
+}
+
+/** A escolha da IA entre as opções válidas (fora delas, vale o escore determinístico). */
+export interface PoliticalChoice {
+  option: PoliticalOption;
+  /** Motivo curto dado pela IA (para o compositor e o log; nunca decide nada). */
+  reason?: string;
+}
+
+/** Projeto de lei como a resposta pode citá-lo (público: número, título e situação). */
+export interface ResolvedBill {
+  number: number;
+  title: string;
+  status: 'voting' | 'passed' | 'rejected' | 'enacted' | 'vetoed';
+}
+
+/**
+ * O cargo público da pessoa (ADR 0011), lido pelo motor. `deputy` com `bloc` (base = mesmo partido
+ * do governador em exercício); `secretary`/`vice_governor` servem o governador; `staff` é a equipe
+ * pessoal dele (motorista, seguranças); `civil` é quem não tem cargo.
+ */
+export interface CivicSelf {
+  role: 'deputy' | 'secretary' | 'vice_governor' | 'governor' | 'mayor' | 'staff' | 'civil';
+  /** Só deputado: base do governo (mesmo partido do governador) ou fora dela. */
+  bloc?: 'base' | 'outside';
+  /**
+   * Como a pessoa está com quem fala, em faixa (do tom do par, antes dos atos do turno): `bad` com
+   * hostilidade, desconfiança forte, fúria ou mágoa amarga.
+   */
+  regard?: 'good' | 'neutral' | 'bad';
+}
+
+/** Resposta da regra a um pedido político (POLITICAL_REQUEST). */
+export type PoliticalAnswer = 'accepted' | 'refused' | 'forwarded' | 'conditioned' | 'asked_return' | 'out_of_reach';
+
+/** Fatos de um pedido político que a resposta pode citar. */
+export interface PoliticalFacts {
+  action: Extract<Intent, { kind: 'POLITICAL_REQUEST' }>['action'];
+  answer: PoliticalAnswer;
+  /**
+   * Motivo da recusa, em código (o texto sai do template ou do compositor): fora da base, relação ruim,
+   * quem pede não é o governador, sem mandato, contra o interesse da pessoa, projeto fora de votação,
+   * a conta do voto não fecha.
+   */
+  why?: 'opposition' | 'relation' | 'not_governor' | 'no_mandate' | 'interest' | 'closed' | 'vote';
+  /** A opção que valeu (ausente = fora do alcance). */
+  option?: PoliticalOption;
+  /** Quem escolheu a opção: a IA (dentro das válidas) ou o escore da regra. */
+  chosen_by?: 'ia' | 'regra';
+  /** Motivo curto da IA para a escolha, se ela escolheu. */
+  choice_reason?: string;
+  /** Contrapartida pedida (condition, ask_return), em palavras. */
+  counterpart?: string;
+  /** De onde vem o interesse da pessoa no projeto, em palavras. */
+  interest_why?: string;
+  /** Quem a pessoa é na política (o compositor explica a partir disso). */
+  role: CivicSelf['role'];
+  bill_number?: number;
+  bill_title?: string;
+  /** Tema dito, quando o projeto não foi achado. */
+  bill_theme?: string;
+  /** Pedido no plural: os outros projetos em votação que o pedido alcança (o primeiro está em bill_number). */
+  more_bills?: Array<{ number: number; title: string }>;
+  /** Pedido no plural: os projetos que ela deixou de fora (não entram no compromisso). */
+  left_out_bills?: Array<{ number: number; title: string }>;
 }
 
 export type TaskStatus = 'pending' | 'accepted' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
@@ -82,6 +183,8 @@ export interface NpcSnapshot {
    * posição lógica a até `near_m` do embarque (o ponto de espera), "já estou chegando".
    */
   standby?: { max_eta_minutes: number; eta_real_minutes: number; near_m: number; requester_xyz: { x: number; y: number; z: number } | null };
+  /** Cargo público da pessoa (pedido político). Ausente = sem cargo (civil). */
+  civic?: CivicSelf;
 }
 
 /**
@@ -131,6 +234,8 @@ export interface RequesterSnapshot {
   turns_last_minute: number;
   /** Pedidos de pressa concedidos por este solicitante a este NPC no dia virtual (teto LW_RUSH_MAX_PER_DAY). */
   rush_requests_today?: number;
+  /** Quem fala é o governador em exercício (titular do mandato ativo), sirva a pessoa a ele ou não. */
+  governor?: boolean;
 }
 
 export interface VirtualClock {
@@ -216,7 +321,11 @@ export type ReasonCode =
   /** ADR 0009 §3.6: ordem de prisão sem mandado vigente, flagrante na janela nem ordem de recaptura. */
   | 'R17_NO_LEGAL_BASIS'
   /** Task E: a equipe de segurança não abandona o posto (pedido de demissão/dispensa do serviço). */
-  | 'R18_STAY_ON_POST';
+  | 'R18_STAY_ON_POST'
+  /** Pedido político fora do alcance de quem recebe (sem mandato: cidadão comum, equipe pessoal). */
+  | 'R19_POLITICAL_OUT_OF_REACH'
+  /** Pedido político recusado (deputado fora da base, relação ruim ou quem pede não é o governador). */
+  | 'R20_POLITICAL_REFUSED';
 
 /** Categoria fechada de aviso a terceiros (§7.4). O `gist` nunca sai daqui. */
 export type NotifyTopic = 'arriving_home' | 'on_the_way' | 'running_late' | 'arrived' | 'generic_heads_up';
@@ -273,6 +382,15 @@ export type SocialAnswer = 'bribe_refused' | 'pressure_refused' | 'noted' | 'not
 export interface ReplyFacts {
   /** Faixas do NPC sobre o falante, depois dos atos do turno (ADR 0010 §8). Nunca números. */
   tone?: Tone;
+  /**
+   * Registro da fala: 'governo' quando a pessoa serve o governador em exercício e fala com ele
+   * (equipe, secretário, vice): tratamento respeitoso, sem gíria nem "foi mal". Ausente = civil.
+   */
+  register?: 'governo';
+  /** Pedido político do turno e o que a regra decidiu (aceitar, recusar, encaminhar). */
+  political?: PoliticalFacts;
+  /** Motivo próprio de uma recusa de persona (DECLINE do parser), para a resposta explicar. */
+  decline_reason?: Extract<Intent, { kind: 'DECLINE' }>['reason_code'];
   /** Pergunta de confirmação de um ato ou resposta a um ato confirmado (ADR 0010 §5.3). */
   social?: { question?: string; answer?: SocialAnswer };
   eta_minutes?: number;
