@@ -355,21 +355,45 @@ export async function recordSceneResult(
   return { closing: true };
 }
 
+/** Fechamentos que terminaram `dead` ou `skipped` numa cena aberta antes de a varredura desistir dela. */
+export const AGR_CLOSE_MAX_FAILED = 3;
+
+// Cena aberta sem `agr_close` pendente nem em execução, com quantos fechamentos dela morreram ou foram pulados.
+const ORPHAN_SCENES = `
+  SELECT s.id, s.npc_citizen_id,
+         (SELECT count(*)::int FROM activity_jobs f
+           WHERE f.kind = 'agr_close' AND f.caused_by = 'agr:' || s.id AND f.status IN ('dead', 'skipped')) AS failed
+    FROM aggression_scenes s
+   WHERE s.status IN ('active', 'closing')
+     AND NOT EXISTS (SELECT 1 FROM activity_jobs j
+                      WHERE j.citizen_id = s.npc_citizen_id AND j.kind = 'agr_close' AND j.status IN ('pending', 'running'))`;
+
 /**
  * Varredura de cenas órfãs (tick médio): cena `active` ou `closing` sem `agr_close` pendente nem em
  * execução ganha um job de fechamento novo, que roda já (o próprio job decide se espera). Cobre um
  * reagendamento perdido; a chave leva o tick, então um tick repetido não duplica.
+ *
+ * Um fechamento que morre (`dead`) ou é pulado (`skipped`) volta pela varredura só até
+ * `AGR_CLOSE_MAX_FAILED` vezes por cena (R11 da revisão da AGR-04). Depois disso a cena fica como está e
+ * o alerta `agr.scene_stuck` sai uma vez (enquanto não for reconhecido), para alguém olhar o erro.
  */
 export async function enqueueOrphanAgrClose(client: PoolClient, tick: { tickNo: bigint; virtualTime: Date; causedBy: string }): Promise<number> {
   const r = await client.query(
     `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
-     SELECT 'agr_close:' || s.id || ':sweep:' || $1::text, s.npc_citizen_id, 'agr_close', $2, 'agr:' || s.id
-       FROM aggression_scenes s
-      WHERE s.status IN ('active', 'closing')
-        AND NOT EXISTS (SELECT 1 FROM activity_jobs j
-                         WHERE j.citizen_id = s.npc_citizen_id AND j.kind = 'agr_close' AND j.status IN ('pending', 'running'))
+     SELECT 'agr_close:' || o.id || ':sweep:' || $1::text, o.npc_citizen_id, 'agr_close', $2, 'agr:' || o.id
+       FROM (${ORPHAN_SCENES}) o
+      WHERE o.failed < $3
      ON CONFLICT DO NOTHING`,
-    [tick.tickNo.toString(), tick.virtualTime],
+    [tick.tickNo.toString(), tick.virtualTime, AGR_CLOSE_MAX_FAILED],
+  );
+  await client.query(
+    `INSERT INTO system_alerts (kind, severity, caused_by, detail)
+     SELECT 'agr.scene_stuck', 'warning', 'agr:' || o.id, jsonb_build_object('scene_id', o.id, 'failed', o.failed)
+       FROM (${ORPHAN_SCENES}) o
+      WHERE o.failed >= $1
+        AND NOT EXISTS (SELECT 1 FROM system_alerts a
+                         WHERE a.kind = 'agr.scene_stuck' AND a.caused_by = 'agr:' || o.id AND a.acknowledged_at IS NULL)`,
+    [AGR_CLOSE_MAX_FAILED],
   );
   return r.rowCount ?? 0;
 }
