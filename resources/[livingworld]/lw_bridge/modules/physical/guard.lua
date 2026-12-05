@@ -50,6 +50,32 @@ M.RING = {
     { x = 2.6, y = 0.0 },   -- 7 segurança do carro oficial: direita, colado à porta
 }
 M.RIDER_RING = 7
+-- Embarque (revisão do #129, R1): com o carro oficial esperando o governador (lw:waiting) ou ele a
+-- até BOARD_NEAR_M do carro, ninguém fica à frente dele (entre ele e a porta): o cerco passa para
+-- trás e para os lados. Sai do modo embarque só a mais de BOARD_FAR_M (histerese) e sem a espera.
+M.RING_BOARDING = {
+    { x = 1.5, y = -1.2 },  -- 1 motorista da SUV da frente: direita, atrás
+    { x = -1.5, y = -1.2 }, -- 2 motorista da SUV de trás: esquerda, atrás
+    { x = 2.2, y = -2.6 },  -- 3 SUV da frente, banco 1: direita, mais atrás
+    { x = 0.8, y = -3.4 },  -- 4 SUV da frente, banco 2: atrás
+    { x = -2.2, y = -2.6 }, -- 5 SUV de trás, banco 1: esquerda, mais atrás
+    { x = -0.8, y = -3.4 }, -- 6 SUV de trás, banco 2: atrás
+    { x = 2.6, y = 0.0 },   -- 7 segurança do carro oficial: é ele quem abre a porta
+}
+M.BOARD_NEAR_M = 6.0
+M.BOARD_FAR_M = 9.0
+
+---Modo embarque do cerco, com histerese.
+---@param prev boolean? modo anterior
+---@param waiting boolean o carro oficial espera este governador (lw:waiting)
+---@param dist number? distância do governador ao carro oficial
+function M.boarding(prev, waiting, dist)
+    if waiting then return true end
+    if type(dist) ~= 'number' then return false end
+    if dist <= M.BOARD_NEAR_M then return true end
+    if dist > M.BOARD_FAR_M then return false end
+    return prev == true
+end
 
 ---Lugar no cerco: lado da SUV (1 frente, 2 trás) e banco do ocupante (nil = o motorista; os
 ---ocupantes vão atrás, bancos 1 e 2).
@@ -211,7 +237,8 @@ function M:step(s)
             self.seated_at = nil
             self.leaving = nil
             self:to(M.S.CAR, now)
-            out[#out + 1] = { 'escort' }
+            -- prazo dos ocupantes vencido: quem não sentou fica para trás (revisão do #129, R2)
+            out[#out + 1] = { 'escort', left_crew = s.crew_seated == false or nil }
         elseif s.guard_in_other_vehicle then
             -- sentado em outro carro (o oficial): desce dele, a pé e à vista; nunca o plano B (teleporte)
             if not self.leaving or now - self.leaving >= M.EXIT_TIMEOUT_MS then
@@ -250,10 +277,11 @@ end
 ---@param governor_seated? boolean o governador (jogador local) já está/entrando num veículo: fica parado
 ---@return { mode: 'offset'|'hold', x: number, y: number }
 ---@param ring? integer lugar no cerco (M.RING; fase C); sem ele, o lado (side)
-function M.follow_plan(governor_is_local, side, governor_seated, ring)
+---@param boarding? boolean embarque: o cerco só atrás e dos lados (M.RING_BOARDING)
+function M.follow_plan(governor_is_local, side, governor_seated, ring, boarding)
     local sign = (tonumber(side) == 2) and -1.0 or 1.0
     local x, y = sign * M.FOLLOW_OFFSET.x, M.FOLLOW_OFFSET.y
-    local r = M.RING[tonumber(ring) or 0]
+    local r = (boarding == true and M.RING_BOARDING or M.RING)[tonumber(ring) or 0]
     if r then x, y = r.x, r.y end
     if governor_is_local and governor_seated then
         return { mode = 'hold', x = x, y = y }

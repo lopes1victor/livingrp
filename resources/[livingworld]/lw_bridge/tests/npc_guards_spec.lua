@@ -610,6 +610,53 @@ describe('segurança a pé: laço do servidor', function()
         assert.are.same({ { 1, 502 }, { 2, false }, { 1, 502 } }, bg)
     end)
 
+    it('embarque (revisão do #129, R1): com o carro oficial esperando, o cerco passa para trás e volta depois', function()
+        clock.now = 0
+        local me = car(ME, 1, S.ESCORTING, -12)
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        state.in_veh[GOV_PED] = 2
+        local C, job, calls = harness(entries, function(tick, drives)
+            local last = drives[#drives]
+            if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+            if tick == 2 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = -20.0, y = 0.0, z = 30.0 } end
+            if tick == 12 then state.bags[2] = { ['lw:waiting'] = { citizenid = GOV } } end
+            if tick == 20 then state.bags[2] = {} end
+            if tick == 30 then world[2] = nil end
+        end)
+        C.convoy_of = function() return {} end
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV, position = 'behind',
+            distance_m = 12 })))
+        local bg = {}
+        for _, d in ipairs(calls.drives) do if d.op == 'bodyguard' then bg[#bg + 1] = d.boarding == true end end
+        assert.are.same({ false, true, false }, bg)
+    end)
+
+    it('ocupante que ficou para trás (revisão do #129, R2): sai andando já, sem lw:seat, e não segura a partida', function()
+        local spawn = package.loaded['server.physical.spawn']
+        local sent = {}
+        spawn.set_drive = function(ped, _, intent) sent[ped] = intent end
+        local me = car(ME, 1, S.ESCORTING, -12)
+        world[1101] = { x = -12.0, y = 2.0, z = 30.0 }
+        world[1102] = { x = -14.0, y = 2.0, z = 30.0 }
+        state.in_veh[1101] = 1
+        me.crew = { { ped = 1101, seat = 1 }, { ped = 1102, seat = 2 } }
+        state.bags[1102] = { ['lw:seat'] = { veh = 501, seat = 2 } }
+        assert.is_false(Guards.crew_seated(me))
+        Guards.leave_behind(me)
+        assert.is_nil(me.crew[1].left)
+        assert.is_true(me.crew[2].left)
+        assert.are.equal('wander_foot', sent[1102].op)
+        assert.is_nil(sent[1101])
+        assert.is_nil(state.bags[1102]['lw:seat'])
+        assert.is_true(Guards.crew_seated(me)) -- não segura mais a partida
+        -- e não recebe mais as intenções do cerco
+        Guards.crew_drive(me, function() return { op = 'bodyguard' } end)
+        assert.are.equal('wander_foot', sent[1102].op)
+        assert.are.equal('bodyguard', sent[1101].op)
+        spawn.set_drive = nil
+    end)
+
     it('plano B só fora da vista e longe de todos (R3): com alguém perto, adia; livre, senta', function()
         local me = car(ME, 1, S.ESCORTING, -12)
         me.on_foot = true

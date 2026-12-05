@@ -59,6 +59,33 @@ function M.abandoned_target(car, curb, people)
     return curb
 end
 
+-- Lado do acostamento (revisão do #129, B1): o nó de estrada mais próximo pode ser o da mão contrária
+-- (via de mão dupla), e "3 m à direita do nó" cairia na calçada oposta. O encosto é sempre à direita
+-- da direção de referência (o carro que encosta, ou o carro oficial para a fila inteira): o heading do
+-- nó que difere mais de 90° dela é girado 180° antes do curb_point.
+
+---Diferença angular (graus, 0..180) entre dois headings.
+function M.heading_diff(a, b)
+    local d = math.abs((geo.normalize_heading(a) - geo.normalize_heading(b)) % 360)
+    return d > 180 and 360 - d or d
+end
+
+---O nó com o heading alinhado à referência (cópia; nil se o nó não serve).
+---@param node any { x, y, z, heading }
+---@param ref_heading? number sem referência, o nó como veio
+function M.aligned(node, ref_heading)
+    if type(node) ~= 'table' then return nil end
+    local h = geo.normalize_heading(node.heading)
+    if type(ref_heading) == 'number' and M.heading_diff(h, ref_heading) > 90 then h = geo.normalize_heading(h + 180) end
+    return { x = node.x, y = node.y, z = node.z, heading = h }
+end
+
+---Deslocamento lateral (m) de `pt` em relação à reta de `ref` no heading dado: positivo = à direita.
+function M.lateral(ref, heading, pt)
+    local r = M.right_vector(heading)
+    return (pt.x - ref.x) * r.x + (pt.y - ref.y) * r.y
+end
+
 ---@param now_ms integer início da fase de estacionar
 ---@param opts? table sobrescreve M.DEFAULTS
 function M.new(now_ms, opts)

@@ -142,25 +142,59 @@ end
 -- para no lugar dele na fila, ao longo da direção do oficial, no nó de acostamento mais perto desse
 -- lugar (Park.curb_point do nó do cliente dono). Sem nó perto (ou o oficial em fila dupla): fila
 -- dupla curta onde está, com o pisca-alerta.
+--
+-- Revisão do #129:
+--  * B1: o encosto é do mesmo lado do oficial. O nó vem alinhado à direção do oficial
+--    (Park.aligned), e um ponto que ainda caia à esquerda da reta do oficial (outra calçada, canteiro)
+--    é recusado: fila dupla curta onde está.
+--  * B2: ninguém dá meia-volta para achar o lugar. O lugar nunca fica atrás do carro na direção do
+--    oficial: quem passou do lugar (o da frente além do vão, o de trás colado no oficial) para onde
+--    está, encostado.
+--  * R6: em fila dupla, quem vai à frente não para num cruzamento; avança até o primeiro trecho sem
+--    a flag JUNCTION (RoadNode.first_clear), com o pisca-alerta.
 M.CURB_SNAP_M = 12.0     -- nó de acostamento mais longe que isto do lugar não vale
 M.CURB_SPEED = 4.0       -- m/s até o lugar
 M.CURB_STOP_RANGE = 2.5
+M.CURB_SIDE_TOL_M = 2.5  -- à esquerda da reta do oficial mais que isto: outra calçada (B1)
+M.CLEAR_STEPS_M = { 0, 10, 20, 30 } -- fila dupla: trechos examinados à frente do carro (R6)
 
----Lugar do carro na fila parada: `gap_m` à frente do oficial (ahead) ou atrás dele (behind).
-function M.curb_slot(position, leader, heading, gap_m)
-    return M.slot_point(leader, heading, position == 'ahead' and gap_m or -gap_m)
+---Lugar do carro na fila parada, ao longo da direção do oficial: `gap_m` à frente dele (ahead) ou
+---atrás (behind). Com `me` (onde o carro está), o lugar nunca fica atrás do carro (B2).
+---@param me? table coords do carro
+function M.curb_slot(position, leader, heading, gap_m, me)
+    local along = position == 'ahead' and gap_m or -gap_m
+    if type(me) == 'table' then along = math.max(along, M.along(leader, heading, me)) end
+    return M.slot_point(leader, heading, along)
 end
 
 ---Intenção da parada em fila.
----@param o { parked: boolean, slot: table, curb?: table } curb = ponto de acostamento do nó (ou nil)
+---@param o { parked: boolean, slot: table, curb?: table, leader?: table, heading?: number } curb = ponto de
+---acostamento do nó já alinhado à direção do oficial (ou nil); leader/heading = o oficial parado (B1)
 ---@return table intenção lw:drive (op park ou stop)
 function M.curb_plan(o)
     local c = o.curb
     if o.parked and type(c) == 'table' and geo.dist2d(c, o.slot) <= M.CURB_SNAP_M then
-        return { op = 'park', x = c.x, y = c.y, z = c.z, heading = c.heading, speed = M.CURB_SPEED,
-            stop_range = M.CURB_STOP_RANGE }
+        local side_ok = true
+        if type(o.leader) == 'table' and type(o.heading) == 'number' then
+            -- direita do heading do GTA = (cos h, sin h), como em Park.right_vector
+            local rad = math.rad(o.heading)
+            side_ok = (c.x - o.leader.x) * math.cos(rad) + (c.y - o.leader.y) * math.sin(rad) >= -M.CURB_SIDE_TOL_M
+        end
+        if side_ok then
+            return { op = 'park', x = c.x, y = c.y, z = c.z, heading = c.heading, speed = M.CURB_SPEED,
+                stop_range = M.CURB_STOP_RANGE }
+        end
     end
     return { op = 'stop', hazard = true }
+end
+
+---Fila dupla fora do cruzamento (R6): o trecho escolhido por RoadNode.first_clear, à frente do carro.
+---@param clear? table { x, y, z, heading, along } (nil = sem nó carregado: para onde está)
+---@return table intenção lw:drive
+function M.double_park_plan(clear)
+    if type(clear) ~= 'table' or (tonumber(clear.along) or 0) <= 0 then return { op = 'stop', hazard = true } end
+    return { op = 'park', x = clear.x, y = clear.y, z = clear.z, heading = clear.heading, speed = M.CURB_SPEED,
+        stop_range = M.CURB_STOP_RANGE, hazard = true }
 end
 
 return M

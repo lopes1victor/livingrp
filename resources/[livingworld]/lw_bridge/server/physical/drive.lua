@@ -62,7 +62,9 @@ local function park(C, entry, job, dest)
     local src = owner_src(entry)
     if src then
         local node = C.client_call('lw_bridge:physical:park_node', src, OWNER_TIMEOUT_MS, dest)
-        target = Park.curb_point(node)
+        -- à direita da direção do próprio carro (o nó pode ser o da mão contrária; revisão do #129, B1)
+        local me = Spawn.snapshot(entry.ped, entry.veh)
+        target = Park.curb_point(Park.aligned(node, me and me.heading or nil))
         if target and geo.dist2d(target, dest) > 60.0 then target = nil end -- nó longe demais
     end
     if C.stale(job) then return nil end
@@ -219,10 +221,11 @@ local function formation_view(C, entry, snap)
     return list
 end
 
----Ocupantes vivos do carro de escolta sentados nele (sem ocupantes: true).
+---Ocupantes vivos do carro de escolta sentados nele (sem ocupantes: true). Quem ficou para trás
+---(c.left, server/physical/guards.lua) não segura a partida.
 function M.crew_seated(e)
     for _, c in ipairs(e.crew or {}) do
-        if Spawn.exists(c.ped) and GetEntityHealth(c.ped) > 0 and GetVehiclePedIsIn(c.ped, false) ~= e.veh then return false end
+        if not c.left and Spawn.exists(c.ped) and GetEntityHealth(c.ped) > 0 and GetVehiclePedIsIn(c.ped, false) ~= e.veh then return false end
     end
     return true
 end

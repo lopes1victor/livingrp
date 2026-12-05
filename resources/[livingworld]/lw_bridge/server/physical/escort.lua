@@ -94,14 +94,24 @@ function M.curb_intent(C, entry, leader, p)
     if not L then return nil end
     local gap = p.distance_m
     if p.position ~= 'ahead' and p.follow_citizen_id ~= p.leader_citizen_id then gap = gap * 2 end
-    local slot = Formation.curb_slot(p.position, L.coords, L.heading, gap)
+    local me = Spawn.snapshot(entry.ped, entry.veh)
+    -- o lugar nunca fica atrás do carro (B2 da revisão do #129: ninguém dá meia-volta)
+    local slot = Formation.curb_slot(p.position, L.coords, L.heading, gap, me and me.coords or nil)
     local curb = nil
-    if leader.curb and leader.curb.parked then
-        local src = Drive.owner_src(entry)
+    local src = Drive.owner_src(entry)
+    local parked = leader.curb and leader.curb.parked
+    if parked then
         local node = src and C.client_call('lw_bridge:physical:park_node', src, 2000, slot) or nil
-        curb = Park.curb_point(node)
+        -- a fila inteira encosta à direita da direção do oficial (B1)
+        curb = Park.curb_point(Park.aligned(node, L.heading))
     end
-    local intent = Formation.curb_plan({ parked = leader.curb and leader.curb.parked, slot = slot, curb = curb })
+    local intent = Formation.curb_plan({ parked = parked, slot = slot, curb = curb, leader = L.coords, heading = L.heading })
+    if intent.op == 'stop' and p.position == 'ahead' and me and src then
+        -- fila dupla: quem vai à frente não para no cruzamento; avança até um trecho reto (R6)
+        local clear = C.client_call('lw_bridge:physical:clear_node', src, 2000, {
+            x = me.coords.x, y = me.coords.y, z = me.coords.z, heading = L.heading, steps = Formation.CLEAR_STEPS_M })
+        intent = Formation.double_park_plan(clear)
+    end
     if intent.op == 'park' then
         local me = Spawn.snapshot(entry.ped, entry.veh)
         if me and geo.dist2d(me.coords, intent) > M.CURB_FAR_M then intent.speed = M.CURB_FAR_SPEED end

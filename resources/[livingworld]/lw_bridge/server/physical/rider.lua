@@ -119,6 +119,29 @@ function M.recall(C, entry, job)
     return true
 end
 
+M.STAY_MS = 10000 -- desfazendo: sentado no oficial parado e sem sumir nisto, desce e sai andando
+
+---Desfazer a comitiva com o segurança sentado no carro oficial (revisão do #129, R4): se o oficial
+---fica parado ao lado do governador, o segurança não some (alguém perto ou vendo) e sobraria o
+---'forced' dos 600 s, à vista. Passado STAY_MS, com o oficial parado, ele desce ('exit') e sai
+---andando ('wander_foot') até ninguém ver. Com o oficial andando, vai junto e some com ele.
+---@param elapsed_ms integer tempo desde o início do npc.dematerialize
+function M.dissolve_tick(C, entry, elapsed_ms)
+    if not Spawn.exists(entry.ped) or elapsed_ms < M.STAY_MS then return end
+    local v = GetVehiclePedIsIn(entry.ped, false)
+    if v ~= 0 then
+        if entry.leaving_host == nil and GetEntitySpeed(v) < 1.0 then
+            entry.leaving_host = 'exit'
+            entry.on_foot = true
+            C.set_drive(entry, { op = 'exit', veh = NetworkGetNetworkIdFromEntity(v) })
+        end
+    elseif entry.leaving_host ~= 'wander' then
+        entry.leaving_host = 'wander'
+        entry.on_foot = true
+        C.set_drive(entry, { op = 'wander_foot' })
+    end
+end
+
 local function result_data(entry)
     local c = Spawn.exists(entry.ped) and coords(entry.ped) or entry.last_coords or { x = 0.0, y = 0.0, z = 0.0 }
     return {

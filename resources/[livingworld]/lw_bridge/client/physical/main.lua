@@ -34,7 +34,7 @@ local function dest_node(x, y, z)
     end
     local n = RoadNode.pick_dest(nodes, { x = x, y = y, z = z })
     if not n then return nil end
-    return { x = n.x, y = n.y, z = n.z, heading = n.heading }
+    return { x = n.x, y = n.y, z = n.z, heading = n.heading, flags = n.flags }
 end
 
 local function cam_forward()
@@ -173,10 +173,10 @@ end
 ---Segurança ao lado do governador: segue a entidade dele com deslocamento (lado pelo carro da escolta).
 ---Nunca no grupo do jogador: o jogo embarcaria o segurança no carro do governador (porta da frente do
 ---oficial). Governador (jogador local) já num veículo ou entrando: fica parado.
-local function bodyguard(ped, target, side, ring)
+local function bodyguard(ped, target, side, ring, boarding)
     guard_group:protect(ped) -- LW_GUARDS: respeito a jogadores e à polícia
     local seated = Guard.should_ungroup(IsPedInAnyVehicle(cache.ped, false), GetVehiclePedIsTryingToEnter(cache.ped) ~= 0)
-    local plan = Guard.follow_plan(target == cache.ped, side, seated, ring)
+    local plan = Guard.follow_plan(target == cache.ped, side, seated, ring, boarding)
     if plan.mode == 'hold' then
         ungroup(ped)
         TaskStandStill(ped, 2000)
@@ -367,6 +367,7 @@ local function apply(ped, st)
         SetVehicleEngineOn(veh, true, true, false)
         TaskVehicleDriveToCoord(ped, veh, st.x + 0.0, st.y + 0.0, st.z + 0.0, (st.speed or 5.0) + 0.0, 0,
             GetEntityModel(veh), 786603, (st.stop_range or 3.0) + 0.0, -1.0)
+        if st.hazard == true then hazard(veh, true) end -- fila dupla fora do cruzamento (fase C)
     elseif st.op == 'reverse' then
         TaskVehicleTempAction(ped, veh, 3, tonumber(st.ms) or 2000) -- freia e dá ré (degrau 2 da escada de stuck)
     elseif st.op == 'wander' then
@@ -420,7 +421,7 @@ local function apply(ped, st)
         -- capacidade guards: ao lado do governador (st.target = ped dele; st.side = 1 ou 2)
         local target = entity_from_net(st.target)
         if target == 0 or not DoesEntityExist(target) then return false end
-        bodyguard(ped, target, st.side, st.ring)
+        bodyguard(ped, target, st.side, st.ring, st.boarding == true)
     end
     -- Viatura do comboio do governador (extensão escort, lights): giroflex ligado com a sirene muda.
     if st.lights == true and IsPedInAnyVehicle(ped, false) then
@@ -529,6 +530,23 @@ lib.callback.register('lw_bridge:physical:park_node', function(dest)
         return nil
     end
     return dest_node(dest.x, dest.y, dest.z)
+end)
+
+-- Fila dupla fora do cruzamento (revisão do #129, R6): nós ao longo do heading pedido, nas distâncias
+-- de req.steps a partir do ponto; o primeiro que não é cruzamento (RoadNode.first_clear).
+lib.callback.register('lw_bridge:physical:clear_node', function(req)
+    if type(req) ~= 'table' or type(req.x) ~= 'number' or type(req.y) ~= 'number' or type(req.z) ~= 'number'
+        or type(req.heading) ~= 'number' or type(req.steps) ~= 'table' then
+        return nil
+    end
+    local r = math.rad(req.heading)
+    local fx, fy = -math.sin(r), math.cos(r)
+    local samples = {}
+    for i, d in ipairs(req.steps) do
+        if i > 8 or type(d) ~= 'number' then break end
+        samples[#samples + 1] = { along = d, node = dest_node(req.x + fx * d, req.y + fy * d, req.z) }
+    end
+    return RoadNode.first_clear(samples)
 end)
 
 -- Nó de estrada 40–80 m à frente (na direção do destino), para o salto sem testemunha.

@@ -533,8 +533,9 @@ local function drive_away(entry, p)
 end
 
 ---R4 (fase C): o segurança desistiu do carro (wander_foot) e a SUV ficou sem motorista, parada onde
----ele desceu. Na faixa, ela vai para o acostamento (o mesmo encosto de 3 m do park) num salto, só
----com o carro e o ponto fora da vista de todos e sem jogador colado no ponto; até lá fica com o
+---ele desceu. Na faixa, ela vai para o acostamento (o mesmo encosto de 3 m do park, à direita da
+---direção dela) num salto, só com o carro e o ponto fora da vista de todos, nenhum jogador perto do
+---carro (nobody_near, o critério do apagamento) e nenhum colado no ponto; até lá fica com o
 ---pisca-alerta (o cliente liga no wander_foot), como uma fila dupla curta. Olha a cada 3 s, até 20 vezes.
 local ABANDON_RETRY_MS, ABANDON_TRIES = 3000, 20
 local function curb_abandoned(entry, job)
@@ -549,13 +550,15 @@ local function curb_abandoned(entry, job)
     end
     local snap = Spawn.snapshot(nil, entry.veh)
     if not snap or snap.speed > 0.5 or visible_to_someone(entry, snap.coords) then return end
+    -- alguém perto do carro, mesmo de costas, veria a SUV "andar" (revisão do #129, R3)
+    if not nobody_near(entry, snap.coords) then return end
     local src = Drive.owner_src(entry)
     if not src then return end
     local node = client_call('lw_bridge:physical:park_node', src, 2000, snap.coords)
     if stale(job) or not Spawn.exists(entry.veh) then return end
     local people = {}
     for _, pl in ipairs(players_in_bucket(entry.bucket or 0)) do people[#people + 1] = pl.coords end
-    local target, why = Park.abandoned_target(snap.coords, Park.curb_point(node), people)
+    local target, why = Park.abandoned_target(snap.coords, Park.curb_point(Park.aligned(node, snap.heading)), people)
     if why == 'at_curb' or why == 'off_road' then
         a.done = true
         return
@@ -563,7 +566,7 @@ local function curb_abandoned(entry, job)
     if not target then return end
     -- confere de novo logo antes do salto (a sonda leva tempo): ninguém vê a saída nem a chegada
     if GetPedInVehicleSeat(entry.veh, -1) ~= 0 or visible_to_someone(entry, snap.coords)
-        or visible_to_someone(entry, target) then return end
+        or visible_to_someone(entry, target) or not nobody_near(entry, snap.coords) then return end
     SetEntityCoords(entry.veh, target.x, target.y, target.z + 0.5, false, false, false, false)
     SetEntityHeading(entry.veh, target.heading or snap.heading)
     a.done = true
@@ -621,6 +624,13 @@ local function run_dematerialize(entry, job, p)
                 delete, detail = true, detail or 'forced'
             end
             if stale(job) then return end
+        end
+
+        if not delete and entry.board_of and not entry.has_vehicle and p.mode ~= 'now'
+            and not has_passenger(entry) and not rides_with_player(entry) then
+            -- segurança do banco do passageiro do oficial: não espera o forced sentado ao lado do
+            -- governador (revisão do #129, R4)
+            Riders.dissolve_tick(C, entry, now - t0)
         end
 
         if delete then
