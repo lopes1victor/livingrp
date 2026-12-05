@@ -1,7 +1,9 @@
 -- lw_bridge (cliente): cenas da história (capacidade story; prólogo "A Posse", roteiro v1 §4).
 -- O servidor manda a cena já validada e preparada (server/story.lua); o cliente confirma na hora e roda as
--- operações em ordem, uma cena por vez. Cena velha da mesma tentativa (seq menor) é descartada, e a que está
--- rodando para quando chega um passo depois dela (modules/story/actors.lua, Queue):
+-- operações em ordem, uma cena por vez. Cena velha da mesma tentativa (seq menor) é descartada; o passo
+-- seguinte espera a cena que está rodando terminar, e só outra tentativa ou uma cena cut (pulo do admin,
+-- retomada) a interrompe (modules/story/actors.lua, Queue). A cena que chega ao fim avisa o servidor
+-- (lw_bridge:story:done -> story.signal scene_done): o motor espera por ele para avançar pela posição.
 --  * fade: tela escura/clara; teleport: leva o jogador (fora do carro) e espera o chão carregar;
 --  * outfit: veste os componentes pelo illenium-appearance (exports) e tira máscara, mochila, colete,
 --    decalques e chapéu. backup: antes, guarda a roupa atual como outfit "Roupa anterior" e avisa; persist:
@@ -255,9 +257,13 @@ end
 
 local function play(scene)
     if not wait_ready(scene) then return end
+    local cut = false
     for _, op in ipairs(scene.ops) do
-        -- Chegou um passo depois deste (ou outra tentativa): o resto desta cena não vale mais.
-        if queue:stale(scene) then break end
+        -- Chegou outra tentativa ou uma cena cut: o resto desta cena não vale mais.
+        if queue:stale(scene) then
+            cut = true
+            break
+        end
         local f = RUN[op.op]
         if f then
             local ok, err = pcall(f, scene, op)
@@ -266,6 +272,7 @@ local function play(scene)
     end
     -- Nenhuma cena deixa a tela escura.
     if IsScreenFadedOut() or IsScreenFadingOut() then DoScreenFadeIn(500) end
+    if not cut then TriggerServerEvent('lw_bridge:story:done', scene.run_id, scene.seq) end
 end
 
 RegisterNetEvent('lw_bridge:story:scene', function(token, scene)

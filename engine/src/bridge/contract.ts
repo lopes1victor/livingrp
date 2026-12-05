@@ -95,7 +95,7 @@ const govParams = z
 export const PHONE_CALL_OUTCOMES = ['auto_declined', 'voice_requested'] as const;
 
 /** Capacidade `story`: o que o jogador ou o admin pode sinalizar numa cena. */
-export const STORY_SIGNAL_KINDS = ['choice', 'skip', 'skip_all', 'restart'] as const;
+export const STORY_SIGNAL_KINDS = ['choice', 'skip', 'skip_all', 'restart', 'scene_done'] as const;
 const storyCode = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/, 'story: [a-z0-9_], até 32');
 /** Id curto de passo, ator, prompt ou opção da cena. */
 const storyId = z.string().regex(/^[a-z][a-z0-9_]{0,47}$/, 'id: [a-z0-9_], até 48');
@@ -183,6 +183,7 @@ export const eventPayloadSchemas = {
   }),
   // Capacidade `story` (prólogo, roteiro v1 §4): o jogador respondeu a um prompt da cena (choice),
   // ou o admin pulou a cena (skip), a história inteira (skip_all) ou mandou reiniciar (restart, teste).
+  // scene_done: a cena `seq` da tentativa rodou até o fim no cliente, sem ser cortada.
   // O citizenid é o que o SERVIDOR da ponte resolveu pelo source; run_id só falta no restart e no
   // skip_all mandado pela convar antes de a cena chegar.
   'story.signal': z
@@ -193,10 +194,15 @@ export const eventPayloadSchemas = {
       kind: z.enum(STORY_SIGNAL_KINDS),
       prompt_id: storyId.optional(),
       option: storyId.optional(),
+      seq: z.number().int().min(0).optional(),
     })
     .refine((p) => p.kind !== 'choice' || (p.run_id !== undefined && p.prompt_id !== undefined && p.option !== undefined), {
       message: 'choice exige run_id, prompt_id e option',
       path: ['option'],
+    })
+    .refine((p) => p.kind !== 'scene_done' || (p.run_id !== undefined && p.seq !== undefined), {
+      message: 'scene_done exige run_id e seq',
+      path: ['seq'],
     }),
 } as const;
 
@@ -707,6 +713,9 @@ export const commandPayloadSchemas = {
     step: storyId,
     // step_seq do passo: o cliente descarta a cena da mesma tentativa com seq menor que a última aceita.
     seq: z.number().int().min(0),
+    // A cena interrompe a que está rodando no cliente (pulo do admin, retomada). Sem ela, a cena de um
+    // passo seguinte espera a anterior terminar.
+    cut: z.boolean().optional(),
     ops: z.array(sceneOpSchema).min(1).max(100),
   }),
 } as const;

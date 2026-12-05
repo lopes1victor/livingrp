@@ -5,7 +5,7 @@ type Db = Pool | PoolClient;
 import type { PlannedTask, ResolvedLocation } from '../agent/validate/types.js';
 import { stableUuid } from '../population/random.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
-import type { Next, StepDef, StepEnv, StoryDef, Vec3 } from './types.js';
+import { sceneDoneSeq, type Next, type StepDef, type StepEnv, type StoryDef, type Vec3 } from './types.js';
 
 /**
  * Prólogo "A Posse" (roteiro v1 §4), parte (a): P1 (estacionamento do tribunal) e P2 (a porta do
@@ -122,6 +122,13 @@ export const BOARD_REMINDERS_MAX = 3;
  * esperando a criação do personagem terminar.
  */
 export const ARRIVE_RETRY_S = 45;
+/**
+ * Revisão do PR 115, B4: a posição só leva do P1 ao carro depois de a abertura rodar até o fim no cliente
+ * (scene_done) e de um tempo mínimo no passo. Sem o aviso (ponte antiga, aviso perdido), a posição volta a
+ * valer depois de OPENING_DONE_WAIT_S no passo.
+ */
+export const OPENING_MIN_S = 8;
+export const OPENING_DONE_WAIT_S = 120;
 export const ARRIVE_RETRIES_MAX = 2;
 /** Busca que falhou ou foi cancelada: replaneja até 2 vezes; depois, o jogador vai por conta própria. */
 export const PLAN_RETRIES_MAX = 2;
@@ -158,7 +165,7 @@ export const LINES = {
   segCabeca: 'Cabeça baixa, senhor.',
   robertoRepete: 'Senhor, precisamos ir. O carro está esperando.',
   robertoSemCarro: 'O carro não vai chegar a tempo, senhor. Melhor o senhor seguir direto para a Legion Square; eu aviso o cerimonial.',
-  carlosAcaminho: 'Segura aí, governador. Uns minutos até a Legion Square.',
+  carlosAcaminho: 'Vamos para a Legion Square, governador. Chegamos em poucos minutos.',
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -174,20 +181,34 @@ interface CarData {
   reminders?: number;
   last_reminder_s?: number;
   arrive_retries?: number;
-  /** O terno já foi vestido e gravado nesta tentativa (na retomada, só veste). */
-  suit_on?: boolean;
+  /** Seq da cena que guardou a roupa anterior e gravou o terno; aplicado quando ela termina (scene_done). */
+  suit_seq?: number;
   driver_id?: string;
   driver_name?: string;
 }
 const car = (env: StepEnv) => env.data as CarData;
 
+/** O terno já foi aplicado nesta tentativa: a cena que o gravou rodou até o fim no cliente. */
+export function suitApplied(env: StepEnv): boolean {
+  const s = car(env).suit_seq;
+  return s !== undefined && sceneDoneSeq(env.run) >= s;
+}
+
 /**
- * Terno do governador. Na primeira troca da tentativa, a ponte guarda a roupa atual ("Roupa anterior") e
- * grava o terno; depois (retomada, reenvio de cena já vista), só veste.
+ * Terno do governador. Até ele estar aplicado, a troca guarda a roupa atual ("Roupa anterior") e grava o
+ * terno; depois (retomada, pulo), só veste. A ponte não guarda de novo se o jogador já estiver de terno.
  */
 function suitOp(env: StepEnv): SceneOp {
-  const first = car(env).suit_on !== true;
-  return { op: 'outfit', preset: 'governor_suit', ...(first ? { backup: true, persist: true } : {}) };
+  if (suitApplied(env)) return { op: 'outfit', preset: 'governor_suit' };
+  car(env).suit_seq = env.run.step_seq;
+  return { op: 'outfit', preset: 'governor_suit', backup: true, persist: true };
+}
+
+/** A abertura do P1 terminou no cliente (ou o aviso não veio a tempo) e o passo já durou o mínimo. */
+function openingDone(env: StepEnv): boolean {
+  const elapsedS = (Date.now() - env.run.step_entered_at.getTime()) / 1000;
+  if (elapsedS < OPENING_MIN_S) return false;
+  return sceneDoneSeq(env.run) >= env.run.step_seq || elapsedS >= OPENING_DONE_WAIT_S;
 }
 
 async function driverOf(client: PoolClient): Promise<{ id: string; first_name: string } | null> {
@@ -342,7 +363,7 @@ const p1Estacionamento: StepDef = {
   },
   async react(env, t) {
     const parking = await place(env.client, PROLOGUE_PLACES.parking);
-    if (t.kind === 'position') return dist2d(t.coords, parking.coords) <= ARRIVE_RADIUS_M ? 'p1_carro' : null;
+    if (t.kind === 'position') return dist2d(t.coords, parking.coords) <= ARRIVE_RADIUS_M && openingDone(env) ? 'p1_carro' : null;
     if (t.kind === 'tick' && t.elapsedS >= ARRIVE_RETRY_S) {
       // A cena não chegou (falhou, expirou, jogador offline): manda de novo, poucas vezes. Cena aceita fica:
       // o cliente só a roda depois da criação do personagem e com a tela livre.
@@ -364,8 +385,6 @@ const p1Carro: StepDef = {
   async enter(env) {
     const parking = await place(env.client, PROLOGUE_PLACES.parking);
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
-    // Chegou ao estacionamento: a cena com o terno rodou.
-    car(env).suit_on = true;
     await cancelCarTasks(env);
     if (!(await planCar(env, parking, posse))) {
       car(env).no_car = true;
@@ -444,7 +463,6 @@ const p2Embarcado: StepDef = {
         { op: 'fade', dir: 'in', ms: 1500 },
         { op: 'objective', text: 'Vá até a escadaria da posse', coords: posse.coords, radius_m: 10 },
       );
-      d.suit_on = true;
       return;
     }
     env.ops.push({ op: 'clear', mode: 'when_hidden' });
