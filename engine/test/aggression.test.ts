@@ -69,7 +69,7 @@ async function makeWorld(o: Opts = {}): Promise<World> {
   await db.pool.query('UPDATE world_clock SET virtual_time = $1', [VT0]);
   const clock = { t: VT0, now() { return this.t; } };
   const real = { t: Date.now() };
-  const env = { LW_AGR_ENABLED: 'true', LW_BRIDGE_CONTRACT_VERSION: '0.7', ...o.env };
+  const env = { LW_AGR_ENABLED: 'true', LW_BRIDGE_CAPABILITIES: 'patrol,confront', ...o.env };
   const agr: AggressionConfig = { ...loadAggressionConfig(env), realNowMs: () => real.t };
   const cfg: ActivityConfig = { ...loadActivityConfig({}), instanceId: 'agr-1', bEnabled: false, workers: { A: 4, B: 0, C: 4 }, agr };
   const emitted: World['emitted'] = [];
@@ -590,8 +590,8 @@ describe('AGR-02: gatilhos ligados ao mundo', () => {
 });
 
 describe('AGR-02: ponte, CONFRONT e fechamento', () => {
-  it('AGR-T17: com o contrato abaixo da v0.7 (ou sem emissor) nenhuma cena nasce; um alerta, uma vez', async () => {
-    for (const w of [await makeWorld({ env: { LW_BRIDGE_CONTRACT_VERSION: '0.6' } }), await makeWorld({ noEmitter: true })]) {
+  it('AGR-T17: sem a capacidade `confront` na ponte (ou sem emissor) nenhuma cena nasce; um alerta, uma vez', async () => {
+    for (const w of [await makeWorld({ env: { LW_BRIDGE_CAPABILITIES: 'patrol,talk' } }), await makeWorld({ noEmitter: true })]) {
       await trigger(w);
       await w.worker.drain();
       await trigger(w);
@@ -604,6 +604,14 @@ describe('AGR-02: ponte, CONFRONT e fechamento', () => {
       expect((await rows(w, `SELECT 1 FROM world_events WHERE type = 'agr.bridge_unsupported'`)).length).toBe(1);
       expect(w.logs.filter((l) => l.includes('agr.bridge_unsupported')).length).toBe(1);
     }
+  });
+
+  it('portão da capacidade: `confront` na lista de LW_BRIDGE_CAPABILITIES liga; versão do contrato não conta', () => {
+    expect(loadAggressionConfig({ LW_BRIDGE_CAPABILITIES: 'confront' }).bridgeConfront).toBe(true);
+    expect(loadAggressionConfig({ LW_BRIDGE_CAPABILITIES: ' talk , confront ' }).bridgeConfront).toBe(true);
+    expect(loadAggressionConfig({}).bridgeConfront).toBe(false);
+    expect(loadAggressionConfig({ LW_BRIDGE_CAPABILITIES: 'confronto,patrol' }).bridgeConfront).toBe(false);
+    expect(loadAggressionConfig({ LW_BRIDGE_CONTRACT_VERSION: '0.7' }).bridgeConfront).toBe(false);
   });
 
   it('AGR-T21: o NPC a pé com um DRIVE_TO da rotina (sem o jogador): a tarefa falha com interrupted_by_confront, na mesma transação', async () => {

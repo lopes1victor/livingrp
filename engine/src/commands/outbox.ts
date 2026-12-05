@@ -265,6 +265,7 @@ export const DEFAULT_EXEC_TIMEOUTS_S: Readonly<Record<CommandType, number>> = {
   'npc.patrol': 1800, // normalmente vem timeout_s no payload
   'npc.stop_target': 300,
   'story.scene': 30, // a ponte responde quando o cliente aceita a cena (desiste em lw_story_client_timeout_ms)
+  'npc.confront': 120, // normalmente vem timeout_s no payload (LW_AGR_SCENE_MAX_S)
 };
 
 export interface CommandOutboxDeps {

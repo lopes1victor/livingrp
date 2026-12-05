@@ -75,7 +75,7 @@ async function makeWorld(name: string, env: Record<string, string> = {}): Promis
   await seedJusticeFacilities(db.pool);
   const clock = { t: VT0, now() { return this.t; } };
   const real = { t: Date.now() };
-  const agr: AggressionConfig = { ...loadAggressionConfig({ LW_AGR_ENABLED: 'true', LW_BRIDGE_CONTRACT_VERSION: '0.7', ...env }), realNowMs: () => real.t };
+  const agr: AggressionConfig = { ...loadAggressionConfig({ LW_AGR_ENABLED: 'true', LW_BRIDGE_CAPABILITIES: 'confront', ...env }), realNowMs: () => real.t };
   const cfg: ActivityConfig = { ...loadActivityConfig({}), instanceId: 'agr4-1', bEnabled: false, workers: { A: 4, B: 0, C: 4 }, agr };
   const logger = pino({ level: 'silent' });
   const stampClock = { peek: async () => clock.t, stamp: async () => clock.t } as unknown as VirtualClock;

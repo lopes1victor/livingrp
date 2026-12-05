@@ -12,7 +12,7 @@ import { currentTemperament, readPair, writeEntry } from '../relations/repositor
 import { ZERO } from '../relations/math.js';
 import { lockCitizens } from '../relations/repository.js';
 import { DEFAULT_JUSTICE_RULES, type JusticeRules } from '../justice/index.js';
-import { contractAtLeast, type AggressionConfig } from './config.js';
+import { AGR_CAPABILITY, type AggressionConfig } from './config.js';
 import { AGR_CONSEQUENCES, applySceneConsequences, closeLockIds, sceneEpisode, sceneWitnesses } from './consequences.js';
 import { barkFor, createConfrontTask, physicalInheritance, setConfrontStep, type ConfrontEmitter } from './confront.js';
 import { nearness, protectedState, resolveTarget, worldContext, type TargetInfo } from './context.js';
@@ -65,14 +65,21 @@ export interface AgrJobContext {
 /** Causa dos efeitos da cena (`caused_by`): `agr:<scene_id>`. */
 const sceneCause = (id: string) => `agr:${id}`;
 
-/** Alerta `agr.bridge_unsupported` uma vez por versão do contrato instalada (§7.1, AGR-T17). */
+/**
+ * Alerta `agr.bridge_unsupported` uma vez por situação (sem a capacidade `confront` na ponte, ou sem
+ * emissor) (§7.1, AGR-T17).
+ */
 async function alertBridgeUnsupported(ctx: AgrJobContext): Promise<void> {
   const { client, deps, now } = ctx;
-  const version = `${deps.cfg.bridgeContract.major}.${deps.cfg.bridgeContract.minor}`;
-  const seen = await client.query(`SELECT 1 FROM world_events WHERE type = 'agr.bridge_unsupported' AND payload ->> 'contract' = $1 LIMIT 1`, [version]);
+  const capability = deps.cfg.bridgeConfront;
+  const emitter = deps.emitter !== undefined;
+  const seen = await client.query(
+    `SELECT 1 FROM world_events WHERE type = 'agr.bridge_unsupported' AND payload ->> 'capability' = $1 AND (payload ->> 'confront')::boolean = $2 AND (payload ->> 'emitter')::boolean = $3 LIMIT 1`,
+    [AGR_CAPABILITY, capability, emitter],
+  );
   if ((seen.rowCount ?? 0) > 0) return;
-  await recordAgrEvent(client, 'agr.bridge_unsupported', { contract: version, emitter: deps.emitter !== undefined }, now, `job:agr_eval`);
-  ctx.log.warn({ alert: 'agr.bridge_unsupported', contract: version }, 'agressão: ponte sem o contrato v0.7; nenhuma cena é criada');
+  await recordAgrEvent(client, 'agr.bridge_unsupported', { capability: AGR_CAPABILITY, confront: capability, emitter }, now, `job:agr_eval`);
+  ctx.log.warn({ alert: 'agr.bridge_unsupported', capability: AGR_CAPABILITY, confront: capability, emitter }, 'agressão: ponte sem a capacidade confront; nenhuma cena é criada');
 }
 
 function inputsJson(i: AggressionInputs, t: TriggerRow, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -185,7 +192,7 @@ export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string }
       if (await otherActiveScene(client, npcId)) return blockedBy('scene_active');
       const cd = await startCooldown(client, cfg, npcId, targetRef, now);
       if (cd) return blockedBy(cd);
-      if (!contractAtLeast(cfg, 0, 7) || !deps.emitter) {
+      if (!cfg.bridgeConfront || !deps.emitter) {
         await alertBridgeUnsupported(ctx);
         return blockedBy('bridge_unsupported');
       }
