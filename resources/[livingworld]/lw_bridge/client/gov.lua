@@ -180,8 +180,12 @@ RegisterNetEvent('lw_bridge:gov:notice', function(text)
     end
 end)
 
-RegisterCommand('governo', function()
+local function open_panel()
     screen:request()
     send('panel.view')
-end, false)
+end
+
+RegisterCommand('governo', open_panel, false)
+-- Evento local: a mesa do gabinete (client/places.lua) abre o mesmo painel.
+AddEventHandler('lw_bridge:gov:open', open_panel)
 RegisterKeyMapping('governo', 'Abrir o painel do governo', 'keyboard', '')

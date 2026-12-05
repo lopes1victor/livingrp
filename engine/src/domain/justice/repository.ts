@@ -94,6 +94,8 @@ const incidentSchema = z
     coords,
     at: z.date(),
     caused_by: causedBy,
+    /** Detalhes da ocorrência (0059): `serious`, `legitimate_defense`, cena de origem (ADR 0013 §5.1). */
+    details: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 export type IncidentInput = z.input<typeof incidentSchema>;
@@ -103,9 +105,21 @@ export async function recordIncident(client: PoolClient, input: IncidentInput): 
   const i = incidentSchema.parse(input);
   const ins = await client.query<{ id: string }>(
     `INSERT INTO incidents (idempotency_key, crime, perpetrator_citizen_id, victim_citizen_id, place_id, x, y, z,
-                            occurred_at_virtual, caused_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
-    [i.key, i.crime, i.perpetrator_citizen_id, i.victim_citizen_id ?? null, i.place_id ?? null, i.coords.x, i.coords.y, i.coords.z, i.at, i.caused_by],
+                            occurred_at_virtual, caused_by, details)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`,
+    [
+      i.key,
+      i.crime,
+      i.perpetrator_citizen_id,
+      i.victim_citizen_id ?? null,
+      i.place_id ?? null,
+      i.coords.x,
+      i.coords.y,
+      i.coords.z,
+      i.at,
+      i.caused_by,
+      JSON.stringify(i.details ?? {}),
+    ],
   );
   if (ins.rows[0]) return { id: ins.rows[0].id, created: true };
   const { rows } = await client.query<{ id: string }>('SELECT id FROM incidents WHERE idempotency_key = $1', [i.key]);
@@ -125,10 +139,19 @@ const perceptionSchema = z
     identified_citizen_id: z.uuid().optional(),
     confidence: z.number().int().min(0).max(100),
     source_citizen_id: z.uuid().optional(),
+    /**
+     * Fonte institucional (0059, lista fechada): a notícia do hospital (ADR 0013 §5.2) é `informant`
+     * com a instituição como fonte, nunca um cidadão. Só no canal `informant`, e nunca com
+     * `source_citizen_id` junto.
+     */
+    source_institution: z.enum(['hospital']).optional(),
     at: z.date(),
     caused_by: causedBy,
   })
-  .strict();
+  .strict()
+  .refine((p) => p.source_institution === undefined || (p.channel === 'informant' && p.source_citizen_id === undefined), {
+    message: 'source_institution só no canal informant e sem source_citizen_id',
+  });
 export type PerceptionInput = z.input<typeof perceptionSchema>;
 
 const CRIME_PT: Record<Crime, string> = {
@@ -152,7 +175,9 @@ function memoryOf(p: z.output<typeof perceptionSchema>, crime: Crime): { content
     case 'camera':
       return { content: `Vi numa gravação ${what}.${who}`, source: `witnessed:camera:${p.incident_id}` };
     case 'informant':
-      return { content: `Me contaram de ${what}.${who}`, source: `told_by:citizen:${p.source_citizen_id}` };
+      return p.source_institution
+        ? { content: `O ${p.source_institution} comunicou ${what}.${who}`, source: `told_by:institution:${p.source_institution}` }
+        : { content: `Me contaram de ${what}.${who}`, source: `told_by:citizen:${p.source_citizen_id}` };
     case 'told':
       return p.source_citizen_id
         ? { content: `Me contaram de ${what}.${who}`, source: `told_by:citizen:${p.source_citizen_id}` }
@@ -228,8 +253,8 @@ export async function recordPerception(
   }
   const ins = await client.query<{ id: string }>(
     `INSERT INTO perceptions (id, idempotency_key, incident_id, observer_citizen_id, channel, identified_citizen_id,
-                              confidence, source_citizen_id, memory_id, perceived_at_virtual, caused_by, rules_version)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING RETURNING id`,
+                              confidence, source_citizen_id, memory_id, perceived_at_virtual, caused_by, rules_version, source_institution)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT DO NOTHING RETURNING id`,
     [
       id,
       p.key,
@@ -243,6 +268,7 @@ export async function recordPerception(
       p.at,
       p.caused_by,
       version,
+      p.source_institution ?? null,
     ],
   );
   if (!ins.rows[0]) return { id, created: false };

@@ -19,6 +19,8 @@ export interface ReplyPersona {
   age?: number;
   sex?: 'f' | 'm';
   occupation?: string;
+  /** Cargo público (deputada, secretário estadual de Saúde, motorista do governador), no gênero dela. */
+  role?: string;
   traits: string[];
   values?: string[];
   likes?: string[];
@@ -71,6 +73,13 @@ export interface ReplyComposeInput {
   message: string;
   /** Canal da conversa: 'presencial' = cara a cara (legenda); ausente = mensagem de celular. */
   channel?: ReplyChannel;
+  /**
+   * O que a pessoa lembra (memórias dela com fonte, já ranqueadas e cortadas pelo orçamento), sem as
+   * da própria conversa que gerou a decisão.
+   */
+  memories?: string[];
+  /** O momento do mundo que a pessoa sabe (pelo cargo ou por ser público), já cortado pelo teto. */
+  world_brief?: string[];
 }
 
 export type ReplyFallback =

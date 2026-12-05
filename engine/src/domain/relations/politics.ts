@@ -34,6 +34,12 @@ export type LobbyOutcome = 'accepted' | 'refused' | 'not_applicable';
 export interface PoliticsPort {
   facts(client: PoolClient, speakerId: string, objects: ReadonlyArray<SocialObject | undefined>): Promise<PoliticalFacts>;
   lobby(client: PoolClient, input: LobbyInput): Promise<LobbyOutcome>;
+  /**
+   * Pedido político ao deputado (sem ato de lobby): a mesma função S do lobby, só leitura, com o pedido
+   * incluído em A. true = a conta dá a posição pedida; null = não se aplica (não é deputado ou o projeto
+   * não está em votação).
+   */
+  voteWouldBe?(client: PoolClient, input: { deputyId: string; bill_ref: string; position: 'yes' | 'no' | 'abstain'; at: Date }): Promise<boolean | null>;
 }
 
 // ---------------------------------------------------------------------------------------------

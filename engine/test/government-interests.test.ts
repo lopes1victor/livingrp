@@ -660,16 +660,18 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     expect([ef.d_trust < 0, ef.d_anger > 0]).toEqual([true, true]);
 
     // Descongela na semana seguinte. A volta é medida contra o gasto da lei, como o corte: +30%, +360 na
-    // pasta, I = +216. Mas descongelar só compensa: o teto é o dano em confiança (5 × 216 = 1080) em
-    // impacto de benefit (÷ 6): 180. A confiança volta 6 × 180 = 1080, a mesma que caiu.
+    // pasta, I = +216. Mas descongelar só compensa: o teto é o dano em confiança (5 × 216 = 1080), já
+    // esfriado por uma semana (meia-vida de 90 dias: 1023), em impacto de benefit (÷ 6): 170. A
+    // confiança volta 6 × 170 = 1020, menos do que ainda faltava.
     const thawed = await freezeDecree(w2.period, {});
     now = plus(w2.start, HOUR);
     await consumer.drain({ prune: false });
     const rt = await reactions(`freeze:${thawed}`);
     expect(rt.length).toBe(rf.length);
     expect(interestTermStates(withFreeze(base, NO_FREEZE), withFreeze(base, { ...NO_FREEZE, health: -3000 }), hi)).toBe(216);
-    expect(freezeCompensationCap({ harm: 216, compensated: 0 })).toBe(180);
-    expect(rt.find((r) => r.subject_id === health)).toMatchObject({ measure: 'decree', impact: 180, effect: 'benefit' });
+    expect(freezeCompensationCap([{ harm: true, impact: 216, t: 0 }], 0, 90)).toBe(180);
+    expect(freezeCompensationCap([{ harm: true, impact: 216, t: 0 }], 7 * DAY, 90)).toBe(170);
+    expect(rt.find((r) => r.subject_id === health)).toMatchObject({ measure: 'decree', impact: 170, effect: 'benefit' });
     expect((await entries(`freeze:${thawed}`)).find((e) => e.subject_id === health)).toMatchObject({ kind: 'policy_benefit', object_id: player });
 
     // O ciclo fecha com a confiança em 0 ou abaixo e a raiva do corte ainda lá.
@@ -703,6 +705,38 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     expect(Number(c2.trust)).toBeLessThanOrEqual(0);
     // Reprocessar não grava de novo.
     expect((await consumer.drain({ prune: false })).applied).toBe(0);
+  });
+
+  it('R12: esperar semanas para descongelar não deixa a confiança acima do repouso (o teto usa o dano esfriado)', () => {
+    const H = 90;
+    // A confiança que sobra do corte depois de k semanas, mais a que volta com o teto: nunca acima de 0.
+    for (const k of [0, 1, 4, 13, 26, 52]) {
+      const t = k * 7 * DAY;
+      const cap = freezeCompensationCap([{ harm: true, impact: 216, t: 0 }], t, H);
+      const left = -5 * 216 * Math.pow(2, -t / (H * DAY));
+      expect(left + 6 * Math.min(216, cap)).toBeLessThanOrEqual(0);
+    }
+    expect(freezeCompensationCap([{ harm: true, impact: 216, t: 0 }], 13 * 7 * DAY, H)).toBe(89);
+    // O que já voltou também esfria, e conta contra o teto.
+    expect(freezeCompensationCap([{ harm: true, impact: 216, t: 0 }, { harm: false, impact: 170, t: 7 * DAY }], 7 * DAY, H)).toBe(0);
+  });
+
+  it('R11: congelamento velho demais (stale) no mesmo lote não paga o descongelamento novo', async () => {
+    const education = await holder('state.secretary.education');
+    const w6 = nextWeek(weekOf(now));
+    const w7 = nextWeek(w6);
+    const w8 = nextWeek(w7);
+    const old = await freezeDecree(w6.period, { education: 3000 });
+    const thaw = await freezeDecree(w8.period, {});
+    // O consumidor só passa duas semanas depois: os dois no mesmo lote, o congelamento com 14 dias.
+    now = plus(w8.start, HOUR);
+    await consumer.drain({ prune: false });
+    const fo = (await reactions(`freeze:${old}`)).find((r) => r.subject_id === education)!;
+    expect(fo.impact).toBeLessThanOrEqual(-100);
+    expect(fo.effect).toBe('stale');
+    // Sem dano gravado, nada a compensar: a volta da verba sai com impacto 0.
+    expect((await reactions(`freeze:${thaw}`)).find((r) => r.subject_id === education)).toMatchObject({ impact: 0, effect: 'none' });
+    expect((await entries(`freeze:${thaw}`)).filter((e) => e.subject_id === education)).toEqual([]);
   });
 
   it('R8: medida cujo antes e depois não se reconstrói (contingenciamento sem linha fiscal vigente) sai com impacto 0', async () => {

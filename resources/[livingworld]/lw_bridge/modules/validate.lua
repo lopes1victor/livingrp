@@ -26,6 +26,9 @@ M.COMMAND_TYPES = {
     ['npc.say'] = true,
     -- capacidade story (prólogo, roteiro v1 §4): cena da história no cliente do jogador. Sempre com handler.
     ['story.scene'] = true,
+    -- capacidade confront (ADR 0013 §7, AGR-03): briga no mundo; com lw_agr_enabled desligada responde
+    -- rejected aggression_disabled.
+    ['npc.confront'] = true,
 }
 
 local function is_short_string(v, max)

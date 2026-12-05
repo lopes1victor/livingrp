@@ -515,7 +515,7 @@ political_acts       (id uuid PK, idempotency_key text UNIQUE, evaluation_seq bi
                       virtual_time timestamptz, caused_by text)          -- só acréscimo
 ```
 
-- `activity_jobs_kind_check` reescrito com a **lista inteira** vigente na hora mais `pol_select`, `pol_eval`, `pol_strike` e `dir_contract_pay` (regra 3 do `MIGRATIONS.md`, como fez a 0035).
+- `activity_jobs_kind_check` reescrito com a **lista unida** (regra 3 do `MIGRATIONS.md`, como fez a 0035): a da 0035, mais `pol_select`, `pol_eval`, `pol_strike` e `dir_contract_pay`, mais o `agr_restitution` da 0059 (AGR-04). O texto é idêntico ao da 0059, terminando em `'dir_contract_pay', 'agr_restitution'`, então as duas dão o mesmo CHECK em qualquer ordem (o `migrate.test.ts` aplica a 0056 depois da 0059 e compara).
 - `relationship_entries.source` aceita `politics` (CHECK reescrito com a lista inteira).
 - `ai_budget_counters.scope` aceita `director:global:<YYYY-MM>` (CHECK reescrito).
 - `agent_decisions.channel` **não muda** (`plan`).

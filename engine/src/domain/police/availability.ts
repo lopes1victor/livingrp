@@ -13,9 +13,11 @@ const CUSTODY_HELD = `('booking', 'remand', 'serving', 'escaped')`;
  * SQL (condição) do policial livre: fora de custódia, sem viatura de patrulha viva e sem viatura
  * `lost` cuja entidade pode estar no mundo (a ponte ainda não mandou o `npc.entity.state`
  * `dematerialized` dela; no máximo LOST_UNIT_HOLD_S). `col` é a coluna (uuid) do cidadão.
+ * Os PMs fixos da escolta do governador (gov_staff, `policial_escolta`) nunca entram: são do comboio.
  */
 export function officerFreeSql(col: string): string {
-  return `NOT EXISTS (SELECT 1 FROM custody k WHERE k.citizen_id = ${col} AND k.status IN ${CUSTODY_HELD})
+  return `NOT EXISTS (SELECT 1 FROM gov_staff gs WHERE gs.citizen_id = ${col} AND gs.valid_to IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM custody k WHERE k.citizen_id = ${col} AND k.status IN ${CUSTODY_HELD})
         AND NOT EXISTS (
           SELECT 1 FROM police_patrol_units pu
            WHERE pu.officer_citizen_id = ${col}

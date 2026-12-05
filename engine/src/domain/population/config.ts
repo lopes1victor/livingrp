@@ -20,6 +20,11 @@ export interface PopulationConfig {
   demotionsPerDay: number;
   /** LW_POP_DEMOTION_RECENT_DAYS: janela das proteções (memória, conversa, promoção). */
   demotionRecentDays: number;
+  /**
+   * LW_POP_SEED: semente do mundo. O gerador recebe a sua por opção; a promoção lê esta, para que o
+   * promovido (id, e com ele o temperamento, e o nome) siga a semente como os gerados.
+   */
+  seed: string;
 }
 
 export const POPULATION_ADR_DEFAULTS: Readonly<PopulationConfig> = Object.freeze({
@@ -31,6 +36,7 @@ export const POPULATION_ADR_DEFAULTS: Readonly<PopulationConfig> = Object.freeze
   promotionsPerDay: 10,
   demotionsPerDay: 5,
   demotionRecentDays: 30,
+  seed: 'mvp',
 });
 
 let current: PopulationConfig = { ...POPULATION_ADR_DEFAULTS };

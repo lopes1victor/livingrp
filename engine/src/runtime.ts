@@ -13,6 +13,8 @@ import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
 import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
+import { ensureSeedDialogues } from './domain/ambient/seed.js';
+import type { AmbientDeps } from './domain/ambient/talk.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -35,11 +37,13 @@ import { AgentService } from './agent/DecisionCommitter.js';
 import { DEFAULT_VALIDATOR_CONFIG } from './domain/agent/index.js';
 import { AgentTurnWorker } from './agent/TurnWorker.js';
 import { provocationHook } from './domain/aggression/triggers.js';
+import { aggressionJusticeHooks } from './domain/aggression/consequences.js';
+import { bridgeConfrontEmitter, registerConfrontBridge } from './domain/aggression/bridge.js';
 import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser, createLlmClient, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createIntentParser, createLlmClient, createPoliticalChooser, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { createDirectorChooser } from './domain/agent/plan/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
@@ -136,6 +140,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     promotionsPerDay: config.LW_POP_PROMOTIONS_PER_DAY,
     demotionsPerDay: config.LW_POP_DEMOTIONS_PER_DAY,
     demotionRecentDays: config.LW_POP_DEMOTION_RECENT_DAYS,
+    seed: config.LW_POP_SEED,
   });
   registerPopulation(tickRegistry, {
     flows: {
@@ -153,8 +158,21 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
 
   // Justiça (ADR 0009, etapa 2): o tick médio só enfileira; o JusticeWorker executa. Só com
   // LW_JUSTICE_ENABLED (desligada por padrão). Regras lidas do ambiente; semente do mundo = LW_POP_SEED.
+  // Com a agressão ligada (ADR 0013, AGR-04), a prisão e a condenação avisam o domínio dela: o
+  // `arrested_after_report` no par e o job da indenização.
+  const agrOn = activityCfg.enabled && activityCfg.agr.enabled;
+  // A briga no mundo (AGR-03): só com a capacidade `confront` na ponte. Sem ela, a cena nem nasce e o
+  // job grava uma vez o alerta agr.bridge_unsupported (AGR-T17).
+  const confrontOn = agrOn && activityCfg.agr.bridgeConfront;
+  if (agrOn && !confrontOn) {
+    logger.warn({ alert: 'agr.bridge_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'agressão: ponte sem a capacidade confront; a raiva fica só no tom');
+  }
   const justiceOpts: JusticeOptions | null = config.LW_JUSTICE_ENABLED
-    ? { rules: loadJusticeRules(process.env), worldSeed: config.LW_POP_SEED }
+    ? {
+        rules: loadJusticeRules(process.env),
+        worldSeed: config.LW_POP_SEED,
+        ...(agrOn ? { hooks: aggressionJusticeHooks(activityCfg.agr.rel) } : {}),
+      }
     : null;
   if (justiceOpts) registerJusticeTicks(tickRegistry, justiceOpts);
 
@@ -179,7 +197,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       cfg: activityCfg,
       logger,
       budget: aiBudget,
-      agr: { tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) } },
+      agr: {
+        tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) },
+        ...(confrontOn ? { emitter: bridgeConfrontEmitter() } : {}),
+        ...(justiceOpts?.rules ? { justice: justiceOpts.rules } : {}),
+      },
     });
     if (activityCfg.bUseLlm) {
       logger.warn('LW_ACTIVITY_B_USE_LLM ignorado: ainda não há planner com LLM (o plano da camada B usa regras)');
@@ -243,7 +265,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   let escort: GovEscort | undefined;
   if (escortOn) {
     const guardsOn = config.LW_GOV_GUARDS_ENABLED;
-    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density, guards: guardsOn });
+    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density, guards: guardsOn, formation: config.LW_GOV_CONVOY_FORMATION_ENABLED });
     escort.register({ ticks: tickRegistry, outbox, tasks: taskEngine });
     if (!(await ensureEscortSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID()))) {
       logger.warn({ alert: 'gov.escort_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'escolta: ponte sem a capacidade escort, comitiva sem carros');
@@ -269,6 +291,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       if (await ensureJournalist(pool, logger)) logger.info('governo: repórter de política criada');
       new GovPress({ cfg: { enabled: true, intervalS: config.LW_GOV_PRESS_INTERVAL_S }, logger }).register(tickRegistry);
     }
+  }
+  // Fala de pedestre ambiente (capacidade `ambient_talk`): roteiro sorteado do banco street_dialogues, sem IA.
+  let ambient: AmbientDeps | undefined;
+  if (config.LW_BRIDGE_CAPABILITIES.includes('ambient_talk')) {
+    await ensureSeedDialogues(pool);
+    ambient = { pool, regionOf, virtualNow: () => clock.peek(pool) };
   }
   // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
   // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade
@@ -329,6 +357,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
   // trava de C → linha de camada (src/activity/store.ts), a mesma do gatilho de posição.
   activity?.register(tickRegistry, eventRegistry);
+  if (confrontOn) {
+    registerConfrontBridge({ outbox, events: eventRegistry, logger }, { cfg: activityCfg.agr, virtualNow: (c) => clock.peek(c) });
+  }
   // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
   // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que
   // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.
@@ -338,6 +369,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Resposta em linguagem natural (ADR 0004 §6): com LW_LLM_REPLY_ENABLED=true e o LLM ligado, o
   // LlmReplyComposer, sempre sob o ReplyGuard e o ImmersionGuard; senão, só templates.
   const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
+  // Pedido político (governo ligado): a IA escolhe a resposta dentro das opções da regra (mesmo orçamento).
+  const politicalChooser = config.LW_GOV_ENABLED ? createPoliticalChooser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) }) : null;
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -441,6 +474,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     rulesParser,
     metrics,
     replyComposer,
+    politicalChooser,
     replyMetrics: metrics,
     relations,
     ...(config.LW_GOV_ENABLED ? { politics: new GovernmentPolitics(relations, govOpts) } : {}),
@@ -454,6 +488,10 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,
       // Conversa presencial (npc.say) só com a capacidade `talk` da ponte.
       talkEnabled: config.LW_BRIDGE_CAPABILITIES.includes('talk'),
+      // Cargo público do NPC no turno (pedido político, registro do governo) e memórias no contexto.
+      civic: config.LW_GOV_ENABLED,
+      memoryTokens: config.LW_AGENT_MEMORY_TOKENS,
+      briefChars: config.LW_AGENT_BRIEF_CHARS,
       validator: {
         ...DEFAULT_VALIDATOR_CONFIG,
         // Apressar só com a flag E a capacidade `rush` da ponte (a ponte antiga recusa o estilo).
@@ -530,7 +568,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     cfg: relations,
     now: (c) => clock.peek(c),
     logger,
-    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts) } : {}),
+    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts, relations.rules) } : {}),
   });
   relationsConsumer.start();
 
@@ -544,6 +582,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     metrics,
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
     ...(recognition ? { recognition } : {}),
+    ...(ambient ? { ambient } : {}),
+    // Residência oficial do governador (GET /v1/bridge/residence): só com o governo ligado.
+    ...(config.LW_GOV_ENABLED && config.LW_GOV_RESIDENCE_ENABLED ? { residence: { prologueEnabled: config.LW_STORY_PROLOGUE_ENABLED && config.LW_BRIDGE_CAPABILITIES.includes('story') } } : {}),
   });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });
