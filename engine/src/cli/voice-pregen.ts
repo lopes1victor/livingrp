@@ -7,10 +7,12 @@ import { loadDotEnv } from '../env.js';
 import { createLogger } from '../logger.js';
 import { createVoiceService } from '../voice/index.js';
 import { KokoroProcess, workerArgv } from '../voice/kokoro.js';
-import { parseManifest, runPregen } from '../voice/pregen.js';
+import { PROLOGUE_PREGEN_LINES } from '../domain/story/prologue.js';
+import { parseManifest, runPregen, type ManifestLine } from '../voice/pregen.js';
 
 /**
  * npm run voice:pregen -- --manifest <arquivo.json|.jsonl>
+ * npm run voice:pregen -- --prologue   (as falas fixas das mulheres do prólogo; junta com --manifest)
  *
  * Gera as falas de roteiro em LW_VOICE_PREGEN_DIR (voz no jogo): Dora pelo Kokoro
  * (LW_VOICE_KOKORO_WORKER, o modelo carregado uma vez; ou LW_VOICE_KOKORO_CMD, um processo por fala) e as vozes Piper pelo Piper persistente (LW_VOICE_PIPER_EXE). Cada linha do
@@ -37,14 +39,17 @@ const cliConfig = configFields.pick({
 
 async function main(): Promise<void> {
   loadDotEnv();
-  const { values } = parseArgs({ options: { manifest: { type: 'string' } } });
-  if (!values.manifest) {
-    console.error('uso: npm run voice:pregen -- --manifest <arquivo.json|.jsonl>');
+  const { values } = parseArgs({ options: { manifest: { type: 'string' }, prologue: { type: 'boolean' } } });
+  if (!values.manifest && !values.prologue) {
+    console.error('uso: npm run voice:pregen -- --manifest <arquivo.json|.jsonl> | --prologue');
     process.exit(2);
   }
   const config = cliConfig.parse(process.env);
   const logger = createLogger(config.LW_LOG_LEVEL);
-  const lines = parseManifest(await readFile(resolve(values.manifest), 'utf8'));
+  const lines: ManifestLine[] = [
+    ...(values.manifest ? parseManifest(await readFile(resolve(values.manifest), 'utf8')) : []),
+    ...(values.prologue ? PROLOGUE_PREGEN_LINES.map((l) => ({ speaker: { name: l.name, sex: 'f' as const }, text: l.text })) : []),
+  ];
   const pool = process.env['LW_DATABASE_URL'] ? createPool(process.env['LW_DATABASE_URL']) : null;
   // O Kokoro roda direto no lote (runPregen), não em segundo plano.
   const service = createVoiceService(config, { logger, liveKokoro: false, ...(pool ? { pool } : {}) });

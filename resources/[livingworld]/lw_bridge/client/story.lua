@@ -463,8 +463,6 @@ end
 -- Voz (convar lw_voice_enabled, a mesma de client/voice.lua): as falas da cena vêm do servidor com
 -- áudio (lw_bridge:story:line) e a escolha abre também para o microfone (lw_voice:prompt_open).
 local voice_on = GetConvarInt('lw_voice_enabled', 0) == 1
--- Prazo para a fala pedida ao servidor chegar (a renderização é em fila, uma por vez por jogador).
-local LINE_WAIT_MS = 10000
 -- Último NPC com nome que falou na história: é quem confirma a escolha por voz ("O senhor quer dizer...?").
 local speaker = nil
 -- A escolha aberta (menu e voz): a primeira resposta (clique ou voz) vale; a outra é ignorada.
@@ -518,7 +516,7 @@ local function line(op, scene, index)
     local ped = op.actor and actors[op.actor] or nil
     if type(op.name) == 'string' and op.name ~= '' and ped then speaker = { name = op.name, ped = ped, run_id = scene and scene.run_id } end
     if voice_on and scene and index and type(op.text) == 'string' then
-        if LwTalkExpect then LwTalkExpect(LINE_WAIT_MS) end
+        if LwTalkExpect then LwTalkExpect() end
         TriggerServerEvent('lw_bridge:story:line', scene.run_id, scene.seq, index, ped)
         return
     end

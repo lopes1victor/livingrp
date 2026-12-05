@@ -30,6 +30,7 @@ import { PiperPool, type PiperCommand } from '../src/voice/piper.js';
 import { KOKORO_EST_MS, KOKORO_FAIL_TTL_MS, KOKORO_WAIT_MAX_MS, KokoroLive, KokoroProcess, pendingWaitMs, workerArgv } from '../src/voice/kokoro.js';
 import { kokoroArgv, parseManifest, runPregen } from '../src/voice/pregen.js';
 import { VoiceService, type CastInfo } from '../src/voice/tts.js';
+import { PROLOGUE_PREGEN_LINES } from '../src/domain/story/prologue.js';
 import { audioId, FABER_VARIANTS, faberVoices, PIPER_VARIANTS, piperVoiceFor, sexOf, speakerKey, voiceFor, type PiperVoice } from '../src/voice/voices.js';
 import { silenceWav, wavInfo } from '../src/voice/wav.js';
 import { WhisperClient, cleanTranscript } from '../src/voice/whisper.js';
@@ -83,6 +84,15 @@ function fakeKokoroWorker(env: Record<string, string> = {}, opts: ConstructorPar
 }
 
 const logLines = async (f: string) => (await readFile(f, 'utf8').catch(() => '')).split('\n').filter((l) => l !== '');
+
+/** Espera uma linha no log do processo falso (ele subiu e leu a fala), sem tempo fixo. */
+async function waitLog(f: string, line: string, timeoutMs = 15_000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!(await logLines(f)).includes(line)) {
+    if (Date.now() > end) throw new Error(`sem "${line}" em ${f}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
 
 describe('wav', () => {
   it('lê a duração pelo cabeçalho e tolera o tamanho de stream', () => {
@@ -215,7 +225,8 @@ describe('Piper persistente', () => {
     const v = piperVoiceFor('citizen:c', MODELS)!;
     try {
       const first = pool.synth(v, 'Vai cair.', join(dir, 'a.wav'));
-      await new Promise((r) => setTimeout(r, 150));
+      // O processo subiu e leu a fala (com a máquina carregada, um tempo fixo não basta: B8).
+      await waitLog(plog, 'line Vai cair.');
       // O que o stream faz quando o Piper morre entre duas escritas: 'error' (EPIPE). Sem ouvinte, o
       // emit lança e o motor cai; com ele, a fala em curso falha na hora (não espera o prazo).
       const proc = [...(pool as unknown as { procs: Map<string, { child: { stdin: NodeJS.WritableStream } | null }> }).procs.values()][0]!;
@@ -296,6 +307,27 @@ describe('VoiceService', () => {
       expect((await logLines(join(dir, 'piper.log'))).filter((l) => l.startsWith('line'))).toHaveLength(1);
       // Nenhum arquivo temporário sobra no cache.
       expect((await readdir(join(dir, 'cache'))).filter((f) => f.includes('.tmp'))).toEqual([]);
+    } finally {
+      s.close();
+    }
+  });
+
+  it('falas fixas das mulheres do prólogo (--prologue): todas na Dora; pré-geradas, a fala de cena sai com voz na hora', async () => {
+    expect(PROLOGUE_PREGEN_LINES.map((l) => l.name.split(' ')[0])).toEqual(expect.arrayContaining(['Fátima', 'Lívia', 'Nair']));
+    for (const l of PROLOGUE_PREGEN_LINES) expect(voiceFor({ name: l.name }, MODELS)).toEqual({ engine: 'kokoro', voice: 'pf_dora' });
+    // O lote grava pelo mesmo id que a ponte pede na cena (só o nome, como Scene.Lines manda).
+    const pregenDir = join(dir, 'pregen');
+    const s = new VoiceService({ piper: null, models: MODELS, cacheDir: join(dir, 'cache'), pregenDir, log });
+    try {
+      const report = await runPregen({
+        lines: PROLOGUE_PREGEN_LINES.map((l) => ({ speaker: { name: l.name, sex: 'f' as const }, text: l.text })),
+        service: s,
+        models: MODELS,
+        pregenDir,
+        kokoroCmd: `"${process.execPath}" "${join(FIXTURES, 'fake-kokoro.cjs')}" {voice} {text_file} {out}`,
+      });
+      expect(report).toMatchObject({ total: PROLOGUE_PREGEN_LINES.length, failed: [] });
+      for (const l of PROLOGUE_PREGEN_LINES) expect(await s.render({ name: l.name }, l.text)).toMatchObject({ ok: true, source: 'pregen' });
     } finally {
       s.close();
     }
@@ -384,7 +416,7 @@ describe('VoiceService', () => {
     try {
       await w.synth('pf_dora', 'Primeira.', out('a'));
       const stuck = w.synth('pf_dora', 'TRAVA', out('b'));
-      await new Promise((r) => setTimeout(r, 150));
+      await waitLog(klog, 'line pf_dora TRAVA');
       const child = (w as unknown as { child: { stdin: NodeJS.WritableStream } | null }).child!;
       child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
       await expect(stuck).rejects.toThrow('EPIPE');
@@ -748,6 +780,11 @@ describe('fala casada com as opções', () => {
     expect(await interpretUtterance('Não, vetar.', { prompt }, {})).toMatchObject({ kind: 'confirm', option: 'vetar' });
     // "Menos" não é negação de oração (aparece em rótulos).
     expect(matchRules('Menos imposto', [{ id: 'menos', label: 'Menos imposto' }, { id: 'mais', label: 'Mais gasto' }])).toMatchObject({ option: 'menos' });
+    // "Nada de obras" nega as obras (nota 4 da rodada 4).
+    const OBRAS = [{ id: 'obras', label: 'Mais obras' }, { id: 'saude', label: 'Mais saúde' }];
+    expect(matchRules('Nada de obras.', OBRAS)).toMatchObject({ option: null, negated: true });
+    expect(await interpretUtterance('Nada de obras.', { prompt: { prompt_id: 'p', options: OBRAS } }, {})).toMatchObject({ kind: 'unclear', reason: 'negated_option' });
+    expect(await interpretUtterance('Nada de obras, quero saúde.', { prompt: { prompt_id: 'p', options: OBRAS } }, {})).toMatchObject({ kind: 'confirm', option: 'saude' });
     // Na confirmação, o "não" do começo é a resposta: "Não, vetar." escolhe vetar.
     expect(withoutLeadingNo('Não, vetar.')).toBe('vetar.');
     expect(withoutLeadingNo('Nãovetar')).toBe('Nãovetar');

@@ -93,13 +93,13 @@ const CHOICE_FILLER = new Set(
 );
 
 /** Palavras que negam o que vem junto ("não quero a segunda", "qualquer uma menos a primeira"). */
-const NEGATION = new Set('nao nem nunca jamais negativo menos exceto'.split(' '));
+const NEGATION = new Set('nao nem nunca jamais nada negativo menos exceto'.split(' '));
 
 /** A fala tem negação? (Normalizada: "não" vira "nao".) */
 export const hasNegation = (text: string) => normalize(text).split(' ').some((w) => NEGATION.has(w));
 
 /** As negações que valem até o fim da oração (não "menos"/"exceto", que aparecem em rótulos: "Menos imposto"). */
-const CLAUSE_NEGATION = new Set('nao nem nunca jamais'.split(' '));
+const CLAUSE_NEGATION = new Set('nao nem nunca jamais nada'.split(' '));
 
 /**
  * Cada palavra da fala (normalizada, na ordem) e se vem depois de uma negação na mesma oração:

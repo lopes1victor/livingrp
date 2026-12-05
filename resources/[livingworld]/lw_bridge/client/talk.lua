@@ -139,19 +139,22 @@ end)
 
 -- Falas da história pedidas ao servidor (com voz, client/story.lua): a cena conta como ocupada até elas
 -- chegarem, ou até o prazo (renovado a cada pedido e a cada chegada) passar sem nenhuma.
+-- O prazo: o servidor renderiza uma fala por vez, cada uma em até 3 s (RENDER_TIMEOUT_MS), e manda em
+-- seguida; passou disso sem nenhuma chegar, a cena segue sem esperar (revisão do PR 118, rodada 4).
 local expected, expect_until = 0, 0
+local EXPECT_MS = Voice.RENDER_TIMEOUT_MS + 1500
 
----@param ms integer prazo para a fala pedida chegar
+---@param ms integer? prazo para a fala pedida chegar (padrão: EXPECT_MS)
 LwTalkExpect = function(ms)
     expected = expected + 1
-    expect_until = math.max(expect_until, GetGameTimer() + ms)
+    expect_until = math.max(expect_until, GetGameTimer() + (ms or EXPECT_MS))
 end
 
 local function enqueue(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
     if data.story and expected > 0 then
         expected = expected - 1
-        expect_until = math.max(expect_until, GetGameTimer() + 3000)
+        expect_until = math.max(expect_until, GetGameTimer() + EXPECT_MS)
     end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
     -- Com áudio, as partes duram o áudio (a boca e a legenda terminam junto com a voz).

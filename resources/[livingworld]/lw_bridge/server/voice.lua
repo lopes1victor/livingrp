@@ -57,7 +57,7 @@ function M.start(deps)
                 if not ok then return end
                 if audio then
                     TriggerLatentClientEvent('lw_bridge:talk:audio', src, Voice.LATENT_BPS,
-                        { name = job.data.name, ped_net_id = job.data.ped_net_id, seq = job.data.seq, audio = audio })
+                        { name = job.data.name, ped_net_id = job.data.ped_net_id, ped_local = job.data.ped_local, seq = job.data.seq, audio = audio })
                     return
                 end
                 if not again then return end
