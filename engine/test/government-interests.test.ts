@@ -36,6 +36,7 @@ import {
   sqlInterestTerm,
   voteScore,
   withFreeze,
+  freezeCompensationCap,
   NO_FREEZE,
   type BillEffect,
   type FiscalState,
@@ -629,7 +630,7 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     ).rows[0]!.id;
   }
 
-  it('B4: contingenciamento (gov_budget_freezes) entra como decreto; quem perde a verba sente o corte, e a volta no descongelamento', async () => {
+  it('B4: contingenciamento entra como decreto; o corte é dano, o descongelamento só compensa (ciclo com confiança ≤ 0 e raiva residual)', async () => {
     const w1 = nextWeek(weekOf(now));
     const w2 = nextWeek(w1);
     const frozen = await freezeDecree(w1.period, { health: 3000 });
@@ -658,18 +659,48 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     expect(ef).toMatchObject({ kind: 'policy_harm', object_id: player });
     expect([ef.d_trust < 0, ef.d_anger > 0]).toEqual([true, true]);
 
-    // Descongela na semana seguinte: a volta da verba é +42,85% sobre o que sobrou (d = 4285, 734 na
-    // pasta): I = trunc(734 × 900 / 1500) = 440, gratidão. A volta pesa mais que o corte porque a
-    // mudança é relativa ao antes, como em toda medida fiscal (o I do voto usa a mesma régua).
+    // Descongela na semana seguinte. A volta é medida contra o gasto da lei, como o corte: +30%, +360 na
+    // pasta, I = +216. Mas descongelar só compensa: o teto é o dano em confiança (5 × 216 = 1080) em
+    // impacto de benefit (÷ 6): 180. A confiança volta 6 × 180 = 1080, a mesma que caiu.
     const thawed = await freezeDecree(w2.period, {});
     now = plus(w2.start, HOUR);
     await consumer.drain({ prune: false });
     const rt = await reactions(`freeze:${thawed}`);
     expect(rt.length).toBe(rf.length);
-    const back = interestTermStates(withFreeze(base, { ...NO_FREEZE, health: 3000 }), withFreeze(base, NO_FREEZE), hi);
-    expect(back).toBe(440);
-    expect(rt.find((r) => r.subject_id === health)).toMatchObject({ measure: 'decree', impact: back, effect: 'benefit' });
+    expect(interestTermStates(withFreeze(base, NO_FREEZE), withFreeze(base, { ...NO_FREEZE, health: -3000 }), hi)).toBe(216);
+    expect(freezeCompensationCap({ harm: 216, compensated: 0 })).toBe(180);
+    expect(rt.find((r) => r.subject_id === health)).toMatchObject({ measure: 'decree', impact: 180, effect: 'benefit' });
     expect((await entries(`freeze:${thawed}`)).find((e) => e.subject_id === health)).toMatchObject({ kind: 'policy_benefit', object_id: player });
+
+    // O ciclo fecha com a confiança em 0 ou abaixo e a raiva do corte ainda lá.
+    const cycle = async () =>
+      (
+        await pool.query<{ trust: string; anger: string }>(
+          `SELECT coalesce(sum(d_trust), 0) AS trust, coalesce(sum(d_anger), 0) AS anger FROM relationship_entries
+            WHERE source = 'politics' AND caused_by LIKE 'freeze:%' AND subject_id = $1 AND object_id = $2`,
+          [health, player],
+        )
+      ).rows[0]!;
+    const c1 = await cycle();
+    expect(Number(c1.trust)).toBeLessThanOrEqual(0);
+    expect(Number(c1.anger)).toBeGreaterThan(0);
+
+    // Em passos abaixo do mínimo (15% e mais 15%: I = −54 cada, nada no par) e descongelando de uma vez
+    // (+216 pela lei): sem dano a compensar, a volta não dá nada. Nada de ganhar confiança no vaivém.
+    const w3 = nextWeek(w2);
+    const w4 = nextWeek(w3);
+    const w5 = nextWeek(w4);
+    const steps: string[] = [];
+    for (const [w, bps] of [[w3, 1500], [w4, 3000], [w5, 0]] as const) {
+      steps.push(await freezeDecree(w.period, bps ? { health: bps } : {}));
+      now = plus(w.start, HOUR);
+      await consumer.drain({ prune: false });
+    }
+    const hs = await Promise.all(steps.map(async (id) => (await reactions(`freeze:${id}`)).find((r) => r.subject_id === health)!));
+    expect(hs.map((r) => [r.impact, r.effect])).toEqual([[-54, 'none'], [-54, 'none'], [0, 'none']]);
+    const c2 = await cycle();
+    expect(Number(c2.trust)).toBe(Number(c1.trust));
+    expect(Number(c2.trust)).toBeLessThanOrEqual(0);
     // Reprocessar não grava de novo.
     expect((await consumer.drain({ prune: false })).applied).toBe(0);
   });

@@ -672,7 +672,7 @@ B (base) = (w_party × P) / 1000 + (w_gov × R × g) / 1000 + (w_base × O) / 10
 | Medida | Causa | Instante | Antes → depois | Impacto |
 |---|---|---|---|---|
 | Lei em vigor, decreto ou outra mudança fiscal | `fiscal:<id>` (linha de `fiscal_params` que não é do seed; `measure` = `law`, `decree` ou `fiscal` pela causa da linha) | segunda-feira 00:00 da `valid_from_week`: a pessoa sente quando a medida passa a valer | a linha anterior → a linha nova | `I` |
-| Contingenciamento (`budget.freeze`) e descongelamento | `freeze:<id>` (linha de `gov_budget_freezes`, 0052; `measure` = `decree`) | segunda-feira 00:00 da `valid_from_week` | a linha fiscal vigente nessa semana com o congelamento anterior → a mesma linha com o novo (o gasto de cada área cai nos bps congelados; os impostos não mudam) | `I` |
+| Contingenciamento (`budget.freeze`) e descongelamento | `freeze:<id>` (linha de `gov_budget_freezes`, 0052; `measure` = `decree`) | segunda-feira 00:00 da `valid_from_week` | a lei vigente nessa semana → a mesma lei com a mudança do congelamento, medida contra o gasto da lei (congelar 30% é −30%; descongelar os mesmos 30% é +30%; os impostos não mudam) | `I`; o positivo só até compensar o dano (abaixo) |
 | Veto | `bill:<id>:vetoed` | o evento do veto | a linha vigente no veto → o projeto aplicado | `−I` (quem ganharia perde) |
 
 - Votação e rejeição na Assembleia não entram: ali quem decide são os próprios deputados.
@@ -680,7 +680,7 @@ B (base) = (w_party × P) / 1000 + (w_gov × R × g) / 1000 + (w_base × O) / 10
 - `gov_policy_reactions` (só acréscimo) guarda o que cada um sentiu, inclusive nada (`effect` = `benefit`, `harm`, `none`, `no_object` ou `stale`), com o impacto e a causa: é a fila reconstruível do consumidor e o rastro que o diretor político lê. A entrada do par usa a causa da medida e a chave `<causa>:eff:<sujeito>:<objeto>`, então reprocessar não grava de novo.
 - `relationship_entries.source` ganha `politics` (CHECK reescrito com a lista inteira).
 
-- O I mede a mudança relativa ao antes, então a volta pesa mais que o corte: congelar 30% da saúde dá −216 ao secretário dela, e descongelar dá +440 (+42,8% sobre o que sobrou). É a mesma régua das leis e do voto; o custo do contingenciamento na opinião semanal (0052) segue valendo.
+- Descongelar só compensa (revisão do PR 120). O impacto positivo de um contingenciamento não passa do dano que os contingenciamentos já causaram à pessoa e ainda não foram compensados, medido em confiança: (5 × soma dos `harm` − 6 × soma dos `benefit`) ÷ 6, para baixo. Congelar 30% da saúde dá −216 ao secretário dela (confiança −1,08, raiva +2,16); descongelar daria +216, mas fica em 180 (confiança +1,08). O ciclo fecha com a confiança em 0 e a raiva do corte ainda lá. Congelar em passos abaixo do mínimo (cada um sem efeito no par) e descongelar de uma vez não dá nada. O custo na opinião semanal (0052) segue valendo.
 
 **Fica para depois:**
 - Interesses de vereadores e de NPCs fora de cargo (empresários, sindicatos).
