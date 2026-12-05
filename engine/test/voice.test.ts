@@ -77,7 +77,7 @@ afterEach(() => {
 });
 
 /** O worker do Kokoro falso (protocolo de tools/kokoro/kokoro.mjs --serve). */
-function fakeKokoroWorker(env: Record<string, string> = {}, opts: { bootTimeoutMs?: number; lineTimeoutMs?: number } = {}): KokoroProcess {
+function fakeKokoroWorker(env: Record<string, string> = {}, opts: ConstructorParameters<typeof KokoroProcess>[2] = {}): KokoroProcess {
   for (const [k, v] of Object.entries(env)) process.env[k] = v;
   return new KokoroProcess([process.execPath, join(FIXTURES, 'fake-kokoro-worker.cjs')], log, opts);
 }
@@ -209,6 +209,26 @@ describe('Piper persistente', () => {
     }
   });
 
+  it('B6: erro na entrada do Piper (EPIPE, o processo morreu por fora) falha a fala sem derrubar o motor; a próxima abre outro', async () => {
+    const plog = join(dir, 'piper.log');
+    const pool = new PiperPool(fakePiper({ FAKE_PIPER_LOG: plog, FAKE_PIPER_MODE: 'hang' }), 2, log, 5000);
+    const v = piperVoiceFor('citizen:c', MODELS)!;
+    try {
+      const first = pool.synth(v, 'Vai cair.', join(dir, 'a.wav'));
+      await new Promise((r) => setTimeout(r, 150));
+      // O que o stream faz quando o Piper morre entre duas escritas: 'error' (EPIPE). Sem ouvinte, o
+      // emit lança e o motor cai; com ele, a fala em curso falha na hora (não espera o prazo).
+      const proc = [...(pool as unknown as { procs: Map<string, { child: { stdin: NodeJS.WritableStream } | null }> }).procs.values()][0]!;
+      proc.child!.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      await expect(first).rejects.toThrow('piper_exited');
+      delete process.env.FAKE_PIPER_MODE;
+      await pool.synth(v, 'Voltou.', join(dir, 'b.wav'));
+      expect(wavInfo(await readFile(join(dir, 'b.wav')))?.ms).toBe(7 * 40);
+      expect((await logLines(plog)).filter((l) => l.startsWith('spawn'))).toHaveLength(2);
+    } finally {
+      pool.close();
+    }
+  });
   it('fala que passa do prazo fecha o processo travado; a próxima abre outro', async () => {
     const plog = join(dir, 'piper.log');
     const pool = new PiperPool(fakePiper({ FAKE_PIPER_LOG: plog, FAKE_PIPER_MODE: 'hang' }), 2, log, 400);
@@ -352,6 +372,53 @@ describe('VoiceService', () => {
       await expect(slow.synth('pf_dora', 'Oi.', out('h'))).rejects.toThrow('kokoro_boot_timeout');
       slow.close();
       expect(workerArgv('node "C:/Living World/tools/kokoro/kokoro.mjs" --serve')).toEqual(['node', 'C:/Living World/tools/kokoro/kokoro.mjs', '--serve']);
+    } finally {
+      w.close();
+    }
+  });
+
+  it('B6: erro na entrada do worker do Kokoro (EPIPE, morreu por fora) falha a fala sem derrubar o motor; a próxima abre outro', async () => {
+    const klog = join(dir, 'kokoro.log');
+    const w = fakeKokoroWorker({ FAKE_KOKORO_LOG: klog }, { lineTimeoutMs: 5000 });
+    const out = (n: string) => join(dir, `${n}.wav`);
+    try {
+      await w.synth('pf_dora', 'Primeira.', out('a'));
+      const stuck = w.synth('pf_dora', 'TRAVA', out('b'));
+      await new Promise((r) => setTimeout(r, 150));
+      const child = (w as unknown as { child: { stdin: NodeJS.WritableStream } | null }).child!;
+      child.stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      await expect(stuck).rejects.toThrow('EPIPE');
+      await w.synth('pf_dora', 'Terceira.', out('c'));
+      expect(wavInfo(await readFile(out('c')))?.ms).toBe('Terceira.'.length * 50);
+      expect((await logLines(klog)).filter((l) => l === 'spawn')).toHaveLength(2);
+    } finally {
+      w.close();
+    }
+  });
+  it('R6: worker que não sobe espera antes de tentar de novo (dobra a cada falha); quando sobe, zera', async () => {
+    const klog = join(dir, 'kokoro.log');
+    let now = 1_000_000;
+    const w = fakeKokoroWorker({ FAKE_KOKORO_LOG: klog, FAKE_KOKORO_LOAD_MS: '5000' }, { bootTimeoutMs: 150, backoffMs: 15_000, backoffMaxMs: 300_000, now: () => now });
+    const out = (n: string) => join(dir, `${n}.wav`);
+    const spawns = async () => (await logLines(klog)).filter((l) => l === 'spawn').length;
+    try {
+      await expect(w.synth('pf_dora', 'Oi.', out('a'))).rejects.toThrow('kokoro_boot_timeout');
+      expect(await spawns()).toBe(1);
+      // Na espera: falha na hora, sem abrir outro processo.
+      now += 14_999;
+      await expect(w.synth('pf_dora', 'Oi.', out('b'))).rejects.toThrow('kokoro_boot_backoff');
+      expect(await spawns()).toBe(1);
+      // Passou: tenta de novo; falhou outra vez, a espera dobra (30 s).
+      now += 1;
+      await expect(w.synth('pf_dora', 'Oi.', out('c'))).rejects.toThrow('kokoro_boot_timeout');
+      expect(await spawns()).toBe(2);
+      now += 29_999;
+      await expect(w.synth('pf_dora', 'Oi.', out('d'))).rejects.toThrow('kokoro_boot_backoff');
+      // Sobe: a fala sai e a contagem zera (a próxima falha volta a esperar 15 s).
+      process.env.FAKE_KOKORO_LOAD_MS = '0';
+      now += 1;
+      await w.synth('pf_dora', 'Oi.', out('e'));
+      expect(await spawns()).toBe(3);
     } finally {
       w.close();
     }
@@ -665,11 +732,20 @@ describe('fala casada com as opções', () => {
     const prompt = { prompt_id: 'gabinete', options: PD };
     expect(hasNegation('Não quero vetar')).toBe(true);
     expect(hasNegation('Vamos aprovar')).toBe(false);
-    // "vetar" dito inteiro valia 1: com a negação, pergunta.
     expect(matchRules('vetar', PD)).toMatchObject({ option: 'vetar', confidence: 1 });
-    expect(matchRules('Não quero vetar.', PD)).toMatchObject({ option: 'vetar', confidence: 0.5 });
-    expect(await interpretUtterance('Não quero vetar.', { prompt }, {})).toMatchObject({ kind: 'confirm', option: 'vetar' });
+    // R3: a opção dita depois da negação, na mesma oração, é a negada: nem escolhe nem pergunta "Vetar?";
+    // o NPC pergunta qual é.
+    expect(matchRules('Não quero vetar.', PD)).toMatchObject({ option: null, confidence: 0, negated: true });
+    expect(await interpretUtterance('Não quero vetar.', { prompt }, {})).toMatchObject({ kind: 'unclear', reason: 'negated_option', line: 'Então qual é a sua escolha?' });
+    expect(await interpretUtterance('Não quero vetar o projeto', { prompt }, {})).toMatchObject({ kind: 'unclear', reason: 'negated_option' });
+    expect(await interpretUtterance('Eu nunca vetaria isso.', { prompt }, {})).toMatchObject({ kind: 'unclear', reason: 'negated_option' });
+    // Com outra opção dita fora da negação, vale a outra, mas o NPC pergunta antes (há negação na fala).
+    expect(await interpretUtterance('Não vou vetar, vou aprovar.', { prompt }, {})).toMatchObject({ kind: 'confirm', option: 'aprovar' });
+    // A negação em outra oração não nega a opção: pergunta antes.
     expect(await interpretUtterance('Vamos aprovar, não dá pra esperar.', { prompt }, {})).toMatchObject({ kind: 'confirm', option: 'aprovar' });
+    expect(await interpretUtterance('Não, vetar.', { prompt }, {})).toMatchObject({ kind: 'confirm', option: 'vetar' });
+    // "Menos" não é negação de oração (aparece em rótulos).
+    expect(matchRules('Menos imposto', [{ id: 'menos', label: 'Menos imposto' }, { id: 'mais', label: 'Mais gasto' }])).toMatchObject({ option: 'menos' });
     // Na confirmação, o "não" do começo é a resposta: "Não, vetar." escolhe vetar.
     expect(withoutLeadingNo('Não, vetar.')).toBe('vetar.');
     expect(withoutLeadingNo('Nãovetar')).toBe('Nãovetar');

@@ -81,6 +81,15 @@ export class PiperProcess {
       this.log.warn({ err, piper: this.voice.model }, 'voz: Piper não abriu');
       if (current) this.onExit?.();
     });
+    // O Piper morreu por fora (EPIPE na escrita): sem este ouvinte, o erro do stream derruba o motor
+    // (revisão do PR 118, B6). A fala em curso falha e a próxima abre outro processo.
+    child.stdin.on('error', (err) => {
+      const current = this.child === child;
+      if (current) this.child = null;
+      this.log.warn({ err, piper: this.voice.model }, 'voz: a entrada do Piper fechou');
+      if (current) this.onExit?.();
+      if (child.exitCode === null) child.kill();
+    });
     this.child = child;
     return child;
   }
@@ -134,7 +143,16 @@ export class PiperProcess {
         }
       })();
     });
-    child.stdin.write(`${JSON.stringify({ text, output_file: outPath })}\n`);
+    if (this.child !== child || !child.stdin.writable) {
+      // Morreu entre abrir e escrever: a fala falha (o `finished` rejeita), sem escrever no pipe fechado.
+      this.child = this.child === child ? null : this.child;
+      this.onExit?.();
+    } else {
+      child.stdin.write(`${JSON.stringify({ text, output_file: outPath })}\n`, (err) => {
+        if (err && this.child === child) this.child = null;
+        if (err) this.onExit?.();
+      });
+    }
     await finished;
   }
 

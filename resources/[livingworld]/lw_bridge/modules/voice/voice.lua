@@ -15,9 +15,11 @@ M.RENDER_TIMEOUT_MS = 3000
 -- novo a cada retry_ms (entre os limites abaixo) até wait_ms, o prazo que o motor estima pela posição da
 -- fala na fila (revisão do PR 118, B5); sem ele, PENDING_MAX_MS. Chegou, toca no ped (talk:audio).
 M.PENDING_MAX_MS = 10000
-M.PENDING_WAIT_MIN_MS, M.PENDING_WAIT_MAX_MS = 3000, 45000
 -- Áudio atrasado que começaria mais que isto depois da legenda dele não toca (a cena já seguiu).
 M.LATE_AUDIO_MAX_MS = 15000
+-- O teto da espera é o do áudio atrasado: pedir depois disso só traria um áudio que já não toca
+-- (revisão do PR 118, R2; o motor também limita wait_ms a 15 s, KOKORO_WAIT_MAX_MS).
+M.PENDING_WAIT_MIN_MS, M.PENDING_WAIT_MAX_MS = 3000, M.LATE_AUDIO_MAX_MS
 M.PENDING_RETRY_MIN_MS, M.PENDING_RETRY_MAX_MS = 250, 3000
 -- Quem fala a confirmação quando a cena não disse (não deveria acontecer: clean_prompt e Scene.open
 -- exigem o nome) e não há NPC por perto: a legenda sai com este nome, nunca um pop-up.

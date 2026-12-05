@@ -11,7 +11,7 @@ O Kokoro dá voz à Dora (mulheres), ao Alex e ao Santa (parte da rua). O motor 
 
 ## Instalação
 
-1. Instale as dependências em `tools/kokoro` com o `npm install` (as versões estão fixas no `package.json`):
+1. Instale as dependências em `tools/kokoro` com o `npm ci` (as versões, inclusive as transitivas, estão fixas no `package-lock.json`):
    - `kokoro-js` 1.2.1, que traz o `@huggingface/transformers` e o `onnxruntime-node`;
    - `koffi` 3.4.0.
 
@@ -51,7 +51,9 @@ LW_VOICE_KOKORO_WORKER=node D:/LivingWorld/livingrp/tools/kokoro/kokoro.mjs --se
 
 O worker gera uma fala por vez, porque a CPU é a mesma do jogo. O motor fecha o worker que passa de 30 s numa fala, e a próxima fala abre outro. Se o modelo não carregar em 90 s, o motor também fecha o worker.
 
-Na ponte, a fala do Kokoro chega como `pending`. A legenda sai na hora. O motor devolve `wait_ms`, que diz até quando a ponte deve pedir o áudio de novo. Esse prazo sai da posição da fala na fila e da média de geração, e fica entre 3 e 45 s.
+Um worker que não sobe (não abre, sai ou passa dos 90 s antes do `ready`) não é tentado de novo a cada fala: a próxima tentativa é depois de 15 s, e a espera dobra a cada falha seguida, até 5 min. Enquanto isso, a fala do Kokoro sai só com legenda. Quando o worker sobe, a espera zera.
+
+Na ponte, a fala do Kokoro chega como `pending`. A legenda sai na hora. O motor devolve `wait_ms`, que diz até quando a ponte deve pedir o áudio de novo. Esse prazo sai da posição da fala na fila e da média de geração, e fica entre 3 e 15 s. Passado isso, o áudio chegaria tarde demais para tocar junto da cena.
 
 ## Medição
 

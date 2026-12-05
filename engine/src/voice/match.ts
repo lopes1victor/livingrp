@@ -21,6 +21,11 @@ export interface OptionMatch {
    * com negação junto ("não quero a segunda", "a segunda não"): não escolhe nada (revisão do PR 118, B4).
    */
   ordinal?: 'pure' | 'mixed' | 'negated';
+  /**
+   * As palavras das opções ditas só depois de uma negação ("não quero vetar o projeto"): não escolhe
+   * nem pergunta pela opção negada; o NPC pergunta qual é (revisão do PR 118, R3).
+   */
+  negated?: true;
 }
 
 /** A partir daqui a escolha vale sem confirmação. */
@@ -92,6 +97,27 @@ const NEGATION = new Set('nao nem nunca jamais negativo menos exceto'.split(' ')
 
 /** A fala tem negação? (Normalizada: "não" vira "nao".) */
 export const hasNegation = (text: string) => normalize(text).split(' ').some((w) => NEGATION.has(w));
+
+/** As negações que valem até o fim da oração (não "menos"/"exceto", que aparecem em rótulos: "Menos imposto"). */
+const CLAUSE_NEGATION = new Set('nao nem nunca jamais'.split(' '));
+
+/**
+ * Cada palavra da fala (normalizada, na ordem) e se vem depois de uma negação na mesma oração:
+ * "não quero vetar o projeto" nega vetar e projeto; "vamos aprovar, não dá pra esperar" não nega
+ * aprovar; "Não, vetar." não nega vetar (a vírgula separa a resposta da escolha).
+ */
+function wordsWithNegation(text: string): { word: string; negated: boolean }[] {
+  const out: { word: string; negated: boolean }[] = [];
+  for (const clause of text.normalize('NFC').split(/[,.;:!?"“”—–]+/u)) {
+    let negated = false;
+    for (const word of normalize(clause).split(' ')) {
+      if (word === '') continue;
+      if (CLAUSE_NEGATION.has(word)) negated = true;
+      else out.push({ word, negated });
+    }
+  }
+  return out;
+}
 
 /**
  * "a segunda", "opção dois", "a última": o índice da opção, se a fala é só isso (pure) e se há negação
@@ -189,9 +215,17 @@ export function matchRules(text: string, options: readonly PromptOption[], opts:
 
   const said = tokens(text);
   const saidNorm = ` ${normalize(text)} `;
+  // R3: a opção cujas palavras só aparecem negadas não é escolhida nem perguntada.
+  const words = wordsWithNegation(text).filter((w) => w.word.length > 1 && !STOP.has(w.word));
+  let negatedHit = false;
   const scores = options.map((o) => {
     const labelTokens = [...new Set([...tokens(spokenLabel(o.label)), ...tokens(o.id.replace(/[_-]/g, ' '))])];
     if (labelTokens.length === 0) return 0;
+    const hitWords = words.filter((w) => labelTokens.some((lt) => sameStem(w.word, lt)));
+    if (hitWords.length > 0 && hitWords.every((w) => w.negated)) {
+      negatedHit = true;
+      return 0;
+    }
     // O rótulo inteiro dito (ex.: "vamos ver") vale como certeza.
     const whole = normalize(spokenLabel(o.label));
     if (whole.length >= 3 && saidNorm.includes(` ${whole} `)) return 1;
@@ -202,7 +236,7 @@ export function matchRules(text: string, options: readonly PromptOption[], opts:
   const ranked = scores.map((s, i) => ({ s, i })).sort((a, b) => b.s - a.s);
   const best = ranked[0]!;
   const second = ranked[1]?.s ?? 0;
-  if (best.s === 0) return { option: null, confidence: 0, by: 'rules' };
+  if (best.s === 0) return negatedHit ? { option: null, confidence: 0, by: 'rules', negated: true } : { option: null, confidence: 0, by: 'rules' };
   // Empate entre opções derruba a confiança (o NPC pergunta).
   const confidence = Math.min(cap, best.s === second ? Math.min(best.s, PLAUSIBLE) : best.s * (1 - second / 2));
   return { option: options[best.i]!.id, confidence: Math.round(confidence * 100) / 100, by: 'rules' };
@@ -221,7 +255,8 @@ export async function matchOption(
   const rules = matchRules(text, options, { ordinals: ctx.ordinals !== false });
   // Ordinal com mais coisa junto: o NPC pergunta (o LLM não sobe a confiança de uma escolha irreversível).
   // Ordinal negado: não escolhe nada, nem pelo LLM (B4).
-  if (rules.confidence >= CONFIDENT || !ctx.judge || rules.ordinal === 'mixed' || rules.ordinal === 'negated') return rules;
+  // Opção negada pelas palavras (R3): também não vai ao LLM.
+  if (rules.confidence >= CONFIDENT || !ctx.judge || rules.ordinal === 'mixed' || rules.ordinal === 'negated' || rules.negated) return rules;
   const llm = await ctx.judge.judge({ text, options, citizenId: ctx.citizenId ?? null, ...(ctx.title ? { title: ctx.title } : {}) }).catch(() => null);
   if (!llm || llm.confidence <= rules.confidence) return rules;
   return llm;

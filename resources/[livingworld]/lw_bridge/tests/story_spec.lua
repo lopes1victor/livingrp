@@ -101,7 +101,8 @@ describe('story.scene: preparo para o cliente', function()
         assert.is_true(#line.parts >= 1)
         assert.truthy(line.parts[1].text:find('^Roberto: Bom dia'))
         assert.are.equal('GENERIC_HI', line.speech[1])
-        assert.is_nil(line.text)
+        -- O texto vai junto: com voz, o servidor renderiza a fala por ele (Lines); a legenda usa parts.
+        assert.are.equal('Bom dia, senhor. A posse é às dez. O trânsito lá embaixo já travou.', line.text)
         assert.are.same(Scene.OUTFITS.governor_suit.m, outfit.components.m)
         assert.are.same(Scene.OUTFITS.governor_suit.f, outfit.components.f)
         -- o envelope do cliente não leva o citizenid (o cliente já é o destinatário)
@@ -289,7 +290,7 @@ describe('cenários montados e ambiente', function()
         assert.are.same({ x = 1.0, y = 2.0, z = 3.0 }, ok.ops[2].coords)
         local s = Scene.prepare(ok, plan_line, function(p) return Scene.outfit(p) end)
         assert.truthy(s.ops[1].say.parts[1].text:find('^Carlos: Mais um posto'))
-        assert.is_nil(s.ops[1].say.text)
+        assert.are.equal('Mais um posto sem combustível.', s.ops[1].say.text)
         assert.is_nil(s.ops[2].say)
         for _, bad in ipairs({
             { op = 'set_piece', id = 'x', kit = 'circo', ahead_m = 200 },
@@ -477,5 +478,49 @@ describe('portão de início da cena', function()
         assert.is_false(g:ready(Actors.CREATION_MAX_MS - 1, false, true))
         assert.is_false(g:ready(Actors.CREATION_MAX_MS, false, true))
         assert.is_true(g:ready(Actors.CREATION_MAX_MS + Actors.NUI_FREE_MS, false, true))
+    end)
+end)
+
+describe('story.scene: falas da cena com voz (Lines, revisão do PR 118, R1)', function()
+    local function plan_line(text, tone, name) return Speech.plan({ text = text, tone = tone }, name) end
+    local function ready(seq)
+        local ops = {
+            { op = 'wait', ms = 1 },
+            { op = 'line', actor = 'roberto', name = 'Roberto', text = 'Bom dia, senhor.', tone = 'saudacao' },
+            { op = 'set_piece', id = 'p3_posto', kit = 'posto_fechado', ahead_m = 220, say = { name = 'Frentista', text = 'Acabou tudo.', tone = 'neutro' } },
+        }
+        return Scene.prepare(assert(Scene.parse(scene(ops, { seq = seq }))), plan_line, function() return nil end)
+    end
+
+    it('o cliente pede a fala pelo índice: dados da legenda, quem fala e o texto para a voz; uma vez só', function()
+        local s = ready(3)
+        local lines = Scene.Lines.new()
+        lines:offer(7, s)
+        local data, speaker, text = lines:take(7, RUN, 3, 2)
+        assert.are.equal('Bom dia, senhor.', text)
+        assert.are.same({ name = 'Roberto' }, speaker)
+        assert.is_true(data.story)
+        assert.are.equal('saudacao', data.tone)
+        assert.are.same(s.ops[2].parts, data.parts)
+        -- A mesma fala de novo, um índice sem fala, outro jogador ou outra cena: nada.
+        assert.is_nil(lines:take(7, RUN, 3, 2))
+        assert.is_nil(lines:take(7, RUN, 3, 1))
+        assert.is_nil(lines:take(8, RUN, 3, 2))
+        assert.is_nil(lines:take(7, RUN, 4, 2))
+        assert.is_nil(lines:take(7, RUN, 3, 'x'))
+        -- A fala do cenário (set_piece.say), com o nome dela.
+        local d2, sp2, t2 = lines:take(7, RUN:upper(), 3, 3)
+        assert.are.equal('Acabou tudo.', t2)
+        assert.are.same({ name = 'Frentista' }, sp2)
+        assert.is_true(d2.story)
+    end)
+
+    it('guarda só as últimas cenas de cada jogador e esquece quem saiu', function()
+        local lines = Scene.Lines.new()
+        for seq = 1, Scene.Lines.MAX_SCENES + 1 do lines:offer(1, ready(seq)) end
+        assert.is_nil(lines:take(1, RUN, 1, 2))
+        assert.is_not_nil(lines:take(1, RUN, Scene.Lines.MAX_SCENES + 1, 2))
+        lines:forget(1)
+        assert.is_nil(lines:take(1, RUN, 2, 2))
     end)
 end)

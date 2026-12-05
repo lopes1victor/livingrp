@@ -460,22 +460,70 @@ local function walk(op)
     TaskGoStraightToCoord(ped, op.coords.x, op.coords.y, op.coords.z, 1.0, -1, 0.0, 0.5)
 end
 
+-- Voz (convar lw_voice_enabled, a mesma de client/voice.lua): as falas da cena vêm do servidor com
+-- áudio (lw_bridge:story:line) e a escolha abre também para o microfone (lw_voice:prompt_open).
+local voice_on = GetConvarInt('lw_voice_enabled', 0) == 1
+-- Prazo para a fala pedida ao servidor chegar (a renderização é em fila, uma por vez por jogador).
+local LINE_WAIT_MS = 10000
+-- Último NPC com nome que falou na história: é quem confirma a escolha por voz ("O senhor quer dizer...?").
+local speaker = nil
+-- A escolha aberta (menu e voz): a primeira resposta (clique ou voz) vale; a outra é ignorada.
+local open_prompt = nil
+
 local function prompt(run_id, op)
     local id = ('lw_story_%s'):format(op.prompt_id)
-    local options = {}
-    for _, opt in ipairs(op.options) do
-        options[#options + 1] = {
-            title = opt.label,
-            onSelect = function() TriggerServerEvent('lw_bridge:story:choice', run_id, op.prompt_id, opt.id) end,
-        }
+    local current = { run_id = run_id, prompt_id = op.prompt_id, ctx = id, ids = {}, done = false }
+    function current.choose(option_id)
+        if current.done or not current.ids[option_id] then return end
+        current.done = true
+        if open_prompt == current then open_prompt = nil end
+        TriggerEvent('lw_voice:prompt_close', op.prompt_id)
+        TriggerServerEvent('lw_bridge:story:choice', run_id, op.prompt_id, option_id)
     end
+    local options, spoken = {}, {}
+    for _, opt in ipairs(op.options) do
+        current.ids[opt.id] = true
+        spoken[#spoken + 1] = { id = opt.id, label = opt.label }
+        options[#options + 1] = { title = opt.label, onSelect = function() current.choose(opt.id) end }
+    end
+    open_prompt = current
     lib.registerContext({ id = id, title = op.title, description = op.text, canClose = false, options = options })
     lib.showContext(id)
+    if voice_on and speaker then
+        local ped = speaker.ped
+        if ped and not DoesEntityExist(ped) then ped = nil end
+        TriggerEvent('lw_voice:prompt_open', {
+            prompt_id = op.prompt_id,
+            run_id = run_id,
+            title = op.title,
+            options = spoken,
+            confirm_by = { name = speaker.name, ped = ped },
+        })
+    end
 end
 
-local function line(op)
+-- A escolha por voz casada (client/voice.lua): fecha o menu e aplica como o clique.
+AddEventHandler('lw_voice:choice', function(c)
+    local p = open_prompt
+    if type(c) ~= 'table' or not p or c.prompt_id ~= p.prompt_id then return end
+    if c.run_id ~= nil and c.run_id ~= p.run_id then return end
+    if not p.ids[c.option] then return end
+    if lib.getOpenContextMenu() == p.ctx then lib.hideContext(false) end
+    p.choose(c.option)
+end)
+
+---@param scene table? a cena (com voz, a fala é pedida ao servidor pelo índice dela)
+---@param index integer? o índice do op em scene.ops
+local function line(op, scene, index)
+    local ped = op.actor and actors[op.actor] or nil
+    if type(op.name) == 'string' and op.name ~= '' and ped then speaker = { name = op.name, ped = ped, run_id = scene and scene.run_id } end
+    if voice_on and scene and index and type(op.text) == 'string' then
+        if LwTalkExpect then LwTalkExpect(LINE_WAIT_MS) end
+        TriggerServerEvent('lw_bridge:story:line', scene.run_id, scene.seq, index, ped)
+        return
+    end
     TriggerEvent('lw_bridge:talk:say_local', {
-        ped_local = op.actor and actors[op.actor] or nil,
+        ped_local = ped,
         parts = op.parts,
         speech = op.speech,
         tone = op.tone,
@@ -496,7 +544,7 @@ local RUN = {
     outfit = function(_, op) outfit(op) end,
     actors = function(_, op) spawn_actors(op.actors) end,
     clear = function(_, op) clear(op) end,
-    line = function(_, op) line(op) end,
+    line = function(scene, op, i) line(op, scene, i) end,
     walk = function(_, op) walk(op) end,
     objective = function(_, op) set_objective(op) end,
     prompt = function(scene, op) prompt(scene.run_id, op) end,
@@ -509,8 +557,10 @@ local RUN = {
             Wait(200)
         end
     end,
-    set_piece = function(_, op)
-        set_piece(op, function(say) line({ actor = nil, parts = say.parts, speech = say.speech, tone = say.tone }) end)
+    set_piece = function(scene, op, i)
+        set_piece(op, function(say)
+            line({ actor = nil, text = say.text, parts = say.parts, speech = say.speech, tone = say.tone }, scene, i)
+        end)
     end,
     ambient = function(_, op) set_ambient(op) end,
 }
@@ -527,7 +577,8 @@ end
 local function play(scene)
     if not wait_ready(scene) then return end
     local cut = false
-    for _, op in ipairs(scene.ops) do
+    if speaker and speaker.run_id ~= scene.run_id then speaker = nil end
+    for i, op in ipairs(scene.ops) do
         -- Chegou outra tentativa ou uma cena cut: o resto desta cena não vale mais.
         if queue:stale(scene) then
             cut = true
@@ -535,7 +586,7 @@ local function play(scene)
         end
         local f = RUN[op.op]
         if f then
-            local ok, err = pcall(f, scene, op)
+            local ok, err = pcall(f, scene, op, i)
             if not ok then print(('[lw_bridge] cena %s/%s: %s falhou: %s'):format(scene.story, scene.step, op.op, tostring(err))) end
         end
     end

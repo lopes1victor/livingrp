@@ -137,8 +137,22 @@ RegisterNetEvent('lw_bridge:talk:audio', function(data)
     end)
 end)
 
+-- Falas da história pedidas ao servidor (com voz, client/story.lua): a cena conta como ocupada até elas
+-- chegarem, ou até o prazo (renovado a cada pedido e a cada chegada) passar sem nenhuma.
+local expected, expect_until = 0, 0
+
+---@param ms integer prazo para a fala pedida chegar
+LwTalkExpect = function(ms)
+    expected = expected + 1
+    expect_until = math.max(expect_until, GetGameTimer() + ms)
+end
+
 local function enqueue(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
+    if data.story and expected > 0 then
+        expected = expected - 1
+        expect_until = math.max(expect_until, GetGameTimer() + 3000)
+    end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
     -- Com áudio, as partes duram o áudio (a boca e a legenda terminam junto com a voz).
     if type(data.audio) == 'table' and math.tointeger(data.audio.ms) then
@@ -156,4 +170,7 @@ AddEventHandler('lw_bridge:talk:say_local', enqueue)
 
 -- A cena da história (client/story.lua, op wait_lines) espera a fila esvaziar antes de um cartão.
 -- Global do recurso (os client_scripts do lw_bridge dividem o mesmo Lua).
-LwTalkIdle = function() return not running and queue:size() == 0 end
+LwTalkIdle = function()
+    if expected > 0 and GetGameTimer() >= expect_until then expected = 0 end -- não chegou: segue sem ela
+    return not running and queue:size() == 0 and expected == 0
+end

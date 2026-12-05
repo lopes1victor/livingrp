@@ -271,13 +271,14 @@ function M.prepare(scene, plan_line, outfit_of)
     for _, o in ipairs(scene.ops) do
         if o.op == 'line' then
             local plan = plan_line(o.text, o.tone, o.name)
-            ops[#ops + 1] = { op = 'line', actor = o.actor, tone = o.tone, parts = plan.parts, speech = plan.speech }
+            -- name e text: a voz da fala (o servidor pede o áudio por eles, Lines); o cliente usa parts.
+            ops[#ops + 1] = { op = 'line', actor = o.actor, name = o.name, text = o.text, tone = o.tone, parts = plan.parts, speech = plan.speech }
         elseif o.op == 'set_piece' and o.say then
             -- A fala de quando o jogador passa pelo cenário já vai em partes de legenda.
             local plan = plan_line(o.say.text, o.say.tone, o.say.name)
             local p = {}
             for k, v in pairs(o) do p[k] = v end
-            p.say = { tone = o.say.tone, parts = plan.parts, speech = plan.speech }
+            p.say = { name = o.say.name, text = o.say.text, tone = o.say.tone, parts = plan.parts, speech = plan.speech }
             ops[#ops + 1] = p
         elseif o.op == 'outfit' then
             local outfit = outfit_of(o.preset)
@@ -392,6 +393,52 @@ function Prompts:take(src, run_id, prompt_id, option)
 end
 
 function Prompts:forget(src)
+    self.by_src[src] = nil
+end
+
+---Falas das cenas mandadas a cada jogador (voz no jogo, revisão do PR 118, R1): com a voz ligada, o
+---cliente pede cada fala pelo índice da operação e o servidor manda a legenda com o áudio pelo mesmo
+---caminho da conversa presencial (o texto nunca vem do cliente). Cada fala sai uma vez; guarda as
+---últimas MAX_SCENES cenas do jogador (a seguinte chega enquanto a anterior ainda roda).
+local Lines = {}
+Lines.__index = Lines
+M.Lines = Lines
+Lines.MAX_SCENES = 4
+
+function Lines.new()
+    return setmetatable({ by_src = {} }, Lines)
+end
+
+---@param src integer
+---@param scene table cena preparada
+function Lines:offer(src, scene)
+    local mine = self.by_src[src] or { order = {}, scenes = {} }
+    self.by_src[src] = mine
+    local key = scene.run_id .. ':' .. tostring(scene.seq)
+    if not mine.scenes[key] then mine.order[#mine.order + 1] = key end
+    mine.scenes[key] = { ops = scene.ops, used = {} }
+    while #mine.order > Lines.MAX_SCENES do
+        mine.scenes[table.remove(mine.order, 1)] = nil
+    end
+end
+
+---A fala de índice `index` da cena (line, ou a fala do set_piece), uma vez.
+---@return table? data para o talk:say (sem o ped local), table? speaker, string? text
+function Lines:take(src, run_id, seq, index)
+    local mine = self.by_src[src]
+    if not mine or type(run_id) ~= 'string' or not math.tointeger(seq) or not math.tointeger(index) then return nil end
+    local s = mine.scenes[run_id:lower() .. ':' .. tostring(math.tointeger(seq))]
+    local i = math.tointeger(index)
+    local o = s and s.ops[i]
+    if not o or s.used[i] then return nil end
+    local l = o.op == 'line' and o or (o.op == 'set_piece' and o.say) or nil
+    if type(l) ~= 'table' or type(l.text) ~= 'string' or type(l.parts) ~= 'table' then return nil end
+    s.used[i] = true
+    local name = type(l.name) == 'string' and l.name or nil
+    return { name = name, parts = l.parts, speech = l.speech, tone = l.tone, story = true }, { name = name }, l.text
+end
+
+function Lines:forget(src)
     self.by_src[src] = nil
 end
 

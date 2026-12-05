@@ -13,13 +13,14 @@ local uuid = require 'modules.uuid'
 
 local M = {}
 
----@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer? }
+---@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, voice?: { enabled: boolean, deliver: fun(src: integer, data: table, speaker: table, text: string) } }
 function M.start(deps)
     local skip_prologue = GetConvarInt('lw_story_skip_prologue', 0) == 1
     local timeout_ms = math.max(1000, GetConvarInt('lw_story_client_timeout_ms', 10000))
     local acks = Acks.new(uuid.v4)
     local prompts = Scene.Prompts.new()
     local done = Scene.Done.new()
+    local lines = Scene.Lines.new()
 
     local function outfit_of(preset)
         local override = {}
@@ -54,6 +55,7 @@ function M.start(deps)
         local ready = Scene.prepare(scene, plan_line, outfit_of)
         prompts:offer(src, ready)
         done:sent(src, ready)
+        lines:offer(src, ready)
         local token = acks:open(src, function(shown) complete('ok', nil, { shown = shown == true }) end)
         SetTimeout(timeout_ms, function()
             if acks:cancel(token) then complete('failed', 'client_timeout') end
@@ -75,6 +77,21 @@ function M.start(deps)
         if not story then return end
         local p = Scene.signal(citizenid, story, 'choice', { run_id = run_id, prompt_id = prompt_id, option = option })
         if p then deps.emit('story.signal', p) end
+    end)
+
+    -- Fala de cena com voz (revisão do PR 118, R1): o cliente pede pelo índice da operação; o texto e o nome
+    -- vêm da cena guardada aqui. Vai pelo caminho da conversa presencial (áudio, ordem e fila do jogador).
+    -- ped_local é o ped da cena NESTE cliente (não é de rede): só volta para ele.
+    RegisterNetEvent('lw_bridge:story:line', function(run_id, seq, index, ped_local)
+        local src = source
+        local data, speaker, text = lines:take(src, run_id, seq, index)
+        if not data then return end
+        data.ped_local = math.tointeger(ped_local)
+        if deps.voice and deps.voice.enabled then
+            deps.voice.deliver(src, data, speaker, text)
+        else
+            TriggerClientEvent('lw_bridge:talk:say', src, data)
+        end
     end)
 
     -- Fim de uma cena no cliente (rodou até o fim, sem ser cortada): story.signal scene_done. Só de uma
@@ -124,6 +141,7 @@ function M.start(deps)
     AddEventHandler('playerDropped', function()
         prompts:forget(source)
         done:forget(source)
+        lines:forget(source)
     end)
 
     deps.log('info', ('cenas da história: ligadas (pular prólogo: %s)'):format(skip_prologue and 'sim' or 'não'))

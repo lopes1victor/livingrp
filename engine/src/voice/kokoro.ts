@@ -55,6 +55,13 @@ function run(argv: string[], timeoutMs: number): Promise<void> {
  */
 export const KOKORO_BOOT_TIMEOUT_MS = 90_000;
 export const KOKORO_LINE_TIMEOUT_MS = 30_000;
+/**
+ * Worker que não sobe (não abre, sai ou passa do prazo antes do `ready`): a próxima tentativa só
+ * depois disto, dobrando a cada falha seguida até o teto (revisão do PR 118, R6). Enquanto espera, a
+ * fala falha na hora e sai só com legenda, em vez de segurar a fila por até 90 s a cada fala.
+ */
+export const KOKORO_BOOT_BACKOFF_MS = 15_000;
+export const KOKORO_BOOT_BACKOFF_MAX_MS = 300_000;
 
 /** Divide o comando do worker em argumentos (aspas duplas agrupam). */
 export function workerArgv(template: string): string[] {
@@ -67,31 +74,58 @@ export class KokoroProcess {
   private chain: Promise<unknown> = Promise.resolve();
   private waiting = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
   private seq = 0;
+  /** Falhas seguidas do boot e até quando não tentar de novo (R6). */
+  private bootFailures = 0;
+  private bootRetryAt = 0;
   /** Falas na fila ou em síntese. */
   pending = 0;
 
   constructor(
     private readonly argv: readonly string[],
     private readonly log: Pick<Logger, 'warn' | 'info' | 'debug'>,
-    private readonly opts: { bootTimeoutMs?: number; lineTimeoutMs?: number } = {},
+    private readonly opts: { bootTimeoutMs?: number; lineTimeoutMs?: number; backoffMs?: number; backoffMaxMs?: number; now?: () => number } = {},
   ) {}
+
+  private now(): number {
+    return this.opts.now?.() ?? Date.now();
+  }
+
+  /** O boot falhou: espera antes da próxima tentativa (dobra a cada falha seguida, até o teto). */
+  private bootFailed(): void {
+    this.bootFailures += 1;
+    const base = this.opts.backoffMs ?? KOKORO_BOOT_BACKOFF_MS;
+    const wait = Math.min(this.opts.backoffMaxMs ?? KOKORO_BOOT_BACKOFF_MAX_MS, base * 2 ** Math.min(this.bootFailures - 1, 16));
+    this.bootRetryAt = this.now() + wait;
+    this.log.warn({ failures: this.bootFailures, retry_in_ms: wait }, 'voz: o worker do Kokoro não subiu; nova tentativa depois da espera');
+  }
 
   private start(): Promise<void> {
     if (this.ready && this.child && this.child.exitCode === null && !this.child.killed) return this.ready;
     const [cmd, ...args] = this.argv;
     if (!cmd) return Promise.reject(new Error('LW_VOICE_KOKORO_WORKER vazio'));
+    if (this.now() < this.bootRetryAt) return Promise.reject(new Error('kokoro_boot_backoff'));
     const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     child.stdin.setDefaultEncoding('utf8');
     this.child = child;
+    let booted = false;
     const fail = (err: Error) => {
       if (this.child !== child) return;
       this.child = null;
       this.ready = null;
+      if (!booted) this.bootFailed();
       for (const w of this.waiting.values()) w.reject(err);
       this.waiting.clear();
     };
+    // O worker morreu por fora (EPIPE na escrita): sem este ouvinte, o erro do stream derruba o motor
+    // (revisão do PR 118, B6). As falas em curso falham e a próxima abre outro worker.
+    child.stdin.on('error', (err) => {
+      this.log.warn({ err }, 'voz: a entrada do worker do Kokoro fechou');
+      fail(err);
+      if (child.exitCode === null) child.kill();
+    });
     this.ready = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (this.child === child && !booted) this.bootFailed();
         reject(new Error('kokoro_boot_timeout'));
         this.log.warn({}, 'voz: o worker do Kokoro não ficou pronto no prazo; fechado');
         this.close();
@@ -106,6 +140,9 @@ export class KokoroProcess {
         }
         if (msg.ready === true) {
           clearTimeout(timer);
+          booted = true;
+          this.bootFailures = 0;
+          this.bootRetryAt = 0;
           resolve();
           return;
         }
@@ -170,7 +207,17 @@ export class KokoroProcess {
           reject(e);
         },
       });
-      child.stdin.write(`${JSON.stringify({ id, voice, text, out })}\n`);
+      if (this.child !== child || !child.stdin.writable) {
+        // Morreu entre o boot e esta fala: falha sem escrever no pipe fechado.
+        this.waiting.get(id)?.reject(new Error('kokoro_exited'));
+        this.waiting.delete(id);
+        return;
+      }
+      child.stdin.write(`${JSON.stringify({ id, voice, text, out })}\n`, (err) => {
+        if (!err) return;
+        this.waiting.get(id)?.reject(err);
+        this.waiting.delete(id);
+      });
     });
   }
 
@@ -226,7 +273,7 @@ export const KOKORO_FAIL_TTL_MS = 60_000;
 /** Estimativa inicial de uma fala no worker (a média real substitui depois da primeira). */
 export const KOKORO_EST_MS = 4000;
 /** O prazo que o motor dá à ponte para uma fala pendente: a estimativa com folga, no máximo isto. */
-export const KOKORO_WAIT_MAX_MS = 45_000;
+export const KOKORO_WAIT_MAX_MS = 15_000;
 
 /** Quanto a ponte deve esperar por uma fala que fica pronta em `etaMs` (folga para a média variar). */
 export const pendingWaitMs = (etaMs: number) => Math.min(KOKORO_WAIT_MAX_MS, Math.round(etaMs * 1.5) + 2000);

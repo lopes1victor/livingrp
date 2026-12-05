@@ -95,6 +95,8 @@ export async function interpretUtterance(
   const decide = (m: OptionMatch): UtteranceResult => {
     // "Não quero a segunda", "A segunda não": a opção apontada é a negada; o NPC pergunta qual é (B4).
     if (m.ordinal === 'negated') return { kind: 'unclear', text, reason: 'negated_ordinal', line: WHICH_LINE };
+    // "Não quero vetar o projeto": nem veta nem pergunta "Vetar o projeto?" (R3); o NPC pergunta qual é.
+    if (m.negated) return { kind: 'unclear', text, reason: 'negated_option', line: WHICH_LINE };
     if (m.option && m.confidence >= CONFIDENT) return { kind: 'choice', text, prompt_id: pid, option: m.option, confidence: m.confidence, by: m.by };
     if (m.option && m.confidence >= PLAUSIBLE) {
       const label = options.find((o) => o.id === m.option)!.label;

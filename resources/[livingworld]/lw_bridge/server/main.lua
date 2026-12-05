@@ -303,7 +303,7 @@ talk_api = require('server.talk').start({
 
 -- Cenas da história (capacidade story; prólogo "A Posse"): story.scene, escolhas e /lw_prologo do admin.
 require('server.story').start({
-    emit = emit, dispatcher = dispatcher, log = log,
+    emit = emit, dispatcher = dispatcher, log = log, voice = voice,
     get_citizenid = function(src) return online[tonumber(src)] end,
     get_source = active_source,
 })
