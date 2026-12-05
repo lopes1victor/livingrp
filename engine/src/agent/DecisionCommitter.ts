@@ -58,7 +58,7 @@ import type { PoliticsPort } from '../domain/relations/politics.js';
 import { SocialActRules, type ProvocationHook } from '../domain/relations/SocialActRules.js';
 import { eventDelta } from '../domain/relations/math.js';
 import { readTone, writeEntry } from '../domain/relations/repository.js';
-import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
+import { NEUTRAL_TONE, type Tone } from '../domain/agent/social/tone.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { readCivic, regardOf, type CivicRead } from './civic.js';
 import { applyPoliticalEffects, choiceInput, messageRegard, withPoliticalStance } from './politicalTurn.js';
@@ -341,7 +341,13 @@ type Routed =
   | { kind: 'turn'; msg: InboundMsg; npcId: string; ingestSeq: string; receivedAt: Date };
 
 /** Contexto do parser e o cargo lido uma vez no turno (reaproveitado na decisão e na resposta). */
-type Prepared = Extract<Routed, { kind: 'turn' }> & { context: AgentContext; civic: CivicRead | null; requesterId: string };
+type Prepared = Extract<Routed, { kind: 'turn' }> & {
+  context: AgentContext;
+  civic: CivicRead | null;
+  requesterId: string;
+  /** Tom do par lido na fase 1b (com o resumo do mundo): a regra do pedido político reaproveita. */
+  tone?: Tone;
+};
 
 /** Texto do contato sem as frases meta (ADR 0013 §3.2); vazio se só havia pergunta meta. */
 function spokenText(text: string): string {
@@ -755,8 +761,8 @@ export class AgentService {
   }
 
   /** Relação para o pedido político: o tom do par e os atos desta mensagem (ofensa junto do pedido). */
-  private async politicalRegard(client: PoolClient, npcId: string, requesterId: string, vt: Date, turn: ParsedTurn, text: string) {
-    const tone = await this.toneOf(client, npcId, requesterId, vt);
+  private async politicalRegard(client: PoolClient, npcId: string, requesterId: string, vt: Date, turn: ParsedTurn, text: string, known?: Tone) {
+    const tone = known ?? (await this.toneOf(client, npcId, requesterId, vt));
     return messageRegard(regardOf(tone), turn.social_acts, spokenText(text), this.deps.politics !== undefined);
   }
 
@@ -778,7 +784,7 @@ export class AgentService {
       await client.query('SET TRANSACTION READ ONLY');
       const requesterId = prep.requesterId;
       const vt = await this.deps.clock.peek(client);
-      const civic = { ...civicRead.civic, regard: await this.politicalRegard(client, prep.npcId, requesterId, vt, turn, prep.msg.text) };
+      const civic = { ...civicRead.civic, regard: await this.politicalRegard(client, prep.npcId, requesterId, vt, turn, prep.msg.text, prep.tone) };
       const politicalIntents = turn.intents.filter((i) => i.kind === 'POLITICAL_REQUEST');
       const resolved = await this.resolver.resolve(client, politicalIntents.slice(0, 1), { npc_citizen_id: prep.npcId, requester_citizen_id: requesterId, requester_qbox_citizenid: prep.msg.from_citizenid ?? null });
       const withStance = await withPoliticalStance(client, resolved, { npcId: prep.npcId, civic, at: vt, relCfg: this.relCfg, politics: this.deps.politics });
@@ -912,7 +918,10 @@ export class AgentService {
         : null;
     // Cargo público ou ocupação da pessoa (governo ligado): o parser sabe o que ela é na política.
     const civic = this.cfg.civic ? await readCivic(client, npcId, requesterId, vt) : null;
-    const worldBrief = civic ? await this.worldBrief(client, npcId, requesterId, vt, civic) : [];
+    // Resumo do mundo: os tópicos privados do cargo só para quem a pessoa serve (o governador, ou o
+    // principal da equipe); para um terceiro, só o público, o vínculo e os compromissos do par.
+    const brief = civic ? await this.worldBrief(client, npcId, requesterId, vt, civic, Boolean(served) || civic.requesterIsGovernor) : { lines: [] };
+    const worldBrief = brief.lines;
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
@@ -949,7 +958,7 @@ export class AgentService {
           }
         : {}),
     });
-    return { ...route, context, civic, requesterId };
+    return { ...route, context, civic, requesterId, ...(brief.tone ? { tone: brief.tone } : {}) };
   }
 
   /**
@@ -1001,7 +1010,7 @@ export class AgentService {
     // junto com o que pesa para a pessoa (interesse, persona, conta do voto) e a escolha da IA.
     const political = turn.intents.some((i) => i.kind === 'POLITICAL_REQUEST');
     if (this.cfg.civic && prep.civic) {
-      const civic = political ? { ...prep.civic.civic, regard: await this.politicalRegard(client, npcId, requesterId, vt, turn, msg.text) } : prep.civic.civic;
+      const civic = political ? { ...prep.civic.civic, regard: await this.politicalRegard(client, npcId, requesterId, vt, turn, msg.text, prep.tone) } : prep.civic.civic;
       validationSnap = { ...validationSnap, civic };
       req.governor = prep.civic.requesterIsGovernor;
       if (political) resolved = await withPoliticalStance(client, resolved, { npcId, civic, at: vt, relCfg: this.relCfg, politics: this.deps.politics, choice });
@@ -1351,27 +1360,40 @@ export class AgentService {
   }
 
   /**
-   * Resumo do mundo por cargo (emenda ao ADR 0004 §4.2), com o teto LW_AGENT_BRIEF_CHARS. O tom do
-   * par entra como o vínculo com quem fala (só com as relações ligadas). Erro de leitura que não é do
-   * banco não derruba o turno: o resumo é contexto, não decisão.
+   * Resumo do mundo por cargo (emenda ao ADR 0004 §4.2), com o teto LW_AGENT_BRIEF_CHARS, e o tom do
+   * par (o vínculo com quem fala, só com as relações ligadas), lido uma vez por turno. O resumo é
+   * contexto, não decisão: roda num SAVEPOINT, e qualquer falha (erro de leitura, SQLSTATE como
+   * 57014 ou 22P02) volta até ele e o turno segue sem resumo. Só erro transitório (serialização,
+   * conexão) sobe, para o worker tentar de novo.
    */
-  private async worldBrief(client: PoolClient, npcId: string, requesterId: string, at: Date, civic: CivicRead): Promise<string[]> {
-    if (this.cfg.briefChars <= 0) return [];
-    const tone = this.relCfg.enabled ? await readTone(client, this.relCfg, npcId, requesterId, at) : undefined;
+  private async worldBrief(
+    client: PoolClient,
+    npcId: string,
+    requesterId: string,
+    at: Date,
+    civic: CivicRead,
+    insider: boolean,
+  ): Promise<{ lines: string[]; tone?: Tone }> {
+    if (this.cfg.briefChars <= 0) return { lines: [] };
+    await client.query('SAVEPOINT world_brief');
     try {
-      return await readWorldBrief(client, {
+      const tone = this.relCfg.enabled ? await readTone(client, this.relCfg, npcId, requesterId, at) : undefined;
+      const lines = await readWorldBrief(client, {
         npcId,
         requesterId,
         at,
         civic,
+        insider,
         ...(tone ? { tone } : {}),
         cap: { ...DEFAULT_BRIEF_CAP, maxChars: this.cfg.briefChars },
       });
+      await client.query('RELEASE SAVEPOINT world_brief');
+      return { lines, ...(tone ? { tone } : {}) };
     } catch (err) {
-      // Erro do banco (tem SQLSTATE) sobe: a transação está abortada e não pode seguir em silêncio.
-      if ((err as { code?: unknown } | null)?.code !== undefined) throw err;
-      this.deps.logger.warn({ err, npc_id: npcId }, 'agente: resumo do mundo falhou; turno segue sem ele');
-      return [];
+      await client.query('ROLLBACK TO SAVEPOINT world_brief');
+      if (isTransientSqlState(err)) throw err;
+      this.deps.logger.warn({ npc_id: npcId, ...errorFingerprint(err) }, 'agente: resumo do mundo falhou; turno segue sem ele');
+      return { lines: [] };
     }
   }
 

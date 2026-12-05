@@ -35,11 +35,29 @@ como o NPC o conhece, mensagem como dado).
 
 | Cargo | Vê |
 |---|---|
-| Deputado | Projetos em votação, posição do próprio partido e do governador, os próprios votos, acordos de voto abertos, faixa da aprovação do governo |
-| Secretário, vice | Caixa (faixa), déficit, atrasos de salário e fornecedores (faixa de dias), nota de crédito, verba da própria área (acima, abaixo ou na média), decreto recente que mexeu na área, faixa da aprovação, projetos em votação |
+| Deputado | Projetos em votação, posição do próprio partido e do governador, os próprios votos, faixa da aprovação do governo; acordos de voto com terceiros **só para a bancada** (ver "Audiência") |
+| Secretário, vice | Caixa (faixa), déficit, atrasos de salário e fornecedores (faixa de dias), nota de crédito, verba da própria área (acima, abaixo ou na média), decreto recente que mexeu na área, faixa da aprovação, a pauta da Assembleia numa linha |
+| Prefeito | Faixa da aprovação do governo e a pauta da Assembleia |
 | Equipe pessoal do governador | A agenda dele (buscas e trajetos em andamento ou do dia), a comitiva em movimento, incidente de segurança recente contra ele (o que houve e quando, **nunca quem fez**) |
 | Cidadão comum | Manchetes (leis aprovadas, rejeitadas, sancionadas ou vetadas e decretos dos últimos 7 dias), a própria opinião sobre o governo (da coorte dele na pesquisa) |
 | Todos | O vínculo com quem fala (afeto, confiança, raiva, mágoa em palavras) e os compromissos abertos entre os dois |
+
+### Audiência
+
+O cargo diz o que a pessoa sabe; **quem pergunta** diz o que ela conta. Os tópicos privados do cargo
+(`PRIVATE_TOPICS`: `fiscal`, `area_budget`, `decree`, `agenda`, `security`, `deal`) só entram
+quando quem pergunta é de dentro:
+
+- **Executivo (secretário, vice, governador):** o turno é servido (o governador, ou o principal da
+  equipe) ou quem pergunta tem mandato ativo no executivo.
+- **Equipe pessoal:** só quando serve quem pergunta (o governador). Para outro jogador, o motorista não
+  sabe da agenda, da comitiva nem da segurança do chefe.
+- **Deputado:** os acordos de voto com terceiros só vão a um deputado do **mesmo partido**. Nem a
+  oposição, nem outro jogador, nem o governador ficam sabendo de acordo alheio. O acordo com quem
+  pergunta já está na linha de compromisso do par.
+
+Para um terceiro entram só o público, o vínculo e os compromissos do par. `capBrief` aplica o filtro
+de novo (`insider`, falso por padrão), como defesa em profundidade.
 
 ### Regras
 
@@ -51,18 +69,35 @@ como o NPC o conhece, mensagem como dado).
    A função pura `capBrief` (`domain/agent/perception/brief.ts`) corta de novo pela tabela
    `BRIEF_ACCESS`. Um fato de tópico fora do cargo nunca entra, mesmo que o leitor erre.
 3. **Teto de tamanho.** As linhas entram por prioridade, com no máximo 6 linhas e
-   `LW_AGENT_BRIEF_CHARS` caracteres (padrão 600, cerca de 170 tokens). Cada linha tem no máximo 180
-   caracteres. Com 0 o resumo é desligado.
+   `LW_AGENT_BRIEF_CHARS` caracteres (padrão 600, cerca de 170 tokens; máximo 1080, que é 6 × 180).
+   Cada linha tem no máximo 180 caracteres. Com 0 o resumo é desligado. O título de projeto é
+   encurtado antes (60 caracteres, na fronteira de palavra, com "…"), para que as posições e o prazo
+   sempre caibam; o corte da linha é só a rede de segurança, numa fronteira de oração ou de palavra,
+   nunca no meio de uma palavra.
 4. **ARC-01.** O leitor fica em `src/agent/`, fora do módulo do LLM. Ele só lê o banco e devolve texto.
    O módulo do LLM recebe as linhas prontas e nunca chega ao banco.
-5. **Texto como dado.** As linhas passam por `neutralize` (sem `<`/`>`). Os títulos de projeto vêm de
-   tabela própria, mas o prompt os trata como dado.
-6. **Só com o governo ligado** (`LW_GOV_ENABLED`): sem governo, o cargo não é lido e não há resumo.
+5. **Texto como dado.** As linhas passam por `neutralize` (sem `<`/`>`). O título de projeto é texto
+   livre do jogador (o governador propõe): passa pelo filtro de entrada do ADR 0013 §3.2 (`splitMeta`:
+   frases meta saem), perde `<`/`>` e as aspas duplas que fechariam o campo.
+6. **Falha não derruba o turno.** O resumo (e o tom do par, lido junto) roda num `SAVEPOINT`. Erro de
+   leitura ou SQLSTATE não transitório (22P02, 57014, 22012...) volta até ele, registra um aviso com a
+   impressão digital do erro e o turno segue sem resumo. Só erro transitório (serialização, conexão)
+   sobe, para o worker tentar de novo.
+7. **Ordem estável.** Toda consulta com `LIMIT` tem desempate (`id` ou o número do projeto), para que o
+   mesmo mundo dê o mesmo resumo.
+8. **Só com o governo ligado** (`LW_GOV_ENABLED`): sem governo, o cargo não é lido e não há resumo.
 
 ## Consequências
 
-- O parse ganha até cerca de 170 tokens no contexto (o teto) e de 3 a 8 consultas indexadas por turno,
-  sem chamada nova ao LLM.
+- O parse ganha até cerca de 170 tokens no contexto (o teto), sem chamada nova ao LLM. O tom do par é
+  lido uma vez por turno (com o resumo) e reaproveitado pela regra do pedido político.
+- Consultas por turno, todas na transação de leitura da fase 1b: cidadão comum cerca de 4 (compromissos,
+  manchetes de `bill_events`, decreto recente, pesquisa); deputado de 5 a 7 mais 1 por projeto em
+  votação (posição do governador, até 3), e a do partido de quem pergunta só quando há acordo;
+  secretário de dentro cerca de 10 (contas, atrasos, nota, verba, decreto, pesquisa, pauta); equipe de
+  dentro 4 a 5. Nenhuma migração: as tarefas da equipe usam o índice do executor
+  (`tasks_assignee_status_idx`, via `gov_staff`), e `bill_events` é tabela pequena (alguns eventos
+  por projeto), varrida pela janela de 7 dias.
 - A resposta pode citar o momento do mundo ("com o caixa no vermelho, não tenho como...") sem que o
   personagem saiba mais do que o cargo daria.
 - Novos fatos entram como novos tópicos em `BRIEF_TOPICS`, com acesso declarado em `BRIEF_ACCESS` e

@@ -116,8 +116,9 @@ export const configFields = z
     // estimados (chars/3.5). 0 = sem memórias no contexto. ~200 = umas 5 memórias curtas (o mesmo bloco vai ao parser e ao compositor).
     LW_AGENT_MEMORY_TOKENS: z.coerce.number().int().min(0).max(2000).default(200),
     // Resumo do mundo por cargo (world_brief, emenda ao ADR 0004 §4.2) no parser e no compositor:
-    // teto em caracteres (6 linhas no máximo). 0 = sem resumo. Só com LW_GOV_ENABLED.
-    LW_AGENT_BRIEF_CHARS: z.coerce.number().int().min(0).max(3000).default(600),
+    // teto em caracteres (6 linhas de até 180: o máximo que dá para atingir é 1080). 0 = sem resumo.
+    // Só com LW_GOV_ENABLED.
+    LW_AGENT_BRIEF_CHARS: z.coerce.number().int().min(0).max(1080).default(600),
     // Semente dos fluxos demográficos (nascimentos, óbitos, envelhecimento; F3-03) e do gerador.
     LW_POP_SEED: z.string().min(1).max(64).default('mvp'),
     // Taxas anuais dos fluxos (JSON parcial sobre os padrões de src/domain/population/rates.ts),

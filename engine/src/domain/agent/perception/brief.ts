@@ -2,6 +2,7 @@
 // sabe do momento pelo cargo que tem ou por ser público, em palavras e faixas, nunca em número cru que
 // ela não teria. Módulo puro: tópicos permitidos por cargo (privacidade), faixas e o teto de tamanho.
 // Quem lê o banco e monta os fatos é o motor (src/agent/worldBrief.ts).
+import { splitMeta } from '../reply/ImmersionGuard.js';
 import type { CivicSelf } from '../validate/types.js';
 import { neutralize } from './rules.js';
 
@@ -35,6 +36,14 @@ export type BriefRole = CivicSelf['role'];
 
 const COMMON: readonly BriefTopic[] = ['headline', 'bill_voting', 'own_opinion', 'relation', 'commitment'];
 
+/**
+ * Tópicos de cargo que são PRIVADOS: só entram quando a pessoa serve a quem pergunta (o governador
+ * falando com a própria equipe ou o próprio secretariado) ou quando quem pergunta é da mesma
+ * instituição do executivo. Para um terceiro (outro jogador, a oposição), o cargo vê só o público,
+ * o vínculo e os compromissos do par. Os acordos de voto de um deputado nunca vão a terceiros.
+ */
+export const PRIVATE_TOPICS: ReadonlySet<BriefTopic> = new Set(['deal', 'fiscal', 'area_budget', 'decree', 'agenda', 'security']);
+
 /** O que cada cargo pode ver. Defesa em profundidade: o leitor já escolhe por cargo, e aqui se corta de novo. */
 export const BRIEF_ACCESS: Readonly<Record<BriefRole, ReadonlySet<BriefTopic>>> = {
   deputy: new Set([...COMMON, 'party_position', 'own_vote', 'deal', 'approval']),
@@ -63,28 +72,63 @@ export interface BriefCap {
 /** LW_AGENT_BRIEF_CHARS (600) ≈ 170 tokens; 6 linhas. */
 export const DEFAULT_BRIEF_CAP: BriefCap = { maxItems: 6, maxChars: 600 };
 
-/** Uma linha nunca passa disso (a linha maior é cortada com reticências). */
+/** Uma linha nunca passa disso (a linha maior é cortada numa fronteira, com reticências). */
 export const MAX_BRIEF_LINE = 180;
 
+/** Teto que dá para atingir: todas as linhas no tamanho máximo (LW_AGENT_BRIEF_CHARS não passa disso). */
+export const MAX_BRIEF_CHARS = DEFAULT_BRIEF_CAP.maxItems * MAX_BRIEF_LINE;
+
 /**
- * As linhas que entram no contexto: só os tópicos do cargo, sem repetidas, por prioridade (empate:
- * ordem de chegada), até o teto de linhas e de caracteres. Linha que não cabe fica de fora e a
- * próxima (menor) ainda tenta.
+ * Corte de reserva de uma linha longa: na última fronteira de oração (";", ":", ",", " (") que deixe
+ * pelo menos metade da linha; senão, no último espaço. Nunca no meio de uma palavra. Quem monta as
+ * linhas encurta o título antes (briefTitle), para que a parte fixa (posições, prazos) sempre caiba:
+ * o corte aqui é só a rede de segurança.
  */
-export function capBrief(facts: readonly BriefFact[], role: BriefRole, cap: BriefCap = DEFAULT_BRIEF_CAP): string[] {
+export function cutBriefLine(text: string, max = MAX_BRIEF_LINE): string {
+  if (text.length <= max) return text;
+  const room = text.slice(0, max - 3);
+  const clause = Math.max(room.lastIndexOf('; '), room.lastIndexOf(': '), room.lastIndexOf(', '), room.lastIndexOf(' ('));
+  const at = clause >= max / 2 ? clause : room.lastIndexOf(' ');
+  return `${(at > 0 ? room.slice(0, at) : room).trimEnd()}...`;
+}
+
+/** Sinais de menor/maior (e variantes): o título não precisa deles. */
+const ANGLE_RE = /[<>＜＞‹›〈〉〈〉﹤﹥]/g;
+
+/**
+ * Título de projeto como entra no resumo. O título é texto livre de jogador (o governador propõe
+ * projetos): passa pelo filtro de entrada do ADR 0013 §3.2 (frases meta saem, como no texto do
+ * contato), perde < > e quebras, e é encurtado numa fronteira de palavra, com reticências.
+ */
+export function briefTitle(title: string, max = 60): string {
+  const s = splitMeta(title);
+  const kept = s.hadMeta ? (s.empty ? 'sem título claro' : s.rest) : title;
+  const clean = kept.replace(ANGLE_RE, ' ').replace(/["“”]/g, "'").replace(/\s+/g, ' ').trim() || 'sem título claro';
+  if (clean.length <= max) return clean;
+  const room = clean.slice(0, max - 1);
+  const at = room.lastIndexOf(' ');
+  return `${(at >= max / 2 ? room.slice(0, at) : room).replace(/[\s,;:.-]+$/, '')}…`;
+}
+
+/**
+ * As linhas que entram no contexto: só os tópicos do cargo (e, para quem não é de dentro, sem os
+ * tópicos privados), sem repetidas, por prioridade (empate: ordem de chegada), até o teto de linhas e
+ * de caracteres. Linha que não cabe fica de fora e a próxima (menor) ainda tenta.
+ */
+export function capBrief(facts: readonly BriefFact[], role: BriefRole, cap: BriefCap = DEFAULT_BRIEF_CAP, opts: { insider?: boolean } = {}): string[] {
   if (cap.maxItems <= 0 || cap.maxChars <= 0) return [];
   const allowed = BRIEF_ACCESS[role];
+  const insider = opts.insider === true;
   const seen = new Set<string>();
   const ranked = facts
     .map((f, i) => ({ f, i }))
-    .filter(({ f }) => allowed.has(f.topic))
+    .filter(({ f }) => allowed.has(f.topic) && (insider || !PRIVATE_TOPICS.has(f.topic)))
     .sort((a, b) => b.f.priority - a.f.priority || a.i - b.i);
   const out: string[] = [];
   let used = 0;
   for (const { f } of ranked) {
     if (out.length >= cap.maxItems) break;
-    const clean = neutralize(f.text).trim();
-    const line = clean.length > MAX_BRIEF_LINE ? `${clean.slice(0, MAX_BRIEF_LINE - 3).trimEnd()}...` : clean;
+    const line = cutBriefLine(neutralize(f.text).trim());
     if (line.length === 0 || seen.has(line)) continue;
     if (used + line.length > cap.maxChars) continue;
     seen.add(line);
