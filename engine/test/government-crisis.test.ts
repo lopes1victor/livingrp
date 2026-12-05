@@ -144,7 +144,7 @@ describe('contas da crise (inteiras)', () => {
     expect(marketRateBps({ grade: 'B-', outlook: 'negative' })).toBe(60);
   });
 
-  it('roteiro: K15-B segura o déficit em B-, K20-A (superávit) em B+, K15-C ($ 200 mi a 0,6%) leva juros, estoque e déficit a C', () => {
+  it('roteiro: leitura do déficit em B- no K15-B e em B+ no K20-A (superávit); K15-C ($ 200 mi a 0,6%) leva juros, estoque e déficit a C', () => {
     // K15-B: corta $ 1,7 mi por semana, déficit $ 5,6 mi (60% da receita).
     expect(targetGrade({ ...seed, spending_cents: seed.spending_cents - scaled(r, 17) }).deficit).toBe('B-');
     // K20-A: superávit de $ 1 mi por semana.
