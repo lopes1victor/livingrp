@@ -2,3 +2,6 @@ dist/
 node_modules/
 .env
 logs/
+# voz no jogo: áudio gerado (cache e falas pré-geradas)
+.voice-cache/
+.voice-pregen/

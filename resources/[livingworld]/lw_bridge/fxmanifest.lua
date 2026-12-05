@@ -37,6 +37,8 @@ client_scripts {
     'client/talk.lua',
     -- Relógio do jogo = hora virtual do motor (opt-in: lw_sync_game_clock 1).
     'client/clock.lua',
+    -- Voz no jogo (capacidade voice): áudio posicional da fala do NPC e microfone (NUI no recurso lw_voice).
+    'client/voice.lua',
     -- Cenas da história (capacidade story; prólogo): fade, teleporte, roupa, peds de cena, falas e objetivo.
     'client/story.lua',
     -- Locais do governo (residência oficial e palácio; capacidade só do cliente, `setr lw_places_enabled 1`).
@@ -64,5 +66,7 @@ files {
     'html/style.css',
     'html/tax_estimate.js',
     'html/app.js',
+    'modules/voice/voice.lua', -- voz no jogo (client/talk.lua, client/voice.lua)
+    'modules/voice/scene.lua', -- escolha aberta e NPC que confirma por voz (client/voice.lua, client/talk.lua)
     'modules/story/actors.lua', -- peds de cena: animações e regras de nascer/sumir (client/story.lua)
 }
