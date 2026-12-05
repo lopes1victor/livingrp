@@ -16,6 +16,7 @@
     "seed": "tsx src/seed/cli.ts",
     "replay": "tsx src/cli/replay.ts",
     "econ:sim": "tsx src/cli/econ-sim.ts",
+    "voice:pregen": "tsx src/cli/voice-pregen.ts",
     "test": "vitest run",
     "lint": "tsc -p tsconfig.json --noEmit"
   },

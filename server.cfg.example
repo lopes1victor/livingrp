@@ -98,6 +98,12 @@ ensure lw_bootfix
 # set lw_talk_range_m 5.0
 # set lw_talk_rate_ms 2000   # piso de 500 ms
 
+# Voz no jogo (capacidade `voice`; no motor LW_VOICE_ENABLED=true e voice em LW_BRIDGE_CAPABILITIES): a fala do
+# NPC sai com áudio posicionado e o microfone (push-to-talk, padrão U) conversa e responde às escolhas da história.
+# O lw_voice é só a NUI que toca e grava (depois da lw_bridge). setr: o cliente também lê a convar.
+# ensure lw_voice
+# setr lw_voice_enabled 1
+
 ensure [npwd-apps]
 ensure qbx_npwd
 ensure npwd

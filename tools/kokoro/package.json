@@ -1,0 +1,13 @@
+{
+  "name": "lw-kokoro",
+  "private": true,
+  "description": "Adaptador do Kokoro para a voz no jogo (tools/kokoro/README.md)",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "koffi": "3.4.0",
+    "kokoro-js": "1.2.1"
+  }
+}
