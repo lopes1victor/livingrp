@@ -13,6 +13,8 @@ export interface CivicRead {
   title?: string;
   /** Quem fala é o titular do mandato ativo de governador. */
   requesterIsGovernor: boolean;
+  /** Código do cargo do mandato ativo (state.secretary.health...), se houver. */
+  office?: string;
 }
 
 const STAFF_TITLE: Record<string, string> = {
@@ -54,6 +56,7 @@ export function regardOf(t: Tone): NonNullable<CivicSelf['regard']> {
 export async function readCivic(client: Db, npcId: string, requesterId: string, at: Date, tone?: Tone): Promise<CivicRead> {
   const { rows } = await client.query<{
     kind: CivicSelf['role'] | null;
+    office: string | null;
     title: string | null;
     party: string | null;
     staff: string | null;
@@ -66,10 +69,10 @@ export async function readCivic(client: Db, npcId: string, requesterId: string, 
        SELECT holder_citizen_id AS id, party_code AS party FROM mandates
         WHERE office_code = 'state.governor' AND status = 'active' ORDER BY started_virtual DESC NULLS LAST LIMIT 1),
      office AS (
-       SELECT o.kind, o.title, m.party_code AS party FROM mandates m JOIN offices o ON o.code = m.office_code
+       SELECT o.kind, o.code, o.title, m.party_code AS party FROM mandates m JOIN offices o ON o.code = m.office_code
         WHERE m.holder_citizen_id = $1 AND m.status = 'active'
         ORDER BY array_position(ARRAY['governor','vice_governor','secretary','deputy','mayor'], o.kind) LIMIT 1)
-     SELECT (SELECT kind FROM office) AS kind, (SELECT title FROM office) AS title, (SELECT party FROM office) AS party,
+     SELECT (SELECT kind FROM office) AS kind, (SELECT code FROM office) AS office, (SELECT title FROM office) AS title, (SELECT party FROM office) AS party,
             (SELECT role FROM gov_staff WHERE citizen_id = $1 AND valid_to IS NULL LIMIT 1) AS staff,
             (SELECT title FROM occupations WHERE citizen_id = $1 AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2)
               ORDER BY valid_from DESC LIMIT 1) AS occupation,
@@ -86,7 +89,7 @@ export async function readCivic(client: Db, npcId: string, requesterId: string, 
       ...(r.kind === 'deputy' ? { bloc: r.party && r.gov_party && r.party === r.gov_party ? ('base' as const) : ('outside' as const) } : {}),
       ...regard,
     };
-    return { civic, ...(r.title ? { title: titleFor(r.title, r.sex) } : {}), requesterIsGovernor };
+    return { civic, ...(r.title ? { title: titleFor(r.title, r.sex) } : {}), ...(r.office ? { office: r.office } : {}), requesterIsGovernor };
   }
   if (r?.staff) return { civic: { role: 'staff', ...regard }, title: STAFF_TITLE[r.staff] ?? 'equipe do governador', requesterIsGovernor };
   return { civic: { role: 'civil', ...regard }, ...(r?.occupation ? { title: titleFor(r.occupation, r.sex) } : {}), requesterIsGovernor };

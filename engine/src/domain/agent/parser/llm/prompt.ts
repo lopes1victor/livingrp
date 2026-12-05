@@ -92,6 +92,8 @@ Pedido político (kind POLITICAL_REQUEST):
 - Vale com ou sem cargo da pessoa (pessoa.cargo): quem decide se ela pode ajudar são as regras. Nunca anote um
   pedido político como DECLINE (nem not_my_job) e nunca como ASK_CLARIFICATION só porque a pessoa não é deputada.
 - "Obstrua e negocie o que for preciso para parar o projeto X" é um pedido só: POLITICAL_REQUEST obstruct.
+- "mundo", no contexto, é o que a pessoa sabe do momento (projetos em votação, contas, agenda); use para entender a que
+  projeto ou assunto o contato se refere, sem inventar o que ali não está.
 - Pedido do voto da própria pessoa num projeto ("vota não no PL 2") continua em social_acts (ask_support com vote);
   não repita o mesmo pedido político como ask_support ou ask_favor sem objeto.`;
 
@@ -157,6 +159,7 @@ export function renderIntentPrompt(ctx: AgentContext, opts: { gov?: boolean } = 
       tarefas_ativas: ctx.active_tasks,
       contato: ctx.requester,
       memorias: ctx.memories.map((m) => m.text),
+      ...(ctx.world_brief?.length ? { mundo: ctx.world_brief } : {}),
       // ADR 0013 §3.2: o que o contato disse antes também passa pelo filtro de entrada.
       dialogo_recente: ctx.recent_dialogue.map((t) => (t.from === 'contact' ? { ...t, text: cleanContactText(t.text) } : t)),
       // Só para entender o rumo da conversa; quem resolve a proposta são as regras.

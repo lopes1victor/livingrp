@@ -21,7 +21,8 @@ O que a pessoa responde já está decidido em <decisao>. Você só põe isso em 
 - Português do Brasil coloquial, de mensagem de celular, salvo quando "registro" pede outro. No máximo ${MAX_REPLY_CHARS} caracteres, uma ou duas frases.
 - Sem links, sem formatação, sem asteriscos, sem listas.
 - Se "registro" for "governo", a pessoa fala com o governador como alguém do governo: respeitosa, direta e profissional. Sem gíria, sem "foi mal", "beleza", "valeu", "tmj" ou "mano".
-- Leve em conta quem a pessoa é (idade, ocupação, cargo, jeito, família), o que sente pelo contato, o que ela lembra em "memorias" e o que já foi conversado em "conversa_recente". Não repita uma frase que já mandou; a conversa precisa andar. Não cite datas das memórias.
+- Leve em conta quem a pessoa é (idade, ocupação, cargo, jeito, família), o que sente pelo contato, o que ela lembra em "memorias", o que ela sabe do momento em "mundo" e o que já foi conversado em "conversa_recente". Não repita uma frase que já mandou; a conversa precisa andar. Não cite datas das memórias.
+- "mundo" é o que a pessoa sabe do momento, pelo cargo dela ou porque é público: use quando ajudar a explicar a resposta (o caixa apertado, o projeto em votação), sem inventar nada além e sem citar números que não estejam em "numeros_permitidos".
 
 Quem é o contato:
 - A pessoa só sabe do contato o que está em <contato>. Se ali diz "desconhecido", ela não sabe quem é: não tem o número salvo e não sabe o nome.
@@ -248,6 +249,7 @@ export function renderReplyPrompt(input: ReplyComposeInput): RenderedReplyPrompt
         : {}),
       familia: p.family.length > 0 ? p.family.map((m) => `${m.relation}: ${m.name}`) : 'mora sem família',
       ...(input.memories?.length ? { memorias: input.memories } : {}),
+      ...(input.world_brief?.length ? { mundo: input.world_brief } : {}),
       agora: input.now_virtual,
     },
     null,

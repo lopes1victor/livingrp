@@ -78,6 +78,8 @@ export interface ReplyComposeInput {
    * da própria conversa que gerou a decisão.
    */
   memories?: string[];
+  /** O momento do mundo que a pessoa sabe (pelo cargo ou por ser público), já cortado pelo teto. */
+  world_brief?: string[];
 }
 
 export type ReplyFallback =

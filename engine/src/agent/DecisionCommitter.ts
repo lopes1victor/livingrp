@@ -62,6 +62,8 @@ import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { readCivic, regardOf, type CivicRead } from './civic.js';
 import { applyPoliticalEffects, choiceInput, messageRegard, withPoliticalStance } from './politicalTurn.js';
+import { readWorldBrief } from './worldBrief.js';
+import { DEFAULT_BRIEF_CAP } from '../domain/agent/perception/brief.js';
 import {
   BasicContextAssembler,
   DEFAULT_MEMORY_CONTEXT,
@@ -118,6 +120,11 @@ export interface AgentConfig {
    * (ranking da percepção). 0 = sem memórias no contexto.
    */
   memoryTokens: number;
+  /**
+   * LW_AGENT_BRIEF_CHARS: teto do resumo do mundo por cargo (world_brief) no contexto do parser e do
+   * compositor. 0 = sem resumo. Só vale com `civic`.
+   */
+  briefChars: number;
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -129,6 +136,7 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   talkEnabled: false,
   civic: false,
   memoryTokens: 0,
+  briefChars: 0,
 };
 
 /** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
@@ -315,6 +323,8 @@ interface ReplyTarget {
   persona_role?: string;
   /** O que a pessoa lembrava ao ler a mensagem (o mesmo corte do contexto do parser), para o compositor. */
   memories?: string[];
+  /** Resumo do mundo por cargo (world_brief) que o parser viu, para o compositor. */
+  world_brief?: string[];
 }
 
 type InboundMsg = EventPayload<'phone.message.inbound'>;
@@ -683,9 +693,9 @@ export class AgentService {
           if (role) rc.speaker.public_role = role;
         }
         const message = msg.rows[0]?.text ?? '';
-        // Cargo público e o que a pessoa lembrava: lidos uma vez no turno e gravados com a decisão.
+        // Cargo público, o que a pessoa lembrava e o resumo do mundo: lidos uma vez no turno e gravados com a decisão.
         const persona = t.persona_role ? { ...rc.persona, role: t.persona_role } : rc.persona;
-        return { ...rc, persona, message, memories: t.memories ?? [] };
+        return { ...rc, persona, message, memories: t.memories ?? [], worldBrief: t.world_brief ?? [] };
       });
       const candidate = await composer.compose(
         {
@@ -701,6 +711,7 @@ export class AgentService {
           dialogue: data.dialogue,
           message: data.message,
           ...(data.memories.length > 0 ? { memories: data.memories } : {}),
+          ...(data.worldBrief.length > 0 ? { world_brief: data.worldBrief } : {}),
         },
         AbortSignal.timeout(this.cfg.turnTimeoutMs),
       );
@@ -901,11 +912,13 @@ export class AgentService {
         : null;
     // Cargo público ou ocupação da pessoa (governo ligado): o parser sabe o que ela é na política.
     const civic = this.cfg.civic ? await readCivic(client, npcId, requesterId, vt) : null;
+    const worldBrief = civic ? await this.worldBrief(client, npcId, requesterId, vt, civic) : [];
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_label: req.label,
       ...(civic?.title ? { npc_role: civic.title } : {}),
+      ...(worldBrief.length ? { world_brief: worldBrief } : {}),
       // Equipe do governo: o parser sabe que quem escreve é o governador que a pessoa serve.
       ...(served
         ? { requester_relationship: principalRelationship(req.label) }
@@ -1013,6 +1026,7 @@ export class AgentService {
       ...(delegate?.voice ? { voice: delegate.voice } : {}),
       ...(prep.civic?.title && prep.civic.civic.role !== 'civil' ? { persona_role: prep.civic.title } : {}),
       ...(prep.context.memories.length > 0 ? { memories: prep.context.memories.map((m) => m.text) } : {}),
+      ...(prep.context.world_brief?.length ? { world_brief: prep.context.world_brief } : {}),
     };
     // ADR 0010 §8.1: atos sociais (social_acts → par → carma → memórias), faixas do tom em
     // decision.reply_facts.tone, R-REL-01 e a pergunta/resposta social. Antes de compor e
@@ -1334,6 +1348,31 @@ export class AgentService {
     );
     const { rows } = await client.query<{ id: string }>('SELECT id FROM citizens WHERE qbox_citizenid = $1', [citizenid]);
     return rows[0]!.id;
+  }
+
+  /**
+   * Resumo do mundo por cargo (emenda ao ADR 0004 §4.2), com o teto LW_AGENT_BRIEF_CHARS. O tom do
+   * par entra como o vínculo com quem fala (só com as relações ligadas). Erro de leitura que não é do
+   * banco não derruba o turno: o resumo é contexto, não decisão.
+   */
+  private async worldBrief(client: PoolClient, npcId: string, requesterId: string, at: Date, civic: CivicRead): Promise<string[]> {
+    if (this.cfg.briefChars <= 0) return [];
+    const tone = this.relCfg.enabled ? await readTone(client, this.relCfg, npcId, requesterId, at) : undefined;
+    try {
+      return await readWorldBrief(client, {
+        npcId,
+        requesterId,
+        at,
+        civic,
+        ...(tone ? { tone } : {}),
+        cap: { ...DEFAULT_BRIEF_CAP, maxChars: this.cfg.briefChars },
+      });
+    } catch (err) {
+      // Erro do banco (tem SQLSTATE) sobe: a transação está abortada e não pode seguir em silêncio.
+      if ((err as { code?: unknown } | null)?.code !== undefined) throw err;
+      this.deps.logger.warn({ err, npc_id: npcId }, 'agente: resumo do mundo falhou; turno segue sem ele');
+      return [];
+    }
   }
 
   private async memories(
