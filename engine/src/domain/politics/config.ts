@@ -26,6 +26,9 @@ export const dirEnvSchema = z.object({
   LW_DIR_LOBBY_TARGETS: int(2, 1, 15),
   LW_DIR_OBSTRUCT_MIN: int(2, 1, 15),
   LW_DIR_COLLECT_WINDOW_H: int(24, 1, 10_000),
+  LW_DIR_CONSPIRACY_GAP_D: int(56, 0, 10_000),
+  LW_DIR_CONSPIRACY_INVITES: int(2, 1, 15),
+  LW_DIR_WARNING_LEAD_MIN: int(60, 0, 100_000),
   LW_ACTIVITY_WORKERS_DIR: int(1, 0, 16),
 });
 
@@ -57,8 +60,8 @@ export const DIR_FORMULA = {
   thresholds: [150, 300, 450, 650, 850],
   /** Apoio: Y para N1 e N2 (sem campanha nem sorteio). */
   support: [150, 300],
-  /** Nível máximo da campanha nesta fatia (DIR-02: até o N3, ameaçar e trair; N4 e N5 nas DIR-04 e DIR-05). */
-  maxLevel: 3,
+  /** Nível máximo da campanha nesta fatia (DIR-04: até o N4, conspirar; o N5 é da DIR-05). */
+  maxLevel: 4,
   /** Fecha a campanha no nível 0 depois de tantos dias virtuais com Nh abaixo de thresholds[0] − histerese. */
   closeAfterD: 7,
   /** Decreto, nota e pesquisa: participação por degrau da nota e pela pesquisa. */
@@ -67,7 +70,12 @@ export const DIR_FORMULA = {
   /** Fato recente (horas virtuais) para a posição pública sem projeto em votação. */
   positionWindowH: 48,
   /** Carma dos atos do N2 e N3 (ADR 0010 §5.1 e §6.4): vazar, ameaçar, trair. */
-  karma: { leak: -2, threat: -3, broken: -4 },
+  karma: { leak: -2, threat: -3, broken: -4, conspire: -8 },
+  /**
+   * Conspiração (§6.1): o convidado aceita com Nh ≥ thresholds[2] (450); o vice soma ao sorteio do N4
+   * trunc(conspireAmb × amb / 1000) por mil (amb = npc_interests.ambition, 0 a 1000).
+   */
+  conspireAmb: 100,
   /** Confiança (pontos) que os titulares do partido do governador perdem em quem vaza. */
   leakTrustPts: -5,
 } as const;
@@ -90,6 +98,12 @@ export interface DirectorConfig {
   /** Compromissos `vote no` de outros deputados que a ameaça de obstrução exige (§6.1). */
   obstructMin: number;
   collectWindowH: number;
+  /** Dias virtuais mínimos entre duas conspirações no mundo (§19: uma a cada 8 semanas). */
+  conspiracyGapD: number;
+  /** Titulares convidados por POL_CONSPIRE. */
+  conspiracyInvites: number;
+  /** Minutos reais entre a entrega do aviso (SMS `ok`) e o N5 (§6.3 item 4). */
+  warningLeadMin: number;
   workers: number;
 }
 
@@ -113,6 +127,9 @@ export function loadDirectorConfig(env: Record<string, string | undefined> = pro
     lobbyTargets: e.LW_DIR_LOBBY_TARGETS,
     obstructMin: e.LW_DIR_OBSTRUCT_MIN,
     collectWindowH: e.LW_DIR_COLLECT_WINDOW_H,
+    conspiracyGapD: e.LW_DIR_CONSPIRACY_GAP_D,
+    conspiracyInvites: e.LW_DIR_CONSPIRACY_INVITES,
+    warningLeadMin: e.LW_DIR_WARNING_LEAD_MIN,
     workers: e.LW_ACTIVITY_WORKERS_DIR,
   };
 }
@@ -132,6 +149,9 @@ export function dirRulesParams(cfg: DirectorConfig): Record<string, unknown> {
     lobbyTargets: cfg.lobbyTargets,
     obstructMin: cfg.obstructMin,
     collectWindowH: cfg.collectWindowH,
+    conspiracyGapD: cfg.conspiracyGapD,
+    conspiracyInvites: cfg.conspiracyInvites,
+    warningLeadMin: cfg.warningLeadMin,
   };
 }
 

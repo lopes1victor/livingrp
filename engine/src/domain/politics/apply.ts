@@ -13,11 +13,14 @@ import { writeMemory } from '../memory/repository.js';
 import { resolveCommitment } from '../relations/commitments.js';
 import { lockCitizens, writeEntry, writeKarma } from '../relations/repository.js';
 import { DIR_FORMULA } from './config.js';
+import { formConspiracy } from './conspiracy.js';
 import type { DirOption } from './options.js';
 import { politicalHolders, type DirectorDeps, type Holder, type TriggerFacts } from './select.js';
 import {
   betrayVoteText,
   collectSms,
+  conspiracyTipText,
+  conspireText,
   leakText,
   lobbyGovernorSms,
   lobbyText,
@@ -81,10 +84,13 @@ export async function actText(c: Omit<ActContext, 'actId' | 'eventId' | 'now'>):
       text = collectSms(c.actor, promiseLabel((p.object as Record<string, unknown>) ?? {}), honorific, p.overdue === true);
       break;
     case 'POL_TIP': {
-      const lobbyist = (await politicalHolders(c.client, String(p.lobbyist)))[0];
-      text = tipText(c.actor, lobbyist ?? { name: 'um deputado', office_kind: 'deputy', sex: null }, bill, honorific);
+      const lobbyist = (await politicalHolders(c.client, String(p.lobbyist)))[0] ?? { name: 'um deputado', office_kind: 'deputy' as const, sex: null };
+      text = p.variant === 'conspiracy' ? conspiracyTipText(c.actor, lobbyist, honorific) : tipText(c.actor, lobbyist, bill, honorific);
       break;
     }
+    case 'POL_CONSPIRE':
+      text = conspireText(c.actor, ((p.target_names as string[] | undefined) ?? []).map((name) => ({ name })), honorific);
+      break;
     case 'POL_PROPOSE_BILL':
       text = proposeText(c.actor, String(p.title), Number(p.against_bill));
       break;
@@ -104,7 +110,7 @@ export async function actText(c: Omit<ActContext, 'actId' | 'eventId' | 'now'>):
           : leakText(c.actor, p.fact as LeakFact, honorific);
       break;
     default:
-      throw new Error(`diretor: ato ${o.kind} fora das DIR-01 e DIR-02`);
+      throw new Error(`diretor: ato ${o.kind} fora das DIR-01, DIR-02 e DIR-04`);
   }
   return text.length > 280 ? `${text.slice(0, 279)}…` : text;
 }
@@ -120,6 +126,8 @@ export interface ActEffects {
   bill?: { id: string; number: number } | null;
   /** Compromisso rompido (POL_BETRAY de voto). */
   broken?: string | null;
+  /** Conspiração formada (POL_CONSPIRE). */
+  conspiracy?: string | null;
 }
 
 /** O ato torna público um fato (vazamento ou segredo): mexe na relação dos titulares do partido do governador. */
@@ -325,6 +333,20 @@ export async function applyAct(c: ActContext, text: string): Promise<ActEffects>
     }
     out.memories = await publishFact(c, text, cause);
     await karma(c, 'broken', DIR_FORMULA.karma.broken, cause);
+    return out;
+  }
+
+  if (o.kind === 'POL_CONSPIRE') {
+    // Os convidados e o governador já estão travados (lockActCitizens: params.targets e target_ref).
+    // O convite é o próprio ato: o gatilho `act:<id>` leva cada convidado ao pol_eval dele.
+    out.conspiracy = await formConspiracy(c.client, {
+      actId: c.actId,
+      leaderId: c.actor.citizen_id,
+      targetRef: o.target_ref!,
+      invitees: ((p.targets as string[] | undefined) ?? []).map(String),
+      at: c.at,
+    });
+    await karma(c, 'conspire', DIR_FORMULA.karma.conspire, cause);
     return out;
   }
 

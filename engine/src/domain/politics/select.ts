@@ -320,9 +320,12 @@ export async function selectCandidates(client: PoolClient, deps: DirectorDeps, f
   const holders = (await politicalHolders(client)).filter((h) => h.citizen_id !== governor?.citizen_id);
   const scored: Candidate[] = [];
   let low = 0;
+  // O convite da conspiração é segredo (§6.1): só os convidados o avaliam, e responder não é ato
+  // (o cooldown não os segura).
+  const invite = facts.trigger.kind === 'act' && facts.trigger.detail.act_kind === 'POL_CONSPIRE';
   for (const h of holders) {
     const p = await participationOf(client, deps, facts, h, governor, at);
-    if (!p.forced && p.stake < deps.cfg.minStake) {
+    if ((invite && !p.forced) || (!p.forced && p.stake < deps.cfg.minStake)) {
       low++;
       continue;
     }
@@ -330,7 +333,7 @@ export async function selectCandidates(client: PoolClient, deps: DirectorDeps, f
   }
   const ids = scored.map((c) => c.citizen_id);
   const custody = await inCustody(client, ids);
-  const cooldown = await inCooldown(client, ids, at, deps.cfg.npcCooldownH);
+  const cooldown = await inCooldown(client, invite ? [] : ids, at, deps.cfg.npcCooldownH);
   const key = (id: string) => hash32(`dir:${deps.gov.worldSeed}:${facts.trigger.source_key}:${id}`);
   const ordered = scored
     .filter((c) => !custody.has(c.citizen_id) && !cooldown.has(c.citizen_id))
