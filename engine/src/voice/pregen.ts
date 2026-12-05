@@ -179,3 +179,26 @@ export async function runFillerPregen(opts: {
   }
   return report;
 }
+
+/**
+ * Cobertura das falas de espera já em disco (pré-geradas ou em cache): quantas de cada voz do Kokoro faltam.
+ * O Kokoro leva 2 a 4 s por frase e nunca gera ao vivo para a fala de espera; sem o lote, o NPC com essa voz
+ * fica sem a fala (R8). As vozes Piper se completam em segundo plano e não entram na conta.
+ */
+export async function fillerCoverage(opts: {
+  models: readonly string[];
+  pregenDir: string;
+  cacheDir?: string | undefined;
+}): Promise<{ voice: string; have: number; total: number }[]> {
+  const texts = allFillerTexts().map((t) => spokenText(t));
+  const out: { voice: string; have: number; total: number }[] = [];
+  for (const voice of castVoices(opts.models).filter((v) => v.engine === 'kokoro')) {
+    let have = 0;
+    for (const text of texts) {
+      const id = audioId(voice, text);
+      if ((await exists(join(opts.pregenDir, `${id}.wav`))) || (opts.cacheDir && (await exists(join(opts.cacheDir, `${id}.wav`))))) have += 1;
+    }
+    out.push({ voice: voiceKey(voice), have, total: texts.length });
+  }
+  return out;
+}

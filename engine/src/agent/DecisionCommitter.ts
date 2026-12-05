@@ -76,6 +76,7 @@ import type { TurnDelegate, TurnDelegation } from './delegation.js';
 import { applyOfferEffects, loadPendingOffers } from './offers.js';
 import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
 import type { FillerPlanner } from './filler.js';
+import { afterFiller, toneAfterFiller, type FillerSpoken } from '../domain/agent/reply/filler.js';
 
 /** Classe da chave do advisory lock por NPC (forma de 2 chaves: não colide com as de 1 chave). */
 const NPC_LOCK_CLASS = 4100;
@@ -334,6 +335,8 @@ interface ReplyTarget {
   composing_at?: string;
   /** Cargo público da pessoa (governo ligado), lido uma vez no turno, para o compositor. */
   persona_role?: string;
+  /** Fala de espera que o NPC acabou de dizer antes desta resposta (VOZ-02): a resposta não cumprimenta de novo. */
+  filler?: FillerSpoken;
   /** O que a pessoa lembrava ao ler a mensagem (o mesmo corte do contexto do parser), para o compositor. */
   memories?: string[];
   /** Resumo do mundo por cargo (world_brief) que o parser viu, para o compositor. */
@@ -363,6 +366,10 @@ type Prepared = Extract<Routed, { kind: 'turn' }> & {
   /** Rótulo que o NPC dá a quem fala e se o serve (governador em exercício), para o registro da fala de espera. */
   requesterLabel?: string;
   served?: boolean;
+  /** Temperamento da segurança do governador (calmo, tenso, brincalhao), para a fala de espera. */
+  temper?: string;
+  /** Fala de espera emitida neste turno (gravada com a decisão). */
+  filler?: FillerSpoken;
 };
 
 /** Texto do contato sem as frases meta (ADR 0013 §3.2); vazio se só havia pergunta meta. */
@@ -539,15 +546,19 @@ export class AgentService {
       if (isTransientError(err)) throw err;
       return this.fail(eventId, route.msg, route.npcId, err);
     }
-    // Fala de espera (VOZ-02): sai antes do parse, que é o que demora; nunca atrapalha o turno.
-    await this.emitFiller(eventId, prep);
+    // Fala de espera (VOZ-02): sai junto do parse, que é o que demora, sem segurá-lo; nunca rejeita. Antes de
+    // gravar a decisão (ou o turno falho) ela termina: o comando dela entra na outbox antes do da resposta.
+    const fillerDone = this.emitFiller(eventId, prep);
     let turn: ParsedTurn;
     try {
       turn = await this.parseWithDeadline(prep.context, eventId);
     } catch (err) {
+      await fillerDone;
       if (isTransientError(err)) throw err;
       return this.fail(eventId, prep.msg, prep.npcId, err);
     }
+    const spoken = await fillerDone;
+    if (spoken) prep = { ...prep, filler: spoken };
     // Pedido político: a IA escolhe a resposta dentro das opções da regra (fora de transação, como o parse).
     let choice: PoliticalChoice | undefined;
     try {
@@ -633,7 +644,8 @@ export class AgentService {
         const reply = selectReply(row.decision, ctx, t.composed?.source === 'llm' ? t.composed.text : undefined);
         await this.send(client, {
           // Contrato v0.2: to_number = número npwd de quem escreveu (responde no mesmo fio); conversa-presencial: presencial.
-          ...replyCommand(t.channel, row.citizen_id, { from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number }, reply.text, t.tone, t.npc_name),
+          // Depois de uma fala de espera de cumprimento, a resposta não cumprimenta de novo (VOZ-02).
+          ...replyCommand(t.channel, row.citizen_id, { from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number }, afterFiller(reply.text, t.filler), toneAfterFiller(t.tone ?? 'neutro', t.filler), t.npc_name),
           causedBy: `decision:${decisionId}`,
           idempotencyKey: `decision:${decisionId}:reply`,
         });
@@ -729,6 +741,7 @@ export class AgentService {
           now_virtual: row.virtual_time.toISOString(),
           decision: d,
           ...(t.channel ? { channel: t.channel } : {}),
+          ...(t.filler ? { already_said: t.filler.text } : {}),
           template: templateReply(d, ctx),
           persona: data.persona,
           speaker: data.speaker,
@@ -741,7 +754,7 @@ export class AgentService {
       );
       const sendable = (text: string) =>
         isSendable(t.channel, row.citizen_id, { from_number: t.from_number, to_citizenid: t.to_citizenid, to_number: t.to_number }, text);
-      composed = finalizeReply(d, ctx, candidate, sendable, this.deps.metrics);
+      composed = finalizeReply(d, ctx, candidate.ok ? { ...candidate, text: afterFiller(candidate.text, t.filler) } : candidate, sendable, this.deps.metrics);
     } catch (err) {
       // SQLSTATE/rede: solta a reivindicação (melhor esforço; senão ela expira), a resposta fica
       // pendente e o worker repete. Outro erro: template.
@@ -830,11 +843,13 @@ export class AgentService {
    * planejador pula. Erro aqui nunca derruba o turno (a frase é cosmética): fica no log.
    * Chave 'event:<id>:filler': repetir o turno não repete a frase.
    */
-  private async emitFiller(eventId: string, prep: Prepared): Promise<void> {
+  private async emitFiller(eventId: string, prep: Prepared): Promise<FillerSpoken | undefined> {
     const planner = this.deps.filler;
-    if (!planner || !this.cfg.fillerEnabled || this.channelOf(prep.msg) !== 'presencial' || this.parser.name !== 'llm') return;
+    if (!planner || !this.cfg.fillerEnabled || this.channelOf(prep.msg) !== 'presencial' || this.parser.name !== 'llm') return undefined;
+    // Disjuntor do LLM aberto: o turno cai nas regras na hora, a frase só atrasaria a resposta.
+    if (this.parser.unavailable?.()) return undefined;
     const meta = splitMeta(prep.msg.text);
-    if (meta.hadMeta && meta.empty) return;
+    if (meta.hadMeta && meta.empty) return undefined;
     try {
       const npc = await withTransaction(this.deps.pool, async (client) => {
         const vt = await this.deps.clock.peek(client);
@@ -849,12 +864,14 @@ export class AgentService {
         label: prep.requesterLabel,
         tone: npc.tone,
         served: prep.served,
+        ...(prep.temper ? { temper: prep.temper } : {}),
+        text: spokenText(prep.msg.text),
         civicRole: prep.civic?.civic.role,
         seed: eventId,
       });
       if ('skip' in planned) {
         this.deps.logger.debug({ event_id: eventId, citizen_id: prep.npcId, skip: planned.skip }, 'agente: fala de espera pulada');
-        return;
+        return undefined;
       }
       const { plan } = planned;
       await withTransaction(this.deps.pool, (client) =>
@@ -877,8 +894,10 @@ export class AgentService {
         { event_id: eventId, citizen_id: prep.npcId, kind: plan.kind, register: plan.register, line_id: plan.line_id },
         'agente: fala de espera enfileirada',
       );
+      return { kind: plan.kind, text: plan.text, line_id: plan.line_id };
     } catch (err) {
       this.deps.logger.warn({ err, event_id: eventId, caused_by: `event:${eventId}` }, 'agente: fala de espera falhou; o turno segue sem ela');
+      return undefined;
     }
   }
 
@@ -1036,7 +1055,7 @@ export class AgentService {
           }
         : {}),
     });
-    return { ...route, context, civic, requesterId, requesterLabel: req.label, served: Boolean(served), ...(brief.tone ? { tone: brief.tone } : {}) };
+    return { ...route, context, civic, requesterId, requesterLabel: req.label, served: Boolean(served), ...(delegate?.voice?.temperament ? { temper: delegate.voice.temperament } : {}), ...(brief.tone ? { tone: brief.tone } : {}) };
   }
 
   /**
@@ -1114,6 +1133,7 @@ export class AgentService {
       ...(prep.civic?.title && prep.civic.civic.role !== 'civil' ? { persona_role: prep.civic.title } : {}),
       ...(prep.context.memories.length > 0 ? { memories: prep.context.memories.map((m) => m.text) } : {}),
       ...(prep.context.world_brief?.length ? { world_brief: prep.context.world_brief } : {}),
+      ...(prep.filler ? { filler: prep.filler } : {}),
     };
     // ADR 0010 §8.1: atos sociais (social_acts → par → carma → memórias), faixas do tom em
     // decision.reply_facts.tone, R-REL-01 e a pergunta/resposta social. Antes de compor e
@@ -1158,7 +1178,7 @@ export class AgentService {
     // Canal e tom da resposta (regra): gravados com a decisão, a recomposição não relê nada.
     if (channel === 'presencial') {
       replyTarget.channel = 'presencial';
-      replyTarget.tone = classifyTone(decision, spokenText(msg.text));
+      replyTarget.tone = toneAfterFiller(classifyTone(decision, spokenText(msg.text)), prep.filler);
     }
 
     // 1) Decisão (com o que a resposta vai descrever) + evento de domínio.

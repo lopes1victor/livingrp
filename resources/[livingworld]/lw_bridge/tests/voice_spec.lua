@@ -421,6 +421,44 @@ describe('voz: fala de espera que esconde a latência da IA (VOZ-02)', function(
         assert.are.equal(2500, q:late(2, 500, 2000))
     end)
 
+    it('R1: a fala de espera respeita a voz da resposta anterior ainda tocando', function()
+        local p = Voice.Playback.new()
+        p:said(1, 0, 9000) -- resposta anterior com 9 s de voz
+        assert.are.equal(8000, p:blocked_ms(1000))
+        assert.is_true(Voice.filler_too_late({ filler = true }, p:blocked_ms(1000), p:late_expected(1000)))
+        assert.are.equal(0, p:blocked_ms(9000))
+        assert.is_false(Voice.filler_too_late({ filler = true }, p:blocked_ms(9500), p:late_expected(9500)))
+    end)
+
+    it('R1: com o áudio atrasado da resposta anterior por vir, a fala de espera cai; o áudio atrasado ainda toca', function()
+        local p = Voice.Playback.new()
+        p:said(1, 0, nil, true) -- resposta sem áudio ainda (Kokoro na hora)
+        assert.is_true(p:late_expected(500))
+        assert.is_true(Voice.filler_too_late({ filler = true }, 0, p:late_expected(500)))
+        assert.is_false(Voice.filler_too_late({}, 0, p:late_expected(500))) -- só a fala de espera cai
+        -- se a de espera tocasse mesmo assim, ela não avança o seq: o áudio da resposta 1 não vira "fora de ordem"
+        p:said(2, 600, 2000, false, true)
+        assert.are.equal(1, p.last_seq)
+        local r = p:late(1, 700, 1500)
+        assert.is_number(r)
+        assert.is_false(p:late_expected(700))
+        -- depois do prazo, o áudio que não veio deixa de bloquear
+        local q = Voice.Playback.new()
+        q:said(1, 0, nil, true)
+        assert.is_false(q:late_expected(Voice.PENDING_WAIT_MAX_MS + 1))
+    end)
+
+    it('R1/R4: o servidor marca late_audio e registra o motivo do descarte; o cliente usa a voz anterior', function()
+        local act = Voice.process_job({ data = { name = 'Carlos' } }, 0, function() return nil, { id = 'k', retry_ms = 500, wait_ms = 8000 } end)
+        assert.is_true(act.say)
+        assert.is_true(act.data.late_audio)
+        local srv = io.open('server/voice.lua'):read('a')
+        assert.truthy(srv:find('act.why', 1, true))
+        local cli = io.open('client/talk.lua'):read('a')
+        assert.truthy(cli:find('playback:blocked_ms(', 1, true))
+        assert.truthy(cli:find('playback:late_expected(', 1, true))
+    end)
+
     it('a ligação: o servidor repassa a marca, descarta sem voz e o cliente confere a fila', function()
         local talk = io.open('server/talk.lua'):read('a')
         assert.truthy(talk:find('say.filler', 1, true))

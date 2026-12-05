@@ -1,7 +1,8 @@
-// Falas de espera (VOZ-02): o banco de frases, o registro pela relação, a escolha determinística sem
-// repetir, cumprimento no primeiro contato e pensamento depois, a conferência do áudio pronto (pulada,
-// nunca esperada), o lote voice:pregen --fillers e o turno do agente (ordem, falha da IA, sem fala de
-// espera para o que não passa pela IA).
+// Falas de espera (VOZ-02): o banco de frases, o registro pela relação (serviço, formal, rua, frio), a
+// escolha determinística sem repetir, cumprimento no primeiro contato, pensamento depois de pergunta ou
+// pedido e reconhecimento para agradecimento e despedida, a conferência do áudio pronto (pulada, nunca
+// esperada), a resposta que não cumprimenta de novo (B1), o lote voice:pregen --fillers e o turno do
+// agente (ordem, falha da IA, disjuntor aberto, sem fala de espera para o que não passa pela IA).
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -21,16 +22,21 @@ import { withTransaction } from '../src/db.js';
 import { RuleBasedIntentParser, type IntentParser } from '../src/domain/agent/index.js';
 import {
   FILLER_BANK,
-  FILLER_LABELS,
+  afterFiller,
   allFillerLines,
   allFillerTexts,
+  fillerKindFor,
   fillerRegisterFor,
   fillerText,
+  isAckMessage,
   rankFillers,
+  stripLeadingGreeting,
+  toneAfterFiller,
   type FillerKind,
   type FillerRegister,
 } from '../src/domain/agent/reply/filler.js';
 import { checkImmersion } from '../src/domain/agent/reply/ImmersionGuard.js';
+import { REPLY_SYSTEM_PROMPT_PRESENCIAL } from '../src/domain/agent/reply/llm/prompt.js';
 import { allTemplateTexts } from '../src/domain/agent/reply/templates.js';
 import { NEUTRAL_TONE, type Tone } from '../src/domain/agent/social/tone.js';
 import { DEFAULT_REL_CONFIG } from '../src/domain/relations/config.js';
@@ -41,10 +47,10 @@ import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
-import { fillerJobs, FILLER_MS_RANGE, runFillerPregen } from '../src/voice/pregen.js';
+import { fillerCoverage, fillerJobs, FILLER_MS_RANGE, runFillerPregen } from '../src/voice/pregen.js';
 import { PiperPool, type PiperCommand } from '../src/voice/piper.js';
 import { VoiceService } from '../src/voice/tts.js';
-import { audioId, castVoices, faberVoices, caduVoices, voiceFor, voiceKey } from '../src/voice/voices.js';
+import { audioId, castVoices, faberVoices, caduVoices, spokenText, voiceFor, voiceKey } from '../src/voice/voices.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 import { insertNpc } from './helpers/npc.js';
 
@@ -53,42 +59,63 @@ vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 const logger = pino({ level: process.env.DBG ?? 'silent' });
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
 const MODELS = ['pt_BR-faber-medium-v1', 'pt_BR-cadu-medium-v1'];
-const KINDS: FillerKind[] = ['greeting', 'thinking'];
-const REGISTERS: FillerRegister[] = ['formal', 'street', 'cold'];
+const KINDS: FillerKind[] = ['greeting', 'thinking', 'ack'];
+const REGISTERS: FillerRegister[] = ['service', 'formal', 'street', 'cold'];
 const HOSTILE: Tone = { affection: 'hostile', trust: 'neutral', anger: 'calm', grudge: 'none' };
+const textsOf = (reg: FillerRegister, kind: FillerKind) => FILLER_BANK[reg][kind].map((l) => l.text);
 
 describe('banco de falas de espera', () => {
-  it('cerca de 10 cumprimentos e 10 pensamentos nos registros formal e de rua; o frio, curto', () => {
-    for (const reg of ['formal', 'street'] as const) for (const kind of KINDS) expect(FILLER_BANK[reg][kind]).toHaveLength(10);
-    for (const kind of KINDS) expect(FILLER_BANK.cold[kind].length).toBeGreaterThanOrEqual(5);
+  it('contagens: serviço 8+3 de temperamento, formal e rua 10, frio 6; reconhecimento 4 em cada registro', () => {
+    expect(FILLER_BANK.service.greeting).toHaveLength(11);
+    expect(FILLER_BANK.service.thinking).toHaveLength(11);
+    for (const reg of ['formal', 'street'] as const) for (const kind of ['greeting', 'thinking'] as const) expect(FILLER_BANK[reg][kind]).toHaveLength(10);
+    for (const kind of ['greeting', 'thinking'] as const) expect(FILLER_BANK.cold[kind]).toHaveLength(6);
+    for (const reg of REGISTERS) expect(FILLER_BANK[reg].ack).toHaveLength(4);
   });
 
-  it('ids únicos, e cada lista tem ao menos 5 frases sem o rótulo do cargo (para quem não é o governador)', () => {
+  it('ids únicos; só o serviço usa o rótulo do cargo (R2: formal, rua e frio não têm {req} sem rótulo alcançável)', () => {
     const ids = allFillerLines().map((l) => l.id);
     expect(new Set(ids).size).toBe(ids.length);
-    for (const reg of REGISTERS) for (const kind of KINDS) expect(FILLER_BANK[reg][kind].filter((l) => fillerText(l, 'amigo') !== null).length).toBeGreaterThanOrEqual(5);
+    for (const reg of ['formal', 'street', 'cold'] as const) for (const kind of KINDS) for (const l of FILLER_BANK[reg][kind]) expect(l.text, l.id).not.toMatch(/[{}]/);
+    // sem rótulo, o serviço ainda tem frases de cada tipo
+    for (const kind of KINDS) expect(FILLER_BANK.service[kind].filter((l) => !l.temper && fillerText(l, 'amigo') !== null).length, kind).toBeGreaterThanOrEqual(1);
   });
 
-  it('o texto falado tem de 2 a 4 s (cerca de 14 caracteres por segundo); o frio pode ser mais curto', () => {
+  it('o texto falado cabe em 2 a 4 s (até 58 caracteres); o frio e o reconhecimento podem ser mais curtos', () => {
     for (const text of allFillerTexts()) {
       expect(text, text).not.toMatch(/[{}]/);
       expect(text.length, text).toBeLessThanOrEqual(58);
     }
     for (const reg of ['formal', 'street'] as const) {
-      for (const line of FILLER_BANK[reg].greeting.concat(FILLER_BANK[reg].thinking)) for (const l of FILLER_LABELS) expect(fillerText(line, l)!.length, line.id).toBeGreaterThanOrEqual(28);
+      for (const kind of ['greeting', 'thinking'] as const) for (const l of FILLER_BANK[reg][kind]) expect(l.text.length, l.id).toBeGreaterThanOrEqual(26);
     }
-    for (const line of [...FILLER_BANK.cold.greeting, ...FILLER_BANK.cold.thinking]) expect(line.text.length, line.id).toBeGreaterThanOrEqual(10);
+    for (const line of allFillerLines()) expect(line.text.length, line.id).toBeGreaterThanOrEqual(8);
   });
 
   it('o rótulo do cargo expande para governador e governadora; outro rótulo descarta a frase que o pede', () => {
-    const line = FILLER_BANK.formal.greeting[2]!;
-    expect(line.text).toBe('Que bom encontrar {o} {req} por aqui.');
-    expect(fillerText(line, 'governador')).toBe('Que bom encontrar o governador por aqui.');
-    expect(fillerText(line, 'governadora')).toBe('Que bom encontrar a governadora por aqui.');
-    expect(fillerText(FILLER_BANK.formal.greeting[0]!, 'governadora')).toBe('Governadora! Que surpresa agradável.');
+    const line = FILLER_BANK.service.greeting[0]!;
+    expect(line.text).toBe('Pois não, {req}? Pode falar.');
+    expect(fillerText(line, 'governador')).toBe('Pois não, governador? Pode falar.');
+    expect(fillerText(line, 'governadora')).toBe('Pois não, governadora? Pode falar.');
     expect(fillerText(line, 'chefe')).toBeNull();
     expect(fillerText(line, undefined)).toBeNull();
-    expect(fillerText(FILLER_BANK.formal.greeting[3]!, 'chefe')).toBe('Olá! É sempre um prazer receber você.');
+    expect(fillerText(FILLER_BANK.service.greeting[4]!, 'chefe')).toBe('Pois não. Pode falar, estou ouvindo.');
+  });
+
+  it('B2: o serviço atende ("Pois não, governador?", "Às ordens, governador."); sem visita, surpresa nem intimidade', () => {
+    const svc = allFillerLines().filter((l) => l.id.startsWith('service.'));
+    const spoken = svc.map((l) => fillerText(l, 'governador')!);
+    expect(spoken).toContain('Pois não, governador? Pode falar.');
+    expect(spoken).toContain('Às ordens, governador. Estou ouvindo.');
+    for (const t of spoken) expect(t, t).not.toMatch(/visita|surpresa|esperava|saudade|quanto tempo|você|voc[êe]s|amigo/i);
+    // R3: o formal não trata por "você"
+    for (const kind of KINDS) for (const t of textsOf('formal', kind).concat(textsOf('service', kind))) expect(t, t).not.toMatch(/\bvocê\b/i);
+  });
+
+  it('R3: nada de intimidade com estranho nos cumprimentos de rua e formal', () => {
+    for (const reg of ['formal', 'street'] as const) {
+      for (const t of textsOf(reg, 'greeting')) expect(t, t).not.toMatch(/saudade|quanto tempo|de novo|sumiu|meu amigo|querid[oa]|amig[oa]/i);
+    }
   });
 
   it('nada de fala fora do mundo (IMM-01): o banco entra na varredura dos templates e passa o guarda', () => {
@@ -97,6 +124,17 @@ describe('banco de falas de espera', () => {
       expect(all.has(t), t).toBe(true);
       expect(checkImmersion(t, 'output'), t).toEqual([]);
     }
+  });
+});
+
+describe('tipo da fala pela mensagem (R3)', () => {
+  it('agradecimento e despedida só recebem reconhecimento; pergunta e pedido, pensamento; o primeiro contato, cumprimento', () => {
+    for (const t of ['obrigado!', 'valeu, brigadão', 'muito obrigada pela ajuda', 'tchau, até mais', 'falou, fui']) expect(isAckMessage(t), t).toBe(true);
+    for (const t of ['preciso de uma carona', 'quanto custa a corrida?', 'oi Carlos, tudo bem?']) expect(isAckMessage(t), t).toBe(false);
+    expect(fillerKindFor('oi Carlos', true)).toBe('greeting');
+    expect(fillerKindFor('preciso de uma carona', false)).toBe('thinking');
+    expect(fillerKindFor('obrigado', false)).toBe('ack');
+    expect(fillerKindFor('valeu, tchau', true)).toBe('ack');
   });
 });
 
@@ -110,8 +148,9 @@ describe('registro pela relação', () => {
     expect(fillerRegisterFor({ tone: HOSTILE, served: true, civicRole: 'secretary' })).toBe('cold');
   });
 
-  it('formal para quem serve o governador e para quem tem cargo público; senão, de rua', () => {
-    expect(fillerRegisterFor({ tone: NEUTRAL_TONE, served: true })).toBe('formal');
+  it('B2: serviço para quem serve o governador; formal para cargo público fora de serviço; senão, de rua', () => {
+    expect(fillerRegisterFor({ tone: NEUTRAL_TONE, served: true })).toBe('service');
+    expect(fillerRegisterFor({ served: true, civicRole: 'staff' })).toBe('service');
     for (const role of ['staff', 'secretary', 'deputy', 'vice_governor', 'mayor']) expect(fillerRegisterFor({ civicRole: role })).toBe('formal');
     expect(fillerRegisterFor({ civicRole: 'civil' })).toBe('street');
     expect(fillerRegisterFor({})).toBe('street');
@@ -121,9 +160,9 @@ describe('registro pela relação', () => {
 
 describe('escolha determinística e sem repetição', () => {
   it('mesma semente, mesma ordem; outra semente, outra ordem', () => {
-    const a = rankFillers({ register: 'street', kind: 'thinking', label: 'governador', seed: 'semente-1' }).map((p) => p.line.id);
-    const b = rankFillers({ register: 'street', kind: 'thinking', label: 'governador', seed: 'semente-1' }).map((p) => p.line.id);
-    const c = rankFillers({ register: 'street', kind: 'thinking', label: 'governador', seed: 'semente-2' }).map((p) => p.line.id);
+    const a = rankFillers({ register: 'street', kind: 'thinking', seed: 'semente-1' }).map((p) => p.line.id);
+    const b = rankFillers({ register: 'street', kind: 'thinking', seed: 'semente-1' }).map((p) => p.line.id);
+    const c = rankFillers({ register: 'street', kind: 'thinking', seed: 'semente-2' }).map((p) => p.line.id);
     expect(a).toEqual(b);
     expect(a).toHaveLength(10);
     expect(c).not.toEqual(a);
@@ -143,26 +182,37 @@ describe('escolha determinística e sem repetição', () => {
     }
   });
 
-  it('quem não é o governador só recebe frases sem o rótulo do cargo', () => {
-    const r = rankFillers({ register: 'formal', kind: 'greeting', label: 'chefe', seed: 'x' });
-    expect(r.length).toBe(5);
+  it('o serviço sem o rótulo do governador só recebe frases sem o rótulo', () => {
+    const r = rankFillers({ register: 'service', kind: 'greeting', label: 'chefe', seed: 'x' });
+    expect(r.length).toBe(3);
     for (const p of r) expect(p.text).not.toMatch(/governador|\{/);
+  });
+
+  it('B2: o temperamento da segurança filtra as frases dele; sem temperamento, só as comuns', () => {
+    const ids = (temper?: string) => rankFillers({ register: 'service', kind: 'greeting', label: 'governador', temper, seed: 's' }).map((p) => p.line.id);
+    expect(ids()).toHaveLength(8);
+    expect(ids('tenso')).toHaveLength(9);
+    expect(ids('tenso')).toContain('service.greeting.9');
+    expect(ids('tenso')).not.toContain('service.greeting.10');
+    expect(ids('calmo')).toContain('service.greeting.10');
+    expect(ids('brincalhao')).toContain('service.greeting.11');
+    expect(ids('desconhecido')).toHaveLength(8);
   });
 });
 
-/** Probe falso: o que está em `ready` (por texto) tem áudio; anota cada pergunta. */
+/** Probe falso: o que está em `ready` (por texto) tem áudio; anota cada pergunta (uma por conferência em lote). */
 function fakeProbe(ready: (text: string) => boolean = () => true) {
-  const calls: { npc: string; text: string; fill: boolean }[] = [];
+  const calls: { npc: string; texts: readonly string[]; fill: boolean }[] = [];
   const probe: FillerAudioProbe = {
-    fillerAudio: async (speaker, text, opts) => {
-      calls.push({ npc: speaker.citizen_id, text, fill: opts.fill });
-      return ready(text);
+    fillerAudios: async (speaker, texts, opts) => {
+      calls.push({ npc: speaker.citizen_id, texts, fill: opts.fill });
+      return texts.map(ready);
     },
   };
   return { probe, calls };
 }
 
-const input = (over: Partial<Parameters<FillerPlanner['plan']>[0]> = {}) => ({ npcId: 'npc-1', playerKey: 'P1', label: 'amigo', seed: 's', ...over });
+const input = (over: Partial<Parameters<FillerPlanner['plan']>[0]> = {}) => ({ npcId: 'npc-1', playerKey: 'P1', label: 'amigo', seed: 's', text: 'oi, tudo bem?', ...over });
 const planOf = async (p: FillerPlanner, i = input()) => {
   const r = await p.plan(i);
   if (!('plan' in r)) throw new Error(`sem fala: ${r.skip}`);
@@ -177,10 +227,18 @@ describe('FillerPlanner', () => {
     expect(first).toMatchObject({ kind: 'greeting', tone: 'saudacao', register: 'street' });
     expect(first.line_id).toMatch(/^street\.greeting\./);
     for (const seed of ['b', 'c', 'd']) {
-      const next = await planOf(p, input({ seed }));
+      const next = await planOf(p, input({ seed, text: 'preciso de uma carona' }));
       expect(next).toMatchObject({ kind: 'thinking', tone: 'neutro' });
       expect(next.line_id).toMatch(/^street\.thinking\./);
     }
+  });
+
+  it('R3: agradecimento e despedida recebem só o reconhecimento, mesmo no primeiro contato e sem tom de saudação', async () => {
+    const p = new FillerPlanner(fakeProbe().probe, { conversationGapMs: 300_000 });
+    const bye = await planOf(p, input({ text: 'valeu, tchau' }));
+    expect(bye).toMatchObject({ kind: 'ack', tone: 'neutro' });
+    expect(bye.line_id).toMatch(/^street\.ack\./);
+    expect((await planOf(p, input({ text: 'obrigado', seed: 'z' }))).kind).toBe('ack');
   });
 
   it('o primeiro contato é por par: outro jogador ou outro NPC recebe cumprimento; depois do silêncio, de novo', async () => {
@@ -191,26 +249,45 @@ describe('FillerPlanner', () => {
     expect((await planOf(p)).kind).toBe('thinking');
     expect((await planOf(p, input({ playerKey: 'P2' }))).kind).toBe('greeting');
     expect((await planOf(p, input({ npcId: 'npc-2' }))).kind).toBe('greeting');
-    t += 59_000; // 59 s desde a última fala deste par: ainda é a mesma conversa
+    t += 59_000;
     expect((await planOf(p)).kind).toBe('thinking');
     t += 61_000;
     expect((await planOf(p)).kind).toBe('greeting');
   });
 
-  it('o registro vem da relação: frio, formal (equipe e cargo) ou de rua', async () => {
+  it('o registro vem da relação: frio, serviço (motorista, equipe), formal (cargo) ou de rua', async () => {
     const p = new FillerPlanner(fakeProbe().probe, { conversationGapMs: 300_000 });
     expect((await planOf(p, input({ npcId: 'a', tone: HOSTILE }))).register).toBe('cold');
-    expect((await planOf(p, input({ npcId: 'b', served: true, label: 'governador' }))).register).toBe('formal');
+    expect((await planOf(p, input({ npcId: 'b', served: true, label: 'governador' }))).register).toBe('service');
     expect((await planOf(p, input({ npcId: 'c', civicRole: 'deputy' }))).register).toBe('formal');
     expect((await planOf(p, input({ npcId: 'd', civicRole: 'civil' }))).register).toBe('street');
+  });
+
+  it('B2: o motorista do governador atende como serviço ("Pois não, governador?"), nunca com "visita" ou surpresa', async () => {
+    for (let i = 0; i < 40; i++) {
+      const p = new FillerPlanner(fakeProbe().probe, { conversationGapMs: 300_000 });
+      const plan = await planOf(p, input({ served: true, label: 'governador', seed: `m${i}` }));
+      expect(plan.register).toBe('service');
+      expect(plan.text, plan.text).not.toMatch(/visita|surpresa|esperava|você/i);
+    }
+    const p = new FillerPlanner(fakeProbe((t) => t === 'Pois não, governador? Pode falar.').probe, { conversationGapMs: 300_000 });
+    expect((await planOf(p, input({ served: true, label: 'governador' }))).text).toBe('Pois não, governador? Pode falar.');
+  });
+
+  it('B2: o temperamento da segurança entra na escolha; quem não tem o temperamento nunca recebe a frase dele', async () => {
+    const only = FILLER_BANK.service.greeting[8]!; // tenso
+    const text = fillerText(only, 'governador')!;
+    const p = new FillerPlanner(fakeProbe((t) => t === text).probe, { conversationGapMs: 300_000 });
+    expect((await planOf(p, input({ npcId: 'g1', served: true, label: 'governador', temper: 'tenso' }))).text).toBe(text);
+    const q = new FillerPlanner(fakeProbe((t) => t === text).probe, { conversationGapMs: 300_000 });
+    expect(await q.plan(input({ npcId: 'g2', served: true, label: 'governador', temper: 'calmo' }))).toEqual({ skip: 'no_audio' });
   });
 
   it('nunca a mesma frase duas vezes seguidas para o mesmo NPC (centenas de turnos, qualquer semente)', async () => {
     const p = new FillerPlanner(fakeProbe().probe, { conversationGapMs: 300_000 });
     let last = '';
     for (let i = 0; i < 300; i++) {
-      const plan = await planOf(p, input({ seed: `turno-${i}`, tone: i % 7 === 0 ? HOSTILE : NEUTRAL_TONE }));
-      // o último dito vale por NPC, mesmo se o registro mudar entre as falas: o id leva o registro, então basta comparar
+      const plan = await planOf(p, input({ seed: `turno-${i}`, tone: i % 7 === 0 ? HOSTILE : NEUTRAL_TONE, text: i % 11 === 0 ? 'obrigado' : 'preciso de uma carona' }));
       expect(plan.line_id).not.toBe(last);
       last = plan.line_id;
     }
@@ -220,33 +297,33 @@ describe('FillerPlanner', () => {
     const run = async () => {
       const p = new FillerPlanner(fakeProbe().probe, { conversationGapMs: 300_000, now: () => 5 });
       const out: string[] = [];
-      for (const s of ['a', 'b', 'c', 'd', 'e']) out.push((await planOf(p, input({ seed: s, label: 'governador' }))).text);
+      for (const s of ['a', 'b', 'c', 'd', 'e']) out.push((await planOf(p, input({ seed: s, label: 'governador', served: true }))).text);
       return out;
     };
     expect(await run()).toEqual(await run());
   });
 
-  it('sem áudio pronto a frase é pulada, nunca esperada; e o turno conta na conversa', async () => {
+  it('sem áudio pronto a frase é pulada, nunca esperada; uma conferência só, e o turno conta na conversa', async () => {
     const none = fakeProbe(() => false);
     const p = new FillerPlanner(none.probe, { conversationGapMs: 300_000 });
     expect(await p.plan(input())).toEqual({ skip: 'no_audio' });
-    expect(p.isFirstContact('npc-1', 'P1')).toBe(false); // o cumprimento perdido não volta no turno seguinte
-    // só a primeira candidata pede a geração em segundo plano; as outras só conferem
-    expect(none.calls.filter((c) => c.fill)).toHaveLength(1);
-    expect(none.calls).toHaveLength(6); // as 10 do banco menos as 4 com o rótulo do governador
+    expect(p.isFirstContact('npc-1', 'P1')).toBe(false);
+    // R7: o áudio das candidatas é conferido em lote (uma chamada), com a geração em segundo plano só da primeira
+    expect(none.calls).toHaveLength(1);
+    expect(none.calls[0]!.fill).toBe(true);
+    expect(none.calls[0]!.texts).toHaveLength(10);
   });
 
   it('usa a primeira candidata da ordem cujo áudio existe (pré-geração parcial)', async () => {
     const only = FILLER_BANK.street.thinking[3]!.text;
     const p = new FillerPlanner(fakeProbe((t) => t === only).probe, { conversationGapMs: 300_000 });
     await p.plan(input()); // primeiro contato (cumprimento sem áudio)
-    expect((await planOf(p, input({ seed: 'z' }))).text).toBe(only);
-    // a mesma frase de novo seria repetição: pula
-    expect(await p.plan(input({ seed: 'y' }))).toEqual({ skip: 'no_audio' });
+    expect((await planOf(p, input({ seed: 'z', text: 'preciso de uma carona' }))).text).toBe(only);
+    expect(await p.plan(input({ seed: 'y', text: 'preciso de uma carona' }))).toEqual({ skip: 'no_audio' });
   });
 
   it('erro do probe vira pular, não derruba', async () => {
-    const p = new FillerPlanner({ fillerAudio: async () => Promise.reject(new Error('disco')) }, { conversationGapMs: 1000 });
+    const p = new FillerPlanner({ fillerAudios: async () => Promise.reject(new Error('disco')) }, { conversationGapMs: 1000 });
     expect(await p.plan(input())).toEqual({ skip: 'no_audio' });
   });
 
@@ -258,7 +335,38 @@ describe('FillerPlanner', () => {
   });
 });
 
-describe('áudio pronto (VoiceService.fillerAudio)', () => {
+describe('B1: a resposta depois da fala de espera não cumprimenta de novo', () => {
+  const spoken = { kind: 'greeting' as const, text: 'Olá! Não esperava te ver por aqui.', line_id: 'x' };
+
+  it('o par exato: "Olá! Não esperava te ver por aqui." seguido de "Opa, amigo! ..." perde o cumprimento', () => {
+    expect(afterFiller('Opa, amigo! Em que posso ajudar?', spoken)).toBe('Em que posso ajudar?');
+    expect(afterFiller('Oi, governador. Pode falar.', spoken)).toBe('Pode falar.');
+    expect(afterFiller('Olá! Bom dia, chefe. Diga lá.', spoken)).toBe('Diga lá.');
+    expect(afterFiller('Pois não, governador. Tudo certo por aqui.', spoken)).toBe('Tudo certo por aqui.');
+  });
+
+  it('o que não é cumprimento passa intacto; só o cumprimento do começo sai; sobra mínima vira "Pode falar."', () => {
+    expect(afterFiller('Claro, eu te levo.', spoken)).toBe('Claro, eu te levo.');
+    expect(afterFiller('Eu te levo, opa, sem problema.', spoken)).toBe('Eu te levo, opa, sem problema.');
+    expect(stripLeadingGreeting('Opa, amigo!')).toBe('Pode falar.');
+    expect(afterFiller('Opa, amigo! Em que posso ajudar?', undefined)).toBe('Opa, amigo! Em que posso ajudar?');
+    expect(afterFiller('Opa, amigo! Em que posso ajudar?', { kind: 'thinking', text: 'Um momento.', line_id: 'y' })).toBe('Opa, amigo! Em que posso ajudar?');
+  });
+
+  it('o tom de saudação vira neutro depois do cumprimento falado; os outros tons ficam', () => {
+    expect(toneAfterFiller('saudacao', spoken)).toBe('neutro');
+    expect(toneAfterFiller('saudacao', undefined)).toBe('saudacao');
+    expect(toneAfterFiller('saudacao', { ...spoken, kind: 'thinking' })).toBe('saudacao');
+    expect(toneAfterFiller('amigavel', spoken)).toBe('amigavel');
+  });
+
+  it('o prompt do compositor presencial leva a regra de continuar dali, sem cumprimentar de novo', () => {
+    expect(REPLY_SYSTEM_PROMPT_PRESENCIAL).toContain('acabou_de_dizer');
+    expect(REPLY_SYSTEM_PROMPT_PRESENCIAL).toMatch(/sem cumprimentar de novo/);
+  });
+});
+
+describe('áudio pronto (VoiceService.fillerAudios)', () => {
   let dir: string;
   beforeEach(async () => {
     dir = await mkdtemp(join(tmpdir(), 'lw-filler-'));
@@ -283,11 +391,12 @@ describe('áudio pronto (VoiceService.fillerAudio)', () => {
     }
     return false;
   };
+  const one = async (s: VoiceService, sp: { citizen_id: string }, text: string, fill: boolean) => (await s.fillerAudios(sp, [text], { fill }))[0]!;
 
   it('voz Kokoro sem o áudio pré-gerado: false, e nunca é gerada na hora (a frase é pulada)', async () => {
     const s = svc(true, { f1: 'f' });
     try {
-      expect(await s.fillerAudio({ citizen_id: 'f1' }, 'Hum, deixa eu ver...', { fill: true })).toBe(false);
+      expect(await one(s, { citizen_id: 'f1' }, 'Hum, deixa eu ver...', true)).toBe(false);
       await new Promise((r) => setTimeout(r, 100));
       expect(await readdir(join(dir, 'cache')).catch(() => [])).toEqual([]);
     } finally {
@@ -295,7 +404,7 @@ describe('áudio pronto (VoiceService.fillerAudio)', () => {
     }
   });
 
-  it('voz Kokoro com o áudio pré-gerado: true', async () => {
+  it('voz Kokoro com o áudio pré-gerado: true; o lote confere cada texto na ordem', async () => {
     const s = svc(false, { f1: 'f' });
     try {
       const text = 'Hum, deixa eu ver...';
@@ -303,7 +412,7 @@ describe('áudio pronto (VoiceService.fillerAudio)', () => {
       expect(voice).toEqual({ engine: 'kokoro', voice: 'pf_dora' });
       await mkdir(join(dir, 'pregen'), { recursive: true });
       await writeFile(join(dir, 'pregen', `${audioId(voice, text)}.wav`), Buffer.alloc(2000));
-      expect(await s.fillerAudio({ citizen_id: 'f1' }, text, { fill: false })).toBe(true);
+      expect(await s.fillerAudios({ citizen_id: 'f1' }, ['Outra frase.', text, 'Mais uma.'], { fill: false })).toEqual([false, true, false]);
     } finally {
       s.close();
     }
@@ -314,13 +423,29 @@ describe('áudio pronto (VoiceService.fillerAudio)', () => {
     try {
       const text = 'Um momento, deixe-me verificar.';
       const sp = { citizen_id: 'm1' };
-      expect(await s.fillerAudio(sp, text, { fill: false })).toBe(false);
+      expect(await one(s, sp, text, false)).toBe(false);
       await new Promise((r) => setTimeout(r, 150));
-      expect(await s.fillerAudio(sp, text, { fill: false })).toBe(false);
-      expect(await s.fillerAudio(sp, text, { fill: true })).toBe(false); // não esperou a síntese
-      expect(await wait(() => s.fillerAudio(sp, text, { fill: false }))).toBe(true);
-      // o áudio gerado é o mesmo que o motor serve na hora da fala
+      expect(await one(s, sp, text, false)).toBe(false);
+      expect(await one(s, sp, text, true)).toBe(false);
+      expect(await wait(() => one(s, sp, text, false))).toBe(true);
       expect(await s.render(sp, text)).toMatchObject({ ok: true, source: 'cache' });
+    } finally {
+      s.close();
+    }
+  });
+
+  it('R5: no máximo uma síntese Piper de fala de espera por vez; a segunda só começa quando a vaga livra', async () => {
+    const s = svc(true, {}, { m1: true, m2: true });
+    try {
+      const a = 'Um momento, deixe-me verificar.';
+      const b = 'Hum, deixe-me ver isso com calma.';
+      expect(await one(s, { citizen_id: 'm1' }, a, true)).toBe(false); // começa a gerar a
+      expect(await one(s, { citizen_id: 'm2' }, b, true)).toBe(false); // a vaga está ocupada: b NÃO começa
+      expect(await wait(() => one(s, { citizen_id: 'm1' }, a, false))).toBe(true);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(await one(s, { citizen_id: 'm2' }, b, false)).toBe(false); // b nunca foi gerada
+      expect(await one(s, { citizen_id: 'm2' }, b, true)).toBe(false); // agora a vaga livre aceita b
+      expect(await wait(() => one(s, { citizen_id: 'm2' }, b, false))).toBe(true);
     } finally {
       s.close();
     }
@@ -329,10 +454,10 @@ describe('áudio pronto (VoiceService.fillerAudio)', () => {
   it('sem Piper e sem arquivo: false; texto vazio ou longo demais: false', async () => {
     const s = svc(false, {}, { m1: true });
     try {
-      expect(await s.fillerAudio({ citizen_id: 'm1' }, 'Olá!', { fill: true })).toBe(false);
-      expect(await s.fillerAudio({ citizen_id: 'm1' }, '  ', { fill: true })).toBe(false);
-      expect(await s.fillerAudio({ citizen_id: 'm1' }, 'x'.repeat(401), { fill: true })).toBe(false);
-      expect(await s.fillerAudio({}, 'Olá!', { fill: true })).toBe(false);
+      expect(await one(s, { citizen_id: 'm1' }, 'Olá!', true)).toBe(false);
+      expect(await one(s, { citizen_id: 'm1' }, '  ', true)).toBe(false);
+      expect(await one(s, { citizen_id: 'm1' }, 'x'.repeat(401), true)).toBe(false);
+      expect(await s.fillerAudios({}, ['Olá!'], { fill: true })).toEqual([false]);
     } finally {
       s.close();
     }
@@ -356,7 +481,6 @@ describe('lote voice:pregen --fillers', () => {
     expect(voices.filter((v) => v.engine === 'kokoro').map((v) => (v.engine === 'kokoro' ? v.voice : ''))).toEqual(['pf_dora', 'pm_alex', 'pm_santa']);
     expect(faberVoices(MODELS)).toHaveLength(4);
     expect(caduVoices(MODELS)).toHaveLength(3);
-    // sem o Faber nem o Cadu configurados, só o que existe
     expect(castVoices([])).toHaveLength(3);
   });
 
@@ -381,26 +505,39 @@ describe('lote voice:pregen --fillers', () => {
       const r1 = await runFillerPregen(opts);
       expect(r1).toMatchObject({ failed: [], skipped: 0, voices: 10 });
       expect(r1.generated).toBe(r1.total);
-      // o Piper falso fala 40 ms por caractere e o Kokoro falso 50 ms: as frases passam do mínimo, e o lote avisa as longas
       expect(r1.outside_range.every((o) => o.ms < FILLER_MS_RANGE.min || o.ms > FILLER_MS_RANGE.max)).toBe(true);
       const r2 = await runFillerPregen(opts);
       expect(r2).toMatchObject({ generated: 0, skipped: r1.total, failed: [] });
-      // Piper (elenco) e Kokoro (mulher e rua): a fala de espera sai pré-gerada, na hora
       const text = FILLER_BANK.street.thinking[0]!.text;
       expect(await s.render({ citizen_id: 'main-1' }, text)).toMatchObject({ ok: true, source: 'pregen' });
       expect(await s.render({ citizen_id: 'f-1' }, text)).toMatchObject({ ok: true, source: 'pregen' });
-      expect(await s.fillerAudio({ citizen_id: 'street-9' }, text, { fill: false })).toBe(true);
+      expect(await s.fillerAudios({ citizen_id: 'street-9' }, [text], { fill: false })).toEqual([true]);
       expect((await readdir(join(dir, 'pregen'))).filter((f) => f.startsWith('.'))).toEqual([]);
+      // R8: com o lote feito, a cobertura do Kokoro está completa
+      const cov = await fillerCoverage({ models: MODELS, pregenDir: join(dir, 'pregen') });
+      expect(cov).toHaveLength(3);
+      for (const c of cov) expect(c.have).toBe(c.total);
     } finally {
       s.close();
     }
+  });
+
+  it('R8: sem o lote, a cobertura mostra o que falta nas três vozes do Kokoro (e só nelas)', async () => {
+    const cov = await fillerCoverage({ models: MODELS, pregenDir: join(dir, 'pregen'), cacheDir: join(dir, 'cache') });
+    expect(cov).toHaveLength(3);
+    for (const c of cov) expect(c).toMatchObject({ have: 0, total: allFillerTexts().length });
+    const voice = castVoices(MODELS).find((v) => v.engine === 'kokoro')!;
+    const text = spokenText(allFillerTexts()[0]!);
+    await mkdir(join(dir, 'pregen'), { recursive: true });
+    await writeFile(join(dir, 'pregen', `${audioId(voice, text)}.wav`), Buffer.alloc(2000));
+    const after = await fillerCoverage({ models: MODELS, pregenDir: join(dir, 'pregen') });
+    expect(after.find((c) => c.voice === voiceKey(voice))!.have).toBe(1);
   });
 
   it('falha de uma voz entra no relatório e não para o lote', async () => {
     const s = new VoiceService({ piper: null, models: MODELS, cacheDir: join(dir, 'cache'), pregenDir: join(dir, 'pregen'), log: logger });
     try {
       const r = await runFillerPregen({ service: s, models: MODELS, pregenDir: join(dir, 'pregen'), kokoroCmd: `"${process.execPath}" "${join(FIXTURES, 'fake-kokoro.cjs')}" {voice} {text_file} {out}` });
-      // sem Piper, as 7 vozes Piper falham; as 3 do Kokoro geram
       const n = allFillerTexts().length;
       expect(r.failed).toHaveLength(7 * n);
       expect(r.failed[0]!.reason).toBe('piper_unavailable');
@@ -589,7 +726,11 @@ describe('o agente emite a fala de espera antes da resposta', () => {
     const ev = talk(npc, player, 'oi Carlos, tudo bem?');
     const done = say(r, ev);
     await parsing;
-    const during = await saysOf(npc);
+    let during = await saysOf(npc);
+    for (let i = 0; i < 100 && during.length === 0; i++) {
+      await new Promise((res) => setTimeout(res, 20));
+      during = await saysOf(npc);
+    }
     expect(during).toHaveLength(1);
     expect(during[0]!.payload).toMatchObject({ filler: true });
     release();
@@ -695,5 +836,50 @@ describe('o agente emite a fala de espera antes da resposta', () => {
     await r.agent.processInbound(ev.id);
     const fillers = (await saysOf(npc)).filter((x) => x.payload.filler === true);
     expect(fillers).toHaveLength(1);
+  });
+});
+
+describe('revisão do PR: resposta sem segundo cumprimento, disjuntor e reconhecimento', () => {
+  it('B1: depois do cumprimento falado a resposta não cumprimenta de novo, o tom não é saudação e a decisão guarda a fala', async () => {
+    const r = rig();
+    const player = await newPlayer();
+    const npc = await newNpc();
+    const ev = talk(npc, player, 'oi Carlos, tudo bem?');
+    await say(r, ev);
+    const [f, a] = await saysOf(npc);
+    expect(f!.payload).toMatchObject({ filler: true, tone: 'saudacao' });
+    expect(a!.payload.filler).toBeUndefined();
+    const reply = String(a!.payload.text);
+    expect(stripLeadingGreeting(reply)).toBe(reply.charAt(0).toUpperCase() + reply.slice(1)); // nada a tirar: já sem cumprimento
+    expect(reply).not.toMatch(/^\s*(oi|ol[aá]|opa|e a[ií]|bom dia|boa tarde|boa noite)\b/i);
+    expect(a!.payload.tone).not.toBe('saudacao');
+    const { rows } = await db.pool.query<{ filler: { kind: string; text: string } | null }>(
+      `SELECT reply_target->'filler' AS filler FROM agent_decisions WHERE inbound_event_id = $1`,
+      [ev.id],
+    );
+    expect(rows[0]!.filler).toMatchObject({ kind: 'greeting', text: String(f!.payload.text) });
+  });
+
+  it('R6: com o disjuntor do LLM aberto (o turno cai nas regras) a fala de espera nem sai', async () => {
+    const rules = new RuleBasedIntentParser();
+    const r = rig({ parser: { name: 'llm', parse: (i) => rules.parse(i), unavailable: () => true } });
+    const player = await newPlayer();
+    const npc = await newNpc();
+    await say(r, talk(npc, player, 'oi Carlos, tudo bem?'));
+    const s = await saysOf(npc);
+    expect(s.filter((x) => x.payload.filler === true)).toEqual([]);
+    expect(s).toHaveLength(1);
+  });
+
+  it('R3: agradecimento no meio da conversa recebe o reconhecimento, não o "deixa eu ver"', async () => {
+    const r = rig();
+    const player = await newPlayer();
+    const npc = await newNpc();
+    await say(r, talk(npc, player, 'oi Carlos, tudo bem?'));
+    await say(r, talk(npc, player, 'valeu, obrigado'));
+    const fillers = (await saysOf(npc)).filter((x) => x.payload.filler === true);
+    expect(fillers).toHaveLength(2);
+    expect(fillers[1]!.payload.tone).toBe('neutro');
+    expect(bankText('street', 'ack').has(String(fillers[1]!.payload.text))).toBe(true);
   });
 });

@@ -74,6 +74,11 @@ export interface ReplyComposeInput {
   /** Canal da conversa: 'presencial' = cara a cara (legenda); ausente = mensagem de celular. */
   channel?: ReplyChannel;
   /**
+   * Fala de espera (VOZ-02) que a pessoa acabou de dizer em voz alta, antes desta resposta: a resposta continua
+   * dali, sem cumprimentar de novo.
+   */
+  already_said?: string;
+  /**
    * O que a pessoa lembra (memórias dela com fonte, já ranqueadas e cortadas pelo orçamento), sem as
    * da própria conversa que gerou a decisão.
    */

@@ -11,7 +11,7 @@ export const REPLY_CHANNELS = ['sms', 'presencial'] as const;
 export type ReplyChannel = (typeof REPLY_CHANNELS)[number];
 
 const GREETING_RE = /^\s*(oi+|ol[aá]|e a[ií]|eae|fala( a[ií])?|opa|bom dia|boa tarde|boa noite|salve|hey|hello)\b/i;
-const THANKS_RE = /\b(valeu|obrigad[oa]|brigad[oa]|agrade[cç]o|muito obrigad[oa]|tmj)\b/i;
+export const THANKS_RE = /\b(valeu|obrigad[oa]|brigad[oa]|agrade[cç]o|muito obrigad[oa]|tmj)\b/i;
 
 /**
  * Tom da resposta. Ordem: pressa recusada e raiva do NPC (relação, ADR 0010) primeiro; depois o

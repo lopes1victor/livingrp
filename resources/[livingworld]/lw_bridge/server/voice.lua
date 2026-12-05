@@ -81,6 +81,7 @@ function M.start(deps)
                 local act = Voice.process_job(job, serial:size(src), function(timeout_ms)
                     return render(job.speaker, job.text, timeout_ms)
                 end)
+                if not act.say then deps.log('debug', 'voz: fala de espera descartada (' .. tostring(act.why) .. ')') end
                 if act.say then
                     -- Sempre latente (com ou sem áudio): mantém a ordem entre as falas do mesmo jogador.
                     TriggerLatentClientEvent('lw_bridge:talk:say', src, Voice.LATENT_BPS, act.data)

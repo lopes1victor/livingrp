@@ -75,4 +75,4 @@ Os números de referência vêm da revisão do PR 118, medidos no Dell carregado
 
 ## Falas de espera (VOZ-02)
 
-O Kokoro nunca gera a fala de espera na hora (a frase existe para esconder a latência, não para criar mais): sem o áudio pré-gerado, a frase é pulada. O `npm run voice:pregen -- --fillers` gera as 68 frases nas três vozes do Kokoro (204 falas, 2 a 4 s cada: uns 7 a 14 minutos, estimativa por esta medição) e nas sete do Piper. Rode só com a voz ligada e o GTA fechado. Ver `docs/adr/0016-fala-de-espera.md`.
+O Kokoro nunca gera a fala de espera na hora (a frase existe para esconder a latência, não para criar mais): sem o áudio pré-gerado, a frase é pulada. O `npm run voice:pregen -- --fillers` gera as 109 frases nas três vozes do Kokoro (327 falas, 2 a 4 s cada: uns 11 a 22 minutos, estimativa por esta medição) e nas sete do Piper. Rode só com a voz ligada e o GTA fechado. Ver `docs/adr/0017-fala-de-espera.md`.
