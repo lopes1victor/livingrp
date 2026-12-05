@@ -24,6 +24,7 @@ export const dirEnvSchema = z.object({
   LW_DIR_HYSTERESIS: int(100, 0, 1000),
   LW_DIR_MSG_INTERVAL_S: int(900, 0, 1_000_000),
   LW_DIR_LOBBY_TARGETS: int(2, 1, 15),
+  LW_DIR_OBSTRUCT_MIN: int(2, 1, 15),
   LW_DIR_COLLECT_WINDOW_H: int(24, 1, 10_000),
   LW_ACTIVITY_WORKERS_DIR: int(1, 0, 16),
 });
@@ -56,8 +57,8 @@ export const DIR_FORMULA = {
   thresholds: [150, 300, 450, 650, 850],
   /** Apoio: Y para N1 e N2 (sem campanha nem sorteio). */
   support: [150, 300],
-  /** Nível máximo da campanha nesta fatia (DIR-01: posição, lobby, cobrar; N3+ nas DIR-02 a DIR-05). */
-  maxLevel: 2,
+  /** Nível máximo da campanha nesta fatia (DIR-02: até o N3, ameaçar e trair; N4 e N5 nas DIR-04 e DIR-05). */
+  maxLevel: 3,
   /** Fecha a campanha no nível 0 depois de tantos dias virtuais com Nh abaixo de thresholds[0] − histerese. */
   closeAfterD: 7,
   /** Decreto, nota e pesquisa: participação por degrau da nota e pela pesquisa. */
@@ -65,6 +66,10 @@ export const DIR_FORMULA = {
   pollScale: 10,
   /** Fato recente (horas virtuais) para a posição pública sem projeto em votação. */
   positionWindowH: 48,
+  /** Carma dos atos do N2 e N3 (ADR 0010 §5.1 e §6.4): vazar, ameaçar, trair. */
+  karma: { leak: -2, threat: -3, broken: -4 },
+  /** Confiança (pontos) que os titulares do partido do governador perdem em quem vaza. */
+  leakTrustPts: -5,
 } as const;
 
 export interface DirectorConfig {
@@ -82,6 +87,8 @@ export interface DirectorConfig {
   hysteresis: number;
   msgIntervalS: number;
   lobbyTargets: number;
+  /** Compromissos `vote no` de outros deputados que a ameaça de obstrução exige (§6.1). */
+  obstructMin: number;
   collectWindowH: number;
   workers: number;
 }
@@ -104,6 +111,7 @@ export function loadDirectorConfig(env: Record<string, string | undefined> = pro
     hysteresis: e.LW_DIR_HYSTERESIS,
     msgIntervalS: e.LW_DIR_MSG_INTERVAL_S,
     lobbyTargets: e.LW_DIR_LOBBY_TARGETS,
+    obstructMin: e.LW_DIR_OBSTRUCT_MIN,
     collectWindowH: e.LW_DIR_COLLECT_WINDOW_H,
     workers: e.LW_ACTIVITY_WORKERS_DIR,
   };
@@ -122,6 +130,7 @@ export function dirRulesParams(cfg: DirectorConfig): Record<string, unknown> {
     stepDwellH: cfg.stepDwellH,
     hysteresis: cfg.hysteresis,
     lobbyTargets: cfg.lobbyTargets,
+    obstructMin: cfg.obstructMin,
     collectWindowH: cfg.collectWindowH,
   };
 }

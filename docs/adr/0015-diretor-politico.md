@@ -253,6 +253,21 @@ O jogador sempre tem como perceber uma escalada antes do pior:
 - O texto do aviso de inteligência é do mundo e não identifica ninguém ("Governador, temos informação de que um grupo quer atentar contra o senhor nos próximos dias. Evite sair sem a escolta."). Ele não cita nome, porque a segurança não sabe quem é; o boato de um aliado pode citar, porque o aliado sabe.
 - Os três passam pelo `ImmersionGuard` (modo `output`) e pela trava de intervalo real por canal (`lastProactiveAt`).
 
+### 6.5 Como a DIR-02 fechou o que a tabela deixava aberto
+
+A DIR-02 sobe o teto da escada (`DIR_FORMULA.maxLevel`) de 2 para 3 e liga as quatro ações abaixo, só por regras e templates (`dir_templates_v1`). Sem migração nova: `politics` em `relationship_entries.source`, o prefixo `dir:` e os tipos livres de `karma_entries.kind` já existiam.
+
+- **Contra-projeto** (`domain/politics/counter.ts`, puro). O efeito é o oposto do mesmo `kind`, para o primeiro efeito do projeto que der um oposto válido. Com o seed do lado oposto ao do projeto, ele vai ao meio do caminho entre o vigente e o seed. Senão (o caso comum de um projeto em votação num mundo que ainda está no seed), ele espelha metade do passo do projeto. Contra uma lei já em vigor, ele volta ao meio do caminho do seed. Exemplo: o governador propõe renda de 10% para 20%, e o contra-projeto baixa para 5%. A alíquota fora de `taxMinBps..taxMaxBps` não vira opção, e não há corte para caber na faixa (DIR-T24). As fatias fazem a mesma conta com o vetor (produto escalar no lugar do sinal), e o resto do arredondamento vai para a maior fatia. O gasto total fica em múltiplo de 100.
+- **Lado do contra-projeto.** Só é oferecido com o governador no fato: contra o projeto dele é hostil (N2 da campanha), contra o da oposição que ele rejeita é apoio (N2 por `Y`). Há um contra-projeto por projeto, de quem chegar primeiro (`params.against_bill`). O `proposeBillAsDeputy` devolve `not_deputy` fora da lista fechada `GovRejection`, que é a do painel e não muda.
+- **Fato vazado.** O fato é o pior primeiro (o `moral_weight` mais negativo e, no empate, o mais novo). O tipo sai da memória: `commitment_outcome` vira `broken_deal`, e os textos do `SocialActRules` viram `bribe`, `pressure_arrest` ou `threat`. O resto é `misconduct`. O texto diz o tipo, nunca o conteúdo da memória.
+  - A memória pública não vai para quem vazou nem para quem já tem memória da mesma causa, para não haver contagem dupla no `M`.
+  - "Já é público" quer dizer que já existe uma memória `public:` com a mesma causa, ou um `POL_LEAK` ou `POL_BETRAY` com o mesmo `params.fact_cause`.
+- **Quem vê o vazamento.** A imprensa vê pelo fato `dir_leak:<ato>` em `pressFacts`. A assessoria vê pelo assunto `dir_leak` em `briefingTopics`, pelo vice, logo atrás do `dir_tip`. O segredo do `POL_BETRAY` aparece igual nos dois.
+- **Ameaça.** Há uma ameaça por projeto (`obstruct:bill:<id>`) e uma por fato (`cpi:<causa>`), que são os assuntos do canal `pol_threat`. O SMS não diz quantos votos o ator tem (a regra de números do §7.4).
+  - `warningSignals` (store) lista as ameaças com SMS registrado e os `POL_TIP` ao governador. A DIR-04 confere a entrega antes do N5.
+- **Traição de segredo.** Exige um acordo do ator com o governador (um compromisso `open` ou `kept` com o governador de credor). Os efeitos são os do vazamento, com carma −4 (`broken`).
+- **Traição de voto.** Passa pelo `resolveCommitment` (`broken`, `verified_by = dir:<ato>`). O carma −4 (`commitment_broken`) leva a causa `commitment:<id>`, como toda quebra.
+
 ## 7. Papel da IA
 
 ### 7.1 Quem decide o quê

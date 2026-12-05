@@ -91,3 +91,92 @@ export function tipText(tipper: Holder, lobbyist: Pick<Holder, 'name' | 'office_
   const what = bill ? `votos contra o governo no ${pl(bill)}` : 'votos contra o governo na Assembleia';
   return `${cap(roleOf(tipper))} ${tipper.name} me avisou que ${who} está pedindo ${what}. Achei que ${sir(honorific)} devia saber.`;
 }
+
+// ---------------------------------------------------------------------------------------------
+// DIR-02: contra-projeto, vazamento, ameaça e traição
+// ---------------------------------------------------------------------------------------------
+
+/** O tipo do fato negativo que o ator sabe do governador (o que o vazamento e a CPI citam). */
+export type LeakFact = 'broken_deal' | 'bribe' | 'pressure_arrest' | 'threat' | 'misconduct';
+
+/**
+ * Classifica a memória do fato (a que já existe, com a causa original): o desfecho de compromisso
+ * pelo predicado; os atos sociais pelo texto do template do motor (SocialActRules, MEMORY_TEXT).
+ */
+export function leakFactOf(m: { predicate: string | null; content: string }): LeakFact {
+  if (m.predicate === 'commitment_outcome') return 'broken_deal';
+  if (/ofereceu dinheiro/i.test(m.content)) return 'bribe';
+  if (/pressionou para prender/i.test(m.content)) return 'pressure_arrest';
+  if (/me ameaçou/i.test(m.content)) return 'threat';
+  return 'misconduct';
+}
+
+/** O fato em terceira pessoa (o vazamento público), com o ator como objeto. */
+function factThird(f: LeakFact, actor: Pick<Holder, 'sex'>): string {
+  const him = female(actor) ? 'ela' : 'ele';
+  switch (f) {
+    case 'broken_deal':
+      return `não cumpriu um acordo que fez com ${him}`;
+    case 'bribe':
+      return `ofereceu dinheiro a ${him} em troca de um favor do cargo`;
+    case 'pressure_arrest':
+      return `fez pressão sobre ${him} para prender alguém sem base`;
+    case 'threat':
+      return `fez ameaças a ${him} numa conversa`;
+    case 'misconduct':
+      return `agiu mal com ${him}`;
+  }
+}
+
+/** O fato dito ao próprio governador ("o senhor ..."), na ameaça de CPI. */
+function factToGovernor(f: LeakFact): string {
+  switch (f) {
+    case 'broken_deal':
+      return 'não cumpriu o acordo que fez comigo';
+    case 'bribe':
+      return 'me ofereceu dinheiro em troca de um favor do cargo';
+    case 'pressure_arrest':
+      return 'me pressionou para prender alguém sem base';
+    case 'threat':
+      return 'me ameaçou numa conversa';
+    case 'misconduct':
+      return 'agiu mal comigo';
+  }
+}
+
+/** Como o fato aparece na opção (o resumo que o LLM verá na DIR-03). */
+export const LEAK_FACT_LABEL: Record<LeakFact, string> = {
+  broken_deal: 'acordo não cumprido',
+  bribe: 'oferta de dinheiro por favor do cargo',
+  pressure_arrest: 'pressão para prender sem base',
+  threat: 'ameaça em conversa',
+  misconduct: 'conduta errada',
+};
+
+/** "o governador" ou "a governadora", pelo tratamento. */
+const governorRef = (honorific: string) => (honorific === 'Governadora' ? 'a governadora' : 'o governador');
+
+/** O vazamento (texto do ato, da memória pública dos titulares e do fato da imprensa). */
+export function leakText(actor: Holder, fact: LeakFact, honorific: string): string {
+  return `${cap(roleOf(actor))} ${actor.name} contou em público que ${governorRef(honorific)} ${factThird(fact, actor)}.`;
+}
+
+/** O contra-projeto apresentado (texto do ato). */
+export function proposeText(actor: Holder, title: string, against: number): string {
+  return `${cap(roleOf(actor))} ${actor.name} apresentou o projeto "${title}" contra o PL ${against}.`;
+}
+
+/** SMS da ameaça ao governador: obstrução (o bloco de votos já fechado) ou CPI (o fato que ele sabe). */
+export function threatSms(actor: Holder, honorific: string, t: { variant: 'obstruct'; bill: BillRef } | { variant: 'cpi'; fact: LeakFact }): string {
+  const me = `${roleOf(actor)} ${actor.name}`;
+  if (t.variant === 'obstruct') {
+    return `${honorific}, aqui é ${me}. Já tenho votos fechados contra o ${pl(t.bill)}, os meus e os de outros deputados. Se o governo não recuar, o projeto cai na Assembleia.`;
+  }
+  return `${honorific}, aqui é ${me}. Eu sei que ${sir(honorific)} ${factToGovernor(t.fact)}. Se o governo continuar contra a minha base, eu peço uma CPI na Assembleia.`;
+}
+
+/** A traição de um acordo de voto (texto do ato; o voto continua saindo da S na sessão). */
+export function betrayVoteText(actor: Holder, position: 'yes' | 'no' | 'abstain', bill: BillRef, honorific: string): string {
+  const how = position === 'yes' ? 'votar sim' : position === 'no' ? 'votar não' : 'se abster';
+  return `${cap(roleOf(actor))} ${actor.name} rompeu o acordo com ${governorRef(honorific)} de ${how} no ${pl(bill)}.`;
+}

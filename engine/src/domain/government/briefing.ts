@@ -110,7 +110,7 @@ export interface Advisor {
 }
 
 export interface BriefingTopic {
-  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'dir_tip' | 'treasury' | 'approval' | `area_budget:${Area}` | `area_freeze:${Area}`;
+  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'dir_tip' | 'dir_leak' | 'treasury' | 'approval' | `area_budget:${Area}` | `area_freeze:${Area}`;
   /** Versão do dado: o aviso sai uma vez por assunto (o pedido do deputado e a votação do mesmo PL dividem um). */
   subject: string;
   /** Cargo de quem manda. */
@@ -269,6 +269,19 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
       body: `${female ? 'A deputada' : 'O deputado'} ${ask.name} (${ask.party}) me ligou pedindo o seu apoio ao PL ${ask.number}, "${ask.title}". O que eu digo a ${female ? 'ela' : 'ele'}?`,
     });
   }
+
+  // Vazamento contra o governador (ADR 0015 §6.1, POL_LEAK ou o segredo do POL_BETRAY): o mais novo
+  // das últimas 48 h virtuais, pelo vice, antes que a imprensa pergunte. Fica logo atrás do aviso de aliado.
+  const leak = (
+    await client.query<{ id: string; text: string }>(
+      `SELECT a.id, a.text FROM political_acts a
+        WHERE (a.kind = 'POL_LEAK' OR (a.kind = 'POL_BETRAY' AND a.option->'params'->>'variant' = 'secret')) AND a.text IS NOT NULL
+          AND a.virtual_time <= $1::timestamptz AND a.virtual_time > $1::timestamptz - interval '48 hours'
+        ORDER BY a.virtual_time DESC, a.id LIMIT 1`,
+      [vt],
+    )
+  ).rows[0];
+  if (leak) out.unshift({ key: 'dir_leak', subject: `dir:${leak.id}`, office: vice, body: `${leak.text} A imprensa já sabe e vai pedir uma declaração.` });
 
   // Aviso de um aliado do governador (ADR 0015 §6.4, POL_TIP do diretor): o mais novo das últimas
   // 48 h virtuais vai na frente, pelo vice. A tabela só existe com a 0056 (o diretor nasce desligado).

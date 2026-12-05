@@ -25,7 +25,7 @@ import { getActivity } from './store.js';
 import type { LeaseLost as LeaseLostT } from './worker.js';
 
 /**
- * Jobs do diretor político (ADR 0015 §3, §7). Na DIR-01 não há LLM: cada job é uma transação só.
+ * Jobs do diretor político (ADR 0015 §3, §7). Sem LLM (DIR-01 e DIR-02): cada job é uma transação só.
  *
  * pol_select (cidadão técnico do diretor): lê os gatilhos sem seleção (até LW_DIR_TRIGGER_BATCH),
  *   calcula a participação de cada titular, grava political_selections e enfileira um pol_eval por
@@ -318,7 +318,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const effects = await applyAct({ ...ctx, actId, eventId, now }, text);
       // A outbox por último: o INSERT segura a advisory da ordem até o COMMIT.
       if (effects.sms) await enqueueCommand(client, effects.sms);
-      return close('act', { act_id: actId, kind: chosen.kind, stance: chosen.stance, tier: chosen.tier, memories: effects.memories, lobby: effects.lobby, sms: effects.sms !== null });
+      return close('act', { act_id: actId, kind: chosen.kind, stance: chosen.stance, tier: chosen.tier, memories: effects.memories, lobby: effects.lobby, sms: effects.sms !== null, bill: effects.bill?.number ?? null, broken: effects.broken ?? null });
     }),
   );
 }
