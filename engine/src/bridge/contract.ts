@@ -395,12 +395,28 @@ export const govPanelBlockSchema = z.discriminatedUnion('kind', [
           trend: dTrend.optional(),
           /** Peso do gasto da área na última pesquisa (milésimos de ponto). */
           driver: dInt.optional(),
+          /** Contingenciamento vigente na semana: bps do gasto da área congelados e o valor (só com algo congelado). */
+          frozen_bps: dInt.optional(),
+          frozen_cents: dInt.optional(),
+          /** Gasto efetivo da área na semana: `cents` menos `frozen_cents`. */
+          effective_cents: dInt.optional(),
+          /** Estado do último decreto de contingenciamento, quando ele ainda não vale (vale de `freeze_next_from`). */
+          freeze_next_bps: dInt.optional(),
+          /** Gasto da área pela lei da semana em que um contingenciamento feito agora vale (base do % e da estimativa). */
+          freeze_base_cents: dInt.optional(),
         }),
       )
       .max(8),
     /** Semana em que um decreto feito agora passa a valer, e se ela já tem decreto (um por semana). */
     decree_target: panelLine(16).optional(),
     decree_used: z.boolean().optional(),
+    /** Contingenciamento (budget.freeze): limite por área (bps), semana do próximo decreto e se ela já tem um. */
+    freeze_max_bps: dInt.optional(),
+    freeze_target: panelLine(16).optional(),
+    freeze_used: z.boolean().optional(),
+    /** Total congelado na semana corrente e a semana em que o último decreto passa a valer (se ainda não vale). */
+    frozen_total_cents: dInt.optional(),
+    freeze_next_from: panelLine(16).optional(),
     note: panelLine(120).optional(),
   }),
   z.object({ kind: z.literal('bills'), title: panelLine(80), items: z.array(dBill).max(12) }),

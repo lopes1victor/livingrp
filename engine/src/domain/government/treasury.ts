@@ -5,6 +5,7 @@ import { issueFromWorld, sinkToWorld } from '../ledger/index.js';
 import { applyBps } from './math.js';
 import { AREAS, type Area, type GovOptions } from './options.js';
 import { closeCrisisWeek, crisisMarker, taxResponsiveBases, type CrisisWeekSummary } from './crisis.js';
+import { frozenOf, freezeFor, anyFreeze, NO_FREEZE, type FreezeBps } from './freeze.js';
 import { cohortBases, treasuryAccountId } from './seed.js';
 
 /**
@@ -17,7 +18,8 @@ import { cohortBases, treasuryAccountId } from './seed.js';
  *     education, infrastructure. Só a SEMANA INICIAL do tesouro sem receita (soma da cohort_tax de
  *     W = 0) não gasta: o governo não nasce endividado. Fora dela, o gasto é o fixado por lei mesmo
  *     sem receita (uma lei que zera as alíquotas), e o tesouro pode ficar negativo: dívida pública
- *     (decisão do guardião na revisão do #80, BACKLOG);
+ *     (decisão do guardião na revisão do #80, BACKLOG). O contingenciamento vigente em W
+ *     (gov_budget_freezes, freeze.ts) sai do gasto de cada área: o congelado fica no tesouro;
  *  3. o marcador da semana.
  *
  * Estado quebrado (LW_GOV_FISCAL_CRISIS, crisis.ts): com o marcador gov_fiscal_crisis e W a partir
@@ -114,11 +116,19 @@ export function spendOf(f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps
 
 /**
  * Gasto de W dada a receita das coortes de W: zero em todas as áreas só na semana INICIAL do
- * tesouro sem receita. Nas outras, o gasto fixado por lei, com ou sem receita.
+ * tesouro sem receita. Nas outras, o gasto fixado por lei, com ou sem receita, menos o que o
+ * contingenciamento vigente em W congelou (freeze.ts): esse dinheiro fica no tesouro.
  */
-export function spendFor(f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps'>, revenueCents: number, initialWeek: boolean): Record<Area, number> {
-  if (revenueCents > 0 || !initialWeek) return spendOf(f);
-  return Object.fromEntries(AREAS.map((a) => [a, 0])) as Record<Area, number>;
+export function spendFor(
+  f: Pick<FiscalRow, 'spending_weekly_cents' | 'shares_bps'>,
+  revenueCents: number,
+  initialWeek: boolean,
+  freeze: FreezeBps = NO_FREEZE,
+): Record<Area, number> {
+  if (revenueCents <= 0 && initialWeek) return Object.fromEntries(AREAS.map((a) => [a, 0])) as Record<Area, number>;
+  const law = spendOf(f);
+  const frozen = frozenOf(law, freeze);
+  return Object.fromEntries(AREAS.map((a) => [a, law[a] - frozen[a]])) as Record<Area, number>;
 }
 
 /** A semana inicial do tesouro: a da primeira linha de fiscal_params (a do seed). */
@@ -157,6 +167,8 @@ export interface TreasuryWeekSummary {
   cohort_tax: Record<string, number>;
   spend: Record<Area, number>;
   cap_exceeded: Array<{ region: string; part: 'consumption' | 'income' }>;
+  /** Contingenciamento vigente em W (bps por área) e o valor que ficou no tesouro; só com algo congelado. */
+  freeze?: { frozen_bps: FreezeBps; frozen_cents: Record<Area, number> };
   /** Só nas semanas em modo crise. */
   crisis?: CrisisWeekSummary;
 }
@@ -226,7 +238,14 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
 
   // 2. Gasto por área (tesouro → mundo). O tesouro pode ficar negativo (dívida pública); só a
   //    semana inicial sem receita não gasta.
-  summary.spend = spendFor(fiscal, revenue, w.period === (await initialTreasuryWeek(client)));
+  //    O contingenciamento vigente em W sai do gasto: o dinheiro congelado fica no tesouro.
+  const freeze = await freezeFor(client, w.period);
+  const initial = w.period === (await initialTreasuryWeek(client));
+  summary.spend = spendFor(fiscal, revenue, initial, freeze);
+  if (anyFreeze(freeze)) {
+    const law = spendFor(fiscal, revenue, initial);
+    summary.freeze = { frozen_bps: freeze, frozen_cents: Object.fromEntries(AREAS.map((a) => [a, law[a] - summary.spend[a]])) as Record<Area, number> };
+  }
   if (marker && crisisWeek) {
     const prev = await fiscalParamsFor(client, weekOf(new Date(w.start.getTime() - 1)).period);
     summary.crisis = await closeCrisisWeek(client, {
@@ -238,6 +257,8 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
       spend: summary.spend,
       marker,
       rates: { now: fiscal, prev },
+      freeze,
+      frozenCents: summary.freeze ? AREAS.reduce((t, a) => t + summary.freeze!.frozen_cents[a], 0) : 0,
     });
   }
   for (const a of summary.crisis ? [] : AREAS) {

@@ -701,6 +701,13 @@ M.fiscal = {
             },
         },
         {
+            title = 'Contingenciamento (gasto congelado no caixa)',
+            rows = {
+                { label = 'Saúde', value = '10,00% ($ 1.155)' },
+                { label = 'Total congelado por semana', value = '$ 1.155' },
+            },
+        },
+        {
             title = 'Últimas semanas (receita / despesa / saldo)',
             rows = {
                 { label = '2026-W49', value = '$ 45.176 / $ 46.211 / -$ 1.035' },
@@ -809,6 +816,45 @@ M.fiscal = {
                 },
             },
         },
+        {
+            label = 'Decreto: contingenciar o gasto (até 30,00% por área)',
+            action = 'budget.freeze',
+            params = {  },
+            inputs = {
+                {
+                    name = 'security',
+                    label = 'Segurança: congelar (centésimos de %; vale de 2026-W51)',
+                    type = 'number',
+                    min = 0,
+                    max = 3000,
+                    default = 0,
+                },
+                {
+                    name = 'health',
+                    label = 'Saúde: congelar (centésimos de %; vale de 2026-W51)',
+                    type = 'number',
+                    min = 0,
+                    max = 3000,
+                    default = 1000,
+                },
+                {
+                    name = 'education',
+                    label = 'Educação: congelar (centésimos de %; vale de 2026-W51)',
+                    type = 'number',
+                    min = 0,
+                    max = 3000,
+                    default = 0,
+                },
+                {
+                    name = 'infrastructure',
+                    label = 'Infraestrutura: congelar (centésimos de %; vale de 2026-W51)',
+                    type = 'number',
+                    min = 0,
+                    max = 3000,
+                    default = 0,
+                },
+            },
+        },
         { label = 'Ver: Resumo', action = 'panel.view', params = { view = 'summary' } },
         { label = 'Ver: Receita', action = 'panel.view', params = { view = 'revenue' } },
         { label = 'Ver: Projetos', action = 'panel.view', params = { view = 'bills' } },
@@ -894,6 +940,8 @@ M.fiscal = {
                         cents = 1386300,
                         prev_cents = 1386300,
                         holder = 'Tiago Lima',
+                        effective_cents = 1386300,
+                        freeze_base_cents = 1386300,
                         law_bps = 3000,
                         trend = {
                             { x = 'W42', v = 1386300 },
@@ -914,6 +962,10 @@ M.fiscal = {
                         cents = 1155300,
                         prev_cents = 1155300,
                         holder = 'Camila Rocha',
+                        frozen_bps = 1000,
+                        frozen_cents = 115500,
+                        effective_cents = 1039800,
+                        freeze_base_cents = 1155300,
                         law_bps = 2500,
                         trend = {
                             { x = 'W42', v = 1155300 },
@@ -934,6 +986,8 @@ M.fiscal = {
                         cents = 1155300,
                         prev_cents = 1155300,
                         holder = 'Ana Dias',
+                        effective_cents = 1155300,
+                        freeze_base_cents = 1155300,
                         law_bps = 2500,
                         trend = {
                             { x = 'W42', v = 1155300 },
@@ -954,6 +1008,8 @@ M.fiscal = {
                         cents = 924200,
                         prev_cents = 924200,
                         holder = 'Marcos Oliveira',
+                        effective_cents = 924200,
+                        freeze_base_cents = 924200,
                         law_bps = 2000,
                         trend = {
                             { x = 'W42', v = 924200 },
@@ -970,6 +1026,10 @@ M.fiscal = {
                 },
                 decree_target = '2026-W51',
                 decree_used = false,
+                freeze_max_bps = 3000,
+                freeze_target = '2026-W51',
+                freeze_used = false,
+                frozen_total_cents = 115500,
             },
             {
                 kind = 'series',
