@@ -278,7 +278,9 @@ export async function freezeView(client: Db, virtualTime: Date, cur: { row: Fisc
  * do gasto da área na última pesquisa; e se a semana seguinte já tem decreto (um por semana).
  * Contingenciamento: por área, o congelado agora (bps e valor), o efetivo (lei menos congelado), o
  * estado do último decreto quando ainda não vale e a base do decreto; no bloco, o limite por área, a
- * semana do próximo decreto e se ela já tem um.
+ * semana do próximo decreto e se ela já tem um, e se o congelamento custa aprovação (só no modo crise,
+ * que é quem grava a pesquisa semanal). Limite 0 = ação desligada: o bloco não traz nada do
+ * contingenciamento.
  */
 async function budgetBlockOf(
   client: Db,
@@ -287,8 +289,11 @@ async function budgetBlockOf(
   weeks: readonly WeekFacts[],
   holders: readonly PanelOfficeHolder[],
   poll: PollHistory | null,
-  freezeMaxBps: number,
+  law: GovOptions,
 ): Promise<GovPanelBlock> {
+  const freezeMaxBps = law.freezeMaxBps;
+  const freezeOn = freezeMaxBps > 0;
+  const freezeOpinion = freezeOn && law.fiscalCrisis && (await crisisMarker(client)) !== null;
   const f = cur.row;
   const perArea = spendOf(f);
   const fz = await freezeView(client, virtualTime, cur);
@@ -328,14 +333,12 @@ async function budgetBlockOf(
         ...(fz.now[a] > 0 ? { frozen_bps: fz.now[a], frozen_cents: fz.nowCents[a] } : {}),
         effective_cents: perArea[a] - fz.nowCents[a],
         ...(fz.nextFrom ? { freeze_next_bps: fz.next[a] } : {}),
-        freeze_base_cents: fz.base[a],
+        ...(freezeOn ? { freeze_base_cents: fz.base[a] } : {}),
       };
     }),
     decree_target: target,
     decree_used: used,
-    freeze_max_bps: freezeMaxBps,
-    freeze_target: fz.target,
-    freeze_used: fz.used,
+    ...(freezeOn ? { freeze_max_bps: freezeMaxBps, freeze_target: fz.target, freeze_used: fz.used, freeze_opinion: freezeOpinion } : {}),
     frozen_total_cents: sumAreas(fz.nowCents),
     ...(fz.nextFrom ? { freeze_next_from: fz.nextFrom } : {}),
     ...(changes ? { note: changes } : {}),
@@ -635,7 +638,7 @@ const revenue: GovView = {
       ...(t && lastTax
         ? [{ kind: 'facts' as const, title: `Receita por região (${lastTax.week})`, items: Object.entries(t.by_region).slice(0, 8).map(([r, v]) => ({ label: regionLabel(r), value: fmtMoney(v) })) }]
         : []),
-      await budgetBlockOf(client, virtualTime, cur, weeks, await officeHolders(client), await pollHistory(client, 1), law.freezeMaxBps),
+      await budgetBlockOf(client, virtualTime, cur, weeks, await officeHolders(client), await pollHistory(client, 1), law),
       {
         kind: 'series',
         title: 'Resultado por semana (receita menos despesa)',
@@ -724,7 +727,7 @@ const fiscal: GovView = {
         })),
       });
       options.push(...spendingBillOptions(latest ?? f));
-      options.push({
+      if (law.freezeMaxBps > 0) options.push({
         label: `Decreto: contingenciar o gasto (até ${fmtBps(law.freezeMaxBps)} por área)`,
         action: 'budget.freeze',
         params: {},
@@ -750,7 +753,7 @@ const fiscal: GovView = {
           { key: 'balance', label: 'Saldo do tesouro', unit: 'cents', good: 'up', value: treasury.balance, ...kpiTrend(weeks, (w) => w.balance_end), ...prevOf(weeks, (w) => w.balance_end), note: 'negativo = dívida pública' },
         ],
       },
-      await budgetBlockOf(client, virtualTime, cur, weeks, holders, poll, law.freezeMaxBps),
+      await budgetBlockOf(client, virtualTime, cur, weeks, holders, poll, law),
       {
         kind: 'series',
         title: 'Receita e despesa por semana',
@@ -770,7 +773,7 @@ const fiscal: GovView = {
         lines: [{ key: 'balance', label: 'Saldo', points: trendOf(weeks, (w) => w.balance_end) }],
       },
     ];
-    return { sections: [rates, spend, freezeSec, weeksSec], options, data: { view: 'fiscal', blocks } };
+    return { sections: [rates, spend, ...(law.freezeMaxBps > 0 || frozenAreas.length ? [freezeSec] : []), weeksSec], options, data: { view: 'fiscal', blocks } };
   },
 };
 

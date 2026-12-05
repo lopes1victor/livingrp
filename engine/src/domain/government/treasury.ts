@@ -259,6 +259,7 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
       rates: { now: fiscal, prev },
       freeze,
       frozenCents: summary.freeze ? AREAS.reduce((t, a) => t + summary.freeze!.frozen_cents[a], 0) : 0,
+      ...(summary.freeze ? { frozenByArea: summary.freeze.frozen_cents } : {}),
     });
   }
   for (const a of summary.crisis ? [] : AREAS) {

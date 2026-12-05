@@ -926,6 +926,8 @@ export async function closeCrisisWeek(
     freeze?: FreezeBps;
     /** Valor congelado em W (o que ficou no tesouro), só para o registro da semana. */
     frozenCents?: number;
+    /** Congelado de cada área em W: a folha é calculada sobre o gasto da lei (spend + congelado). */
+    frozenByArea?: Record<Area, number>;
   },
   hook: CrisisPenaltyHook = approvalPenalty,
 ): Promise<CrisisWeekSummary> {
@@ -980,12 +982,14 @@ export async function closeCrisisWeek(
     });
   }
   // 4. Custeio da semana vira contas a pagar por área: fornecedores vencem agora; a folha, no dia
-  //    de pagamento do mês (o fechamento da semana que contém o dia PAYDAY_DOM).
+  //    de pagamento do mês (o fechamento da semana que contém o dia PAYDAY_DOM). Contingenciamento
+  //    não alcança a folha (despesa obrigatória, como na LRF): a folha é a parte da lei e o congelado
+  //    sai só do fornecedor (o teto LW_GOV_FREEZE_MAX_BPS, até 40%, cabe nela).
   const payday = weekInstant(paydayWeekFrom(w));
   for (const a of AREAS) {
     const spend = ctx.spend[a];
     if (spend <= 0) continue;
-    const payroll = applyBps(spend, marker.payroll_share_bps);
+    const payroll = Math.min(spend, applyBps(spend + (ctx.frozenByArea?.[a] ?? 0), marker.payroll_share_bps));
     for (const [kind, amount, due] of [['payroll', payroll, payday], ['supplier', spend - payroll, vt]] as const) {
       if (amount <= 0) continue;
       await client.query(

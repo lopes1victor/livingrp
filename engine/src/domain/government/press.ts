@@ -170,14 +170,16 @@ export async function pressFacts(client: Db, since: Date, honorific: string): Pr
     const down = AREAS.filter((a) => f.frozen_bps[a] < f.previous[a]);
     if (up.length === 0 && down.length === 0) continue;
     const pct = (bps: number) => `${(bps / 100).toLocaleString('pt-BR', { maximumFractionDigits: 2 })}%`;
-    const list = (as: Area[]) => as.map((a) => `${PRESS_AREA[a]} (${pct(f.frozen_bps[a])})`).join(', ');
-    const freed = (as: Area[]) => as.map((a) => `${PRESS_AREA[a]} (de ${pct(f.previous[a])} para ${pct(f.frozen_bps[a])})`).join(', ');
+    // Todas as áreas são femininas: "o gasto da Saúde", "da Segurança".
+    const join = (xs: string[]) => (xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} e ${xs[xs.length - 1]}`);
+    const list = (as: Area[]) => join(as.map((a) => `da ${PRESS_AREA[a]} (${pct(f.frozen_bps[a])})`));
+    const freed = (as: Area[]) => join(as.map((a) => `da ${PRESS_AREA[a]} (de ${pct(f.previous[a])} para ${pct(f.frozen_bps[a])})`));
     out.push({
       key: `freeze:${f.event_id}`,
       at: new Date(f.created_virtual),
       body: up.length
-        ? `${cap(honorific)} contingenciou o gasto de ${list(up)} a partir da semana ${f.valid_from_week}. Onde vai faltar dinheiro e por que cortar agora?`
-        : `${cap(honorific)} liberou gasto contingenciado de ${freed(down)} a partir da semana ${f.valid_from_week}. O caixa do estado melhorou?`,
+        ? `${cap(honorific)} contingenciou o gasto ${list(up)} a partir da semana ${f.valid_from_week}. Onde vai faltar dinheiro e por que cortar agora?`
+        : `${cap(honorific)} liberou o gasto contingenciado ${freed(down)} a partir da semana ${f.valid_from_week}. O caixa do estado melhorou?`,
     });
   }
   return out.sort((a, b) => a.at.getTime() - b.at.getTime() || a.key.localeCompare(b.key));

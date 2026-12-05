@@ -33,10 +33,11 @@ export const DEFAULT_FREEZE_MAX_BPS = 3_000;
 /**
  * Milipontos de aprovação por bps congelado de uma área, pelo peso da área na faixa (pref em
  * milésimos; cada faixa soma 1000): milli = bps × pref × K / 1000, por semana.
- * Calibração: 30% de uma área por uma semana custa de 1,2 a 2,1 pontos na faixa que mais liga para
- * ela; 30% de todas as áreas, 6 pontos por semana em todas as faixas (24 pontos num mandato de quatro
- * semanas). 10% da Saúde custa 0,7 ponto por semana na renda baixa. Em troca, 30% de tudo poupa
- * perto de 44% da receita semanal da crise.
+ * Calibração (pref de options.ts): 30% de uma área por uma semana custa de 1,8 a 2,1 pontos na
+ * faixa que mais liga para ela (0,9 a 1,5 nas outras); 30% de todas as áreas, 6 pontos por semana
+ * em todas as faixas (24 pontos num mandato de quatro semanas). 10% da Saúde custa 0,7 ponto por
+ * semana na renda baixa. Em troca, 30% de tudo poupa perto de 44% da receita semanal da crise.
+ * Fora do modo crise não há pesquisa semanal: o custo é o serviço, o secretário e a imprensa.
  */
 export const FREEZE_OPINION_K = 2;
 

@@ -443,6 +443,8 @@ export const govPanelBlockSchema = z.discriminatedUnion('kind', [
     freeze_max_bps: dInt.optional(),
     freeze_target: panelLine(16).optional(),
     freeze_used: z.boolean().optional(),
+        // O congelamento custa aprovação (modo crise, que grava a pesquisa semanal); sem ele, não.
+        freeze_opinion: z.boolean().optional(),
     /** Total congelado na semana corrente e a semana em que o último decreto passa a valer (se ainda não vale). */
     frozen_total_cents: dInt.optional(),
     freeze_next_from: panelLine(16).optional(),

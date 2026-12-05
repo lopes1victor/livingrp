@@ -1029,6 +1029,7 @@ M.fiscal = {
                 freeze_max_bps = 3000,
                 freeze_target = '2026-W51',
                 freeze_used = false,
+                freeze_opinion = false,
                 frozen_total_cents = 115500,
             },
             {

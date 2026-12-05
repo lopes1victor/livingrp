@@ -469,7 +469,9 @@
       if (inp.unit === 'choice' && inp.choices) inp.choices.forEach(function (c) { if (String(c.value) === raw) shown = c.label; });
       else if (inp.unit === 'bps' && n !== null) shown = fmtBps(n);
       else if (inp.unit === 'cents' && n !== null) shown = fmtCents(n);
-      return { label: inp.label, display: shown === '' ? '(vazio)' : shown };
+      // O valor já aparece em % ou $: a dica de unidade do rótulo ("(centésimos de %; ...)") sai.
+      var label = (inp.unit === 'bps' || inp.unit === 'cents') ? String(inp.label || '').replace(/\s*\((?:centésimos de %|centavos)[^()]*\)\s*$/, '') : inp.label;
+      return { label: label || inp.label, display: shown === '' ? '(vazio)' : shown };
     }))];
   }
 
@@ -646,6 +648,13 @@
   function ofBps(base, bps) { return Math.trunc((base * bps) / 10000); }
   /** Congelado de uma área (a conta do motor: floor em dólar, nunca acima do gasto da área). */
   function frozenEst(base, bps) { return Math.min(base, Math.floor((base * bps) / 1000000) * 100); }
+  /** Custo real do contingenciamento no modo do servidor (a pesquisa semanal só roda no modo crise). */
+  function freezeCostText(b) {
+    var base = 'o secretário da área reclama e a imprensa pode cobrar; congelar a Segurança tira viaturas da rua e encolhe a escolta.';
+    return b && b.freeze_opinion
+      ? 'Custo: a aprovação cai a cada semana congelada, mais nas faixas de renda que dependem da área; ' + base
+      : 'Custo: ' + base + ' Sem a pesquisa semanal (fora do modo crise), a aprovação não muda.';
+  }
   /** Estado de partida do contingenciamento de uma área: o do último decreto (pendente ou em vigor). */
   function freezeStart(it) { return isNum(it.freeze_next_bps) ? it.freeze_next_bps : isNum(it.frozen_bps) ? it.frozen_bps : 0; }
   /**
@@ -1209,9 +1218,11 @@
       });
       what.push(parts.length ? 'Congela parte do gasto: ' + parts.join(', ') + '. Esse dinheiro não vai para outra área: fica no caixa do estado.' : 'Libera todo o gasto contingenciado: as áreas voltam a receber o que a lei manda.');
       if (bf) what.push('No caixa: ' + fmtUsd(total) + ' por semana deixam de ser gastos (' + fmtDelta(total - before, 'cents') + ' sobre o decreto em vigor).');
-      if (parts.length) what.push('Custo: a aprovação cai a cada semana congelada, mais nas faixas de renda que dependem da área; o secretário reclama e a imprensa pode cobrar.');
+      if (parts.length) what.push(freezeCostText(bf));
+      if (bf && bf.freeze_opinion) what.push('A folha de pagamento não é contingenciada: o corte sai só das contas de fornecedor da área.');
       who = 'Efeito direto, sem votação: vale a partir de ' + ((bf && bf.freeze_target) || 'a semana seguinte') + '.';
-      back = 'Só um contingenciamento por semana. Um novo decreto pode descongelar tudo ou em parte; metade da aprovação perdida volta aos poucos depois disso.';
+      back = 'Só um contingenciamento por semana. Um novo decreto pode descongelar tudo ou em parte' +
+        (bf && bf.freeze_opinion ? '; metade da aprovação perdida volta aos poucos depois disso.' : '.');
     } else if (a.action === 'bill.sanction') {
       what.push('O projeto ' + a.bill + ' vira lei e vale na semana seguinte.');
       who = 'Decisão sua, final.'; back = 'Não pode ser desfeito: depois de sancionado, só outra lei muda.';
@@ -1476,11 +1487,13 @@
   function freezeEditor(vm, b, ctx) {
     var a = isNum(b.freeze) ? actionByIndex(b.freeze) : null;
     if (a) ctx.handled[a.index] = true;
-    var max = isNum(b.freeze_max_bps) ? b.freeze_max_bps : 3000;
+    var max = isNum(b.freeze_max_bps) && b.freeze_max_bps > 0 ? b.freeze_max_bps : 0;
+    if (!max) return h('div', { class: 'gov-note', text: 'Contingenciamento desligado neste servidor.' });
     var items = arr(b.items), edits = state.freezeEdits, changed = false, vals = {};
     var totalNew = 0, totalStart = 0, totalBase = 0;
     var blocked = !a ? 'Só o governador em exercício contingencia o gasto.' : b.freeze_used ? 'Já existe um contingenciamento para ' + (b.freeze_target || 'a próxima semana') + ' (um decreto por semana).' : null;
-    var segN = Math.max(1, Math.min(10, Math.ceil(max / SEGMENT_BPS)));
+    // Sempre 10 segmentos (como o decreto de fatias), cada um de max/10: a barra ocupa a coluna toda.
+    var segN = 10, segStep = max / segN;
     var rows = items.map(function (it, i) {
       var color = own(AREA_COLORS, it.key) || SERIES_COLORS[i % SERIES_COLORS.length];
       var base = isNum(it.freeze_base_cents) ? it.freeze_base_cents : it.cents;
@@ -1494,9 +1507,8 @@
       var segs = [];
       for (var k = 1; k <= segN; k++) {
         (function (k) {
-          var step = max / segN;
-          var fill = clamp((val - (k - 1) * step) / step, 0, 1);
-          var target = Math.round(k * step);
+          var fill = clamp((val - (k - 1) * segStep) / segStep, 0, 1);
+          var target = Math.round(k * segStep);
           segs.push(h('button', { class: 'gov-seg-cell', disabled: !!blocked, 'data-tip': 'Congelar ' + fmtBps(target), onclick: function () { set(val === target ? 0 : target); } }, [
             h('i', { style: 'width:' + fill * 100 + '%;background:' + color }),
           ]));
@@ -1524,15 +1536,14 @@
     var delta = totalNew - totalStart;
     var anyNow = items.some(function (it) { return freezeStart(it) > 0; });
     return h('div', { class: 'gov-stack' }, [
-      h('div', { class: 'gov-meta', text: 'Decreto de contingenciamento: congela até ' + fmtBps(max) + ' do gasto de cada área. O dinheiro fica no caixa (não vai para outra área); vale de ' + (b.freeze_target || 'a próxima semana') + '. Cada segmento = ' + fmtBps(Math.round(max / segN)) + '.' }),
+      h('div', { class: 'gov-meta', text: 'Decreto de contingenciamento: congela até ' + fmtBps(max) + ' do gasto de cada área. O dinheiro fica no caixa (não vai para outra área); vale de ' + (b.freeze_target || 'a próxima semana') + '. Cada segmento = ' + fmtBps(Math.round(segStep)) + (b.freeze_opinion ? '; a folha não é contingenciada (o corte sai das contas de fornecedor).' : '.') }),
       h('div', {}, rows),
       h('div', { class: 'gov-tax-foot' }, [
         h('div', {}, [h('span', { class: 'gov-meta', text: 'Fica no caixa ' }), h('b', { text: fmtUsd(totalNew) + '/sem.' }), changed ? h('span', { class: 'gov-delta ' + toneOf(delta, 'up'), text: ' ' + fmtDelta(delta, 'cents') }) : null]),
         h('div', {}, [h('span', { class: 'gov-meta', text: 'Gasto efetivo ' }), h('b', { text: fmtUsd(totalBase - totalNew) }), h('span', { class: 'gov-meta', text: ' de ' + fmtUsd(totalBase) })]),
       ]),
-      blocked ? h('div', { class: 'gov-note', text: blocked }) : h('div', { class: 'gov-note', text: isNum(b.frozen_total_cents) && b.frozen_total_cents > 0
-        ? 'Hoje ' + fmtUsd(b.frozen_total_cents) + ' por semana estão congelados. Cada semana com área congelada custa aprovação, mais nas faixas de renda que dependem dela; o secretário da área reclama e a imprensa pode cobrar.'
-        : 'Cortar não é de graça: cada semana com área congelada custa aprovação, mais nas faixas de renda que dependem dela; o secretário da área reclama e a imprensa pode cobrar.' }),
+      blocked ? h('div', { class: 'gov-note', text: blocked }) : h('div', { class: 'gov-note', text: (isNum(b.frozen_total_cents) && b.frozen_total_cents > 0
+        ? 'Hoje ' + fmtUsd(b.frozen_total_cents) + ' por semana estão congelados. ' : 'Cortar não é de graça. ') + freezeCostText(b) }),
       h('div', { class: 'gov-form-foot' }, [
         h('button', { class: 'gov-btn gov-btn-ghost', disabled: !Object.keys(edits).length, onclick: function () { state.freezeEdits = {}; render(); } }, ['Cancelar']),
         h('button', { class: 'gov-btn', disabled: !!blocked || !anyNow, onclick: function () {
@@ -1653,9 +1664,9 @@
       h('div', { class: 'gov-stack' }, [
         innerTabs('fiscal_tab', [
           { key: 'dir', label: 'Diretrizes (decreto)', build: function () { return decreeEditor(vm, b, ctx); } },
-          { key: 'cont', label: 'Contingenciar', build: function () { return freezeEditor(vm, b, ctx); } },
+          isNum(b.freeze_max_bps) && b.freeze_max_bps > 0 ? { key: 'cont', label: 'Contingenciar', build: function () { return freezeEditor(vm, b, ctx); } } : null,
           { key: 'lei', label: 'Legislação', build: function () { return budgetLawTable(b, ctx); } },
-        ], 'dir'),
+        ].filter(Boolean), 'dir'),
         rs ? seriesBlock(rs, { h: 170 }) : null,
       ]),
     ]));
