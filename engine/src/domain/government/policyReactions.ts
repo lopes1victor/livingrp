@@ -1,5 +1,6 @@
 import type { PoolClient } from '../../db.js';
-import { POLICY_EFFECTS, POLICY_MIN_IMPACT } from '../relations/consumer.js';
+import { DEFAULT_REL_CONFIG, type RelRules } from '../relations/config.js';
+import { POLICY_EFFECTS, POLICY_MIN_IMPACT, SOURCE_MAX_AGE_D } from '../relations/consumer.js';
 import type { PolicyEffect, PolicyMeasure, PolicyReaction, PolicyReactionsPort } from '../relations/politics.js';
 import { ensureNpcInterests, interestTermStates, type Interest } from './interests.js';
 import { freezeOf, NO_FREEZE, type FreezeBps } from './freeze.js';
@@ -20,9 +21,9 @@ import { applyEffects, billEffectsSchema, type FiscalState } from './vote.js';
  *   instante em que passa a valer. A mudança de cada área é medida contra o gasto da lei sem
  *   congelamento (a linha fiscal vigente na semana): congelar 30% e descongelar os mesmos 30% são
  *   ±30%, simétricos. Descongelar só COMPENSA (revisão do PR 120): o impacto positivo de um
- *   contingenciamento não passa do dano que os contingenciamentos já causaram à pessoa e ainda não
- *   foram compensados, em confiança (`freezeCompensationCap`). Congelar e descongelar fecha com a
- *   confiança em 0 ou abaixo, e a raiva do corte fica.
+ *   contingenciamento não passa do dano em confiança que os contingenciamentos do mesmo governador
+ *   ainda deixam na pessoa, já esfriado pela meia-vida da confiança (`freezeCompensationCap`).
+ *   Congelar e descongelar fecha com a confiança no repouso ou abaixo, e a raiva do corte fica.
  * - `bill:<id>:vetoed`: o veto, no instante do evento. O impacto é o I do projeto contra a linha
  *   fiscal vigente no veto, com o sinal trocado (quem ganharia com a lei perde com o veto).
  *
@@ -33,7 +34,11 @@ import { applyEffects, billEffectsSchema, type FiscalState } from './vote.js';
  * registrada com impacto 0, e o consumidor a marca `none` (R2): não volta à fila.
  */
 export class GovPolicyReactions implements PolicyReactionsPort {
-  constructor(private readonly o: Pick<GovOptions, 'worldSeed'>) {}
+  constructor(
+    private readonly o: Pick<GovOptions, 'worldSeed'>,
+    /** A meia-vida da confiança (a mesma do consumidor), para esfriar o dano no teto da compensação. */
+    private readonly rel: Pick<RelRules, 'trustHalfLifeD'> = DEFAULT_REL_CONFIG.rules,
+  ) {}
 
   async pending(client: PoolClient, at: Date, limit: number): Promise<{ causes: number; reactions: PolicyReaction[] }> {
     // Primeiro as causas pendentes (R3): sem medida na fila, nada de semear nem de ler os interesses.
@@ -73,8 +78,9 @@ export class GovPolicyReactions implements PolicyReactionsPort {
     const subjects = await politicalSubjects(client);
     if (subjects.size === 0) return { causes: 0, reactions: [] };
     const reactions: PolicyReaction[] = [];
-    // Dano e compensação de contingenciamentos por pessoa (o que já foi gravado, mais o deste lote).
-    const ledger = rows.some((r) => r.freeze_id) ? await freezeLedger(client) : new Map<string, FreezeLedger>();
+    // Dano e compensação de contingenciamentos por par (o que já foi gravado, mais o deste lote).
+    const ledger = rows.some((r) => r.freeze_id) ? await freezeLedger(client) : new Map<string, FreezeMark[]>();
+    const freshSince = at.getTime() - SOURCE_MAX_AGE_D * 86_400_000;
     for (const r of rows) {
       const when = new Date(r.at);
       const object = await governorAt(client, when);
@@ -93,14 +99,15 @@ export class GovPolicyReactions implements PolicyReactionsPort {
       for (const [subject, interests] of subjects) {
         if (subject === object) continue;
         let impact = states ? interestTermStates(states.before, states.after, interests) * (r.bill_id ? -1 : 1) : 0;
-        if (r.freeze_id) {
-          const l = ledger.get(subject) ?? { harm: 0, compensated: 0 };
-          ledger.set(subject, l);
-          if (impact > 0) impact = Math.min(impact, freezeCompensationCap(l));
-          // O consumidor grava harm/benefit com objeto e |I| no mínimo (a idade não entra aqui).
-          if (object && Math.abs(impact) >= POLICY_MIN_IMPACT) {
-            if (impact < 0) l.harm += -impact;
-            else l.compensated += impact;
+        if (r.freeze_id && object) {
+          const key = `${subject}:${object}`;
+          const marks = ledger.get(key) ?? [];
+          ledger.set(key, marks);
+          if (impact > 0) impact = Math.min(impact, freezeCompensationCap(marks, when.getTime(), this.rel.trustHalfLifeD));
+          // Só conta o que o consumidor vai gravar como harm ou benefit: |I| no mínimo e não velha
+          // demais (stale, R11: um congelamento velho no mesmo lote não paga um descongelamento novo).
+          if (Math.abs(impact) >= POLICY_MIN_IMPACT && when.getTime() >= freshSince) {
+            marks.push({ harm: impact < 0, impact: Math.abs(impact), t: when.getTime() });
           }
         }
         reactions.push({ cause: r.cause, measure, subject, object, impact: impact + 0, at: when });
@@ -186,32 +193,43 @@ export function withFreeze(state: FiscalState, delta: FreezeBps): FiscalState {
   return { ...state, shares_bps: shares };
 }
 
-/** Dano (|I| dos `harm`) e compensação (I dos `benefit`) de contingenciamentos de uma pessoa. */
-export interface FreezeLedger {
-  harm: number;
-  compensated: number;
+/** Um harm ou benefit de contingenciamento gravado no par: |I| e o instante (ms virtuais). */
+export interface FreezeMark {
+  harm: boolean;
+  impact: number;
+  t: number;
 }
 
 /**
- * Quanto um contingenciamento ainda pode dar de impacto positivo à pessoa: o dano em confiança
- * (|trust| de policy_harm × dano) menos o que já voltou (trust de policy_benefit × compensado),
- * convertido em impacto de benefit, para baixo. Assim a confiança ganha nunca passa da perdida,
- * mesmo congelando em passos e descongelando de uma vez, ou congelando abaixo do mínimo.
+ * Quanto um contingenciamento ainda pode dar de impacto positivo ao par no instante `atMs`: o dano em
+ * confiança (|trust| de policy_harm × |I|) menos o que já voltou (trust de policy_benefit × I), cada
+ * um esfriado pela meia-vida da confiança desde quando foi gravado (R12: a confiança volta sozinha
+ * ao repouso, e a compensação só cobre o que ainda falta), convertido em impacto de benefit, para
+ * baixo. Assim a confiança nunca passa do repouso pelo vaivém: nem congelando em passos e
+ * descongelando de uma vez, nem congelando abaixo do mínimo, nem esperando semanas para descongelar.
  */
-export function freezeCompensationCap(l: FreezeLedger): number {
-  const lost = -POLICY_EFFECTS.policy_harm.trust * l.harm;
-  const back = POLICY_EFFECTS.policy_benefit.trust * l.compensated;
-  return Math.max(0, Math.floor((lost - back) / POLICY_EFFECTS.policy_benefit.trust));
+export function freezeCompensationCap(marks: readonly FreezeMark[], atMs: number, trustHalfLifeD: number): number {
+  const h = trustHalfLifeD * 86_400_000;
+  let owed = 0;
+  for (const m of marks) {
+    const left = Math.pow(2, -Math.max(0, atMs - m.t) / h);
+    owed += (m.harm ? -POLICY_EFFECTS.policy_harm.trust : -POLICY_EFFECTS.policy_benefit.trust) * m.impact * left;
+  }
+  return Math.max(0, Math.floor(owed / POLICY_EFFECTS.policy_benefit.trust));
 }
 
-async function freezeLedger(client: Pick<PoolClient, 'query'>): Promise<Map<string, FreezeLedger>> {
-  const { rows } = await client.query<{ subject_id: string; harm: string; compensated: string }>(
-    `SELECT subject_id,
-            coalesce(sum(-impact) FILTER (WHERE effect = 'harm'), 0) AS harm,
-            coalesce(sum(impact) FILTER (WHERE effect = 'benefit'), 0) AS compensated
-       FROM gov_policy_reactions WHERE cause LIKE 'freeze:%' GROUP BY subject_id`,
+async function freezeLedger(client: Pick<PoolClient, 'query'>): Promise<Map<string, FreezeMark[]>> {
+  const { rows } = await client.query<{ subject_id: string; object_id: string; effect: string; impact: number; virtual_time: Date }>(
+    `SELECT subject_id, object_id, effect, impact, virtual_time FROM gov_policy_reactions
+      WHERE cause LIKE 'freeze:%' AND effect IN ('harm', 'benefit') AND object_id IS NOT NULL
+      ORDER BY virtual_time, cause`,
   );
-  return new Map(rows.map((r) => [r.subject_id, { harm: Number(r.harm), compensated: Number(r.compensated) }]));
+  const out = new Map<string, FreezeMark[]>();
+  for (const r of rows) {
+    const key = `${r.subject_id}:${r.object_id}`;
+    out.set(key, [...(out.get(key) ?? []), { harm: r.effect === 'harm', impact: Math.abs(r.impact), t: new Date(r.virtual_time).getTime() }]);
+  }
+  return out;
 }
 
 /** O decreto de contingenciamento `id`: a lei vigente na semana dele, antes e depois da mudança de congelamento. */

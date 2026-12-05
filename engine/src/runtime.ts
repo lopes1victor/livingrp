@@ -519,7 +519,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     cfg: relations,
     now: (c) => clock.peek(c),
     logger,
-    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts) } : {}),
+    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts, relations.rules) } : {}),
   });
   relationsConsumer.start();
 
