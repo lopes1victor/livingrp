@@ -527,3 +527,34 @@ details.gov-details summary { cursor: pointer; color: var(--muted); font-size: 1
 .gov-kpi > .gov-spark { margin-top: auto; }
 .gov-hemi { overflow: visible; }
 .gov-seats-wide .gov-hemi { max-height: 190px; }
+
+/* Notícias (news.js; capacidade press_feed): jornal sóbrio, com a mesma paleta do gabinete. */
+#news-root {
+  position: fixed; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  background: radial-gradient(ellipse at center, rgba(5, 7, 10, 0.55), rgba(5, 7, 10, 0.82));
+}
+.news-window {
+  width: min(860px, 92vw); height: min(880px, 88vh);
+  display: flex; flex-direction: column;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6); overflow: hidden;
+}
+.news-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 18px 24px; border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.news-header h1 { margin: 0; font-size: 22px; letter-spacing: 0.02em; }
+.news-sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.news-error { margin: 12px 24px 0; padding: 10px 12px; border-radius: var(--radius); background: var(--bad-soft); color: var(--bad); font-size: 13px; }
+.news-list { flex: 1; overflow-y: auto; padding: 16px 24px; display: flex; flex-direction: column; gap: 12px; }
+.news-card { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+.news-tone-favorable { border-left-color: var(--ok); }
+.news-tone-critical { border-left-color: var(--bad); }
+.news-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.news-outlet { color: var(--accent); font-weight: 600; }
+.news-tone { color: var(--faint); font-style: italic; }
+.news-headline { margin: 0 0 6px; font-size: 17px; line-height: 1.3; }
+.news-body { margin: 0; color: var(--text); font-size: 14px; line-height: 1.5; }
+.news-footer { display: flex; justify-content: center; align-items: center; padding: 12px 24px; border-top: 1px solid var(--line); }
+.news-empty { color: var(--muted); font-size: 13px; }

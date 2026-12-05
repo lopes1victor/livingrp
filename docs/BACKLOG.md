@@ -189,6 +189,8 @@ Fase 3 (F3-01..09), Fase 4 (F4-01..09), Fase 5 (F5-01..11), Fase 6 (F6-01..06), 
 
 ## Pendências registradas
 
+- **Imprensa (F5-09, revisão do #135, R8): pesquisa semanal fora da crise.** O efeito da prisão do governador (`press_articles.approval_pts`) só entra na pesquisa no fechamento da crise, o único escritor semanal de `opinion_snapshots`. Fora da crise o termo fica parado nas matérias até a próxima pesquisa. Falta a pesquisa semanal fora da crise (ADR 0011 §7), que deve somar o mesmo termo `public_facts` (ADR 0016 §2.5).
+
 - **Expressividade do NPC (feat/expressividade-npc), a conferir em jogo:** os nomes de gestos (`gestures@m|f@standing@casual`), rostos (`mood_*_1`), braços cruzados e jeitos de andar são cadeias de preferência: o aplicador usa o primeiro que existir e pula o resto em silêncio. O primeiro teste ao vivo deve dizer quais caem no fallback. Jeito de andar só no masculino (sem clipset feminino garantido). Base do reconhecimento na rua e dos seguranças (`exports.lw_bridge:react` e `server/expression.lua`).
 
 - **Consequências da morte de NPC (F3-03, revisão do #45; documento §6.2):** hoje a morte só muda o status e o livro demográfico, encerra os contratos (`death`) e cancela as cobranças ainda não entregues. Ficam pendentes:
