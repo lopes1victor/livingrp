@@ -51,5 +51,6 @@ files {
     'modules/physical/door.lua', -- segurança abre a porta do carro oficial (client/physical/main.lua)
     'html/index.html',
     'html/style.css',
+    'html/tax_estimate.js',
     'html/app.js',
 }

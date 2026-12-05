@@ -7,7 +7,7 @@ import { weekByPeriod } from './weeks.js';
  * Conferência semanal E1–E5 (ADR 0008 §9), num retrato REPEATABLE READ READ ONLY aberto pelo
  * chamador. Só registra: divergência vira economy_checks.ok = false e system_alerts.
  *
- *  E1 emissão com tick: só nas famílias econ:wage:/econ:endow: e gov:cohort_tax: (ADR 0011 §6.4;
+ *  E1 emissão com tick: só nas famílias econ:wage:/econ:endow:, gov:cohort_tax: e gov:bond: (ADR 0011 §6.4, 0047;
  *     o banco já recusa o resto);
  *  E2 para TODO período abstrato que terminou na semana (de NPC contado no fim do período):
  *     pago (econ:wage:<occ>:<n>) + atraso criado na semana = salário do período; e nenhum
@@ -60,7 +60,7 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
       `SELECT DISTINCT x.idempotency_key FROM ledger_transactions x
          JOIN ledger_entries e ON e.transaction_id = x.id JOIN accounts a ON a.id = e.account_id AND a.code = 'sys:world'
         WHERE e.amount_cents < 0 AND x.caused_by LIKE 'tick:%' AND x.virtual_time >= $1 AND x.virtual_time < $2
-          AND x.idempotency_key !~ '^econ:(wage|endow):\\S' AND x.idempotency_key !~ '^gov:cohort_tax:\\S'`,
+          AND x.idempotency_key !~ '^econ:(wage|endow):\\S' AND x.idempotency_key !~ '^gov:(cohort_tax|bond):\\S'`,
       [w.start, w.end],
     )
   ).rows.map((r) => r.idempotency_key);
@@ -168,14 +168,15 @@ export async function computeEconomyCheck(client: Pick<PoolClient, 'query'>, per
 
   const flows = (
     await client.query<{ delta: string; issued: string; qbox: string; sunk: string; endowment: string; taxes: string }>(
-      // ADR 0011 §6.4: a receita das coortes (gov:cohort_tax:) e o gasto do estado (gov:spend:) não
+      // ADR 0011 §6.4: a receita das coortes (gov:cohort_tax:) e o gasto do estado (gov:spend:; no estado
+      // quebrado, gov:pay:/gov:interest:/gov:bond:/gov:opening:, migração 0047) não
       // tocam conta de NPC e ficam fora do emitido e do absorvido (wtx). Os impostos que as contas de
       // NPC pagam ao tesouro (gov:tax:) são um termo próprio; como o emitido e o absorvido, somam
       // também as contas congeladas, e essa parte cancela com o Δcongelado.
       `WITH npc AS (${NPC_ACCOUNTS}),
             tx AS (SELECT x.id FROM ledger_transactions x WHERE x.virtual_time >= $1 AND x.virtual_time < $2),
             wtx AS (SELECT x.id FROM ledger_transactions x WHERE x.virtual_time >= $1 AND x.virtual_time < $2
-                       AND x.idempotency_key !~ '^gov:(cohort_tax|spend):'),
+                       AND x.idempotency_key !~ '^gov:(cohort_tax|spend|pay|interest|bond|opening):'),
             gtx AS (SELECT x.id FROM ledger_transactions x WHERE x.virtual_time >= $1 AND x.virtual_time < $2
                        AND x.idempotency_key ~ '^gov:tax:(income|consumption):')
        SELECT

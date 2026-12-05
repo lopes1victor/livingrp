@@ -34,9 +34,10 @@ export const WORLD_ISSUE_CAUSE_PREFIXES = ['seed:', 'tick:', 'admin:'] as const;
 /**
  * Famílias de idempotency_key que podem emitir em 'sys:world' com causa 'tick:' (lista fechada,
  * ADR 0008 §2.1; espelha lw_world_tick_issue_key_allowed da 0023 e da 0033). Nova família só por
- * ADR: o ADR 0011 acrescentou a receita das coortes (gov:cohort_tax:).
+ * ADR: o ADR 0011 acrescentou a receita das coortes (gov:cohort_tax:); a 0047 (estado quebrado,
+ * flag LW_GOV_FISCAL_CRISIS) acrescentou a emissão de títulos da dívida (gov:bond:).
  */
-export const WORLD_TICK_ISSUE_KEY_RE = /^(?:econ:(?:wage|endow)|gov:cohort_tax):\S/;
+export const WORLD_TICK_ISSUE_KEY_RE = /^(?:econ:(?:wage|endow)|gov:(?:cohort_tax|bond)):\S/;
 
 /** caused_by no formato '<tipo>:<id>' (ver convenções da 0001). */
 export const causedBySchema = z

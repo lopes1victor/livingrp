@@ -270,7 +270,7 @@ export async function issueFromWorld(db: Db, input: WorldMovementInput): Promise
   }
   if (m.caused_by.startsWith('tick:') && !WORLD_TICK_ISSUE_KEY_RE.test(m.idempotency_key)) {
     throw new LedgerValidationError(
-      `ledger: emissão com tick: só para as famílias econ:wage:/econ:endow:/gov:cohort_tax: (chave '${m.idempotency_key}')`,
+      `ledger: emissão com tick: só para as famílias econ:wage:/econ:endow:/gov:cohort_tax:/gov:bond: (chave '${m.idempotency_key}')`,
     );
   }
   return postTransactionInternal(
