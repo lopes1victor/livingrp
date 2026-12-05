@@ -184,6 +184,7 @@ describe('server/talk.lua com pedestre ambiente (natives falsas)', function()
     local function install(opts)
         opts = opts or {}
         local log, net, timers = {}, {}, {}
+        local clock = { t = 0 }
         local peds = { [100] = vec(0, 0, 0), [101] = vec(30, 0, 0), [102] = vec(100, 0, 0), [10] = vec(1, 0, 0), [11] = vec(2, 0, 0) }
         local players = { ['5'] = 100, ['6'] = 101, ['7'] = 102 }
         local groups = { [10] = hash('ANIMAL'), [11] = hash('CIVMALE') }
@@ -191,13 +192,15 @@ describe('server/talk.lua com pedestre ambiente (natives falsas)', function()
         local natives = {
             GetConvarInt = function(name, d) if name == 'lw_talk_enabled' or name == 'lw_talk_ambient_enabled' then return 1 end return d end,
             GetConvar = function(_, d) return d end,
-            GetGameTimer = function() return 0 end,
+            GetGameTimer = function() return clock.t end,
             RegisterNetEvent = function(name, fn) net[name] = fn end,
             AddEventHandler = function() end,
             TriggerClientEvent = function(name, src, ...) log[#log + 1] = { name, src, ... } end,
             GetPlayerPed = function(id) return players[tostring(id)] end,
             GetEntityHeading = function() return 0.0 end,
             GetPlayers = function() return { '5', '6', '7' } end,
+            GetPlayerRoutingBucket = function(id) return (opts.buckets or {})[tostring(id)] or 0 end,
+            GetEntityRoutingBucket = function(e) return (opts.buckets or {})[e] or 0 end,
             DoesEntityExist = function(e) return peds[e] ~= nil end,
             GetEntityCoords = function(e) return peds[e] end,
             GetAllPeds = function() return { 100, 101, 102, 10, 11 } end,
@@ -223,6 +226,7 @@ describe('server/talk.lua com pedestre ambiente (natives falsas)', function()
         Talk.start({
             http = { request = function(_, method, path, body)
                 requests[#requests + 1] = { path = path, body = body }
+                if opts.on_request then local st, rs = opts.on_request(#requests) if st then return st, rs end end
                 return 200, opts.reply or { say = true, line = 'Tá calor, né?', tone = 'neutro', dialogue_id = 'seed:x', step = 0, steps = 3, done = false, recognized = false, quirk = 'shy' }
             end },
             emit = function() end,
@@ -235,7 +239,7 @@ describe('server/talk.lua com pedestre ambiente (natives falsas)', function()
             for k in pairs(natives) do _G[k] = saved[k] end
             package.loaded['server.expression'] = prev
         end
-        return { log = log, net = net, timers = timers, requests = requests, peds = peds,
+        return { log = log, net = net, clock = clock, timers = timers, requests = requests, peds = peds,
             of = function(name) local o = {} for _, c in ipairs(log) do if c[1] == name then o[#o + 1] = c end end return o end }
     end
 
@@ -264,6 +268,60 @@ describe('server/talk.lua com pedestre ambiente (natives falsas)', function()
         env.net['lw_bridge:talk:open']()
         assert.are.equal(0, #env.of('lw_bridge:talk:prompt'))
         assert.is_truthy(env.of('notify')[1])
+    end)
+
+    it('R1: dialogue_unknown esquece o par; a próxima fala abre um diálogo novo (sem ficar mudo)', function()
+        local env = install({ on_request = function(n) if n == 2 then return 200, { say = false, reason = 'dialogue_unknown' } end end })
+        env.net['lw_bridge:talk:open']()
+        env.net['lw_bridge:talk:say'](env.of('lw_bridge:talk:prompt')[1][3], 'oi')
+        env.timers[1].fn() -- encadeamento: o motor responde dialogue_unknown
+        assert.are.equal(2, #env.requests)
+        env.clock.t = env.clock.t + 5000
+        env.net['lw_bridge:talk:open']()
+        env.net['lw_bridge:talk:say'](env.of('lw_bridge:talk:prompt')[2][3], 'oi de novo')
+        assert.is_nil(env.requests[3].body.dialogue)
+    end)
+
+    it('R2: encadeamento e resposta do jogador em voo não geram duas requisições com o mesmo passo', function()
+        local env
+        env = install({ on_request = function(n)
+            if n == 2 then env.timers[1].fn() end -- durante o pedido do passo 1, o timer dispara de novo
+        end })
+        env.net['lw_bridge:talk:open']()
+        env.net['lw_bridge:talk:say'](env.of('lw_bridge:talk:prompt')[1][3], 'oi')
+        env.timers[1].fn()
+        assert.are.equal(2, #env.requests) -- o segundo disparo foi descartado
+        local steps = 0
+        for _, c in ipairs(env.of('lw_bridge:talk:say')) do if c[2] == 5 then steps = steps + 1 end end
+        assert.are.equal(2, steps) -- uma legenda por fala, sem duplicar
+    end)
+
+    it('R3: trava 404 e rate_limited não abrem a caixa muda: o ped dispensa na hora', function()
+        local env = install({ on_request = function() return 404, nil end })
+        env.net['lw_bridge:talk:open']()
+        env.net['lw_bridge:talk:say'](env.of('lw_bridge:talk:prompt')[1][3], 'oi')
+        env.clock.t = env.clock.t + 5000
+        env.net['lw_bridge:talk:open']()
+        assert.are.equal(1, #env.of('lw_bridge:talk:prompt')) -- a segunda abertura não abriu caixa
+        assert.is_truthy(env.of('notify')[2])
+        local env2 = install({ on_request = function() return 200, { say = false, reason = 'rate_limited', retry_after_s = 30 } end })
+        env2.net['lw_bridge:talk:open']()
+        env2.net['lw_bridge:talk:say'](env2.of('lw_bridge:talk:prompt')[1][3], 'oi')
+        env2.clock.t = env2.clock.t + 5000
+        env2.net['lw_bridge:talk:open']()
+        assert.are.equal(1, #env2.of('lw_bridge:talk:prompt'))
+    end)
+
+    it('R4: a legenda só vai a quem está no mesmo routing bucket do ped; ped de outro bucket nem é candidato', function()
+        local env = install({ buckets = { ['6'] = 7, [11] = 0 } }) -- jogador 6 está em outro bucket
+        env.net['lw_bridge:talk:open']()
+        env.net['lw_bridge:talk:say'](env.of('lw_bridge:talk:prompt')[1][3], 'oi')
+        local to = {}
+        for _, c in ipairs(env.of('lw_bridge:talk:say')) do to[#to + 1] = c[2] end
+        assert.are.same({ 5 }, to)
+        local env2 = install({ buckets = { [11] = 3 } }) -- o único ped humano está em outro bucket
+        env2.net['lw_bridge:talk:open']()
+        assert.are.equal(0, #env2.of('lw_bridge:talk:prompt'))
     end)
 
     it('a fala seguinte (jogador ou silêncio) continua o mesmo diálogo com o estado devolvido pelo motor', function()

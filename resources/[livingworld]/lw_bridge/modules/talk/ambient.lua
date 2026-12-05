@@ -115,7 +115,22 @@ M.Convos = Convos
 
 local function ck(src, net) return tostring(src) .. ':' .. tostring(net) end
 
-function Convos.new(ttl_ms) return setmetatable({ ttl = ttl_ms or M.CONVO_TTL_MS, by_key = {}, ver = 0 }, Convos) end
+function Convos.new(ttl_ms) return setmetatable({ ttl = ttl_ms or M.CONVO_TTL_MS, by_key = {}, busy = {}, ver = 0 }, Convos) end
+
+M.BUSY_MAX_MS = 15000 -- pedido em voo além disto (motor travado) deixa de bloquear o par
+
+---Marca o par como "pedido em voo" ANTES do HTTP. false = já há um pedido em voo: descarte o segundo disparo
+---(o encadeamento automático e a resposta do jogador não geram duas falas com o mesmo passo).
+function Convos:try_begin(src, net, now_ms)
+    local k = ck(src, net)
+    local at = self.busy[k]
+    if at and now_ms - at < M.BUSY_MAX_MS then return false end
+    self.busy[k] = now_ms
+    return true
+end
+
+---Fim do pedido em voo (qualquer desfecho).
+function Convos:finish(src, net) self.busy[ck(src, net)] = nil end
 
 ---Guarda o estado depois de uma fala. Diálogo terminado limpa. Devolve a versão (para o encadeamento).
 function Convos:record(src, net, reply, now_ms)
@@ -124,6 +139,7 @@ function Convos:record(src, net, reply, now_ms)
         self.by_key[k] = nil
         return nil
     end
+    self:prune(now_ms)
     self.ver = self.ver + 1
     self.by_key[k] = {
         id = reply.dialogue_id, step = reply.step + 1, recognized = reply.recognized, quirk = reply.quirk,
@@ -149,10 +165,21 @@ end
 function Convos:chain_valid(src, net, ver) local s = self.by_key[ck(src, net)]; return s ~= nil and s.ver == ver end
 function Convos:forget(src, net) self.by_key[ck(src, net)] = nil end
 
+---Poda os diálogos vencidos (chamada a cada fala registrada).
+function Convos:prune(now_ms)
+    for k, s in pairs(self.by_key) do
+        if now_ms > s.expires then self.by_key[k] = nil end
+    end
+end
+
 ---Jogador saiu: apaga todos os diálogos dele.
 function Convos:forget_player(src)
+    local prefix = tostring(src) .. ':'
     for k, s in pairs(self.by_key) do
         if s.src == src then self.by_key[k] = nil end
+    end
+    for k in pairs(self.busy) do
+        if k:sub(1, #prefix) == prefix then self.busy[k] = nil end
     end
 end
 

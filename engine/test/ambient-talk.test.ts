@@ -204,6 +204,19 @@ describe('banco de diálogos (semente)', () => {
     expect(fill('{projeto}', c, { topic: 'enacted' })).toBe('E1');
   });
 
+  it('R5: o título do projeto não é interpretado ($&) e é encurtado para a fala caber nos 300 bytes da ponte', () => {
+    const c = ctx({ voting: "Imposto $& do $' e $` " + 'x'.repeat(200), enacted: 'Lei $& da Moradia' });
+    expect(fill('Viu "{projeto}"?', c, { topic: 'enacted' })).toBe('Viu "Lei $& da Moradia"?');
+    for (const d of SEED_DIALOGUES) {
+      for (const l of d.lines) {
+        const t = fill(l.text, c, d);
+        expect(Buffer.byteLength(t), d.key).toBeLessThan(300);
+        if (d.topic === 'voting') expect(t).not.toMatch(/x{61}/);
+      }
+    }
+    expect(fill('{projeto}', ctx({ voting: 'Reforma 🚗'.repeat(30) }), { topic: 'voting' }).endsWith('...')).toBe(true);
+  });
+
   it('textos renderizados são limpos em qualquer hora, dia e região (sem "em aqui", maiúscula no meio, ".." etc.)', () => {
     const bad: [RegExp, string][] = [
       [/[{}]/, 'lacuna aberta'], [/\bem aqui\b|\bem o\b|\bem a\b/i, 'preposição errada'], [/\b(o|a|um|uma) (à|de) /i, 'artigo + advérbio'],

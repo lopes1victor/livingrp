@@ -117,9 +117,10 @@ function M.start(deps)
         local me_ped = GetPlayerPed(src)
         if not me_ped or me_ped == 0 then return nil end
         local me = GetEntityCoords(me_ped)
+        local bucket = GetPlayerRoutingBucket(src)
         local cands = {}
         for _, ped in ipairs(GetAllPeds()) do
-            if ped ~= me_ped and DoesEntityExist(ped) then
+            if ped ~= me_ped and DoesEntityExist(ped) and GetEntityRoutingBucket(ped) == bucket then
                 local d = #(GetEntityCoords(ped) - me)
                 if d <= range_m then
                     local pop = GetEntityPopulationType(ped)
@@ -148,10 +149,12 @@ function M.start(deps)
             duration_ms = plan.total_ms + Expression.TAIL_MS, talking = true, captioned = 'all',
         }) or false
         local c = GetEntityCoords(ped)
+        local bucket = GetEntityRoutingBucket(ped)
         local players = {}
         for _, id in ipairs(GetPlayers()) do
             local pped = GetPlayerPed(id)
-            if pped and pped ~= 0 and DoesEntityExist(pped) then
+            -- Só no mesmo routing bucket do ped (como server/physical/main.lua).
+            if pped and pped ~= 0 and DoesEntityExist(pped) and GetPlayerRoutingBucket(id) == bucket then
                 local pc = GetEntityCoords(pped)
                 players[#players + 1] = { src = tonumber(id), coords = { x = pc.x, y = pc.y, z = pc.z } }
             end
@@ -177,18 +180,31 @@ function M.start(deps)
         end
         local citizenid = deps.get_citizenid(src)
         if not citizenid or GetGameTimer() < (ambient_hold[src] or 0) then return end
+        -- Um pedido por vez por par jogador + ped: o encadeamento automático e a resposta do jogador não
+        -- saem juntos com o mesmo passo (o segundo disparo é descartado).
+        if not convos:try_begin(src, net, GetGameTimer()) then return end
         local body = { citizenid = citizenid, coords = me, text = text }
         body.dialogue = convos:next_ref(src, net, GetGameTimer())
         CreateThread(function()
             local status, resp = deps.http:request('POST', '/v1/bridge/ambient-talk', body, { timeout_ms = Ambient.HTTP_TIMEOUT_MS })
+            convos:finish(src, net)
             local hold = Ambient.hold_for(status)
             if hold > 0 then ambient_hold[src] = GetGameTimer() + hold end
             if status ~= 200 then
                 if not chained then notify(src, 'A pessoa não quer conversar agora.') end
                 return
             end
-            local reply = Ambient.parse_reply(resp)
-            if not reply or not DoesEntityExist(ped) then return end
+            local reply, why = Ambient.parse_reply(resp)
+            if not reply then
+                if why == 'dialogue_unknown' then
+                    convos:forget(src, net) -- a próxima fala abre um diálogo novo (nada de ped mudo até o TTL)
+                elseif why == 'rate_limited' then
+                    ambient_hold[src] = GetGameTimer() + math.max(1, math.floor(tonumber(type(resp) == 'table' and resp.retry_after_s) or 5)) * 1000
+                    if not chained then notify(src, 'A pessoa não quer conversar agora.') end
+                end
+                return
+            end
+            if not DoesEntityExist(ped) then return end
             local plan = present_ambient(src, net, reply, ped)
             local ver = convos:record(src, net, reply, GetGameTimer())
             if ver then
@@ -203,6 +219,15 @@ function M.start(deps)
 
     ---Reserva: sem NPC materializado, abre a conversa com o pedestre ambiente mais perto (false = nenhum).
     local function open_ambient(src)
+        if not ambient_on then return false end
+        -- Motor sem a capacidade (404/401) ou limite de falas: nada de caixa de texto muda; o ped dispensa na hora.
+        if GetGameTimer() < (ambient_hold[src] or 0) then
+            if ambient_target(src) then
+                notify(src, 'A pessoa não quer conversar agora.')
+                return true
+            end
+            return false
+        end
         local amb = ambient_target(src)
         if not amb then return false end
         local token = sessions:open(src, Ambient.key(amb.net), GetGameTimer())

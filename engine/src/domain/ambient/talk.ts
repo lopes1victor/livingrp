@@ -81,17 +81,24 @@ const turnoOf = (h: number) => (h >= 5 && h < 12 ? 'hoje de manhã' : h >= 12 &&
 const BRUSH: Record<Quirk, number> = { talkative: 0.04, curt: 0.3, funny: 0.08, grumpy: 0.22, shy: 0.18 };
 const BRUSH_LINES = ['Tô com pressa, desculpa.', 'Agora não dá, tô atrasado.', 'Foi mal, tenho que correr.', 'Ih, tô sem tempo.', 'Depois a gente conversa.', 'Hoje não, tô cheio de coisa pra fazer.', 'Desculpa, tô esperando uma ligação.'];
 
+/** Título do projeto/lei na fala: no máximo 60 caracteres, para a fala caber no limite da ponte (300 bytes). */
+export const TITLE_MAX_CHARS = 60;
+function shortTitle(t: string | null | undefined): string {
+  const chars = Array.from((t ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim());
+  return chars.length <= TITLE_MAX_CHARS ? chars.join('') : chars.slice(0, TITLE_MAX_CHARS - 3).join('').trimEnd() + '...';
+}
+
 /** Preenche as lacunas de uma fala do diálogo `d` (o {projeto} segue o tópico: votação ou lei sancionada). */
 export function fill(text: string, c: AmbientContext, d: Pick<Dialogue, 'topic'>): string {
   const saud = greetingOf(c.at);
-  const projeto = d.topic === 'voting' ? c.voting : d.topic === 'enacted' ? c.enacted : '';
+  const projeto = shortTitle(d.topic === 'voting' ? c.voting : d.topic === 'enacted' ? c.enacted : '');
   return text
     .replace(/{saud_min}/g, saud.toLowerCase())
     .replace(/{saud}/g, saud)
     .replace(/{na_regiao}/g, IN_REGION[c.region] ?? 'por aqui')
     .replace(/{turno}/g, turnoOf(c.at.getUTCHours()))
     .replace(/{dia}/g, WEEKDAY[c.at.getUTCDay()]!)
-    .replace(/{projeto}/g, projeto ?? '');
+    .replace(/{projeto}/g, () => projeto); // função: o título não é interpretado ($&, $', $`)
 }
 
 /** Sorteia o diálogo: humor pela aprovação; intenção casa primeiro, depois "any"; tópico só com o fato. */

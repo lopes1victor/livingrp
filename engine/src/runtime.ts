@@ -271,15 +271,15 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       new GovPress({ cfg: { enabled: true, intervalS: config.LW_GOV_PRESS_INTERVAL_S }, logger }).register(tickRegistry);
     }
   }
-  // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
-  // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade
-  // `recognition` na ponte, as rotas não existem e o boot grava gov.recognition_unsupported.
   // Fala de pedestre ambiente (capacidade `ambient_talk`): roteiro sorteado do banco street_dialogues, sem IA.
   let ambient: AmbientDeps | undefined;
   if (config.LW_BRIDGE_CAPABILITIES.includes('ambient_talk')) {
     await ensureSeedDialogues(pool);
     ambient = { pool, regionOf, virtualNow: () => clock.peek(pool) };
   }
+  // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
+  // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade
+  // `recognition` na ponte, as rotas não existem e o boot grava gov.recognition_unsupported.
   let recognition: RecognitionDeps | undefined;
   if (config.LW_STREET_RECOGNITION_ENABLED && !config.LW_GOV_ENABLED) {
     logger.warn('reconhecimento: LW_STREET_RECOGNITION_ENABLED exige LW_GOV_ENABLED; desligado');
