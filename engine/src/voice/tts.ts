@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Logger } from 'pino';
 import type { PiperPool } from './piper.js';
-import { audioId, piperVoiceFor, sexOf, speakerKey, spokenText, voiceFor, type PiperVoice, type Sex, type Speaker, type VoiceChoice } from './voices.js';
+import { audioId, liveFallbackFor, sexOf, speakerKey, spokenText, voiceFor, type PiperVoice, type Sex, type Speaker, type VoiceChoice } from './voices.js';
 import { wavInfo } from './wav.js';
 
 /**
@@ -12,8 +12,8 @@ import { wavInfo } from './wav.js';
  *  2. cache em disco (falas já sintetizadas, pelo hash de voz + texto);
  *  3. síntese na hora pelo Piper persistente (só vozes Piper; o Kokoro é lento demais na CPU).
  *
- * Mulher fala com a Dora (Kokoro) quando a fala existe pré-gerada; senão, conforme
- * LW_VOICE_FEMALE_FALLBACK: 'none' (só legenda) ou 'piper' (uma voz Piper fixa).
+ * Voz do Kokoro (Dora, Alex, Santa) só pré-gerada ou em cache; senão, homem fala com o Faber (o
+ * padrão do tempo real) e mulher conforme LW_VOICE_FEMALE_FALLBACK: 'none' (só legenda) ou 'piper'.
  */
 
 /** Fala mais longa que isso não vira áudio (legenda só): o balão do jogo também corta. */
@@ -70,7 +70,7 @@ export class VoiceService {
       const id = audioId(voice, text);
       const found = await this.lookup(id, voice);
       if (found) return found;
-      const fallback = this.opts.femaleFallback === 'piper' ? piperVoiceFor(key, this.opts.models) : null;
+      const fallback = liveFallbackFor(s, key, this.opts.models, this.opts.femaleFallback);
       if (!fallback) return { ok: false, reason: 'female_not_pregen', id };
       return this.renderPiper(fallback, text);
     }

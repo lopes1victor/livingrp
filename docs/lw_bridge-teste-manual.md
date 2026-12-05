@@ -311,6 +311,17 @@ No motor: o mesmo de 3.p, mais `LW_GOV_PRESS_ENABLED=true` (padrão). No boot, o
 5. **Fora:** offline, sem celular, fato do seed ou com mais de 48 h virtuais: nada. Com a ponte parada mais de 5 minutos, o pedido expira sem chegar. `LW_GOV_PRESS_ENABLED=false`: nada (a assessoria segue).
 6. **Banco:** `npc_proactive_messages` com `channel = 'gov_press'` e `subject_key` `bill:<projeto>:<status>` ou `decree:<evento>`; `bridge_commands` com `idempotency_key` `gov:press:<id do governador>:<assunto>` e `deadline`.
 
+### 3.o Voz no jogo (capacidade voice)
+
+No motor: `LW_VOICE_ENABLED=true`, `voice` (e `talk`) em `LW_BRIDGE_CAPABILITIES`, `LW_VOICE_PIPER_EXE` e `LW_VOICE_PIPER_VOICES_DIR` apontando para o Piper e as vozes `pt_BR-faber-medium-v1` e `pt_BR-cadu-medium-v1` (o `tools/dev-up.ps1` sobe o whisper-server). Na ponte: `ensure lw_voice` depois da `lw_bridge` e `setr lw_voice_enabled 1`. Para as vozes do Kokoro (Dora, Alex, Santa), rode antes o lote: `npm run voice:pregen -- <manifesto>` com `LW_VOICE_KOKORO_CMD`.
+
+1. **Microfone:** `/lw_voz_teste` mostra o nível do microfone. Esperado: a barra mexe quando você fala. Se não mexer, o FiveM não deu acesso ao microfone para a NUI: diga.
+2. **Fala do NPC com voz:** chame o Carlos e fale com ele (`/falar` ou o microfone). Esperado: a resposta sai com a voz do Faber, a boca mexe junto e a legenda termina com o áudio (não antes). Perto, o volume é cheio; a 15 m, bem mais baixo; virando a câmera, o som troca de lado. Fala repetida vem do cache na hora (log `source: cache`).
+3. **Vozes por personagem:** fale com dois ou três NPCs diferentes (o Carlos, um segurança, alguém da rua). Esperado: o Carlos fala com o Faber; os outros homens com o Faber ou o Cadu (na hora, quem tem voz do Kokoro sem a fala pronta fala com o Faber), cada um sempre com a mesma voz; uma mulher sem fala pré-gerada fica só com legenda. As falas de cena da história (Roberto, Helena, Ademar...) ainda saem só com legenda: o mapa delas (Faber com variação fixa por personagem, Dora, Alex, Santa, Cadu) está nos testes do motor e entra no jogo quando a cena pedir o áudio.
+4. **Push-to-talk:** segure U (Configurações > Teclas > FiveM, "Falar no microfone"), fale "bom dia" perto do Carlos e solte. Esperado: aparece "Você: bom dia" e o Carlos responde como no `/falar`.
+5. **Escolha da história por voz:** num cartão aberto (por exemplo o do Porto Livre no prólogo), diga "vamos ver". Esperado: vale como o clique. Diga algo ambíguo: um NPC da cena pergunta "O senhor quer dizer: ...?"; responda "sim" (vale) ou "não, a primeira" (vale a outra). Nenhum pop-up aparece.
+6. **Motor fora:** pare o motor e fale com um NPC. Esperado: a fala sai só com legenda (aviso uma vez no log da ponte), sem travar a fila.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

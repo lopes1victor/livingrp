@@ -14,7 +14,7 @@ import { classifyConfirm, isCancel, matchOption, matchRules, normalize, ordinalO
 import { PiperPool, type PiperCommand } from '../src/voice/piper.js';
 import { kokoroArgv, parseManifest, runPregen } from '../src/voice/pregen.js';
 import { VoiceService } from '../src/voice/tts.js';
-import { audioId, piperVoiceFor, sexOf, voiceFor } from '../src/voice/voices.js';
+import { audioId, FABER_LENGTH, FABER_NOISE, FABER_NOISE_W, liveFallbackFor, piperVoiceFor, sexOf, voiceFor, type PiperVoice } from '../src/voice/voices.js';
 import { silenceWav, wavInfo } from '../src/voice/wav.js';
 import { WhisperClient, cleanTranscript } from '../src/voice/whisper.js';
 
@@ -71,7 +71,7 @@ describe('vozes', () => {
     const a = voiceFor({ citizen_id: '10000000-0000-4000-8000-000000000001', sex: 'm' }, MODELS);
     const b = voiceFor({ citizen_id: '10000000-0000-4000-8000-000000000001', sex: 'm' }, MODELS);
     expect(a).toEqual(b);
-    expect(a?.engine).toBe('piper');
+    expect(a).not.toBeNull();
     expect(voiceFor({ citizen_id: 'x', sex: 'f' }, MODELS)).toEqual({ engine: 'kokoro', voice: 'pf_dora' });
     expect(sexOf({ name: 'Denise (telefone)' })).toBe('f');
     expect(sexOf({ name: 'Roberto' })).toBeNull();
@@ -85,6 +85,41 @@ describe('vozes', () => {
       seen.add(`${v.model}|${v.length_scale}`);
     }
     expect(seen.size).toBe(6);
+  });
+
+  it('mapa do usuário: Faber para o elenco masculino (variação fixa por personagem), Dora para mulher, Alex, Santa e Cadu na rua', () => {
+    const faber = (name: string) => voiceFor({ name }, MODELS) as PiperVoice;
+    // Elenco principal: o Faber, sempre a mesma variação para o mesmo personagem (com ou sem "(telefone)").
+    for (const name of ['Roberto', 'Carlos', 'Ademar Sudré', 'Otávio Lessa', 'Juvenal Ramos', 'Rafa Dutra']) {
+      const v = faber(name);
+      expect(v).toMatchObject({ engine: 'piper', model: 'pt_BR-faber-medium-v1' });
+      expect(FABER_LENGTH).toContain(v.length_scale);
+      expect(FABER_NOISE).toContain(v.noise_scale);
+      expect(FABER_NOISE_W).toContain(v.noise_w);
+      expect(voiceFor({ name: `${name} (telefone)` }, MODELS)).toEqual(v);
+    }
+    // ...mas não a mesma voz para todos: a variação muda entre personagens.
+    const cast = ['Roberto', 'Carlos', 'Ademar', 'Otávio', 'Juvenal', 'Rafa', 'Hugo', 'Gedeão', 'Aurélio', 'Valdomiro'].map((n) => {
+      const v = faber(n);
+      return `${v.length_scale}|${v.noise_scale}|${v.noise_w}`;
+    });
+    expect(new Set(cast).size).toBeGreaterThanOrEqual(5);
+    // As mulheres do elenco, a Dora.
+    for (const name of ['Helena Prado', 'Denise Amorim', 'Lívia Canto', 'Nair Bastos', 'Fátima Rezende']) {
+      expect(voiceFor({ name }, MODELS)).toEqual({ engine: 'kokoro', voice: 'pf_dora' });
+    }
+    // Secundários e rua: um de Alex, Santa (Kokoro) ou Cadu (Piper), fixo por NPC, e os três aparecem.
+    const street = new Set<string>();
+    for (let i = 0; i < 60; i++) {
+      const v = voiceFor({ citizen_id: `10000000-0000-4000-8000-${String(i).padStart(12, '0')}`, sex: 'm' }, MODELS)!;
+      street.add(v.engine === 'kokoro' ? v.voice : v.model);
+    }
+    expect([...street].sort()).toEqual(['pm_alex', 'pm_santa', 'pt_BR-cadu-medium-v1']);
+    for (const name of ['Tavares', 'Segurança']) expect(voiceFor({ name }, MODELS)).not.toMatchObject({ model: 'pt_BR-faber-medium-v1' });
+    // Na hora, sem a fala pronta: homem com o Faber (com a variação dele); mulher só com a configuração.
+    expect(liveFallbackFor({ name: 'Tavares' }, 'name:tavares', MODELS, 'none')).toMatchObject({ engine: 'piper', model: 'pt_BR-faber-medium-v1' });
+    expect(liveFallbackFor({ name: 'Helena' }, 'name:helena', MODELS, 'none')).toBeNull();
+    expect(liveFallbackFor({ name: 'Helena' }, 'name:helena', MODELS, 'piper')?.engine).toBe('piper');
   });
 });
 
