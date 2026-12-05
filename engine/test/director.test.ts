@@ -47,7 +47,11 @@ const GOV_QBX = 'QBXDIR01';
 const GOV_PHONE = '5557650001';
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const plus = (t: Date, ms: number) => new Date(t.getTime() + ms);
-const TAX_BILL = [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 3000 }];
+// Corte de imposto do governador: o Popular perde no imposto e na receita das pastas (I = −812, P = −1000,
+// D = −868); a Renova perde a receita das áreas (D = −552); o Mercado ganha (D = +483). Com o I escalado
+// (revisão do PR 120), um aumento grande de imposto deixaria o Popular a favor com D = 1000, à frente de
+// qualquer hostil: por isso o mundo A corta.
+const TAX_BILL = [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 200 }];
 const HEALTH_SHARES = [{ kind: 'set_budget_shares', shares_bps: { security: 1500, health: 3500, education: 3000, infrastructure: 2000 } }];
 
 interface World {
@@ -352,10 +356,10 @@ describe('regra (pura)', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// Mundo A: governador jogador, projeto de imposto que o mercado odeia
+// Mundo A: governador jogador, corte de imposto que o popular odeia
 // ---------------------------------------------------------------------------------------------
 
-describe('mundo A: imposto de renda maior (governador jogador)', () => {
+describe('mundo A: imposto de renda menor (governador jogador)', () => {
   let a: World;
   const twins: World[] = [];
   let bill: { id: string; number: number };
@@ -371,7 +375,7 @@ describe('mundo A: imposto de renda maior (governador jogador)', () => {
   });
 
   it('DIR-T03: o tick só grava gatilhos e um pol_select; idempotente; com trava ocupada falha rápido pelo lock_timeout', async () => {
-    bill = await propose(a, TAX_BILL, 'Imposto de renda maior');
+    bill = await propose(a, TAX_BILL, 'Imposto de renda menor');
     const first = await tick(a);
     expect(first.bill_event).toBe(1);
     expect(Object.values(first).reduce((s, n) => s + n, 0)).toBe(1);
@@ -481,7 +485,7 @@ describe('mundo A: imposto de renda maior (governador jogador)', () => {
 
   it('DIR-T01 (parte 2): dois bancos novos com o mesmo estado e a mesma semente dão os mesmos candidatos, sorteios, opções e atos', async () => {
     const base = await makeWorld('dir_t01', { cfg: { msgIntervalS: 0 } });
-    await propose(base, TAX_BILL, 'Imposto de renda maior');
+    await propose(base, TAX_BILL, 'Imposto de renda menor');
     await tick(base);
     const [x, y] = await clones(base, 2);
     twins.push(x!, y!);
@@ -702,7 +706,7 @@ describe('mundo D: teto com avaliações em paralelo', () => {
   });
 
   it('DIR-T06: duas avaliações em paralelo nunca passam juntas do teto do dia', async () => {
-    await propose(d, TAX_BILL, 'Imposto de renda maior');
+    await propose(d, TAX_BILL, 'Imposto de renda menor');
     await tick(d);
     await d.worker.drain(); // pol_select e as avaliações
     // Mais um fato no mesmo dia: os candidatos novos correm em dois workers ao mesmo tempo.
