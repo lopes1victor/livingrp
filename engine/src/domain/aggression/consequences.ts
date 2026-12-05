@@ -161,8 +161,10 @@ export interface HealthStateResult {
  */
 export async function recordHealthState(client: PoolClient, input: HealthStateInput): Promise<HealthStateResult> {
   const realAt = input.realAt;
-  const last = await client.query<{ s: number | null }>(`SELECT max(last_seq)::int AS s FROM player_down_episodes WHERE citizenid = $1`, [input.citizenid]);
-  if (last.rows[0]?.s !== null && last.rows[0]?.s !== undefined && input.seq <= last.rows[0].s) return { action: 'duplicate', episodeId: null, sceneId: null };
+  // O seq da ponte tem base no relógio em ms (contrato, capacidade confront): passa do int de 32 bits.
+  const last = await client.query<{ s: string | null }>(`SELECT max(last_seq)::text AS s FROM player_down_episodes WHERE citizenid = $1`, [input.citizenid]);
+  const lastSeq = last.rows[0]?.s;
+  if (lastSeq !== null && lastSeq !== undefined && input.seq <= Number(lastSeq)) return { action: 'duplicate', episodeId: null, sceneId: null };
   const open = (
     await client.query<EpisodeRow>(`SELECT ${EPISODE_COLS} FROM player_down_episodes WHERE citizenid = $1 AND ended_at IS NULL FOR UPDATE`, [input.citizenid])
   ).rows[0];

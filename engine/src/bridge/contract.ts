@@ -851,9 +851,10 @@ export const commandPayloadSchemas = {
         speech: z.enum(AGR_SPEECH_CODES),
       })
       .optional(),
-    stop_hp: z.number().int().min(0).max(200),
-    max_distance_m: z.number().min(1).max(100),
-    timeout_s: z.number().int().min(5).max(900),
+    // Os mesmos limites da config (LW_AGR_FALL_HP + margem, raio × 2, LW_AGR_SCENE_MAX_S) e da ponte.
+    stop_hp: z.number().int().min(0).max(1000),
+    max_distance_m: z.number().min(1).max(1000),
+    timeout_s: z.number().int().min(1).max(3600),
   }),
 } as const;
 
