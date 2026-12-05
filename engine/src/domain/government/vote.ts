@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { PoolClient } from '../../db.js';
 import type { RelConfig } from '../relations/config.js';
 import { knownReputation, type ReputationBand } from '../relations/reputation.js';
-import { ensureNpcInterests, interestsOf, interestTermStates, type Interest } from './interests.js';
+import { interestsOf, interestTermStates, type Interest } from './interests.js';
 import { applyBps, clamp, opinionFiscalMilli, tdiv, type FiscalSnapshot } from './math.js';
 import {
   AREAS,
@@ -402,8 +402,7 @@ export async function voteTerms(
   const R = RELATION_TERM[band];
   const g = await governorPositionAt(client, b.id, t);
   const O = await baseTerm(client, [d.region_code], ref, b.effects);
-  // Interesses (emenda 3): semeados uma vez por pessoa; quem assumiu depois do seed ganha agora.
-  await ensureNpcInterests(client, o.worldSeed, d.citizen_id);
+  // Interesses (emenda 3): só lidos aqui; quem grava é o seed, a posse, a sucessão e a sessão (R4).
   const I = interestTerm(b.effects, ref, await interestsOf(client, d.citizen_id));
   const deals = dealsSum(await dealsAt(client, d.citizen_id, b.number, t), o.voteWeights, o.offerAppoint);
   const A = deals.A + (extra ? dealValue(extra.position, extra.withOffer, o.voteWeights, o.offerAppoint) : 0);

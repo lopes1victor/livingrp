@@ -255,12 +255,13 @@ describe('projetos da oposição e GOV-07 (sessão determinística)', () => {
         const status = (await pool.query<{ s: string }>('SELECT status AS s FROM bills WHERE number = $1', [n])).rows[0]!.s;
         expect(status).toBe((t.yes ?? 0) > (t.no ?? 0) ? 'passed' : 'rejected');
       }
-      // "Mais saúde": popular a favor, mercado contra; com os interesses (termo I, emenda 3 do ADR
-      // 0011) a renova deixa de ser toda neutra → empate 6 × 6 → rejeitado.
+      // "Mais saúde": popular a favor, mercado contra. A renova fica neutra: a mudança de 20% na saúde
+      // e de 17% na segurança é moderada, e o termo I (emenda 3 do ADR 0011, escalado pelo tamanho
+      // da mudança) não tira ninguém da abstenção → empate 5 × 5 → rejeitado.
       const tie = (await pool.query<{ status: string; detail: { tally: Record<string, number> } }>(
         `SELECT b.status, e.detail FROM bills b JOIN bill_events e ON e.bill_id = b.id AND e.status = b.status WHERE b.number = 1`,
       )).rows[0]!;
-      expect(tie).toEqual({ status: 'rejected', detail: { tally: { yes: 6, no: 6, abstain: 3 } } });
+      expect(tie).toEqual({ status: 'rejected', detail: { tally: { yes: 5, no: 5, abstain: 5 } } });
       // Projetos aprovados aqui: veta (o governador é o jogador); a referência fiscal segue a do seed.
       for (const r of (await pool.query<{ id: string }>(`SELECT id FROM bills WHERE status = 'passed'`)).rows) await veto(r.id, plus(at, HOUR));
     } finally {

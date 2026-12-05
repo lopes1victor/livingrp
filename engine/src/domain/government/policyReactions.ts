@@ -2,7 +2,7 @@ import type { PoolClient } from '../../db.js';
 import type { PolicyEffect, PolicyMeasure, PolicyReaction, PolicyReactionsPort } from '../relations/politics.js';
 import { ensureNpcInterests, interestTermStates, type Interest } from './interests.js';
 import type { GovOptions } from './options.js';
-import { applyEffects, billEffectsSchema, governorNow, type FiscalState } from './vote.js';
+import { applyEffects, billEffectsSchema, type FiscalState } from './vote.js';
 
 /**
  * Leis mexem em relações (emenda 3 do ADR 0011; fonte `politics` do ADR 0010 §4.4). O governo diz,
@@ -18,15 +18,16 @@ import { applyEffects, billEffectsSchema, governorNow, type FiscalState } from '
  *   fiscal vigente no veto, com o sinal trocado (quem ganharia com a lei perde com o veto).
  *
  * Votação e rejeição na Assembleia não entram: quem decide ali são os próprios deputados.
+ *
+ * O objeto é o governador em exercício NO INSTANTE da medida (R1), não o de quando o consumidor
+ * passa. Uma medida cujo antes/depois não se reconstrói (sem linha anterior, projeto sumido) é
+ * registrada com impacto 0, e o consumidor a marca `none` (R2): não volta à fila.
  */
 export class GovPolicyReactions implements PolicyReactionsPort {
   constructor(private readonly o: Pick<GovOptions, 'worldSeed'>) {}
 
   async pending(client: PoolClient, at: Date, limit: number): Promise<{ causes: number; reactions: PolicyReaction[] }> {
-    // Quem assumiu um cargo depois do seed ganha interesses antes de sentir a medida.
-    await ensureNpcInterests(client, this.o.worldSeed);
-    const subjects = await politicalSubjects(client);
-    if (subjects.size === 0) return { causes: 0, reactions: [] };
+    // Primeiro as causas pendentes (R3): sem medida na fila, nada de semear nem de ler os interesses.
     const { rows } = await client.query<{ cause: string; fiscal_id: string | null; bill_id: string | null; src: string; at: Date }>(
       `SELECT * FROM (
          SELECT 'fiscal:' || f.id AS cause, f.id::text AS fiscal_id, NULL::uuid AS bill_id, f.caused_by AS src,
@@ -46,17 +47,20 @@ export class GovPolicyReactions implements PolicyReactionsPort {
       [at, limit],
     );
     if (rows.length === 0) return { causes: 0, reactions: [] };
-    const gov = await governorNow(client);
-    const object = gov?.citizen_id ?? null;
+    // Quem assumiu um cargo depois do seed (ou mudou de cargo) tem os interesses em dia antes de sentir a medida.
+    await ensureNpcInterests(client, this.o.worldSeed);
+    const subjects = await politicalSubjects(client);
+    if (subjects.size === 0) return { causes: 0, reactions: [] };
     const reactions: PolicyReaction[] = [];
     for (const r of rows) {
+      const when = new Date(r.at);
+      const object = await governorAt(client, when);
       const states = r.fiscal_id ? await fiscalChange(client, Number(r.fiscal_id)) : await vetoChange(client, r.bill_id!);
-      if (!states) continue;
       const measure: PolicyMeasure = r.bill_id ? 'veto' : r.src.startsWith('bill:') ? 'law' : r.src.startsWith('decree:') ? 'decree' : 'fiscal';
       for (const [subject, interests] of subjects) {
         if (subject === object) continue;
-        const impact = interestTermStates(states.before, states.after, interests) * (r.bill_id ? -1 : 1);
-        reactions.push({ cause: r.cause, measure, subject, object, impact: impact + 0, at: new Date(r.at) });
+        const impact = states ? interestTermStates(states.before, states.after, interests) * (r.bill_id ? -1 : 1) : 0;
+        reactions.push({ cause: r.cause, measure, subject, object, impact: impact + 0, at: when });
       }
     }
     return { causes: rows.length, reactions };
@@ -71,6 +75,21 @@ export class GovPolicyReactions implements PolicyReactionsPort {
       );
     }
   }
+}
+
+/**
+ * O governador em exercício no instante `at` (R1): o mandato que começou até `at` e não tinha
+ * terminado. Sem início gravado, vale desde sempre. Nulo sem titular (cargo reservado ao jogador).
+ */
+export async function governorAt(client: Pick<PoolClient, 'query'>, at: Date): Promise<string | null> {
+  const { rows } = await client.query<{ h: string | null }>(
+    `SELECT holder_citizen_id AS h FROM mandates
+      WHERE office_code = 'state.governor' AND status IN ('active', 'ended')
+        AND (started_virtual IS NULL OR started_virtual <= $1) AND (ended_virtual IS NULL OR ended_virtual > $1)
+      ORDER BY started_virtual DESC NULLS LAST, id LIMIT 1`,
+    [at],
+  );
+  return rows[0]?.h ?? null;
 }
 
 /** Personagens políticos com interesses: NPC individualizado e vivo (só eles têm estado, ADR 0010 §4.5). */

@@ -5,7 +5,7 @@
 --    do orçamento e dos impostos: setor, sentido, peso, ambição e a região de base. O motor semeia
 --    as linhas pelo partido (parties.tax_pref, spend_pref, preferred_areas), pelo cargo e pela base
 --    regional (domain/government/interests.ts); a migração não insere linha nenhuma.
--- 2. O termo I(d, b) do voto em SQL (lw_gov_interest_term) e a função S com o termo novo
+-- 2. O termo I(d, b) do voto em SQL (lw_gov_interest_term, com lw_gov_relative_bps) e a função S com o termo novo
 --    (lw_gov_vote_score com 8 argumentos; a de 7 argumentos da 0036 fica como está), iguais às do
 --    TypeScript (GOV-07).
 -- 3. gov_policy_reactions: o que cada personagem sentiu de uma lei em vigor, de um decreto, de uma
@@ -17,6 +17,12 @@
 -- e 0036 (funções do voto). Só objetos novos, fora o CHECK de fontes recriado: mesmo resultado em
 -- qualquer ordem relativa às outras migrações (regra 3). Não insere nem altera NPC (regra 7 não se
 -- aplica).
+--
+-- Desfazer à mão (o banco só anda para frente; isto é para um banco de teste): apagar
+-- gov_policy_reactions, lw_gov_vote_score(integer, integer, integer, integer, integer, integer,
+-- integer, jsonb), lw_gov_interest_term, lw_gov_relative_bps e npc_interests; apagar as entradas
+-- de relationship_entries com source = 'politics' e recriar o CHECK relationship_entries_source_check
+-- com a lista da 0028 (sem 'politics').
 
 -- ===========================================================================
 -- 1. Interesses (setor, sentido, peso, ambição, região)
@@ -42,10 +48,27 @@ CREATE TABLE npc_interests (
 -- 2. O termo I em SQL (igual ao TypeScript, domain/government/interests.ts)
 -- ===========================================================================
 
--- I ∈ [−1000, 1000]: Σ peso × sentido × direção × 1000 / Σ peso (divisão truncada), com
--- direção = sinal(depois − antes) do setor depois de aplicar os efeitos na ordem do array:
---   área: gasto_total × fatia (bps), sem arredondamento;  taxes: alíquota de renda + de consumo.
--- Sem interesses, 0. p_interests = [{"sector", "stance", "weight"}, ...].
+-- Mudança relativa entre dois valores ≥ 0, em bps do de antes, truncada (div) e limitada a ±10000.
+-- Antes 0: 0 se continua 0; 10000 se passou a existir. numeric e div: sem estouro de bigint e com a
+-- mesma truncagem do BigInt do TypeScript (relativeBps).
+CREATE FUNCTION lw_gov_relative_bps(p_before numeric, p_after numeric)
+RETURNS integer
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+           WHEN p_before = 0 THEN CASE WHEN p_after > 0 THEN 10000 ELSE 0 END
+           ELSE greatest(-10000, least(10000, div((p_after - p_before) * 10000, p_before)))::integer
+         END
+$$;
+
+-- I ∈ [−1000, 1000]: Σ peso × sentido × direção / Σ peso (divisão truncada), depois de aplicar os
+-- efeitos na ordem do array. A direção do setor (revisão do PR 120, B1 e B2) sai da mudança
+-- RELATIVA d, em bps:
+--   taxes: d = mudança da alíquota de renda + de consumo;
+--   área:  d = mudança do gasto_total × fatia + a mudança das alíquotas somadas (a receita que paga
+--          a área), limitada a ±10000;
+--   |d| < 200 (2%): 0; taxes: trunc(d × 1000 / 5000); área: trunc(d × |d| × 1000 / 5000²);
+--   as duas limitadas a ±1000.
+-- Igual a interests.ts (INTEREST_SCALE). Sem interesses, 0. p_interests = [{"sector", "stance", "weight"}, ...].
 CREATE FUNCTION lw_gov_interest_term(p_effects jsonb, p_income integer, p_consumption integer, p_spending bigint, p_shares jsonb,
                                      p_interests jsonb)
 RETURNS integer
@@ -59,7 +82,9 @@ DECLARE
   a_shares jsonb := p_shares;
   num      bigint := 0;
   den      bigint := 0;
-  dir      integer;
+  dir      bigint;
+  d        bigint;
+  d_tax    bigint;
   sec      text;
 BEGIN
   FOR e IN SELECT x FROM jsonb_array_elements(p_effects) AS t (x) LOOP
@@ -71,14 +96,23 @@ BEGIN
       a_shares := e->'shares_bps';
     END IF;
   END LOOP;
+  d_tax := lw_gov_relative_bps(p_income::numeric + p_consumption, a_income::numeric + a_cons);
   FOR i IN SELECT x FROM jsonb_array_elements(coalesce(p_interests, '[]'::jsonb)) AS t (x) LOOP
     sec := i->>'sector';
     IF sec = 'taxes' THEN
-      dir := sign((a_income + a_cons) - (p_income::bigint + p_consumption::bigint))::integer;
+      d := d_tax;
     ELSE
-      dir := sign(a_spend * (a_shares->>sec)::bigint - p_spending * (p_shares->>sec)::bigint)::integer;
+      d := greatest(-10000, least(10000,
+             lw_gov_relative_bps(p_spending::numeric * (p_shares->>sec)::bigint, a_spend::numeric * (a_shares->>sec)::bigint) + d_tax));
     END IF;
-    num := num + (i->>'weight')::bigint * (i->>'stance')::bigint * dir * 1000;
+    IF abs(d) < 200 THEN
+      dir := 0;
+    ELSIF sec = 'taxes' THEN
+      dir := greatest(-1000, least(1000, (d * 1000) / 5000));
+    ELSE
+      dir := greatest(-1000, least(1000, (d * abs(d) * 1000) / 25000000));
+    END IF;
+    num := num + (i->>'weight')::bigint * (i->>'stance')::bigint * dir;
     den := den + (i->>'weight')::bigint;
   END LOOP;
   IF den = 0 THEN
