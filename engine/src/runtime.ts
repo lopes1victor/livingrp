@@ -44,13 +44,16 @@ import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser, createLlmClient, createPoliticalChooser, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createIntentParser, createLlmClient, createOptionJudge, createPoliticalChooser, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
+import { ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
 import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
+import type { VoiceDeps } from './http/routes/bridge-voice.js';
+import { createVoiceDeps, ensureVoiceSupport } from './voice/index.js';
 
 export interface Engine {
   config: Config;
@@ -380,6 +383,17 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
   // Pedido político (governo ligado): a IA escolhe a resposta dentro das opções da regra (mesmo orçamento).
   const politicalChooser = config.LW_GOV_ENABLED ? createPoliticalChooser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) }) : null;
+  // Voz no jogo (LW_VOICE_ENABLED, desligada por padrão): fala do NPC em áudio e microfone do jogador.
+  // Sem a capacidade `voice` na ponte, as rotas não existem e o boot grava voice.unsupported.
+  let voice: VoiceDeps | undefined;
+  if (config.LW_VOICE_ENABLED) {
+    if (await ensureVoiceSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) {
+      voice = createVoiceDeps(config, { pool, logger, judge: createOptionJudge({ env: process.env, log: logger, budget: aiBudget, ...(llmClient ? { client: llmClient } : {}) }) });
+      if (!config.LW_VOICE_PIPER_EXE) logger.warn('voz: sem LW_VOICE_PIPER_EXE; só falas pré-geradas ou em cache têm áudio');
+    } else {
+      logger.warn({ alert: 'voice.unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'voz: ponte sem a capacidade voice, desligada');
+    }
+  }
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -449,6 +463,18 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
       logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
     }
+  }
+  // Diretor político (ADR 0015): gatilhos no tick médio (só SQL) e os jobs pol_select / pol_eval no
+  // worker das camadas. Exige o governo e as camadas; desligado por padrão (LW_DIR_ENABLED).
+  const dirCfg = loadDirectorConfig(process.env);
+  if (dirCfg.enabled && (!config.LW_GOV_ENABLED || !activity)) {
+    logger.warn({ gov: config.LW_GOV_ENABLED, activity: activity !== null }, 'diretor: LW_DIR_ENABLED exige LW_GOV_ENABLED e as camadas de atividade; diretor desligado');
+  } else if (dirCfg.enabled && activity) {
+    await ensureDirectorCitizen(pool);
+    const phones = await ensureDirectorPhones(pool);
+    registerDirectorTicks(tickRegistry, dirCfg, { lockMs: activityCfg.tickLockTimeoutMs, statementMs: activityCfg.tickStatementTimeoutMs });
+    activity.worker.setPolitics({ cfg: dirCfg, gov: govOpts, rel: relations });
+    logger.info({ phones_assigned: phones, workers: dirCfg.workers }, 'diretor: político ligado (DIR-01, só regras)');
   }
   // Provocação da agressão autônoma (insulto/ameaça confirmados): só com LW_AGR_ENABLED.
   const provocation = activityCfg.enabled ? provocationHook(activityCfg.agr, logger) : undefined;
@@ -555,7 +581,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     cfg: relations,
     now: (c) => clock.peek(c),
     logger,
-    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts) } : {}),
+    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts, relations.rules) } : {}),
   });
   relationsConsumer.start();
 
@@ -569,6 +595,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     metrics,
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
     ...(recognition ? { recognition } : {}),
+    ...(voice ? { voice } : {}),
     ...(news ? { news } : {}),
     ...(ambient ? { ambient } : {}),
     // Residência oficial do governador (GET /v1/bridge/residence): só com o governo ligado.
@@ -608,6 +635,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await relationsConsumer.stop();
       outbox.stopExpiry();
       await app.close();
+      voice?.tts.close();
       redis.disconnect();
       await pool.end();
     },

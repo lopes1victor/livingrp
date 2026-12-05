@@ -110,7 +110,7 @@ export interface Advisor {
 }
 
 export interface BriefingTopic {
-  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'treasury' | 'approval' | `area_budget:${Area}` | `area_freeze:${Area}`;
+  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'dir_counter' | 'dir_tip' | 'dir_leak' | 'treasury' | 'approval' | `area_budget:${Area}` | `area_freeze:${Area}`;
   /** Versão do dado: o aviso sai uma vez por assunto (o pedido do deputado e a votação do mesmo PL dividem um). */
   subject: string;
   /** Cargo de quem manda. */
@@ -248,27 +248,67 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
   }
 
   // Pedido de deputado: o autor (deputado com mandato ativo) de um projeto em votação pede apoio.
+  // O contra-projeto do diretor (ADR 0015 §6.1, `caused_by = dir:<ato>`) não é pedido de ninguém:
+  // a assessoria só informa que ele foi apresentado e contra qual PL.
   const ask = (
-    await client.query<{ id: string; number: number; title: string; name: string; sex: 'f' | 'm' | null; party: string }>(
-      `SELECT b.id, b.number, b.title, btrim(c.first_name || ' ' || c.last_name) AS name, c.sex, p.name AS party
+    await client.query<{ id: string; number: number; title: string; name: string; sex: 'f' | 'm' | null; party: string; against: number | null }>(
+      `SELECT b.id, b.number, b.title, btrim(c.first_name || ' ' || c.last_name) AS name, c.sex, p.name AS party,
+              (a.option->'params'->>'against_bill')::int AS against
          FROM bills b
          JOIN mandates m ON b.author_ref = 'mandate:' || m.id::text AND m.status = 'active'
          JOIN offices o ON o.code = m.office_code AND o.kind = 'deputy'
          JOIN citizens c ON c.id = m.holder_citizen_id
          JOIN parties p ON p.code = m.party_code
+         LEFT JOIN political_acts a ON a.kind = 'POL_PROPOSE_BILL' AND b.caused_by = 'dir:' || a.id::text
         WHERE b.status = 'voting' ORDER BY b.voting_deadline_virtual, b.number LIMIT 1`,
     )
   ).rows[0];
   if (ask) {
     const female = ask.sex === 'f';
+    const who = `${female ? 'A deputada' : 'O deputado'} ${ask.name} (${ask.party})`;
     // Mesmo assunto da votação do PL: um aviso só por projeto em votação (o pedido, quando há, vem antes).
-    out.unshift({
-      key: 'deputy_request',
-      subject: `bill:${ask.id}:voting`,
-      office: vice,
-      body: `${female ? 'A deputada' : 'O deputado'} ${ask.name} (${ask.party}) me ligou pedindo o seu apoio ao PL ${ask.number}, "${ask.title}". O que eu digo a ${female ? 'ela' : 'ele'}?`,
-    });
+    out.unshift(
+      ask.against !== null
+        ? {
+            key: 'dir_counter',
+            subject: `bill:${ask.id}:voting`,
+            office: vice,
+            body: `${who} apresentou o PL ${ask.number}, "${ask.title}", como contraprojeto ao PL ${ask.against}. Ele já está em votação. Quer orientar a base?`,
+          }
+        : {
+            key: 'deputy_request',
+            subject: `bill:${ask.id}:voting`,
+            office: vice,
+            body: `${who} me ligou pedindo o seu apoio ao PL ${ask.number}, "${ask.title}". O que eu digo a ${female ? 'ela' : 'ele'}?`,
+          },
+    );
   }
+
+  // Vazamento contra o governador (ADR 0015 §6.1, POL_LEAK ou o segredo do POL_BETRAY): o mais novo
+  // das últimas 48 h virtuais, pelo vice, antes que a imprensa pergunte. Fica logo atrás do aviso de aliado.
+  const leak = (
+    await client.query<{ id: string; text: string }>(
+      `SELECT a.id, a.text FROM political_acts a
+        WHERE (a.kind = 'POL_LEAK' OR (a.kind = 'POL_BETRAY' AND a.option->'params'->>'variant' = 'secret')) AND a.text IS NOT NULL
+          AND a.virtual_time <= $1::timestamptz AND a.virtual_time > $1::timestamptz - interval '48 hours'
+        ORDER BY a.virtual_time DESC, a.id LIMIT 1`,
+      [vt],
+    )
+  ).rows[0];
+  if (leak) out.unshift({ key: 'dir_leak', subject: `dir:${leak.id}`, office: vice, body: `${leak.text} A imprensa já sabe e vai pedir uma declaração.` });
+
+  // Aviso de um aliado do governador (ADR 0015 §6.4, POL_TIP do diretor): o mais novo das últimas
+  // 48 h virtuais vai na frente, pelo vice. A tabela só existe com a 0056 (o diretor nasce desligado).
+  const tip = (
+    await client.query<{ id: string; text: string }>(
+      `SELECT a.id, a.text FROM political_acts a
+        WHERE a.kind = 'POL_TIP' AND a.text IS NOT NULL
+          AND a.virtual_time <= $1::timestamptz AND a.virtual_time > $1::timestamptz - interval '48 hours'
+        ORDER BY a.virtual_time DESC, a.id LIMIT 1`,
+      [vt],
+    )
+  ).rows[0];
+  if (tip) out.unshift({ key: 'dir_tip', subject: `dir:${tip.id}`, office: vice, body: tip.text });
 
   const closed = (await client.query<{ week: string }>(`SELECT week FROM gov_treasury_weeks ORDER BY week DESC LIMIT 1`)).rows[0];
   if (closed) {

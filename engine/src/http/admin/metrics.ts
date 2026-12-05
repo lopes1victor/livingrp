@@ -271,6 +271,19 @@ export async function collectMetrics(
     ),
     q<{ n: string }>(`SELECT count(*) AS n FROM aggression_scenes WHERE status IN ('active', 'closing')`),
   ]);
+  // Diretor político (ADR 0015 §11): só contagens por rótulo fixo e a duração da avaliação; nenhum
+  // id, nome, texto ou alvo.
+  const [dirTriggers, dirEvals, dirActs, dirChooser, dirDuration] = await Promise.all([
+    q<{ kind: string; n: string }>(`SELECT kind, count(*) AS n FROM political_triggers WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
+    q<{ result: string; n: string }>(`SELECT result, count(*) AS n FROM political_evaluations WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
+    q<{ tier: string; n: string }>(`SELECT tier, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
+    q<{ chosen_by: string; n: string }>(`SELECT chosen_by, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
+    q<{ p50: string | null; p95: string | null }>(
+      `SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95
+         FROM political_evaluations WHERE ${win}`,
+      [w],
+    ),
+  ]);
 
   const rate = eventRates[0]!;
   const proc = opts.metrics?.snapshot();
@@ -388,6 +401,16 @@ export async function collectMetrics(
       window_s: w,
       agr_evaluations_total: Object.fromEntries(agrEvals.map((r) => [r.result, num(r.n)])),
       agr_scenes_active: num(agrActive[0]?.n),
+    },
+    politics: {
+      window_s: w,
+      dir_triggers_total: Object.fromEntries(dirTriggers.map((r) => [r.kind, num(r.n)])),
+      dir_evaluations_total: Object.fromEntries(dirEvals.map((r) => [r.result, num(r.n)])),
+      dir_acts_total: Object.fromEntries(dirActs.map((r) => [r.tier, num(r.n)])),
+      dir_chooser_total: Object.fromEntries(dirChooser.map((r) => [r.chosen_by, num(r.n)])),
+      dir_eval_duration_ms: { p50: Math.round(num(dirDuration[0]?.p50)), p95: Math.round(num(dirDuration[0]?.p95)) },
+      // Conspirações chegam na DIR-04.
+      dir_conspiracies_active: 0,
     },
     // Documento §15: custo por NPC e por dia virtual.
     cost_per_npc_virtual_day: {

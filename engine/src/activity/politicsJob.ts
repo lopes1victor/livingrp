@@ -1,0 +1,338 @@
+import type { Logger } from 'pino';
+import { enqueueCommand } from '../commands/outbox.js';
+import { withTransaction, type Pool, type PoolClient } from '../db.js';
+import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
+import { governorContact } from '../domain/government/briefing.js';
+import { governorNow } from '../domain/government/vote.js';
+import { stableUuid } from '../domain/population/random.js';
+import { actText, applyAct, lockActCitizens } from '../domain/politics/apply.js';
+import { buildOptions, type DirOption } from '../domain/politics/options.js';
+import { chooseByRules, motive, rollMilli, sideOf, stepCampaign, supportLevel } from '../domain/politics/rules.js';
+import {
+  loadTriggerFacts,
+  participationOf,
+  politicalHolders,
+  selectCandidates,
+  TRIGGER_COLUMNS,
+  type DirectorDeps,
+  type TriggerRow,
+} from '../domain/politics/select.js';
+import { countActs, DIR_WORLD_LOCK, ensureDirRulesVersion, lastDirectorSmsAt, openCampaign, saveCampaign } from '../domain/politics/store.js';
+import { currentTemperament, readTone } from '../domain/relations/repository.js';
+import type { JobRow } from './jobs.js';
+import { uuidv5, validatePlan, type ProposedIntent } from './plan.js';
+import { getActivity } from './store.js';
+import type { LeaseLost as LeaseLostT } from './worker.js';
+
+/**
+ * Jobs do diretor político (ADR 0015 §3, §7). Sem LLM (DIR-01 e DIR-02): cada job é uma transação só.
+ *
+ * pol_select (cidadão técnico do diretor): lê os gatilhos sem seleção (até LW_DIR_TRIGGER_BATCH),
+ *   calcula a participação de cada titular, grava political_selections e enfileira um pol_eval por
+ *   candidato (chave `dir:<cidadão>:<source_key>`; um pendente por cidadão, que lê todos os
+ *   gatilhos dele ainda não avaliados).
+ *
+ * pol_eval (o NPC): advisory `dir:world` → trava do cidadão → o gatilho de maior participação
+ *   ainda não avaliado → evento sintético `politics.eval_due` (uuidv5) → H, Y, escada da campanha
+ *   (sorteio guardado), opções válidas, tetos, escolha pela regra, Validator em modo plan com as
+ *   opções oferecidas (R19) → political_evaluations, political_acts, agent_decisions (channel
+ *   'plan', parser 'rules', sem solicitante) e os efeitos do ato. O SMS sai por último.
+ */
+
+/** Namespace fixo dos ids de `politics.eval_due` (uuidv5). Mudar quebra a idempotência. */
+export const LW_UUID_NS_DIRECTOR = '9d3b6c1e-7a2f-5c4d-8e1b-2f3a4b5c6d7e';
+
+/** Evento sintético da avaliação: é do motor (não está no contrato da ponte) e não tem handler. */
+export const EVAL_DUE_EVENT_TYPE = 'politics.eval_due';
+
+export interface PoliticsJobDeps {
+  pool: Pool;
+  clock: { now(): Date };
+  log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  politics: DirectorDeps;
+  /** Relógio real (intervalo dos SMS, teto por hora real). Padrão: agora. */
+  realNow?: () => Date;
+}
+
+interface WorkerLike {
+  finish(client: Pick<PoolClient, 'query'>, jobId: string, status: 'done' | 'skipped'): Promise<void>;
+  fail(job: JobRow, err: unknown): Promise<'failed' | 'dead'>;
+}
+
+type JobResult = 'done' | 'skipped' | 'failed' | 'dead' | 'lease_lost';
+
+async function guarded(worker: WorkerLike, job: JobRow, fn: () => Promise<'done' | 'skipped'>): Promise<JobResult> {
+  try {
+    return await fn();
+  } catch (err) {
+    if ((err as LeaseLostT | undefined)?.name === 'LeaseLost') return 'lease_lost';
+    return worker.fail(job, err);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// pol_select
+// ---------------------------------------------------------------------------------------------
+
+export async function runPolSelect(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps): Promise<JobResult> {
+  return guarded(worker, job, () =>
+    withTransaction(deps.pool, async (client) => {
+      const cfg = deps.politics.cfg;
+      const at = deps.clock.now();
+      const version = await ensureDirRulesVersion(client, cfg);
+      // Outro select da mesma leva (dois motores): a advisory da seleção serializa.
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('dir:select'))`);
+      const { rows } = await client.query<TriggerRow>(
+        `SELECT ${TRIGGER_COLUMNS} FROM political_triggers t
+          WHERE NOT EXISTS (SELECT 1 FROM political_selections s WHERE s.trigger_seq = t.seq)
+          ORDER BY t.seq LIMIT $1`,
+        [cfg.triggerBatch],
+      );
+      let candidates = 0;
+      for (const t of rows) {
+        const facts = await loadTriggerFacts(client, t, at);
+        const sel = await selectCandidates(client, deps.politics, facts, at);
+        await client.query(
+          `INSERT INTO political_selections (trigger_seq, candidates, skipped, rules_version, virtual_time, caused_by)
+           VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, $6)`,
+          [t.seq, JSON.stringify(sel.candidates), JSON.stringify(sel.skipped), version, at, `dir:trigger:${t.seq}`],
+        );
+        for (const c of sel.candidates) {
+          await client.query(
+            `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by)
+             VALUES ($1, $2, 'pol_eval', $3, $4) ON CONFLICT DO NOTHING`,
+            [`dir:${c.citizen_id}:${t.source_key}`, c.citizen_id, at, `dir:trigger:${t.seq}`],
+          );
+        }
+        candidates += sel.candidates.length;
+        deps.log.info({ source_key: t.source_key, candidates: sel.candidates.length, skipped: sel.skipped }, 'diretor: seleção');
+      }
+      await worker.finish(client, job.id, 'done');
+      deps.log.debug({ triggers: rows.length, candidates }, 'diretor: pol_select');
+      return 'done' as const;
+    }),
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// pol_eval
+// ---------------------------------------------------------------------------------------------
+
+export type EvalResult = 'noop' | 'act' | 'blocked_limit' | 'blocked_state' | 'not_individual' | 'stale';
+
+interface PendingTrigger extends TriggerRow {
+  stake: number;
+}
+
+/** O gatilho de maior participação ainda não avaliado para o cidadão (os mais velhos ficam vencidos). */
+async function pendingTrigger(client: PoolClient, citizenId: string): Promise<PendingTrigger | null> {
+  const { rows } = await client.query<PendingTrigger>(
+    `SELECT t.seq::int AS seq, t.source_key, t.kind, t.bill_id, t.detail, t.virtual_time, t.caused_by, (c->>'stake')::int AS stake
+       FROM political_selections s
+       JOIN political_triggers t ON t.seq = s.trigger_seq
+      CROSS JOIN LATERAL jsonb_array_elements(s.candidates) c
+      WHERE s.candidates @> jsonb_build_array(jsonb_build_object('citizen_id', $1::text))
+        AND c->>'citizen_id' = $1::text
+        AND s.trigger_seq > coalesce((SELECT max(e.trigger_seq) FROM political_evaluations e WHERE e.citizen_id = $1::uuid), 0)
+      ORDER BY (c->>'stake')::int DESC, t.seq DESC
+      LIMIT 1`,
+    [citizenId],
+  );
+  return rows[0] ?? null;
+}
+
+export async function runPolEval(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps): Promise<JobResult> {
+  return guarded(worker, job, () =>
+    withTransaction(deps.pool, async (client) => {
+      const started = Date.now();
+      const { cfg, gov, rel } = deps.politics;
+      const citizen = job.citizen_id;
+      // Ordem das travas (§10): advisory do mundo antes de qualquer cidadão. Os cidadãos (o ator e
+      // os que o ato toca) são travados num passo só, logo depois da escolha (lockActCitizens) e
+      // ANTES de gravar a campanha e a avaliação: as FKs delas pegam FOR KEY SHARE na linha do ator,
+      // e essa trava não pode vir antes do FOR UPDATE do passo 2 (R13 da revisão do #130). Até lá a
+      // avaliação só lê, e todo o diretor está serializado pela advisory.
+      await client.query(DIR_WORLD_LOCK);
+      const at = deps.clock.now();
+      const now = (deps.realNow ?? (() => new Date()))();
+
+      const trigger = await pendingTrigger(client, citizen);
+      if (!trigger) {
+        await worker.finish(client, job.id, 'done'); // outro pol_eval já consumiu os gatilhos
+        return 'done' as const;
+      }
+      const version = await ensureDirRulesVersion(client, cfg);
+      const evalKey = `dir:${citizen}:${trigger.source_key}`;
+      const eventId = uuidv5(evalKey, LW_UUID_NS_DIRECTOR);
+      await client.query(
+        `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, caused_by)
+         VALUES ($1, $2, $3, now(), $4, $5) ON CONFLICT (id) DO NOTHING`,
+        [eventId, EVAL_DUE_EVENT_TYPE, JSON.stringify({ citizen_id: citizen, source_key: trigger.source_key, trigger_seq: trigger.seq }), at, `dir:trigger:${trigger.seq}`],
+      );
+      const causedBy = `event:${eventId}`;
+
+      const record = async (r: {
+        result: EvalResult;
+        reason?: string;
+        inputs?: Record<string, unknown>;
+        options?: DirOption[];
+        h?: number;
+        y?: number;
+        net?: number;
+        level?: number;
+        roll?: number | null;
+        campaign?: string | null;
+      }): Promise<number> => {
+        const ins = await client.query<{ seq: string }>(
+          `INSERT INTO political_evaluations (idempotency_key, citizen_id, trigger_seq, campaign_id, inputs, options, h, y, net, level, roll_milli,
+                                              result, blocked_reason, duration_ms, virtual_time, caused_by, rules_version)
+           VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+           RETURNING seq`,
+          [
+            evalKey,
+            citizen,
+            trigger.seq,
+            r.campaign ?? null,
+            JSON.stringify(r.inputs ?? {}),
+            JSON.stringify(r.options ?? []),
+            r.h ?? 0,
+            r.y ?? 0,
+            r.net ?? 0,
+            r.level ?? 0,
+            r.roll ?? null,
+            r.result,
+            r.reason ?? null,
+            Math.max(0, Date.now() - started),
+            at,
+            causedBy,
+            version,
+          ],
+        );
+        return Number(ins.rows[0]!.seq);
+      };
+      const close = async (result: EvalResult, extra?: Record<string, unknown>) => {
+        await worker.finish(client, job.id, 'done');
+        deps.log.info({ citizen_id: citizen, source_key: trigger.source_key, result, ...extra }, 'diretor: avaliação');
+        return 'done' as const;
+      };
+
+      const done = await client.query('SELECT 1 FROM political_evaluations WHERE idempotency_key = $1', [evalKey]);
+      if ((done.rowCount ?? 0) > 0) return close('stale', { reason: 'already_evaluated' });
+      // Só NPC individualizado com camada de atividade (os outros não agem por conta própria).
+      if (!(await getActivity(client, citizen))) {
+        await record({ result: 'not_individual' });
+        return close('not_individual');
+      }
+      const actor = (await politicalHolders(client, citizen))[0];
+      if (!actor) {
+        await record({ result: 'stale', reason: 'not_holder' });
+        return close('stale', { reason: 'not_holder' });
+      }
+
+      const facts = await loadTriggerFacts(client, trigger, at);
+      const governor = await governorNow(client);
+      const govIsPlayer = governor?.kind === 'player' && governor.citizen_id !== null;
+      const contact = govIsPlayer ? await governorContact(client) : null;
+      const part = await participationOf(client, deps.politics, facts, actor, governor, at);
+      const tone = governor?.citizen_id ? await readTone(client, rel, citizen, governor.citizen_id, at) : NEUTRAL_TONE;
+      const temper = await currentTemperament(client, citizen, rel.rules.temperamentVersion);
+      const rec = (await client.query('SELECT 1 FROM custody WHERE citizen_id = $1 LIMIT 1', [citizen])).rowCount ? 1 : 0;
+      const same = governor && actor.party.code === governor.party_code ? 1 : 0;
+      const m = motive({ D: part.D, G: part.G, R: part.R, grudge: tone.grudge, anger: tone.anger, temper: temper.temper, warmth: temper.warmth, loyalty: temper.loyalty, same, rec });
+      const side = sideOf(m);
+
+      // Escada da campanha contra o governador jogador (§5.3): um passo por avaliação.
+      // O passo é só conta aqui; a campanha é gravada depois das travas (persistCampaign).
+      let campaignId: string | null = null;
+      let hostileLevel = 0;
+      let step: ReturnType<typeof stepCampaign> | null = null;
+      let persistCampaign = async (): Promise<void> => {};
+      if (govIsPlayer) {
+        const targetRef = `citizen:${governor!.citizen_id}`;
+        const cur = await openCampaign(client, citizen, targetRef);
+        const id = cur?.id ?? stableUuid(`dir:campaign:${citizen}:${trigger.source_key}`);
+        const s = stepCampaign(cur, m.Nh, at, cfg, (k) => rollMilli(gov.worldSeed, id, k));
+        step = s;
+        campaignId = cur || s.state ? id : null;
+        hostileLevel = s.state?.level ?? 0;
+        persistCampaign = async () => {
+          await saveCampaign(client, { current: cur, next: s.state, citizenId: citizen, targetRef, sourceKey: trigger.source_key, causedBy, at, rulesVersion: version });
+        };
+      }
+      const supLevel = supportLevel(m.Y);
+      const lastSms = contact ? await lastDirectorSmsAt(client, contact.citizen_id) : null;
+      const smsOk = contact !== null && (!lastSms || now.getTime() - lastSms.getTime() >= cfg.msgIntervalS * 1000);
+
+      const offered = await buildOptions({ client, deps: deps.politics, facts, actor, part, governor, contact, side, hostileLevel, supportLevel: supLevel, smsOk, at, evalKey });
+      const counts = await countActs(client, at);
+      const inputs = {
+        trigger: { source_key: trigger.source_key, kind: trigger.kind, stake: trigger.stake },
+        D: part.D,
+        G: part.G,
+        I: part.I,
+        P: part.P,
+        R: part.R,
+        band: part.band,
+        K: m.K,
+        L: m.L,
+        Gr: m.Gr,
+        C: m.C,
+        tone: { grudge: tone.grudge, anger: tone.anger },
+        temperament: { temper: temper.temper, warmth: temper.warmth, loyalty: temper.loyalty },
+        same,
+        rec,
+        side,
+        support_level: supLevel,
+        campaign_step: step?.step ?? 'none',
+        roll: step?.roll ?? null,
+        sms_ok: smsOk,
+        counts,
+      };
+      const base = { inputs, options: offered, h: m.H, y: m.Y, net: m.Nh, level: hostileLevel, roll: step?.roll?.milli ?? null, campaign: campaignId };
+
+      // Tetos (§8.3), contados sob a advisory do mundo.
+      let options = offered;
+      let blocked: string | null = null;
+      if (counts.day >= cfg.maxActsPerDay) blocked = 'acts_per_day';
+      else if (counts.realHour >= cfg.maxActsPerRealH) blocked = 'acts_per_real_hour';
+      else if (counts.hostileDay >= cfg.maxHostilePerDay) {
+        options = offered.filter((o) => o.stance !== 'hostile');
+        if (options.length === 0 && offered.length > 0) blocked = 'hostile_per_day';
+      }
+      if (blocked && offered.length > 0) {
+        await persistCampaign();
+        await record({ ...base, result: 'blocked_limit', reason: blocked });
+        return close('blocked_limit', { reason: blocked });
+      }
+
+      const chosen = (deps.politics.choose ?? chooseByRules)(options);
+      const intent: ProposedIntent = chosen ? { kind: chosen.kind, option_id: chosen.id } : { kind: 'NOOP' };
+      const decision = validatePlan([intent], options);
+      const acting = chosen !== null && decision.outcome === 'accept';
+      // Passo 2 do §10 antes de qualquer escrita com FK no ator (campanha, avaliação, decisão, ato).
+      if (acting) await lockActCitizens(client, chosen, citizen);
+      await persistCampaign();
+      const seq = await record({ ...base, result: chosen && decision.outcome === 'accept' ? 'act' : 'noop', ...(decision.outcome === 'decline' ? { reason: decision.reasons.join(',') } : {}) });
+      await client.query(
+        `INSERT INTO agent_decisions (inbound_event_id, citizen_id, requester_citizen_id, parser, fallback_reason, intents, outcome, reasons, virtual_time, channel)
+         VALUES ($1, $2, NULL, 'rules', NULL, $3, $4, $5, $6, 'plan')
+         ON CONFLICT (inbound_event_id) DO NOTHING`,
+        [eventId, citizen, JSON.stringify(decision.outcome === 'decline' ? [intent] : decision.intents), decision.outcome, decision.reasons, at],
+      );
+      if (!acting) return close('noop', { options: offered.length });
+
+      const actId = stableUuid(`dir:act:${evalKey}`);
+      const ctx = { client, deps: deps.politics, option: chosen, actor, facts, contact, at };
+      const text = await actText(ctx);
+      await client.query(
+        `INSERT INTO political_acts (id, idempotency_key, evaluation_seq, actor_citizen_id, kind, stance, tier, target_ref, bill_id, option, text, chosen_by, virtual_time, caused_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, 'rules', $12, $13)`,
+        [actId, `dir:${seq}:act`, seq, citizen, chosen.kind, chosen.stance, chosen.tier, chosen.target_ref, chosen.bill_id, JSON.stringify(chosen), text, at, causedBy],
+      );
+      const effects = await applyAct({ ...ctx, actId, eventId, now }, text);
+      // A outbox por último: o INSERT segura a advisory da ordem até o COMMIT.
+      if (effects.sms) await enqueueCommand(client, effects.sms);
+      return close('act', { act_id: actId, kind: chosen.kind, stance: chosen.stance, tier: chosen.tier, memories: effects.memories, lobby: effects.lobby, sms: effects.sms !== null, bill: effects.bill?.number ?? null, broken: effects.broken ?? null });
+    }),
+  );
+}

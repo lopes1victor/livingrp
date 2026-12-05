@@ -19,6 +19,10 @@
 
   Arquivos gerados (fora do git): engine\logs\engine.log, engine\logs\engine.err.log e
   engine\logs\engine.pid (PID e horário de início do processo).
+
+  Voz no jogo: com LW_VOICE_ENABLED=true, LW_WHISPER_EXE e LW_WHISPER_MODEL no engine\.env, sobe
+  também o whisper-server (microfone -> texto) na porta de LW_VOICE_WHISPER_URL (padrão 4200), com
+  log em engine\logs\whisper.log e PID em engine\logs\whisper.pid. O -Stop para os dois.
 #>
 param(
     [switch]$Stop,
@@ -35,6 +39,7 @@ $logs = Join-Path $engine 'logs'
 $pidFile = Join-Path $logs 'engine.pid'
 $mainJs = Join-Path $engine 'dist\main.js'
 $port = 4100
+$whisperPidFile = Join-Path $logs 'whisper.pid'
 
 function Write-Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 function Fail([string]$msg) { Write-Host "ERRO: $msg" -ForegroundColor Red; exit 1 }
@@ -107,7 +112,35 @@ function Stop-Engine {
     Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
 }
 
-if ($Stop) { Stop-Engine; exit 0 }
+# Valor de uma chave do engine\.env (sem aspas); $null se não houver. Nunca usar para o token.
+function Get-EnvValue([string]$name) {
+    $file = Join-Path $engine '.env'
+    if (-not (Test-Path $file)) { return $null }
+    $line = Select-String -Path $file -Pattern ('^\s*' + [regex]::Escape($name) + '\s*=') | Select-Object -Last 1
+    if (-not $line) { return $null }
+    $v = ($line.Line -split '=', 2)[1].Trim().Trim('"')
+    if ($v -eq '') { return $null }
+    return $v
+}
+
+# whisper-server deste script: o PID gravado, com o mesmo executável.
+function Stop-Whisper {
+    if (-not (Test-Path $whisperPidFile)) { return }
+    $raw = (Get-Content $whisperPidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    $parts = "$raw" -split '\|', 2
+    $wpid = 0
+    if ([int]::TryParse($parts[0], [ref]$wpid)) {
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $wpid" -ErrorAction SilentlyContinue
+        if ($proc -and $parts.Count -eq 2 -and $proc.ExecutablePath -and
+            [string]::Equals((Get-LongPath $proc.ExecutablePath), (Get-LongPath $parts[1]), [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $wpid -Force -Confirm:$false
+            Write-Host "whisper-server parado (PID $wpid)."
+        }
+    }
+    Remove-Item $whisperPidFile -Force -ErrorAction SilentlyContinue
+}
+
+if ($Stop) { Stop-Engine; Stop-Whisper; exit 0 }
 
 # --- 1. Pré-requisitos ------------------------------------------------------------------------
 Write-Step 'Conferindo Docker e Node'
@@ -162,6 +195,33 @@ try {
     Invoke-Native { npm run build }
     if ($LASTEXITCODE -ne 0) { Fail 'A compilação falhou.' }
 } finally { Pop-Location }
+
+# --- 4b. whisper-server (voz no jogo, opcional) -----------------------------------------------
+$voiceOn = (Get-EnvValue 'LW_VOICE_ENABLED') -in @('true', '1')
+$whisperExe = Get-EnvValue 'LW_WHISPER_EXE'
+$whisperModel = Get-EnvValue 'LW_WHISPER_MODEL'
+if ($voiceOn -and $whisperExe -and $whisperModel) {
+    $whisperUrl = Get-EnvValue 'LW_VOICE_WHISPER_URL'
+    $whisperPort = 4200
+    if ($whisperUrl) { try { $whisperPort = ([Uri]$whisperUrl).Port } catch { } }
+    if (-not (Test-Path -LiteralPath $whisperExe)) { Fail "LW_WHISPER_EXE não existe: $whisperExe" }
+    if (-not (Test-Path -LiteralPath $whisperModel)) { Fail "LW_WHISPER_MODEL não existe: $whisperModel" }
+    $busy = Get-NetTCPConnection -LocalPort $whisperPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($busy) {
+        Write-Host "Porta $whisperPort já em uso: o whisper-server já deve estar rodando; não subo outro."
+    } else {
+        Stop-Whisper
+        New-Item -ItemType Directory -Force -Path $logs | Out-Null
+        Write-Step "Iniciando o whisper-server na porta $whisperPort (log em engine\logs\whisper.log)"
+        $wargs = @('-m', "`"$whisperModel`"", '-l', 'pt', '--host', '127.0.0.1', '--port', "$whisperPort")
+        $wp = Start-Process -FilePath $whisperExe -ArgumentList $wargs -WorkingDirectory (Split-Path -Parent $whisperExe) `
+            -RedirectStandardOutput (Join-Path $logs 'whisper.log') -RedirectStandardError (Join-Path $logs 'whisper.err.log') `
+            -WindowStyle Hidden -PassThru
+        Set-Content -Path $whisperPidFile -Value ("{0}|{1}" -f $wp.Id, $whisperExe) -Encoding utf8
+    }
+} elseif ($voiceOn) {
+    Write-Host 'Voz ligada sem LW_WHISPER_EXE/LW_WHISPER_MODEL no engine\.env: microfone sem transcrição (o NPC fala mesmo assim).'
+}
 
 # --- 5. Motor em segundo plano ----------------------------------------------------------------
 if (Test-Path $pidFile) {
