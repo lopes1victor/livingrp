@@ -189,7 +189,7 @@ function M.input_unit(inp)
     return nil
 end
 
-local GROUPS = { ['budget.decree'] = 'decree', ['bill.propose'] = 'propose' }
+local GROUPS = { ['budget.decree'] = 'decree', ['budget.freeze'] = 'freeze', ['bill.propose'] = 'propose' }
 
 ---Modelo da tela.
 ---@param panel table gov.panel já validado pelo servidor
@@ -326,6 +326,7 @@ function M.dash(data, options, by_bill)
                 end
             elseif b.kind == 'budget' then
                 c.decree = find(function(o) return o.action == 'budget.decree' end)
+                c.freeze = find(function(o) return o.action == 'budget.freeze' end)
                 c.propose_total = find(function(o, p) return o.action == 'bill.propose' and p.kind == 'set_spending_total' end)
                 c.propose_shares = find(function(o, p) return o.action == 'bill.propose' and p.kind == 'set_budget_shares' end)
             elseif b.kind == 'bills' then

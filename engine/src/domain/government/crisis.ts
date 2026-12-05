@@ -4,6 +4,7 @@ import { getBalance, issueFromWorld, sinkToWorld } from '../ledger/index.js';
 import { worldVirtualTime } from '../population/index.js';
 import { applyBps, floor100, mulDiv, tdiv } from './math.js';
 import { AREAS, MUNICIPALITIES, type Area, type GovOptions } from './options.js';
+import { anyFreeze, freezeFor, freezeOpinionMilli, frozenOf, NO_FREEZE, sumAreas, type FreezeBps } from './freeze.js';
 import { cohortBases, currentCells, treasuryAccountId } from './seed.js';
 import { withTransaction, type Pool } from '../../db.js';
 import { treasuryBalance } from './panel.js';
@@ -169,11 +170,14 @@ export function splitTaxMilli(total: BandMilli): { points: BandMilli; rest: Band
 const addMilli = (a: BandMilli, b: BandMilli): BandMilli => ({ low: a.low + b.low, mid: a.mid + b.mid, high: a.high + b.high });
 const anyMilli = (a: BandMilli) => BANDS.some((b) => a[b] !== 0);
 
-/** O custo de opinião do imposto ainda pendente da última semana fechada em crise antes de `week`. */
-async function taxPendingMilli(client: Db, week: string): Promise<BandMilli> {
+/**
+ * O custo de opinião ainda pendente (imposto ou contingenciamento) da última semana fechada em crise
+ * antes de `week`. Semana sem o registro: nada pendente.
+ */
+async function pendingMilli(client: Db, week: string, key: 'tax_opinion' | 'freeze_opinion'): Promise<BandMilli> {
   const { rows } = await client.query<{ p: Partial<BandMilli> | null }>(
-    `SELECT detail->'tax_opinion'->'pending_milli' AS p FROM gov_crisis_weeks WHERE week < $1 ORDER BY week DESC LIMIT 1`,
-    [week],
+    `SELECT detail->$2->'pending_milli' AS p FROM gov_crisis_weeks WHERE week < $1 ORDER BY week DESC LIMIT 1`,
+    [week, key],
   );
   const p = rows[0]?.p ?? {};
   return { low: Number(p.low ?? 0), mid: Number(p.mid ?? 0), high: Number(p.high ?? 0) };
@@ -416,7 +420,9 @@ export interface CrisisState {
   debt_cents: number;
   interest_week_cents: number;
   avg_rate_bps: number;
+  /** Custeio da semana corrente já sem o contingenciamento; `frozen_cents` é o que ficou congelado. */
   spending_cents: number;
+  frozen_cents: number;
   /** Custeio + juros - receita, por semana (positivo = déficit). */
   deficit_cents: number;
   /** Folha aberta (vencida ou não) e a parte já vencida. */
@@ -435,13 +441,20 @@ export interface CrisisState {
   issue_cap_cents: number;
 }
 
-/** Custeio semanal da lei vigente na semana `week`. */
-async function spendingFor(client: Db, week: string): Promise<number> {
-  const { rows } = await client.query<{ s: string }>(
-    'SELECT spending_weekly_cents AS s FROM fiscal_params WHERE valid_from_week <= $1 ORDER BY id DESC LIMIT 1',
+/**
+ * Custeio semanal da lei vigente na semana `week`, menos o contingenciamento vigente nela (o que o
+ * fechamento de fato transforma em contas a pagar) e o valor congelado.
+ */
+async function spendingFor(client: Db, week: string): Promise<{ spending: number; frozen: number }> {
+  const { rows } = await client.query<{ s: string; shares_bps: Record<Area, number> }>(
+    'SELECT spending_weekly_cents AS s, shares_bps FROM fiscal_params WHERE valid_from_week <= $1 ORDER BY id DESC LIMIT 1',
     [week],
   );
-  return Number(rows[0]?.s ?? 0);
+  const r = rows[0];
+  if (!r) return { spending: 0, frozen: 0 };
+  const total = Number(r.s);
+  const frozen = sumAreas(frozenOf(Object.fromEntries(AREAS.map((a) => [a, applyBps(total, r.shares_bps[a])])) as Record<Area, number>, await freezeFor(client, week)));
+  return { spending: total - frozen, frozen };
 }
 
 /** Soma emitida (fora o estoque do seed) desde a revisão em vigor. */
@@ -485,7 +498,7 @@ export async function crisisState(client: Db, at: Date): Promise<CrisisState | n
   }
   const revenue = await lastRevenue(client, marker);
   const now = weekOf(at).period;
-  const spending = await spendingFor(client, now > marker.first_week ? now : marker.first_week);
+  const { spending, frozen } = await spendingFor(client, now > marker.first_week ? now : marker.first_week);
   const inputs: HealthInputs = {
     cash_cents: cash,
     debt_cents: debt,
@@ -505,6 +518,7 @@ export async function crisisState(client: Db, at: Date): Promise<CrisisState | n
     interest_week_cents: interest,
     avg_rate_bps: debt > 0 ? Number(weighted / BigInt(debt)) : 0,
     spending_cents: spending,
+    frozen_cents: frozen,
     deficit_cents: spending + interest - revenue,
     payroll_open_cents: payroll,
     payroll_overdue_cents: payrollDue,
@@ -713,8 +727,12 @@ export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<Crisi
 // --------------------------------------------------------------------------------------------
 
 export interface CrisisPenalty {
-  kind: 'payroll_late' | 'supplier_late' | 'tax_change';
-  /** tax_change: pontos de aprovação por faixa (com sinal): os inteiros do custo acumulado (splitTaxMilli). */
+  kind: 'payroll_late' | 'supplier_late' | 'tax_change' | 'budget_freeze';
+  /**
+   * tax_change e budget_freeze: pontos de aprovação por faixa (com sinal): os inteiros do custo
+   * acumulado (splitTaxMilli). budget_freeze vem em TODA semana com área congelada (mesmo com zero
+   * pontos): é o que diz ao gancho que a recuperação ainda não começou.
+   */
   points_by_band?: Record<'low' | 'mid' | 'high', number>;
   /**
    * Folha: o atraso do governo do jogador (contado do início da primeira semana da crise, ver
@@ -737,65 +755,93 @@ export type CrisisPenaltyHook = (client: PoolClient, ctx: { week: string; vt: Da
  * pesquisa (uma pesquisa semanal de verdade que rodou antes), a penalidade NÃO é aplicada em silêncio
  * por cima: nada é gravado e fica o alerta `gov.crisis_penalty_not_applied` (a pesquisa semanal,
  * quando existir, deve somar o termo da crise: crisis_penalty_points por faixa).
+ *
+ * Contingenciamento (`budget_freeze`, freeze.ts): com área congelada na semana, a pesquisa também
+ * tira os pontos inteiros do custo do congelamento (crisis_freeze, ≤ 0). Metade do que ele tirou
+ * (arredondada para cima) fica em freeze_owed e volta 1 ponto por semana a partir da primeira semana
+ * sem nada congelado; a outra metade não volta (o serviço que faltou não volta).
  */
 export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalties }) => {
   const payroll = penalties.find((p) => p.kind === 'payroll_late');
   const tax = penalties.find((p) => p.kind === 'tax_change')?.points_by_band ?? null;
+  const freeze = penalties.find((p) => p.kind === 'budget_freeze');
+  const freezePts = freeze?.points_by_band ?? null;
   const points = payroll && payroll.days >= PAYROLL_PENALTY_DAYS ? Math.min(3, Math.floor(payroll.days / 7)) : 0;
   const byBand = Object.fromEntries(Object.entries(SERVANT_WEIGHT_BPS).map(([b, w]) => [b, Math.floor((points * w) / 10_000)])) as Record<'low' | 'mid' | 'high', number>;
   const taxOn = tax !== null && Object.values(tax).some((v) => v !== 0);
+  const freezeOn = freezePts !== null && Object.values(freezePts).some((v) => v !== 0);
+  // Quantas células da última pesquisa ainda têm algo a devolver (crisis_owed ou freeze_owed).
+  const owing = async (key: 'crisis_owed' | 'freeze_owed') =>
+    Number(
+      (
+        await client.query<{ n: string }>(
+          `SELECT count(*) AS n FROM (SELECT DISTINCT ON (region_code, income_band) inputs FROM opinion_snapshots WHERE week < $1
+              ORDER BY region_code, income_band, week DESC) l WHERE coalesce((l.inputs->>$2)::int, 0) > 0`,
+          [week, key],
+        )
+      ).rows[0]!.n,
+    );
   // Folha em dia (nenhum atraso nesta semana): a pesquisa devolve 1 ponto por semana do que a folha
-  // atrasada tirou (crisis_owed, levado de pesquisa em pesquisa pelo próprio fechamento).
+  // atrasada tirou (crisis_owed, levado de pesquisa em pesquisa pelo próprio fechamento). O mesmo
+  // para o contingenciamento, na primeira semana sem nada congelado (freeze_owed).
   const recovering = !payroll;
-  const owed = recovering
-    ? Number(
-        (
-          await client.query<{ n: string }>(
-            `SELECT count(*) AS n FROM (SELECT DISTINCT ON (region_code, income_band) inputs FROM opinion_snapshots WHERE week < $1
-                ORDER BY region_code, income_band, week DESC) l WHERE coalesce((l.inputs->>'crisis_owed')::int, 0) > 0`,
-            [week],
-          )
-        ).rows[0]!.n,
-      )
-    : 0;
-  if (points === 0 && !taxOn && owed === 0) return;
+  const owed = recovering ? await owing('crisis_owed') : 0;
+  const freezeRecovering = !freeze;
+  const freezeOwed = freezeRecovering ? await owing('freeze_owed') : 0;
+  if (points === 0 && !taxOn && owed === 0 && !freezeOn && freezeOwed === 0) return;
   const effect = (extra: Record<string, unknown>) => ({
     approval_points: -points,
     by_band: byBand,
     ...(taxOn ? { tax_by_band: tax } : {}),
     ...(owed > 0 ? { recovering: owed } : {}),
+    ...(freezeOn ? { freeze_by_band: freezePts } : {}),
+    ...(freezeOwed > 0 ? { freeze_recovering: freezeOwed } : {}),
     ...extra,
   });
   const existing = Number((await client.query<{ n: string }>('SELECT count(*) AS n FROM opinion_snapshots WHERE week = $1', [week])).rows[0]!.n);
   if (existing > 0) {
     await client.query(`INSERT INTO system_alerts (kind, severity, caused_by, detail) VALUES ('gov.crisis_penalty_not_applied', 'warning', $1, $2::jsonb)`, [
       `tick:gov:${week}`,
-      JSON.stringify({ week, points, by_band: byBand, ...(taxOn ? { tax_by_band: tax } : {}), existing }),
+      JSON.stringify({ week, points, by_band: byBand, ...(taxOn ? { tax_by_band: tax } : {}), ...(freezeOn ? { freeze_by_band: freezePts } : {}), existing }),
     ]);
     return effect({ snapshots: 0, skipped_existing: existing });
   }
   // Por faixa: a pesquisa anterior, menos a folha atrasada, mais o que volta (folha em dia), mais a
-  // mudança do imposto. crisis_owed acumula o que a folha tirou e ainda não voltou.
+  // mudança do imposto, mais o contingenciamento (≤ 0) e o que volta dele. crisis_owed acumula o que a
+  // folha tirou e ainda não voltou; freeze_owed, a metade do contingenciamento que ainda volta.
   const r = await client.query(
     `WITH last AS (
        SELECT DISTINCT ON (region_code, income_band) region_code, income_band, week, approval, rules_version,
-              coalesce((inputs->>'crisis_owed')::int, 0) AS owed
+              coalesce((inputs->>'crisis_owed')::int, 0) AS owed,
+              coalesce((inputs->>'freeze_owed')::int, 0) AS fowed
          FROM opinion_snapshots WHERE week < $1
         ORDER BY region_code, income_band, week DESC
      ), step AS (
        SELECT l.*, ($2::jsonb->>income_band)::int AS pen,
               CASE WHEN $5::boolean THEN least(1, owed) ELSE 0 END AS back,
-              coalesce(($6::jsonb->>income_band)::int, 0) AS tax
+              coalesce(($6::jsonb->>income_band)::int, 0) AS tax,
+              least(0, coalesce(($7::jsonb->>income_band)::int, 0)) AS frz,
+              CASE WHEN $8::boolean THEN least(1, fowed) ELSE 0 END AS fback
          FROM last l
      )
      INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
      SELECT region_code, income_band, $1,
-            greatest(-100, least(100, approval - pen + back + tax)),
+            greatest(-100, least(100, approval - pen + back + tax + frz + fback)),
             jsonb_build_object('from_week', week, 'crisis_payroll_days_late', $3::int, 'crisis_penalty', pen,
-                               'crisis_owed', owed + pen - back, 'crisis_recovered', back, 'crisis_tax', tax),
+                               'crisis_owed', owed + pen - back, 'crisis_recovered', back, 'crisis_tax', tax,
+                               'crisis_freeze', frz, 'freeze_owed', fowed + (1 - frz) / 2 - fback, 'freeze_recovered', fback),
             rules_version, $4
        FROM step`,
-    [week, JSON.stringify(byBand), payroll?.days ?? 0, `tick:gov:${week}`, recovering, JSON.stringify(tax ?? {})],
+    [
+      week,
+      JSON.stringify(byBand),
+      payroll?.days ?? 0,
+      `tick:gov:${week}`,
+      recovering,
+      JSON.stringify(tax ?? {}),
+      JSON.stringify(freezePts ?? {}),
+      freezeRecovering,
+    ],
   );
   return effect({ snapshots: r.rowCount ?? 0 });
 };
@@ -829,6 +875,20 @@ export interface CrisisWeekSummary {
    * pontos que a pesquisa aplicou e o que fica para a seguinte (tudo, se a semana já tinha pesquisa).
    */
   tax_opinion?: { carried_milli: BandMilli; delta_milli: BandMilli; points: BandMilli; applied: boolean; pending_milli: BandMilli };
+  /**
+   * Custo de opinião do contingenciamento (freeze.ts), só nas semanas com área congelada: os bps
+   * congelados, o valor que ficou no tesouro e os milipontos como no imposto (o resto que não fecha
+   * ponto passa para a semana seguinte enquanto houver congelamento).
+   */
+  freeze_opinion?: {
+    frozen_bps: FreezeBps;
+    frozen_cents: number;
+    carried_milli: BandMilli;
+    delta_milli: BandMilli;
+    points: BandMilli;
+    applied: boolean;
+    pending_milli: BandMilli;
+  };
   /** Fator da base (Laffer) com as alíquotas da semana, para a E6 conferir a curva. */
   tax_base_factor_bps?: { consumption: number; income: number };
   review?: { review_no: number; grade: Grade; outlook: Outlook; target: Grade };
@@ -862,6 +922,12 @@ export async function closeCrisisWeek(
     marker: CrisisMarker;
     /** Alíquotas de W e da semana anterior (custo de opinião da mudança; na primeira semana da crise, o "antes" é CRISIS_TAX_RATES). */
     rates?: { now: { consumption_tax_bps: number; income_tax_bps: number }; prev: { consumption_tax_bps: number; income_tax_bps: number } | null };
+    /** Contingenciamento vigente em W (freeze.ts): `spend` já vem sem ele; aqui entra o custo de opinião. */
+    freeze?: FreezeBps;
+    /** Valor congelado em W (o que ficou no tesouro), só para o registro da semana. */
+    frozenCents?: number;
+    /** Congelado de cada área em W: a folha é calculada sobre o gasto da lei (spend + congelado). */
+    frozenByArea?: Record<Area, number>;
   },
   hook: CrisisPenaltyHook = approvalPenalty,
 ): Promise<CrisisWeekSummary> {
@@ -916,12 +982,14 @@ export async function closeCrisisWeek(
     });
   }
   // 4. Custeio da semana vira contas a pagar por área: fornecedores vencem agora; a folha, no dia
-  //    de pagamento do mês (o fechamento da semana que contém o dia PAYDAY_DOM).
+  //    de pagamento do mês (o fechamento da semana que contém o dia PAYDAY_DOM). Contingenciamento
+  //    não alcança a folha (despesa obrigatória, como na LRF): a folha é a parte da lei e o congelado
+  //    sai só do fornecedor (o teto LW_GOV_FREEZE_MAX_BPS, até 40%, cabe nela).
   const payday = weekInstant(paydayWeekFrom(w));
   for (const a of AREAS) {
     const spend = ctx.spend[a];
     if (spend <= 0) continue;
-    const payroll = applyBps(spend, marker.payroll_share_bps);
+    const payroll = Math.min(spend, applyBps(spend + (ctx.frozenByArea?.[a] ?? 0), marker.payroll_share_bps));
     for (const [kind, amount, due] of [['payroll', payroll, payday], ['supplier', spend - payroll, vt]] as const) {
       if (amount <= 0) continue;
       await client.query(
@@ -978,11 +1046,21 @@ export async function closeCrisisWeek(
   // os pontos inteiros e o resto passa para a semana seguinte. Na primeira semana da crise o "antes" é
   // a alíquota do roteiro (14/12): a lei que já vale ali também custa.
   const before = w.period === marker.first_week ? CRISIS_TAX_RATES : (ctx.rates?.prev ?? null);
-  const carried = await taxPendingMilli(client, w.period);
+  const carried = await pendingMilli(client, w.period, 'tax_opinion');
   const delta = ctx.rates && before ? taxOpinionMilli(before, ctx.rates.now) : { low: 0, mid: 0, high: 0 };
   const taxTotal = addMilli(carried, delta);
   const taxSplit = splitTaxMilli(taxTotal);
   if (anyMilli(taxSplit.points)) s.penalties.push({ kind: 'tax_change', days: 0, amount_cents: 0, points_by_band: taxSplit.points });
+  // Custo de opinião do contingenciamento (freeze.ts): toda semana com área congelada, na proporção do
+  // corte e do peso da área em cada faixa; o resto em milipontos passa para a semana seguinte enquanto
+  // houver congelamento. A penalidade vai mesmo com zero pontos: o gancho só devolve depois dela sumir.
+  const freeze = ctx.freeze ?? NO_FREEZE;
+  const frozenOn = anyFreeze(freeze);
+  const freezeCarried = frozenOn ? await pendingMilli(client, w.period, 'freeze_opinion') : { low: 0, mid: 0, high: 0 };
+  const freezeDelta = frozenOn ? freezeOpinionMilli(freeze) : { low: 0, mid: 0, high: 0 };
+  const freezeTotal = addMilli(freezeCarried, freezeDelta);
+  const freezeSplit = splitTaxMilli(freezeTotal);
+  if (frozenOn) s.penalties.push({ kind: 'budget_freeze', days: 0, amount_cents: ctx.frozenCents ?? 0, points_by_band: freezeSplit.points });
   if (ctx.rates) {
     s.tax_base_factor_bps = {
       consumption: taxBaseFactorBps(ctx.rates.now.consumption_tax_bps, CRISIS_CONSUMPTION_TAX_BPS),
@@ -996,6 +1074,18 @@ export async function closeCrisisWeek(
     // Semana que já tinha pesquisa: nada foi gravado, o custo inteiro fica pendente (não se perde).
     const applied = !(effect && 'skipped_existing' in effect);
     s.tax_opinion = { carried_milli: carried, delta_milli: delta, points: taxSplit.points, applied, pending_milli: applied ? taxSplit.rest : taxTotal };
+  }
+  if (frozenOn) {
+    const applied = !(effect && 'skipped_existing' in effect);
+    s.freeze_opinion = {
+      frozen_bps: freeze,
+      frozen_cents: ctx.frozenCents ?? 0,
+      carried_milli: freezeCarried,
+      delta_milli: freezeDelta,
+      points: freezeSplit.points,
+      applied,
+      pending_milli: applied ? freezeSplit.rest : freezeTotal,
+    };
   }
   // 8. Saúde fiscal e revisão da nota (quando vencida). Juros e estoque com os títulos da semana.
   const inputs: HealthInputs = {
