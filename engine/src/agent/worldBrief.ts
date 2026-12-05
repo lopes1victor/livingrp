@@ -141,14 +141,23 @@ function relationLine(t: Tone, governor: boolean): string | null {
   return `Com ${who}: ${parts.join(', ')}.`;
 }
 
+/**
+ * Compromisso que ainda conta (alias `c`): sem contrapartida, ou com a contrapartida aberta ou
+ * cumprida. Se a contrapartida foi quebrada ou cancelada, o verificador anula o acordo; até ele
+ * rodar, o resumo já não o mostra. Vale para a linha do par e para os acordos do deputado.
+ */
+const LIVE_COMMITMENT_JOIN = `LEFT JOIN commitments k ON k.id::text = c.object->>'counterpart'`;
+const LIVE_COMMITMENT = `(c.object->>'counterpart' IS NULL OR k.status IN ('open', 'kept'))`;
+
 async function commitmentFacts(client: Db, input: WorldBriefInput): Promise<BriefFact[]> {
   const npc = `citizen:${input.npcId}`;
   const other = `citizen:${input.requesterId}`;
   const { rows } = await client.query<{ debtor_ref: string; object: Record<string, unknown>; deadline: Date }>(
-    `SELECT debtor_ref, object, deadline_virtual AS deadline FROM commitments
-      WHERE status = 'open' AND ((debtor_ref = $1 AND creditor_ref = $2) OR (debtor_ref = $2 AND creditor_ref = $1))
-      ORDER BY deadline_virtual, id LIMIT 3`,
-    [npc, other],
+    `SELECT c.debtor_ref, c.object, c.deadline_virtual AS deadline FROM commitments c ${LIVE_COMMITMENT_JOIN}
+      WHERE c.status = 'open' AND ((c.debtor_ref = $1 AND c.creditor_ref = $2) OR (c.debtor_ref = $2 AND c.creditor_ref = $1))
+        AND c.created_virtual <= $3 AND ${LIVE_COMMITMENT}
+      ORDER BY c.deadline_virtual, c.id LIMIT 3`,
+    [npc, other, input.at],
   );
   return rows.map((r) => {
     const what = commitmentWords(r.object);
@@ -229,10 +238,10 @@ async function dealLines(client: Db, deputyId: string, requesterId: string, numb
   if (numbers.length === 0) return [];
   const { rows } = await client.query<{ bill: string; position: string }>(
     `SELECT DISTINCT c.object->>'bill_ref' AS bill, c.object->>'position' AS position
-       FROM commitments c LEFT JOIN commitments k ON k.id::text = c.object->>'counterpart'
+       FROM commitments c ${LIVE_COMMITMENT_JOIN}
       WHERE c.status = 'open' AND c.object->>'kind' = 'vote' AND c.object->>'bill_ref' = ANY($2::text[])
         AND c.debtor_ref = 'citizen:' || $1 AND c.creditor_ref <> 'citizen:' || $3 AND c.created_virtual <= $4
-        AND (c.object->>'counterpart' IS NULL OR k.status IN ('open', 'kept'))
+        AND ${LIVE_COMMITMENT}
       ORDER BY 1, 2`,
     [deputyId, numbers.map(String), requesterId, at],
   );

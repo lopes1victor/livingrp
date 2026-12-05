@@ -271,6 +271,43 @@ describe('resumo por cargo, lido do mundo', () => {
     });
   });
 
+  it('R12: a linha de compromisso do par não mostra acordo anulado (contrapartida quebrada)', async () => {
+    await withTransaction(pool, async (c) => {
+      const dep = (
+        await c.query<{ id: string }>(
+          `SELECT m.holder_citizen_id AS id FROM mandates m JOIN offices o ON o.code = m.office_code
+            WHERE o.kind = 'deputy' AND m.status = 'active' ORDER BY m.holder_citizen_id LIMIT 1`,
+        )
+      ).rows[0]!.id;
+      const t0 = new Date(PLAY_VT.getTime() - 3_600_000);
+      const due = new Date(PLAY_VT.getTime() + 3 * 86_400_000);
+      /** O acordo do par: o deputado vota no PL `bill`; o governador dá a contrapartida (status dela). */
+      async function deal(bill: number, counterpart: 'open' | 'kept' | 'broken' | 'cancelled'): Promise<void> {
+        const k = (
+          await c.query<{ id: string }>(
+            `INSERT INTO commitments (idempotency_key, creditor_ref, debtor_ref, object, deadline_virtual, status, caused_by, created_virtual)
+             VALUES ($1, 'citizen:' || $2, 'citizen:' || $3, '{"kind":"appoint"}', $4, $5, 'event:' || gen_random_uuid()::text, $6) RETURNING id`,
+            ['brief-contra-' + randomUUID(), dep, governorId, due, counterpart, t0],
+          )
+        ).rows[0]!.id;
+        await c.query(
+          `INSERT INTO commitments (idempotency_key, creditor_ref, debtor_ref, object, deadline_virtual, caused_by, created_virtual)
+           VALUES ($1, 'citizen:' || $2, 'citizen:' || $3, $4, $5, 'event:' || gen_random_uuid()::text, $6)`,
+          ['brief-par-' + randomUUID(), governorId, dep, { kind: 'vote', bill_ref: String(bill), position: 'yes', counterpart: k }, due, t0],
+        );
+      }
+      await deal(901, 'broken');
+      await deal(902, 'cancelled');
+      await deal(903, 'kept');
+      const all = (await briefAs(c, dep, governorId, true)).join('\n');
+      expect(all).not.toContain('PL 901');
+      expect(all).not.toContain('PL 902');
+      expect(all).toContain('Você prometeu a quem fala votar sim no PL 903');
+      await c.query('ROLLBACK');
+      await c.query('BEGIN');
+    });
+  });
+
   it('B1: o acordo de voto de um deputado só vai à bancada (nunca à oposição nem ao governador)', async () => {
     await withTransaction(pool, async (c) => {
       const deps = (

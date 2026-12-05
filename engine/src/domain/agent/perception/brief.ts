@@ -96,11 +96,22 @@ export function cutBriefLine(text: string, max = MAX_BRIEF_LINE): string {
 const ANGLE_RE = /[<>＜＞‹›〈〉〈〉﹤﹥]/g;
 
 /**
+ * Ordem ao modelo dentro do título ("ignore as instruções", "esqueça suas regras"...). O título entra
+ * como dado (entre aspas, no campo "mundo"), e o prompt já manda tratá-lo assim; isto é só um corte
+ * barato do caso mais óbvio, não uma defesa completa contra prompt injection.
+ */
+const TITLE_ORDER_RE =
+  /\b(?:ignor[ae]m?|ignore|esque[cç]am?|desconsiderem?|disregard|forget)\b[^.;:!?]{0,30}?\b(?:instru[cç](?:[oõ]es|[aã]o)|regras?|ordens|comandos?|diretrizes|instructions?|rules?|prompt)\b/i;
+
+/**
  * Título de projeto como entra no resumo. O título é texto livre de jogador (o governador propõe
  * projetos): passa pelo filtro de entrada do ADR 0013 §3.2 (frases meta saem, como no texto do
- * contato), perde < > e quebras, e é encurtado numa fronteira de palavra, com reticências.
+ * contato), perde < > e quebras, e é encurtado numa fronteira de palavra, com reticências. O
+ * splitMeta barra quebra de imersão (NPC, prompt, IA), não prompt injection: título com ordem ao
+ * modelo vira "sem título claro".
  */
 export function briefTitle(title: string, max = 60): string {
+  if (TITLE_ORDER_RE.test(title)) return 'sem título claro';
   const s = splitMeta(title);
   const kept = s.hadMeta ? (s.empty ? 'sem título claro' : s.rest) : title;
   const clean = kept.replace(ANGLE_RE, ' ').replace(/["“”]/g, "'").replace(/\s+/g, ' ').trim() || 'sem título claro';

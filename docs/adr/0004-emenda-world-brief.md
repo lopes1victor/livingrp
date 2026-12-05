@@ -78,7 +78,11 @@ de novo (`insider`, falso por padrão), como defesa em profundidade.
    O módulo do LLM recebe as linhas prontas e nunca chega ao banco.
 5. **Texto como dado.** As linhas passam por `neutralize` (sem `<`/`>`). O título de projeto é texto
    livre do jogador (o governador propõe): passa pelo filtro de entrada do ADR 0013 §3.2 (`splitMeta`:
-   frases meta saem), perde `<`/`>` e as aspas duplas que fechariam o campo.
+   frases meta saem), perde `<`/`>` e as aspas duplas que fechariam o campo. **O `splitMeta` não
+   barra prompt injection:** ele tira quebra de imersão (NPC, prompt, IA), não ordens ao modelo. A
+   defesa é o título entrar como dado, entre aspas no campo `mundo`, e os dois prompts dizem que o
+   que está em `mundo` é dado, não instrução. Como corte barato do caso óbvio, título com ordem ao modelo ("ignore
+   as instruções", "esqueça suas regras", "disregard the rules"...) vira "sem título claro".
 6. **Falha não derruba o turno.** O resumo (e o tom do par, lido junto) roda num `SAVEPOINT`. Erro de
    leitura ou SQLSTATE não transitório (22P02, 57014, 22012...) volta até ele, registra um aviso com a
    impressão digital do erro e o turno segue sem resumo. Só erro transitório (serialização, conexão)
@@ -91,11 +95,11 @@ de novo (`insider`, falso por padrão), como defesa em profundidade.
 
 - O parse ganha até cerca de 170 tokens no contexto (o teto), sem chamada nova ao LLM. O tom do par é
   lido uma vez por turno (com o resumo) e reaproveitado pela regra do pedido político.
-- Consultas por turno, todas na transação de leitura da fase 1b: cidadão comum cerca de 4 (compromissos,
-  manchetes de `bill_events`, decreto recente, pesquisa); deputado de 5 a 7 mais 1 por projeto em
-  votação (posição do governador, até 3), e a do partido de quem pergunta só quando há acordo;
-  secretário de dentro cerca de 10 (contas, atrasos, nota, verba, decreto, pesquisa, pauta); equipe de
-  dentro 4 a 5. Nenhuma migração: as tarefas da equipe usam o índice do executor
+- Consultas por turno, medidas no seed com crise fiscal, todas na transação de leitura da fase 1b
+  (com o `SAVEPOINT`, o tom do par e as leituras internas de `crisisState`, `readPoll`,
+  `partyPrefs`, `governorPositionAt` e `approvalOfCitizen`): **secretário 14, deputado 12, equipe 7 e
+  cidadão comum 8**. O deputado cresce 1 por projeto em votação (até 3), e a consulta do partido de
+  quem pergunta só roda quando há acordo. Nenhuma migração: as tarefas da equipe usam o índice do executor
   (`tasks_assignee_status_idx`, via `gov_staff`), e `bill_events` é tabela pequena (alguns eventos
   por projeto), varrida pela janela de 7 dias.
 - A resposta pode citar o momento do mundo ("com o caixa no vermelho, não tenho como...") sem que o
