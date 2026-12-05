@@ -12,6 +12,7 @@ import { withTransaction, type PoolClient } from '../src/db.js';
 import {
   aggressionJusticeHooks,
   authorKarma,
+  enqueueOrphanAgrClose,
   ensureAgrRulesVersion,
   hospitalObserver,
   loadAggressionConfig,
@@ -408,6 +409,69 @@ describe('AGR-04: fechamento com testemunhas e prisão', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
+// Revisão da #132: sem contato sem carma (R2), varredura de cena órfã (R5), contato sem lugar (R7)
+// ---------------------------------------------------------------------------------------------
+
+describe('AGR-04: carma só com contato, cena órfã e contato sem coordenada', () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await makeWorld('agr4_review');
+  });
+  afterAll(async () => {
+    await w?.db.drop();
+  });
+
+  it('D1 sem golpe e sem queda: fecha sem incidente e sem carma (§5.1); a memória e o par ficam', async () => {
+    const id = await openScene(w, { maxStep: 1 });
+    await result(w, id, { hitsDealt: 0, hitsTaken: 0, firstHitBy: null });
+    await advance(w, 10_001);
+    expect((await scene(w, id)).status).toBe('closed');
+    expect(await incidentOf(w, id)).toBeUndefined();
+    expect(await rows(w, 'SELECT 1 FROM karma_entries WHERE caused_by = $1', [`agr:${id}`])).toHaveLength(0);
+    expect(await rows(w, `SELECT 1 FROM relationship_entries WHERE kind = 'aggression_done' AND caused_by = $1`, [`agr:${id}`])).toHaveLength(1);
+  });
+
+  it('cena em closing sem agr_close pendente (reagendamento perdido): a varredura cria um job, uma vez por tick, e a cena fecha', async () => {
+    w.clock.t = plus(w.clock.t, 2 * HOUR);
+    w.real.t += 3_600_000;
+    const id = await openScene(w, { maxStep: 3 });
+    await result(w, id);
+    await w.db.pool.query(`DELETE FROM activity_jobs WHERE kind = 'agr_close' AND status = 'pending'`);
+    const tick = { tickNo: 42n, virtualTime: w.clock.t, causedBy: 'tick:medium:42' };
+    expect(await tx(w, (c) => enqueueOrphanAgrClose(c, tick))).toBe(1);
+    // Já tem job pendente: nem o mesmo tick nem o seguinte criam outro.
+    expect(await tx(w, (c) => enqueueOrphanAgrClose(c, tick))).toBe(0);
+    expect(await tx(w, (c) => enqueueOrphanAgrClose(c, { ...tick, tickNo: 43n }))).toBe(0);
+    const job = await rows<{ dedupe_key: string; caused_by: string }>(w, `SELECT dedupe_key, caused_by FROM activity_jobs WHERE kind = 'agr_close' AND status = 'pending'`);
+    expect(job).toEqual([{ dedupe_key: `agr_close:${id}:sweep:42`, caused_by: `agr:${id}` }]);
+    await advance(w, 10_001);
+    expect((await scene(w, id)).status).toBe('closed');
+    // Cena fechada: nada a varrer.
+    expect(await tx(w, (c) => enqueueOrphanAgrClose(c, { ...tick, tickNo: 44n }))).toBe(0);
+  });
+
+  it('contato sem coordenada (NPC e jogador sem posição): fecha sem incidente, com o alerta agr.incident_no_coords; o carma do contato fica', async () => {
+    const saved = { npc: w.npc, player: w.player, qbox: w.qbox };
+    w.npc = await insertNpc(w.db.pool, { first_name: 'Sem Lugar' });
+    w.qbox = `P${randomUUID().slice(0, 8)}`;
+    w.player = (await w.db.pool.query<{ id: string }>(`INSERT INTO citizens (kind, first_name, qbox_citizenid) VALUES ('player', 'Outra', $1) RETURNING id`, [w.qbox])).rows[0]!.id;
+    try {
+      w.clock.t = plus(w.clock.t, 2 * HOUR);
+      w.real.t += 3_600_000;
+      const id = await openScene(w, { maxStep: 3 });
+      await result(w, id);
+      await advance(w, 10_001);
+      expect((await scene(w, id)).status).toBe('closed');
+      expect(await incidentOf(w, id)).toBeUndefined();
+      expect(await rows(w, `SELECT detail FROM system_alerts WHERE kind = 'agr.incident_no_coords' AND caused_by = $1`, [`agr:${id}`])).toEqual([{ detail: { scene_id: id } }]);
+      expect(await rows(w, 'SELECT kind FROM karma_entries WHERE caused_by = $1', [`agr:${id}`])).toEqual([{ kind: 'aggression_d3' }]);
+    } finally {
+      Object.assign(w, saved);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
 // Denúncia do jogador (§5.2)
 // ---------------------------------------------------------------------------------------------
 
@@ -639,6 +703,23 @@ describe('AGR-T14: indenização pelo domicílio do agressor condenado', () => {
       virtual_time: VT0,
       account: { account_id: account.id },
       amount_cents: 50_050,
+    });
+    // Um domicílio antigo, com id menor e dinheiro, do qual o agressor já saiu (left_at): não paga.
+    const old = (
+      await w.db.pool.query<{ id: string }>(`INSERT INTO households (id, address, region) VALUES ('00000000-0000-4000-8000-000000000001', 'Rua Antiga', 'los_santos') RETURNING id`)
+    ).rows[0]!.id;
+    await w.db.pool.query(
+      `INSERT INTO household_members (household_id, citizen_id, role, joined_at, left_at) VALUES ($1, $2, 'child', now() - interval '2 days', now() - interval '1 day')`,
+      [old, w.npc],
+    );
+    const oldAccount = await ensureOwnerAccount(w.db.pool, { owner_kind: 'household', owner_id: old });
+    await issueFromWorld(w.db.pool, {
+      idempotency_key: `fund:${randomUUID()}`,
+      description: 'patrimônio da casa antiga',
+      caused_by: 'seed:teste',
+      virtual_time: VT0,
+      account: { account_id: oldAccount.id },
+      amount_cents: 900_000,
     });
     const issuesBefore = (await rows(w, 'SELECT 1 FROM ledger_transactions')).length;
     const cop = await withJob(w, 'Policial militar', 'Soldado');

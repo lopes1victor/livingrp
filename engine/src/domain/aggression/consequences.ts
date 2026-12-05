@@ -139,7 +139,8 @@ export interface HealthStateInput {
   /** Hora virtual da transição. */
   at: Date;
   /** Hora REAL da transição (carência e teto do episódio); padrão: agora. */
-  realAt?: Date;
+  /** Hora REAL da transição, pelo relógio injetado (`cfg.realNowMs`); nunca `new Date()` aqui. */
+  realAt: Date;
   /** Só no `respawned`: quem cobrou a conta do hospital (§6.4). */
   feeSource?: 'qbx_ambulancejob';
   causedBy: string;
@@ -160,7 +161,7 @@ export interface HealthStateResult {
  * aplicado) não muda nada.
  */
 export async function recordHealthState(client: PoolClient, input: HealthStateInput): Promise<HealthStateResult> {
-  const realAt = input.realAt ?? new Date();
+  const realAt = input.realAt;
   const last = await client.query<{ s: number | null }>(`SELECT max(last_seq)::int AS s FROM player_down_episodes WHERE citizenid = $1`, [input.citizenid]);
   if (last.rows[0]?.s !== null && last.rows[0]?.s !== undefined && input.seq <= last.rows[0].s) return { action: 'duplicate', episodeId: null, sceneId: null };
   const open = (
@@ -428,6 +429,10 @@ export async function applySceneConsequences(
           out.hospital = 'reported';
         }
       }
+    } else {
+      // Contato sem lugar (nem queda, nem NPC, nem jogador com posição): não há incidente. O alerta
+      // deixa a falta visível para a calibração (AGR-05).
+      await alertOnce(client, 'agr.incident_no_coords', cause, { scene_id: scene.id });
     }
   }
 
@@ -469,8 +474,12 @@ export async function applySceneConsequences(
   }
 
   // Carma do autor (§5.4): o degrau da conduta, ou a tentativa de homicídio. A defesa legítima é 0.
-  const k = authorKarma(scene.max_step, gravity?.crime ?? null);
-  await writeKarma(client, rel, { actor: author, kind: k.kind, weight: k.weight, idempotencyKey: `${cause}:karma:${author}`, causedBy: cause, at: now });
+  // Sem contato (sem golpe e sem queda atribuída), não há carma: fica só a memória e o efeito no par
+  // (§5.1). Com o jogador como autor (bateu primeiro), o degrau é o `max_step` do NPC na cena.
+  if (gravity) {
+    const k = authorKarma(scene.max_step, gravity.crime);
+    await writeKarma(client, rel, { actor: author, kind: k.kind, weight: k.weight, idempotencyKey: `${cause}:karma:${author}`, causedBy: cause, at: now });
+  }
   return out;
 }
 
@@ -670,7 +679,7 @@ export async function runRestitution(
     const key = `case:${c.case_id}:restitution`;
     const hh = (
       await client.query<{ id: string }>(
-        `SELECT h.id FROM household_members m JOIN households h ON h.id = m.household_id WHERE m.citizen_id = $1 ORDER BY h.id LIMIT 1 FOR UPDATE OF h`,
+        `SELECT h.id FROM household_members m JOIN households h ON h.id = m.household_id WHERE m.citizen_id = $1 AND m.left_at IS NULL ORDER BY h.id LIMIT 1 FOR UPDATE OF h`,
         [input.citizenId],
       )
     ).rows[0];

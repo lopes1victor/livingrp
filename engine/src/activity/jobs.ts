@@ -81,7 +81,15 @@ export async function runAgrEvalJob(ctx: JobContext): Promise<void> {
 export async function runAgrCloseJob(ctx: JobContext): Promise<void> {
   const deps = agrDeps(ctx);
   if (!deps) return;
-  await runAgrClose({ client: ctx.client, citizenId: ctx.job.citizen_id, now: ctx.now, deps, log: ctx.log, ...(ctx.agrLocked ? { locked: ctx.agrLocked } : {}) });
+  await runAgrClose({
+    client: ctx.client,
+    citizenId: ctx.job.citizen_id,
+    now: ctx.now,
+    deps,
+    log: ctx.log,
+    jobId: ctx.job.id,
+    ...(ctx.agrLocked ? { locked: ctx.agrLocked } : {}),
+  });
 }
 
 const DAY_MS = 86_400_000;
