@@ -10,7 +10,7 @@
   O §14.1 transforma essa frase em cenários de teste.
 - Depende de:
   - **etapa 3 da frente de IA** (migração 0053, fora do `main`): tabela `npc_interests (citizen, sector/area, region, weight, ambition)` e o termo de interesse `I(d, b)` na função `S` de `domain/government/vote.ts`. Sem ela, o diretor funciona só com partido e relação (§5.1, DIR-T11).
-  - **ADR 0014, Leva 1** (migração 0038 reservada, fora do `main`): o catálogo `lawCatalog.ts` ainda não existe. Até lá, a ação "propor projeto" só usa os três efeitos fiscais do `billEffectSchema` (§6.2).
+  - **ADR 0014, Leva 1** (migração 0065, F5-30; a 0038 não será usada): o catálogo `lawCatalog.ts` entra com o F5-30. Até lá, a ação "propor projeto" só usa os três efeitos fiscais do `billEffectSchema` (§6.2).
   - **ADR 0013, fatias AGR-03 a AGR-05** (contrato v0.7, ponte do `npc.confront`, consequências e calibração): só a ação de atentado depende delas (§6.3).
   - **etapa 4 da frente de IA** (líder do governo na Assembleia): não bloqueia. O líder é só mais um ator, com peso `Y` maior, e a etapa 4 parte deste ADR (§19 item 3).
 - Encaixa em: ADR 0004 (agente, `Validator`, ARC-01), ADR 0007 (camadas, `activity_jobs`, plano da camada B §4.5, orçamento `plan`), ADR 0009 (justiça), ADR 0010 (temperamento, relações, compromissos, carma, reputação conhecida), ADR 0011 (governo, função `S`, lobby, opinião), ADR 0013 (agressão autônoma e imersão), ADR 0014 (catálogo de leis, forma comum das funções de decisão).

@@ -10,6 +10,7 @@
 // fora de `taxMinBps..taxMaxBps` não vira opção (DIR-T24); fatia negativa também não.
 import { AREAS, type Area } from '../government/options.js';
 import type { BillEffect, FiscalState } from '../government/vote.js';
+import { describePolicyEffect } from '../government/lawCatalog.js';
 
 const sign = (v: number) => (v > 0 ? 1 : v < 0 ? -1 : 0);
 const half = (v: number) => Math.trunc(v / 2);
@@ -53,6 +54,8 @@ export function counterEffect(e: BillEffect, current: FiscalState, seed: FiscalS
     if (v === cur || v < 0 || v > 1_000_000_000_000) return null;
     return { kind: 'set_spending_total', weekly_cents: v };
   }
+  // Lei da Leva 1 (ADR 0014): o contra-projeto de política fica para o diretor ligado ao catálogo.
+  if (e.kind === 'set_policy_param') return null;
   // Fatias: o mesmo critério com o vetor (produto escalar no lugar do sinal), soma 10.000 no fim.
   const C = current.shares_bps;
   const S = seed.shares_bps;
@@ -92,6 +95,7 @@ export function counterTitle(e: BillEffect, current: FiscalState, seed: FiscalSt
   if (e.kind === 'set_spending_total') {
     return `${e.weekly_cents > current.spending_weekly_cents ? 'Aumenta' : 'Reduz'} o gasto semanal do estado`;
   }
+  if (e.kind === 'set_policy_param') return describePolicyEffect(e).slice(0, 120);
   const up = AREAS.filter((a) => e.shares_bps[a] > current.shares_bps[a]);
   if (up.length === 0) return 'Redistribui as verbas das áreas';
   return `Recompõe a verba ${up.map((a) => `da ${AREA_NAME[a]}`).join(' e ')}`;

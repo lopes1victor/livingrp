@@ -3,6 +3,10 @@ import { AREA_LABEL, authorOf, BILL_EVENT_TEXT, clip, forecastOf, partiesWithSea
 import { AREAS, type Area, type GovOptions } from './options.js';
 import { fmtBps, fmtDate, fmtMoney, spendingBillOptions, taxBillOption, treasuryBalance, type GovView, type PanelOption, type PanelSection } from './panel.js';
 import { latestFiscal, type BillEffect, type FiscalState } from './vote.js';
+import { describePolicyEffect, LAW_AREAS, policySpec } from './lawCatalog.js';
+import { policyBillOptions, policySection } from './lawPanel.js';
+import { policySnapshot } from './policy.js';
+import { weekOf } from '../economy/weeks.js';
 import { crisisMarker, crisisTaxRefBps, taxBaseFactorBps, unresponsiveTaxBase } from './crisis.js';
 import { applyBps } from './math.js';
 
@@ -34,6 +38,7 @@ const POSITION_TEXT = (p: number | null) => (p === null ? 'sem posição' : p > 
 export function describeEffect(e: BillEffect): string {
   if (e.kind === 'set_tax_rate') return `${e.tax === 'income' ? 'Imposto de renda' : 'Imposto de consumo'} para ${fmtBps(e.rate_bps)}`;
   if (e.kind === 'set_spending_total') return `Gasto semanal total em ${fmtMoney(e.weekly_cents)}`;
+  if (e.kind === 'set_policy_param') return describePolicyEffect(e);
   return `Fatias: ${AREAS.map((a) => `${AREA_SHORT[a]} ${fmtBps(e.shares_bps[a])}`).join(', ')}`;
 }
 
@@ -128,6 +133,14 @@ export function billDetail(
       expected.push(clip(`Despesa: ${signedMoney(e.weekly_cents - from)} por semana.`, 120));
       expected.push(clip(`Resultado de ${last.week} com este gasto: ${fmtMoney(last.revenue - e.weekly_cents)} (foi ${fmtMoney(last.revenue - last.spend)}).`, 120));
     }
+  } else if (e.kind === 'set_policy_param') {
+    // Lei da Leva 1 (ADR 0014): sem categoria nem valor de proposta (o contrato v0.5 só conhece
+    // imposto, gasto e fatias); o resumo e o objetivo dizem o parâmetro, o escopo e o valor.
+    const s = policySpec(e.param);
+    out.theme = s ? LAW_AREAS.find((a) => a.key === s.area)?.label ?? 'Lei' : 'Lei';
+    out.summary = clip(describePolicyEffect(e), 120);
+    objective.push(clip(`${describePolicyEffect(e)}, a partir da próxima semana fiscal.`, 120));
+    if (s) out.areas = [s.label];
   } else {
     out.theme = 'Orçamento por área';
     out.category = 'budget';
@@ -175,7 +188,7 @@ type Tally = { yes: number; no: number; abstain: number };
 export const billsView: GovView = {
   title: 'Projetos',
   public: true,
-  async build({ client, inOffice, law, governorMandateId }) {
+  async build({ client, inOffice, law, governorMandateId, virtualTime }) {
     const open = await client.query<BillView>(`SELECT ${BILL_COLS} FROM bills WHERE status IN ('voting', 'passed') ORDER BY number LIMIT 4`);
     const closed = await client.query<BillView>(`SELECT ${BILL_COLS} FROM bills WHERE status IN ('rejected', 'enacted', 'vetoed') ORDER BY number DESC LIMIT 8`);
     const parties = await partiesWithSeats(client);
@@ -336,12 +349,19 @@ export const billsView: GovView = {
       options.push(taxBillOption('income', ref?.income_tax_bps, law), taxBillOption('consumption', ref?.consumption_tax_bps, law));
       options.push(...spendingBillOptions(ref));
     }
+    // Leva 1 do ADR 0014 (§4.6): "propor lei por área", só com LW_LAWS_L1_ENABLED. O vigente é o do
+    // estado (a região sem lei própria lê o estadual); a seção mostra faixa, vigente e inicial.
+    if (inOffice && law.laws) {
+      const state = await policySnapshot(client, weekOf(virtualTime).period, null, law.laws.seeds);
+      sections.unshift(policySection(state, law.laws.seeds));
+      options.push(...policyBillOptions(state));
+    }
     const total = parties.reduce((s, p) => s + p.seats, 0);
     const blocks: GovPanelBlock[] = [
       { kind: 'bills', title: 'Projetos de lei', items },
       { kind: 'seats', title: 'Assembleia legislativa', total, items: parties.map((p) => ({ key: p.code, name: clip(p.name, 40), seats: p.seats })) },
     ];
-    return { sections: sections.slice(0, 8), options, data: { view: 'bills', blocks } };
+    return { sections: sections.slice(0, 8), options: options.slice(0, 20), data: { view: 'bills', blocks } };
   },
 };
 

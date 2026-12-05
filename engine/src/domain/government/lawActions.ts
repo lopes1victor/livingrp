@@ -2,6 +2,7 @@ import type { PoolClient } from '../../db.js';
 import { appointSecretary, dismissSecretary } from './appointments.js';
 import { billByNumber, decideBill, proposeBill, reject, setBillPosition, type GovResult } from './bills.js';
 import type { GovOptions } from './options.js';
+import { scopeOfIndex } from './lawPanel.js';
 
 /**
  * Ações do painel da parte 2 (ADR 0011 §5.3): projetos de lei e nomeações, prontas para o despacho
@@ -60,6 +61,13 @@ export function effectsFromParams(params: Record<string, unknown>): unknown {
       const src = (o.shares_bps && typeof o.shares_bps === 'object' ? o.shares_bps : o) as Record<string, unknown>;
       const shares = Object.fromEntries(['security', 'health', 'education', 'infrastructure'].map((a) => [a, intOf(src[a]) ?? src[a]]));
       return { kind: o.kind, shares_bps: shares };
+    }
+    if (o.kind === 'set_policy_param') {
+      // Do formulário: `region` é o índice da entrada "Onde" (0 estado, 1..3 municípios); sem ele,
+      // `scope` explícito ou o estado. Índice fora da lista vira escopo vazio (recusa no schema).
+      const idx = o.region === undefined ? null : intOf(o.region);
+      const scope = typeof o.scope === 'string' ? o.scope : o.region === undefined ? 'state' : idx === null ? '' : (scopeOfIndex(idx) ?? '');
+      return { kind: o.kind, param: o.param, scope, value: intOf(o.value) ?? o.value };
     }
     return e;
   };

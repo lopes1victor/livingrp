@@ -4,6 +4,9 @@ import type { PoolClient } from '../../db.js';
 import type { RelConfig } from '../relations/config.js';
 import { knownReputation, type ReputationBand } from '../relations/reputation.js';
 import { interestsOf, interestTermStates, type Interest } from './interests.js';
+import { affinityByBand, DEFAULT_LAW_SEEDS, policyDir, policyEffectSchema, policySpec, seedValues, type PolicyEffect } from './lawCatalog.js';
+import { policyCurrents, policySnapshot, valuesOf, type PolicySnapshot } from './policy.js';
+import { weekOf } from '../economy/weeks.js';
 import { applyBps, clamp, opinionFiscalMilli, tdiv, type FiscalSnapshot } from './math.js';
 import {
   AREAS,
@@ -55,6 +58,8 @@ export const billEffectSchema = z.discriminatedUnion('kind', [
     })
     .strict(),
   z.object({ kind: z.literal('set_budget_shares'), shares_bps: sharesSchema }).strict(),
+  // Leva 1 do ADR 0014: um parâmetro do catálogo (lawCatalog.ts). A faixa é conferida na proposta.
+  policyEffectSchema,
 ]);
 export type BillEffect = z.infer<typeof billEffectSchema>;
 export const billEffectsSchema = z.array(billEffectSchema).min(1).max(3);
@@ -75,7 +80,45 @@ export function applyEffects(base: FiscalState, effects: readonly BillEffect[]):
       if (e.tax === 'income') out.income_tax_bps = e.rate_bps;
       else out.consumption_tax_bps = e.rate_bps;
     } else if (e.kind === 'set_spending_total') out.spending_weekly_cents = e.weekly_cents;
-    else out.shares_bps = { ...e.shares_bps };
+    else if (e.kind === 'set_budget_shares') out.shares_bps = { ...e.shares_bps };
+    // set_policy_param não mexe no estado fiscal: vira linha de policy_params na vigência.
+  }
+  return out;
+}
+
+/** Só os efeitos de política (ADR 0014 Leva 1). */
+export function policyEffectsOf(effects: readonly BillEffect[]): PolicyEffect[] {
+  return effects.filter((e): e is PolicyEffect => e.kind === 'set_policy_param');
+}
+
+export const hasFiscalEffect = (effects: readonly BillEffect[]) => effects.some((e) => e.kind !== 'set_policy_param');
+
+/**
+ * Valor vigente de cada efeito de política, alinhado com `effects` (null nos fiscais). É o `cur`
+ * do P (§4.4). Sem a leitura (quem só estima a linha do partido), vale o seed padrão do catálogo.
+ */
+export type PolicyCurrents = ReadonlyArray<number | null>;
+
+function policyCurOf(e: PolicyEffect, cur: number | null | undefined): number {
+  if (cur !== null && cur !== undefined) return cur;
+  const s = policySpec(e.param);
+  if (!s) throw new Error(`leis: parâmetro fora do catálogo (${e.param})`);
+  return s.seedValue(DEFAULT_LAW_SEEDS);
+}
+
+/** Valores do seed do catálogo (ADR 0014 §4.2): os da configuração, ou os padrões sem a Leva 1 ligada. */
+export function lawSeedsOf(o: Pick<GovOptions, 'laws'>): Record<string, number> {
+  return o.laws?.seeds ?? seedValues(DEFAULT_LAW_SEEDS);
+}
+
+/**
+ * Valores de uma região depois da lei (§4.4, O): o efeito com o escopo da região troca o valor; o
+ * estadual só troca onde a região não tem linha própria (a regional vence a estadual na leitura).
+ */
+export function policyValuesAfter(snap: PolicySnapshot, effects: readonly BillEffect[], region: string): Record<string, number> {
+  const out = valuesOf(snap);
+  for (const e of policyEffectsOf(effects)) {
+    if (e.scope === region || (e.scope === 'state' && snap[e.param]?.scope !== region)) out[e.param] = e.value;
   }
   return out;
 }
@@ -93,15 +136,21 @@ export interface PartyPrefs {
 
 const sign = (v: number) => (v > 0 ? 1 : v < 0 ? -1 : 0);
 
-/** P ∈ [−1000, 1000] (§4.3): média truncada dos efeitos vistos pelo partido. */
-export function partyTerm(effects: readonly BillEffect[], base: FiscalState, party: PartyPrefs): number {
+/**
+ * P ∈ [−1000, 1000] (§4.3): média truncada dos efeitos vistos pelo partido. Efeito de política
+ * (ADR 0014 §4.4): posição do partido no catálogo × sinal(novo − vigente) × 1000, com o vigente de
+ * `cur` (alinhado com os efeitos).
+ */
+export function partyTerm(effects: readonly BillEffect[], base: FiscalState, party: PartyPrefs, cur?: PolicyCurrents): number {
   let total = 0;
-  for (const e of effects) {
+  for (const [i, e] of effects.entries()) {
     if (e.kind === 'set_tax_rate') {
       const cur = e.tax === 'income' ? base.income_tax_bps : base.consumption_tax_bps;
       total += party.tax_pref * sign(e.rate_bps - cur) * 1000;
     } else if (e.kind === 'set_spending_total') {
       total += party.spend_pref * sign(e.weekly_cents - base.spending_weekly_cents) * 1000;
+    } else if (e.kind === 'set_policy_param') {
+      total += policyDir(party.code, e.param) * sign(e.value - policyCurOf(e, cur?.[i])) * 1000;
     } else {
       let acc = 0;
       for (const a of party.preferred_areas) acc += sign(e.shares_bps[a] - base.shares_bps[a]) * 1000;
@@ -277,17 +326,46 @@ export function baseTermOf(
   effects: readonly BillEffect[],
   population: number,
   seed: FiscalSnapshot,
+  aff?: AffinityShift,
+): { O: number; delta: Record<PollBand, number> } {
+  return baseTermOfRegions([{ sizes, ...(aff ? { aff } : {}) }], base, effects, population, seed);
+}
+
+/** Afinidade (milipontos, com o teto) de cada faixa antes e depois da lei, numa região (§4.5). */
+export interface AffinityShift {
+  now: Record<PollBand, number>;
+  after: Record<PollBand, number>;
+}
+
+/**
+ * O sobre várias regiões: Σ size × (Δfiscal + Δafinidade) / Σ size, ÷ 10, limitado a ±1000. A
+ * afinidade muda por região (parâmetro regional); o fiscal é o mesmo em todas. `delta` devolve o
+ * Δfiscal + Δafinidade da primeira região (o O de um deputado tem uma só).
+ */
+export function baseTermOfRegions(
+  regions: ReadonlyArray<{ sizes: Record<PollBand, number>; aff?: AffinityShift }>,
+  base: FiscalState,
+  effects: readonly BillEffect[],
+  population: number,
+  seed: FiscalSnapshot,
 ): { O: number; delta: Record<PollBand, number> } {
   const now = snapshotOf(base, population);
   const after = snapshotOf(applyEffects(base, effects), population);
-  const delta = {} as Record<PollBand, number>;
+  const fiscal = {} as Record<PollBand, number>;
+  for (const b of POLL_BANDS) fiscal[b] = opinionFiscalMilli(b, after, seed).fiscal - opinionFiscalMilli(b, now, seed).fiscal;
   let num = 0n;
   let den = 0n;
-  for (const b of POLL_BANDS) {
-    delta[b] = opinionFiscalMilli(b, after, seed).fiscal - opinionFiscalMilli(b, now, seed).fiscal;
-    num += BigInt(sizes[b]) * BigInt(delta[b]);
-    den += BigInt(sizes[b]);
+  let first: Record<PollBand, number> | null = null;
+  for (const r of regions) {
+    const delta = {} as Record<PollBand, number>;
+    for (const b of POLL_BANDS) {
+      delta[b] = fiscal[b] + (r.aff ? r.aff.after[b] - r.aff.now[b] : 0);
+      num += BigInt(r.sizes[b]) * BigInt(delta[b]);
+      den += BigInt(r.sizes[b]);
+    }
+    first ??= delta;
   }
+  const delta = first ?? fiscal;
   if (den === 0n) return { O: 0, delta };
   return { O: clamp(tdiv(tdiv(num, den), 10), -1000, 1000) + 0, delta };
 }
@@ -300,9 +378,36 @@ export async function populationNow(client: Pick<PoolClient, 'query'>): Promise<
   return rows[0]!.n;
 }
 
-/** O lido do mundo: células atuais das regiões, população atual e a referência do seed. */
-export async function baseTerm(client: Pick<PoolClient, 'query'>, regions: readonly string[], base: FiscalState, effects: readonly BillEffect[]): Promise<number> {
-  return baseTermOf(await bandSizes(client, regions), base, effects, await populationNow(client), await seedOpinionSnapshot(client)).O;
+/**
+ * O lido do mundo: células atuais das regiões, população atual e a referência do seed. Com efeito de
+ * política (ADR 0014 §4.4), cada região entra com a variação da afinidade dela, pelos valores
+ * vigentes em `at`.
+ */
+export async function baseTerm(
+  client: Pick<PoolClient, 'query'>,
+  regions: readonly string[],
+  base: FiscalState,
+  effects: readonly BillEffect[],
+  laws?: { at: Date; seeds: Readonly<Record<string, number>> },
+): Promise<number> {
+  const population = await populationNow(client);
+  const seed = await seedOpinionSnapshot(client);
+  if (policyEffectsOf(effects).length === 0 || !laws) return baseTermOf(await bandSizes(client, regions), base, effects, population, seed).O;
+  const cells: Array<{ sizes: Record<PollBand, number>; aff: AffinityShift }> = [];
+  for (const r of regions) cells.push({ sizes: await bandSizes(client, [r]), aff: await affinityShift(client, r, effects, laws.at, laws.seeds) });
+  return baseTermOfRegions(cells, base, effects, population, seed).O;
+}
+
+/** A afinidade de cada faixa da região antes e depois dos efeitos de política (§4.5). */
+export async function affinityShift(
+  client: Pick<PoolClient, 'query'>,
+  region: string,
+  effects: readonly BillEffect[],
+  at: Date,
+  seeds: Readonly<Record<string, number>>,
+): Promise<AffinityShift> {
+  const snap = await policySnapshot(client, weekOf(at).period, region, seeds);
+  return { now: affinityByBand(valuesOf(snap), seeds), after: affinityByBand(policyValuesAfter(snap, effects, region), seeds) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -379,6 +484,11 @@ export interface VoteInputs extends VoteTermsPure {
   deals_void: string[];
   weights: VoteWeights & { offer_appoint: number };
   reference_fiscal_id: number;
+  /**
+   * Só com efeito de política (ADR 0014 §4.4): o `p_policy` da conta de P em SQL (posição do
+   * partido e vigente, alinhado com os efeitos) e a afinidade da região antes e depois.
+   */
+  policy?: { p_policy: Array<{ dir: number; cur: number } | null>; affinity: AffinityShift };
 }
 
 /**
@@ -396,12 +506,18 @@ export async function voteTerms(
 ): Promise<VoteInputs> {
   const ref = await latestFiscal(client);
   const party = await partyPrefs(client, d.party_code);
-  const P = partyTerm(b.effects, ref, party);
+  const seeds = lawSeedsOf(o);
+  const withPolicy = policyEffectsOf(b.effects).length > 0;
+  const cur = withPolicy ? await policyCurrents(client, b.effects, t, seeds) : undefined;
+  const P = partyTerm(b.effects, ref, party, cur);
   const gov = await governorNow(client);
   const band: ReputationBand = gov?.citizen_id && gov.citizen_id !== d.citizen_id ? await knownReputation(client, relCfg, d.citizen_id, gov.citizen_id, t) : 'neutral';
   const R = RELATION_TERM[band];
   const g = await governorPositionAt(client, b.id, t);
-  const O = await baseTerm(client, [d.region_code], ref, b.effects);
+  const aff = withPolicy ? await affinityShift(client, d.region_code, b.effects, t, seeds) : undefined;
+  const O = aff
+    ? baseTermOf(await bandSizes(client, [d.region_code]), ref, b.effects, await populationNow(client), await seedOpinionSnapshot(client), aff).O
+    : await baseTerm(client, [d.region_code], ref, b.effects);
   // Interesses (emenda 3): só lidos aqui; quem grava é o seed, a posse, a sucessão e a sessão (R4).
   const I = interestTerm(b.effects, ref, await interestsOf(client, d.citizen_id));
   const deals = dealsSum(await dealsAt(client, d.citizen_id, b.number, t), o.voteWeights, o.offerAppoint);
@@ -425,7 +541,13 @@ export async function voteTerms(
     deals_void: deals.void,
     weights: { ...o.voteWeights, offer_appoint: o.offerAppoint },
     reference_fiscal_id: ref.id,
+    ...(withPolicy && aff ? { policy: { p_policy: policyArg(b.effects, party.code, cur), affinity: aff } } : {}),
   };
+}
+
+/** O `p_policy` da 0065: {dir, cur} em cada efeito de política, null nos fiscais. */
+export function policyArg(effects: readonly BillEffect[], partyCode: string, cur?: PolicyCurrents): Array<{ dir: number; cur: number } | null> {
+  return effects.map((e, i) => (e.kind === 'set_policy_param' ? { dir: policyDir(partyCode, e.param), cur: policyCurOf(e, cur?.[i]) } : null));
 }
 
 /** A mesma conta em SQL (migrações 0036 e 0053): S, voto e ε. A sessão confere com o TypeScript. */
@@ -446,8 +568,15 @@ export async function sqlVote(
   return { S: rows[0]!.s, vote: rows[0]!.vote, eps: rows[0]!.eps };
 }
 
-export async function sqlPartyTerm(client: Pick<PoolClient, 'query'>, effects: readonly BillEffect[], base: FiscalState, party: PartyPrefs): Promise<number> {
-  const { rows } = await client.query<{ p: number }>(`SELECT lw_gov_party_term($1::jsonb, $2, $3, $4, $5::jsonb, $6, $7, $8::text[]) AS p`, [
+/** P em SQL (migração 0065: lw_gov_party_term com p_policy). */
+export async function sqlPartyTerm(
+  client: Pick<PoolClient, 'query'>,
+  effects: readonly BillEffect[],
+  base: FiscalState,
+  party: PartyPrefs,
+  cur?: PolicyCurrents,
+): Promise<number> {
+  const { rows } = await client.query<{ p: number }>(`SELECT lw_gov_party_term($1::jsonb, $2, $3, $4, $5::jsonb, $6, $7, $8::text[], $9::jsonb) AS p`, [
     JSON.stringify(effects),
     base.income_tax_bps,
     base.consumption_tax_bps,
@@ -456,6 +585,7 @@ export async function sqlPartyTerm(client: Pick<PoolClient, 'query'>, effects: r
     party.tax_pref,
     party.spend_pref,
     party.preferred_areas,
+    JSON.stringify(policyArg(effects, party.code, cur)),
   ]);
   return rows[0]!.p;
 }

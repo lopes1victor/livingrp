@@ -21,6 +21,7 @@ import {
   registerPopulation,
   resolveMigrationRates,
   resolvePopulationRates,
+  scaleImmigration,
   runMigrationFlows,
   runPendingReconciliations,
   seedPopulationMvp,
@@ -29,6 +30,7 @@ import {
   type MigrationReport,
 } from '../src/domain/population/index.js';
 import { loadConfig } from '../src/config.js';
+import { DEFAULT_LAW_SEEDS, immigrationMultiplierAt, seedValues } from '../src/domain/government/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
@@ -493,5 +495,45 @@ describe('guarda por tipo de evento (0021)', () => {
     expect(await tryChange(db.pool, 'promotion', `region = 'sandy_shores'`)).toMatch(/troca de região .* só com evento internal_migration/);
     expect(await tryChange(db.pool, 'emigration', `status = 'emigrated'`)).toBe('ok');
     expect((await computeReconciliation(db.pool)).ok).toBe(true);
+  });
+});
+
+describe('LEI-09 (ADR 0014): política de imigração por região', () => {
+  it('L1-09 a 15.000 em Sandy Shores: em 28 dias, as chegadas lá ≈ 1,5 × as do seed com a mesma semente; Los Santos igual', async () => {
+    // 2 % por tick: chegadas suficientes para o arredondamento com carry não pesar. A razão fica um
+    // pouco acima de 1,5 porque a célula que recebe mais também cresce mais (juros compostos em 28 ticks).
+    const IMM = resolveMigrationRates({ emigration: ALL(0), immigration: ALL(2), internal: { los_santos: {}, sandy_shores: {} } });
+    const [seed, law, scaled] = [await freshDb('mig_law_seed'), await freshDb('mig_law_on'), await freshDb('mig_law_x15')];
+    for (const db of [seed, law, scaled]) await seedPopulationMvp(db.pool);
+    await law.pool.query(
+      `INSERT INTO policy_params (param, scope, value, valid_from_week, caused_by, created_virtual)
+       VALUES ('population.immigration_bps', 'sandy_shores', 15000, '2026-W01', 'bill:00000000-0000-4000-8000-000000000009:enacted', $1)`,
+      [VT],
+    );
+    const base: MigrationFlowOptions = { seed: 'lei09', rates: IMM, dtYears: 0.01 };
+    const withLaw: MigrationFlowOptions = { ...base, immigrationMultiplier: immigrationMultiplierAt(seedValues(DEFAULT_LAW_SEEDS)) };
+    for (let i = 0n; i < 28n; i++) {
+      await migrationAt(seed.pool, TICK1 + i, base);
+      await migrationAt(law.pool, TICK1 + i, withLaw);
+      // Referência: as taxas de imigração × 1,5 em todas as regiões, sem a lei.
+      await migrationAt(scaled.pool, TICK1 + i, { ...base, rates: { ...IMM, immigration: scaleImmigration(IMM.immigration, 1.5) } });
+    }
+    const arrivals = async (db: TestDatabase) =>
+      Object.fromEntries(
+        (
+          await db.pool.query<{ region_code: string; s: number }>(
+            `SELECT m.region_code, sum(m.delta)::int AS s FROM demographic_moves m JOIN demographic_events e ON e.id = m.event_id
+              WHERE e.type = 'immigration' GROUP BY 1`,
+          )
+        ).rows.map((r) => [r.region_code, r.s]),
+      ) as Record<string, number>;
+    const [a, b, x] = [await arrivals(seed), await arrivals(law), await arrivals(scaled)];
+    expect(a.sandy_shores).toBeGreaterThan(100);
+    // Mesma semente: Sandy Shores com a lei é exatamente o seed × 1,5; Los Santos é exatamente o seed.
+    expect(b.sandy_shores).toBe(x.sandy_shores);
+    expect(b.los_santos).toBe(a.los_santos);
+    expect(b.sandy_shores! / a.sandy_shores!).toBeGreaterThan(1.5);
+    expect(b.sandy_shores! / a.sandy_shores!).toBeLessThan(1.8);
+    expect((await computeReconciliation(law.pool)).ok).toBe(true);
   });
 });

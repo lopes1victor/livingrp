@@ -5,6 +5,7 @@
 // versão usada, para o replay dar o mesmo resultado.
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { PoolClient } from '../../db.js';
 import type { ReasonCode } from '../agent/validate/types.js';
 
 export const CRIMES = [
@@ -109,6 +110,20 @@ export interface CustodyRules {
   /** LW_CUSTODY_TRIGGER_RADIUS_M: raio de gatilho da presença (§6.4); a fuga só é resolvida sem jogador nele. */
   triggerRadiusM: number;
 }
+
+/**
+ * Regras vigentes num instante (ADR 0014 Leva 1): as leis do catálogo trocam parâmetros da regra
+ * (escala das penas, preventiva, triagem, mandado, policiais por operação, tentativas). Quem liga é o
+ * runtime, com LW_LAWS_L1_ENABLED; sem o gancho, valem as regras da configuração. As regras devolvidas
+ * vão inteiras para o hash de `justice_rules`: lei nova é versão nova, e o replay usa a gravada.
+ * `policy` traz o valor e o escopo lidos de cada parâmetro, para os `inputs` gravarem.
+ */
+export type JusticeRulesAt = (
+  client: PoolClient,
+  base: JusticeRules,
+  at: Date,
+  region: string | null,
+) => Promise<{ rules: JusticeRules; policy?: Record<string, { value: number; scope: string }> }>;
 
 export const justiceEnvSchema = z
   .object({

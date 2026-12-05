@@ -43,7 +43,7 @@ import {
   type SightingSource,
 } from './capture.js';
 import { emitJusticeEvent, ensureJusticeRules, evaluateArrestOrder, justiceRulesOf, recordIncident, recordPerception } from './repository.js';
-import { DEFAULT_JUSTICE_RULES, type ArrestOrderDecision, type Crime, type JusticeRules, type LegalBasis, type Vec3 } from './rules.js';
+import { DEFAULT_JUSTICE_RULES, type ArrestOrderDecision, type Crime, type JusticeRules, type JusticeRulesAt, type LegalBasis, type Vec3 } from './rules.js';
 
 const HOUR = 3_600_000;
 
@@ -58,6 +58,8 @@ const TEMPERAMENT_VERSION = 1;
 
 export interface JusticeOptions {
   rules?: JusticeRules;
+  /** Leis da Leva 1 (ADR 0014): as regras com os parâmetros vigentes no instante e na região. */
+  rulesAt?: JusticeRulesAt;
   /** Semente do mundo (LW_POP_SEED): entra na semente de cada tentativa. */
   worldSeed?: string;
   travel?: TravelParams;
@@ -81,6 +83,22 @@ export interface JusticeHooks {
 
 function rulesOf(o: JusticeOptions): JusticeRules {
   return o.rules ?? DEFAULT_JUSTICE_RULES;
+}
+
+/** Só os parâmetros da polícia (o que a tentativa de captura lê), para os `inputs` (LEI-07). */
+function capturePolicy(p: Record<string, { value: number; scope: string }>): Record<string, { value: number; scope: string }> {
+  return Object.fromEntries(Object.entries(p).filter(([k]) => k.startsWith('police.')));
+}
+
+/** As regras vigentes em `at` (com as leis, se o gancho estiver ligado) e o que foi lido delas. */
+export async function rulesAtTime(
+  client: PoolClient,
+  o: JusticeOptions,
+  at: Date,
+  region: string | null = null,
+): Promise<{ rules: JusticeRules; policy?: Record<string, { value: number; scope: string }> }> {
+  const base = rulesOf(o);
+  return o.rulesAt ? o.rulesAt(client, base, at, region) : { rules: base };
 }
 
 async function alertOnce(client: PoolClient, kind: string, causedBy: string, detail: Record<string, unknown>): Promise<void> {
@@ -219,7 +237,6 @@ async function lockedBasisValid(client: PoolClient, basis: LegalBasis, target: s
  * sai aqui (a operação física é da etapa 3).
  */
 export async function openOperation(client: PoolClient, input: OpenOperationInput, opts: JusticeOptions = {}): Promise<OpenOperationResult> {
-  const rules = rulesOf(opts);
   const live = await client.query<{ id: string }>(`SELECT id FROM police_operations WHERE target_citizen_id = $1 AND state <> 'closed'`, [
     input.target_citizen_id,
   ]);
@@ -244,6 +261,8 @@ export async function openOperation(client: PoolClient, input: OpenOperationInpu
   if (!target) throw new Error('justice: alvo inexistente');
   if (target.kind !== 'npc' || target.population_tier !== 'individual') return { operation_id: null, created: false, refused: 'target_not_individual' };
   const caseId = await caseOfBasis(client, input.basis);
+  // Leis da Leva 1: policiais por operação da região do alvo na abertura (L1-05).
+  const { rules } = await rulesAtTime(client, opts, input.at, target.region);
   const station = await stationFor(client, target.region);
   const officers = await availableOfficers(client, input.target_citizen_id, input.requester_citizen_id, rules.capture.maxOfficers);
   const version = await ensureJusticeRules(client, rules);
@@ -401,13 +420,14 @@ async function temperOf(client: PoolClient, citizenId: string): Promise<number> 
  * As entradas são o plano de busca (só avistamentos), os policiais da operação e os fatores do alvo.
  */
 async function createAttempt(client: PoolClient, operationId: string, attemptNo: number, at: Date, cause: string, opts: JusticeOptions): Promise<string> {
-  const rules = rulesOf(opts);
   const op = (
-    await client.query<{ target_citizen_id: string; case_id: string | null; basis_kind: string; station_place_id: string | null }>(
-      'SELECT target_citizen_id, case_id, basis_kind, station_place_id FROM police_operations WHERE id = $1',
+    await client.query<{ target_citizen_id: string; case_id: string | null; basis_kind: string; station_place_id: string | null; region: string | null }>(
+      'SELECT target_citizen_id, case_id, basis_kind, station_place_id, region FROM police_operations WHERE id = $1',
       [operationId],
     )
   ).rows[0]!;
+  // Leis da Leva 1: as regras da tentativa (tentativas máximas, policiais) na região da operação.
+  const { rules, policy } = await rulesAtTime(client, opts, at, op.region);
   const officers = (
     await client.query<{ citizen_id: string }>(
       'SELECT citizen_id FROM police_operation_members WHERE operation_id = $1 AND left_at_virtual IS NULL ORDER BY citizen_id',
@@ -433,6 +453,7 @@ async function createAttempt(client: PoolClient, operationId: string, attemptNo:
     station,
     duration_min: duration,
     target: { crime: await crimeOf(client, op), temper: await temperOf(client, op.target_citizen_id) },
+    ...(policy ? { policy: capturePolicy(policy) } : {}),
   };
   const id = stableUuid(`capture_attempt:${operationId}:${attemptNo}`);
   const seed = `capture:${opts.worldSeed ?? 'mvp'}:${operationId}:${attemptNo}`;
@@ -907,7 +928,8 @@ export type ReviewResult =
  * recaptura, volta ao status de antes da fuga.
  */
 export async function reviewCustody(client: PoolClient, custodyId: string, now: Date, cause: string, opts: JusticeOptions = {}): Promise<ReviewResult> {
-  const rules = rulesOf(opts);
+  // Leis da Leva 1: prazo da triagem (L1-03) e rigor da preventiva (L1-02) vigentes agora.
+  const { rules } = await rulesAtTime(client, opts, now);
   const c = (await client.query<CustodyRow>(`SELECT ${CUSTODY_COLS} FROM custody WHERE id = $1 FOR UPDATE`, [custodyId])).rows[0];
   if (!c) throw new Error('justice: custódia inexistente');
   if (c.status !== 'booking') return { status: 'noop', reason: 'not_booking' };
@@ -963,7 +985,8 @@ export async function sentenceCustody(
   input: { custody_id: string; convicted: boolean; at: Date; caused_by: string },
   opts: JusticeOptions = {},
 ): Promise<SentenceResult> {
-  const rules = rulesOf(opts);
+  // Leis da Leva 1: escala das penas (L1-01) vigente na sentença; a versão gravada guarda a faixa.
+  const { rules } = await rulesAtTime(client, opts, input.at);
   const c = (await client.query<CustodyRow>(`SELECT ${CUSTODY_COLS} FROM custody WHERE id = $1 FOR UPDATE`, [input.custody_id])).rows[0];
   if (!c) throw new Error('justice: custódia inexistente');
   if (!(HELD_CUSTODY_STATUSES as readonly string[]).includes(c.status) || c.status === 'serving') return { status: 'noop' };

@@ -33,7 +33,8 @@ import {
 import { demote, generateIndividuals, migrateIndividuals, moveCell, moveCitizen, openEvent, seedPopulationMvp } from '../src/domain/population/index.js';
 import { runMigrations } from '../src/migrate.js';
 import { seedCarlos } from '../src/seed/carlos.js';
-import { dueWeek } from '../src/domain/economy/close.js';
+import { dueWeek, optionsVersion } from '../src/domain/economy/close.js';
+import { DEFAULT_LAW_SEEDS, economyPolicyAt, seedValues } from '../src/domain/government/index.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
 vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 });
@@ -754,6 +755,34 @@ describe('ECO-18: despejo adiado com membro ocupado', () => {
     const rent = (await debts(pool, h.hh)).filter((x) => x.category === 'rent');
     expect(rent).toHaveLength(6);
     expect(rent.every((x) => x.status === 'written_off' && x.resolved_by === cause(7))).toBe(true);
+  });
+});
+
+describe('LEI-08 (ADR 0014): prazo de despejo de 8 semanas por lei', () => {
+  it('com a lei L1-08 vigente, o domicílio sem renda é despejado na 8ª semana, não na 4ª; a E5 fecha', async () => {
+    // A lei vale desde a W01 em todo o estado; só quem liga o gancho policyAt (LW_LAWS_L1_ENABLED) lê.
+    await pool.query(
+      `INSERT INTO policy_params (param, scope, value, valid_from_week, caused_by, created_virtual) VALUES ('econ.eviction_weeks', 'state', 8, $1, $2, $3)`,
+      [P(1), `bill:${randomUUID()}:enacted`, at(0)],
+    );
+    const LAW = eo({ endowmentWeeks: 0, policyAt: economyPolicyAt(seedValues(DEFAULT_LAW_SEEDS)) });
+    const h = await mkHousehold(pool, { people: [{}] });
+    await pass(pool, at(5), [h.unit], LAW);
+    expect((await markers(pool, h.hh)).map((x) => x.summary.eviction)).toEqual(['none', 'none', 'none', 'none']);
+    expect((await pool.query('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0].place_id).toBe(h.place);
+    await pass(pool, at(9), [h.unit], LAW);
+    const m = await markers(pool, h.hh);
+    expect(m.map((x) => x.summary.eviction)).toEqual(['none', 'none', 'none', 'none', 'none', 'none', 'none', 'done']);
+    expect(m.at(-1)!.period).toBe(P(9));
+    expect((await pool.query('SELECT place_id FROM households WHERE id = $1', [h.hh])).rows[0].place_id).toBeNull();
+    const rent = (await debts(pool, h.hh)).filter((x) => x.category === 'rent');
+    expect(rent).toHaveLength(8);
+    expect(rent.every((x) => x.status === 'written_off' && x.resolved_by === cause(9))).toBe(true);
+    // A versão da configuração gravada leva o prazo lido (8), não o da configuração (4).
+    expect(new Set(m.map((x) => x.summary.version))).toEqual(new Set([optionsVersion({ ...LAW, evictionWeeks: 8 })]));
+    expect(optionsVersion({ ...LAW, evictionWeeks: 8 })).not.toBe(optionsVersion(LAW));
+    const check = await computeEconomyCheck(pool, P(9), LAW);
+    expect(check.detail.e5.other).toBe(0);
   });
 });
 

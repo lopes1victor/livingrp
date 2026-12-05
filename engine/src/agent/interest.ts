@@ -65,7 +65,8 @@ function areaTerm(e: BillEffect, base: FiscalState, area: Area | undefined): { v
     if (s < 0) return { v: -500, why: label ? `o corte de gasto chega à ${label}` : 'o corte de gasto chega às pastas' };
     return { v: 0, why: '' };
   }
-  if (!area) return { v: 0, why: '' };
+  // Lei da Leva 1 (ADR 0014): não mexe em verba de área.
+  if (e.kind === 'set_policy_param' || !area) return { v: 0, why: '' };
   const s = sign(e.shares_bps[area] - base.shares_bps[area]);
   if (s > 0) return { v: 800, why: `aumenta a verba da ${label}` };
   if (s < 0) return { v: -800, why: `tira verba da ${label}` };

@@ -106,6 +106,8 @@ export interface CaptureInputs {
   station: Vec3 | null;
   duration_min: number;
   target: { crime: Crime; temper: number };
+  /** Com as leis da Leva 1 (ADR 0014): os parâmetros lidos (valor e escopo) para a tentativa. */
+  policy?: Record<string, { value: number; scope: string }>;
 }
 
 /** Verdade do mundo no instante de resolução (gravada em `truth`). */

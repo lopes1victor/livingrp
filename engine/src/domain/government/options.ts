@@ -111,6 +111,12 @@ export interface GovOptions {
    * área (bps do gasto da área pela lei vigente) o governador pode congelar.
    */
   freezeMaxBps: number;
+  /**
+   * Catálogo de leis, Leva 1 (LW_LAWS_L1_ENABLED, ADR 0014): presente = o efeito set_policy_param é
+   * aceito na proposta. `seeds` são os valores do seed de cada parâmetro (a configuração LW_* de hoje).
+   * Ausente (padrão) = só os três efeitos fiscais.
+   */
+  laws?: { seeds: Record<string, number> };
 }
 
 export const DEFAULT_GOV_OPTIONS: GovOptions = {

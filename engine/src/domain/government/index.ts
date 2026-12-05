@@ -33,3 +33,7 @@ export * from './palace.js';
 export * from './residence.js';
 export * from './interests.js';
 export * from './policyReactions.js';
+export * from './lawCatalog.js';
+export * from './lawPanel.js';
+export * from './policy.js';
+export * from './policyReaders.js';

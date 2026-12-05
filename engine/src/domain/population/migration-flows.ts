@@ -112,6 +112,11 @@ export function planCellMigration(
   return { emigrants, immigrants: imm.n, moves, clamped, carry };
 }
 
+/** Taxas de imigração × multiplicador da lei (L1-09). */
+export function scaleImmigration(rates: MigrationRates['immigration'], m: number): MigrationRates['immigration'] {
+  return Object.fromEntries(Object.entries(rates).map(([k, v]) => [k, v * m])) as MigrationRates['immigration'];
+}
+
 /** Taxa anual de emigração da unidade: média dos membros (com o fator de desemprego se ninguém trabalha). */
 export function unitEmigrationRate(ages: ReadonlyArray<number | null>, working: boolean, rates: MigrationRates): number {
   if (ages.length === 0) return 0;
@@ -136,6 +141,11 @@ export interface MigrationFlowOptions {
    * financeiro do domicílio. Unidade sem entrada usa 1. Desligado (ausente) até o F4-01 entrar.
    */
   emigrationMultiplier?: (client: PoolClient, unitKeys: readonly string[], at: Date) => Promise<ReadonlyMap<string, number>>;
+  /**
+   * Leis da Leva 1 (ADR 0014, L1-09): multiplicador da taxa de imigração das coortes por região, lido
+   * na transação do tick (a política de imigração vigente). Região sem entrada usa 1.
+   */
+  immigrationMultiplier?: (client: PoolClient, at: Date) => Promise<ReadonlyMap<string, number>>;
   /** Só para testes: chamado depois da lista de unidades e antes das travas. */
   hooks?: { afterUnitCandidates?: (units: string[]) => Promise<void> };
 }
@@ -382,6 +392,7 @@ async function cohortMigration(ctx: FlowCtx, opts: MigrationFlowOptions, dt: num
         FOR UPDATE`,
   );
   const tick = ctx.tickNo.toString();
+  const immigration = opts.immigrationMultiplier ? await opts.immigrationMultiplier(client, ctx.virtualTime) : null;
   const carryIds: string[] = [];
   const carryValues: string[] = [];
   for (const cell of rows) {
@@ -389,7 +400,9 @@ async function cohortMigration(ctx: FlowCtx, opts: MigrationFlowOptions, dt: num
     const mtick = cell.carry.mtick;
     if (typeof mtick === 'string' && BigInt(mtick) >= ctx.tickNo) continue; // já aplicado
     const rnd = prng(`${opts.seed}|${ctx.tickNo}|migration|${cell.region_code}|${cell.age_band}|${cell.sex}|${cell.income_band}|${cell.work_status}`);
-    const plan = planCellMigration(cell, opts.rates, dt, migrationDestinations(opts.rates, cell.region_code, known), rnd);
+    const m = immigration?.get(cell.region_code) ?? 1;
+    const rates = m === 1 ? opts.rates : { ...opts.rates, immigration: scaleImmigration(opts.rates.immigration, m) };
+    const plan = planCellMigration(cell, rates, dt, migrationDestinations(opts.rates, cell.region_code, known), rnd);
     const moved = plan.moves.reduce((a, m) => a + m.n, 0);
     const ok =
       plan.emigrants + plan.immigrants + moved === 0 ||

@@ -44,6 +44,9 @@ import {
   type JusticeRules,
   type Sighting,
 } from '../src/domain/justice/index.js';
+import { justiceRulesAt, lawSeeds } from '../src/domain/government/index.js';
+import { nextWeek, weekOf } from '../src/domain/economy/weeks.js';
+import { justiceRulesOf } from '../src/domain/justice/repository.js';
 import { demoteInTx } from '../src/domain/population/demotion.js';
 import { migrateIndividuals } from '../src/domain/population/migration.js';
 import { routineStep } from '../src/domain/routine/handler.js';
@@ -837,5 +840,92 @@ describe('fila da justiça (tick enfileira, worker executa)', () => {
     expect(alerts.rows).toEqual([{ severity: 'critical', detail: expect.objectContaining({ job_id: id, kind: 'capture_resolve', attempts: 5 }) }]);
     await runJusticeJobs(db.pool, { now: T0, limit: 200, ...OPTS });
     expect(await count(`SELECT 1 FROM system_alerts WHERE kind = 'justice.job_dead' AND caused_by = $1`, [`justice_job:${id}`])).toBe(1);
+  });
+});
+
+// ADR 0014, Leva 1 (LEI-02 e LEI-07): a justiça lê o vigente de `policy_params` pelo gancho
+// `rulesAt`, ligado como no runtime com LW_LAWS_L1_ENABLED. Os seeds saem das regras do teste.
+describe('leis da Leva 1 na justiça (ADR 0014)', () => {
+  const LAW_OPTS = { ...OPTS, rulesAt: justiceRulesAt(lawSeeds(ARREST, 4)) };
+
+  async function law(param: string, scope: string, value: number, week: string): Promise<void> {
+    await db.pool.query(
+      `INSERT INTO policy_params (param, scope, value, valid_from_week, caused_by, created_virtual) VALUES ($1, $2, $3, $4, $5, $6)`,
+      [param, scope, value, week, `bill:${randomUUID()}:enacted`, T0],
+    );
+  }
+
+  /** Início de uma semana ISO livre (depois do relógio do mundo), 01:00. */
+  async function freshWeek(): Promise<Date> {
+    const vt = (await db.pool.query<{ v: Date }>('SELECT virtual_time AS v FROM world_clock')).rows[0]!.v;
+    const start = plus(nextWeek(weekOf(vt)).start, HOUR);
+    await clockTo(start);
+    return start;
+  }
+
+  it('LEI-02: escala das penas de 15.000 vigente em W+1; a sentença de W usa a faixa antiga, a de W+1 a faixa × 1,5; versões diferentes e replay igual', async () => {
+    await seedJusticeFacilities(db.pool);
+    const base = await freshWeek();
+    const w = weekOf(base);
+    await law('justice.sentence_scale_bps', 'state', 15_000, nextWeek(w).period);
+    const sentence = async (at: Date) => {
+      const t = await target();
+      const o = await flagranteOrder(t.id, at, 'theft', LAW_OPTS);
+      const { custody_id } = await arrestedAndBooked(o.operation_id, LAW_OPTS);
+      const row0 = await custodyRow(custody_id);
+      const now = plus(row0.status_at_virtual, MIN);
+      await clockTo(now);
+      const s = await tx((c) => sentenceCustody(c, { custody_id, convicted: true, at: now, caused_by: 'test:trial' }, LAW_OPTS));
+      expect(s.status).toBe('serving');
+      return { row: await custodyRow(custody_id), at: now };
+    };
+    const a = await sentence(base);
+    expect(weekOf(a.at).period).toBe(w.period);
+    const b = await sentence(plus(nextWeek(w).start, HOUR));
+    const [lo, hi] = ARREST.custody.sentenceDays.theft;
+    expect(a.row.sentence_days).toBe(lo);
+    expect(b.row.sentence_days).toBe(Math.trunc((lo * 15_000) / 10_000));
+    expect(a.row.rules_version).not.toBe(b.row.rules_version);
+    const ra = await tx((c) => justiceRulesOf(c, a.row.rules_version));
+    const rb = await tx((c) => justiceRulesOf(c, b.row.rules_version));
+    expect(ra.custody.sentenceDays.theft).toEqual([lo, hi]);
+    expect(rb.custody.sentenceDays.theft).toEqual([Math.trunc((lo * 15_000) / 10_000), Math.trunc((hi * 15_000) / 10_000)]);
+    // Replay: a regra gravada e as entradas gravadas dão o mesmo número de dias.
+    for (const [row, rules] of [
+      [a.row, ra],
+      [b.row, rb],
+    ] as const) {
+      const s = row.decision_inputs.sentence as { crime: Crime; score: number; priors_served: number; sentence_days: number };
+      expect(sentenceDaysFor(rules, { crime: s.crime, score: s.score, priorsServed: s.priors_served })).toBe(row.sentence_days);
+    }
+  });
+
+  it('LEI-07: 6 policiais no estado e 2 em Sandy Shores; a captura usa o da região do alvo e grava o valor e o escopo lidos', async () => {
+    const base = await freshWeek();
+    const w = weekOf(base).period;
+    await law('police.officers_per_operation', 'state', 6, w);
+    await law('police.officers_per_operation', 'sandy_shores', 2, w);
+    for (let i = 0; i < 10; i++) await police();
+    const ls = await target();
+    const ss = await insertNpc(db.pool, {
+      first_name: 'Suspeito',
+      last_name: 'Interior',
+      region: 'sandy_shores',
+      logical_position: { kind: 'coords', ...PLACE },
+      position_caused_by: 'seed:teste',
+      position_updated_at: new Date(),
+    });
+    const opLs = await flagranteOrder(ls.id, base, 'robbery', LAW_OPTS);
+    const opSs = await flagranteOrder(ss, plus(base, 10 * MIN), 'robbery', LAW_OPTS);
+    const [aLs] = await attempts(opLs.operation_id);
+    const [aSs] = await attempts(opSs.operation_id);
+    expect(aLs!.inputs.officers).toHaveLength(6);
+    expect(aSs!.inputs.officers).toHaveLength(2);
+    expect(aLs!.inputs.policy).toMatchObject({ 'police.officers_per_operation': { value: 6, scope: 'state' } });
+    expect(aSs!.inputs.policy).toMatchObject({ 'police.officers_per_operation': { value: 2, scope: 'sandy_shores' } });
+    const regions = (await db.pool.query<{ id: string; region: string }>('SELECT id, region FROM police_operations WHERE id = ANY($1::uuid[])', [[opLs.operation_id, opSs.operation_id]])).rows;
+    expect(Object.fromEntries(regions.map((r) => [r.id, r.region]))).toEqual({ [opLs.operation_id]: 'los_santos', [opSs.operation_id]: 'sandy_shores' });
+    // Sem o gancho (lei desligada), a mesma regra da configuração.
+    expect(OPTS.rules.capture.maxOfficers).toBe(DEFAULT_JUSTICE_RULES.capture.maxOfficers);
   });
 });

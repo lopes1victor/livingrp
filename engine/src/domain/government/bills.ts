@@ -4,8 +4,13 @@ import type { RelConfig } from '../relations/config.js';
 import { MUNICIPALITIES, type GovOptions } from './options.js';
 import { ensureNpcInterests, interestsOf, sqlInterestTerm } from './interests.js';
 import { ensureGovRulesVersion } from './seed.js';
+import { policyEffectOk } from './lawCatalog.js';
+import { enactPolicyRows, policyCurrents } from './policy.js';
 import {
   applyEffects,
+  hasFiscalEffect,
+  lawSeedsOf,
+  policyEffectsOf,
   baseScore,
   baseTerm,
   billEffectsSchema,
@@ -27,7 +32,7 @@ import {
  * passed → vetoed. Cada transição é uma linha de bill_events (só acréscimo), com a causa; o status
  * em bills é cache. Projetos nunca lançam dinheiro: a vigência só grava uma linha nova de
  * fiscal_params (copiada da de maior id, com os efeitos na ordem do array), valendo da semana
- * fiscal seguinte.
+ * fiscal seguinte, e as linhas de policy_params dos efeitos de política (ADR 0014 Leva 1).
  *
  * Recusas (§5.3): lista fechada; nenhuma recusa grava efeito.
  */
@@ -155,6 +160,9 @@ async function proposeAs(
   if (!parsed.success || title.length === 0 || title.length > 120) return reject('out_of_range');
   for (const e of parsed.data) {
     if (e.kind === 'set_tax_rate' && (e.rate_bps < o.taxMinBps || e.rate_bps > o.taxMaxBps)) return reject('out_of_range');
+    // Leva 1 do ADR 0014 (§4.1): só com LW_LAWS_L1_ENABLED, e só com chave do catálogo, escopo
+    // permitido, valor na faixa e múltiplo do passo.
+    if (e.kind === 'set_policy_param' && (!o.laws || !policyEffectOk(e))) return reject('out_of_range');
   }
   // O limite é contado depois da trava do número: duas propostas simultâneas não passam dele juntas.
   await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:bill_number'))`);
@@ -212,20 +220,36 @@ export async function setBillPosition(
   return { ok: true, position: input.position };
 }
 
-/** Vigência (§4.2, §6.2): linha nova de fiscal_params, valendo da semana fiscal seguinte a t. */
-async function enact(client: Pick<PoolClient, 'query'>, bill: BillRow, t: Date, causedBy: string): Promise<number> {
-  // A mesma trava consultiva do decreto do painel (#86): a cópia lê a linha de maior id.
-  await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:fiscal_params'))`);
-  const ref = await latestFiscal(client);
-  const next = applyEffects(ref, bill.effects);
-  const { rows } = await client.query<{ id: string }>(
-    `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
-     VALUES ($1, $2, $3, $4, $5::jsonb, $6) RETURNING id`,
-    [nextWeek(weekOf(t)).period, next.income_tax_bps, next.consumption_tax_bps, next.spending_weekly_cents, JSON.stringify(next.shares_bps), `bill:${bill.id}:enacted`],
-  );
-  const fiscalId = Number(rows[0]!.id);
+/**
+ * Vigência (§4.2, §6.2), valendo da semana fiscal seguinte a t: com efeito fiscal, linha nova de
+ * fiscal_params (enacted_fiscal_id); com efeito de política (ADR 0014 §4.3), uma linha de
+ * policy_params por efeito, com caused_by = bill:<id>:enacted. Projeto só de política entra em vigor
+ * sem linha fiscal, e com pelo menos uma de policy_params (o CHECK não enxerga a outra tabela).
+ */
+async function enact(client: Pick<PoolClient, 'query'>, bill: BillRow, t: Date, causedBy: string): Promise<number | null> {
+  const validFrom = nextWeek(weekOf(t)).period;
+  let fiscalId: number | null = null;
+  if (hasFiscalEffect(bill.effects)) {
+    // A mesma trava consultiva do decreto do painel (#86): a cópia lê a linha de maior id.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:fiscal_params'))`);
+    const ref = await latestFiscal(client);
+    const next = applyEffects(ref, bill.effects);
+    const { rows } = await client.query<{ id: string }>(
+      `INSERT INTO fiscal_params (valid_from_week, income_tax_bps, consumption_tax_bps, spending_weekly_cents, shares_bps, caused_by)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6) RETURNING id`,
+      [validFrom, next.income_tax_bps, next.consumption_tax_bps, next.spending_weekly_cents, JSON.stringify(next.shares_bps), `bill:${bill.id}:enacted`],
+    );
+    fiscalId = Number(rows[0]!.id);
+  }
+  const policy = policyEffectsOf(bill.effects);
+  const policyRows = policy.length > 0 ? await enactPolicyRows(client, bill.id, policy, t) : 0;
+  if (fiscalId === null && policyRows === 0) throw new Error(`governo: projeto ${bill.number} entraria em vigor sem nenhum efeito gravado`);
   await client.query(`UPDATE bills SET status = 'enacted', enacted_fiscal_id = $2 WHERE id = $1`, [bill.id, fiscalId]);
-  await billEvent(client, bill.id, 'enacted', causedBy, t, { fiscal_id: fiscalId, valid_from_week: nextWeek(weekOf(t)).period });
+  await billEvent(client, bill.id, 'enacted', causedBy, t, {
+    ...(fiscalId !== null ? { fiscal_id: fiscalId } : {}),
+    ...(policy.length > 0 ? { policy_params: policyRows } : {}),
+    valid_from_week: validFrom,
+  });
   return fiscalId;
 }
 
@@ -247,7 +271,8 @@ export async function decideBill(
     await veto(client, bill, input.at, input.causedBy);
     return { ok: true, status: 'vetoed' };
   }
-  return { ok: true, status: 'enacted', fiscal_id: await enact(client, bill, input.at, input.causedBy) };
+  const fiscalId = await enact(client, bill, input.at, input.causedBy);
+  return { ok: true, status: 'enacted', ...(fiscalId !== null ? { fiscal_id: fiscalId } : {}) };
 }
 
 export interface SessionSummary {
@@ -286,10 +311,12 @@ export async function closeBillSession(client: PoolClient, relCfg: RelConfig, o:
   await ensureNpcInterests(client, o.worldSeed);
   const tally: Record<VotePosition, number> = { yes: 0, no: 0, abstain: 0 };
   const ref = await latestFiscal(client);
+  // Vigente de cada efeito de política no instante do prazo (o mesmo que o voteTerms lê).
+  const cur = policyEffectsOf(bill.effects).length > 0 ? await policyCurrents(client, bill.effects, t, lawSeedsOf(o)) : undefined;
   for (const d of await activeDeputies(client)) {
     const inputs = await voteTerms(client, relCfg, o, d, bill, t);
     const sql = await sqlVote(client, inputs, o, d.office_code, bill.number);
-    const sqlP = await sqlPartyTerm(client, bill.effects, ref, await partyPrefs(client, d.party_code));
+    const sqlP = await sqlPartyTerm(client, bill.effects, ref, await partyPrefs(client, d.party_code), cur);
     const sqlI = await sqlInterestTerm(client, bill.effects, ref, await interestsOf(client, d.citizen_id));
     if (sql.S !== inputs.S || sql.vote !== inputs.vote || sql.eps !== inputs.eps || sqlP !== inputs.P || sqlI !== inputs.I) {
       throw new Error(`governo: a conta do voto diverge entre SQL e TypeScript (${d.office_code}, projeto ${bill.number})`);
@@ -312,10 +339,21 @@ export async function closeBillSession(client: PoolClient, relCfg: RelConfig, o:
  * Governador NPC (§4.2): decide por B com o partido dele no lugar do deputado, sem R nem acordos, e
  * com O do estado inteiro. Sanciona se B ≥ 0; veta se não.
  */
-export async function npcGovernorScore(client: Pick<PoolClient, 'query'>, o: GovOptions, partyCode: string, effects: BillEffect[]): Promise<{ B: number; P: number; O: number }> {
+export async function npcGovernorScore(
+  client: Pick<PoolClient, 'query'>,
+  o: GovOptions,
+  partyCode: string,
+  effects: BillEffect[],
+  /** Instante da decisão: o vigente dos efeitos de política (obrigatório com eles). */
+  at?: Date,
+): Promise<{ B: number; P: number; O: number }> {
   const ref = await latestFiscal(client);
-  const P = partyTerm(effects, ref, await partyPrefs(client, partyCode));
-  const O = await baseTerm(client, MUNICIPALITIES, ref, effects);
+  const seeds = lawSeedsOf(o);
+  const withPolicy = policyEffectsOf(effects).length > 0;
+  if (withPolicy && !at) throw new Error('governo: decisão sobre lei de política sem o instante');
+  const cur = withPolicy && at ? await policyCurrents(client, effects, at, seeds) : undefined;
+  const P = partyTerm(effects, ref, await partyPrefs(client, partyCode), cur);
+  const O = await baseTerm(client, MUNICIPALITIES, ref, effects, at ? { at, seeds } : undefined);
   return { B: baseScore({ P, R: 0, g: 0, O }, o.voteWeights), P, O };
 }
 
@@ -329,7 +367,7 @@ export async function settlePassedBill(client: PoolClient, o: GovOptions, billId
   const gov = await governorNow(client);
   if (gov?.kind === 'npc') {
     const t = new Date(bill.voting_deadline_virtual);
-    const s = await npcGovernorScore(client, o, gov.party_code, bill.effects);
+    const s = await npcGovernorScore(client, o, gov.party_code, bill.effects, t);
     const cause = `job:bill_session:${bill.id}`;
     if (s.B >= 0) {
       await enact(client, bill, t, cause);

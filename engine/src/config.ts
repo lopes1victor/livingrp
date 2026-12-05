@@ -368,6 +368,14 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
+    // Catálogo de leis, Leva 1 (ADR 0014 §12). DESLIGADO por padrão; exige LW_GOV_ENABLED. Com ele, o
+    // projeto aceita o efeito set_policy_param (escala das penas, preventiva, triagem, mandado,
+    // policiais por operação, tentativas de captura, prazo de despejo e imigração por região), a
+    // vigência grava policy_params, e a justiça, a economia e a migração leem o valor vigente.
+    LW_LAWS_L1_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Prólogo jogável "A Posse" (roteiro v1 §4; capacidade `story` da ponte). DESLIGADO por padrão. Com ele,
     // o personagem que vira governador no primeiro player.loaded entra na cena do estacionamento do
     // tribunal, de terno, com a segurança, e o carro oficial o leva à posse. Quem já era governador quando a

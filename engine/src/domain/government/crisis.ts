@@ -742,8 +742,18 @@ export interface CrisisPenalty {
   amount_cents: number;
 }
 
+/**
+ * Afinidade das leis da Leva 1 (ADR 0014 §4.5) por município e faixa, em milipontos: `total` com o
+ * teto (AFF_CAP), `sum` antes do teto e `parts` por parâmetro. Quem calcula é o tesouro
+ * (policyReaders.affinityByRegion), com os valores vigentes na semana da pesquisa.
+ */
+export type AffinityCells = Record<string, Record<'low' | 'mid' | 'high', { total: number; sum: number; parts: Record<string, number> }>>;
+
 /** Gancho das penalidades do atraso (a parte seguinte do roteiro liga serviços, greve, etc.). */
-export type CrisisPenaltyHook = (client: PoolClient, ctx: { week: string; vt: Date; penalties: CrisisPenalty[] }) => Promise<Record<string, unknown> | void>;
+export type CrisisPenaltyHook = (
+  client: PoolClient,
+  ctx: { week: string; vt: Date; penalties: CrisisPenalty[]; affinity?: AffinityCells },
+) => Promise<Record<string, unknown> | void>;
 
 /**
  * Efeito mínimo na aprovação, "entre servidores" (roteiro §10.1 item 1): com a folha atrasada 8 dias
@@ -761,7 +771,7 @@ export type CrisisPenaltyHook = (client: PoolClient, ctx: { week: string; vt: Da
  * (arredondada para cima) fica em freeze_owed e volta 1 ponto por semana a partir da primeira semana
  * sem nada congelado; a outra metade não volta (o serviço que faltou não volta).
  */
-export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalties }) => {
+export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalties, affinity }) => {
   const payroll = penalties.find((p) => p.kind === 'payroll_late');
   const tax = penalties.find((p) => p.kind === 'tax_change')?.points_by_band ?? null;
   const freeze = penalties.find((p) => p.kind === 'budget_freeze');
@@ -788,7 +798,21 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
   const owed = recovering ? await owing('crisis_owed') : 0;
   const freezeRecovering = !freeze;
   const freezeOwed = freezeRecovering ? await owing('freeze_owed') : 0;
-  if (points === 0 && !taxOn && owed === 0 && !freezeOn && freezeOwed === 0) return;
+  // Afinidade das leis (ADR 0014 §4.5): a pesquisa soma a variação dos pontos inteiros da afinidade
+  // (a de agora menos a gravada na última). Conta enquanto alguma célula tem afinidade, agora ou antes.
+  const affOn =
+    affinity !== undefined &&
+    (Object.values(affinity).some((r) => Object.values(r).some((c) => c.total !== 0)) ||
+      Number(
+        (
+          await client.query<{ n: string }>(
+            `SELECT count(*) AS n FROM (SELECT DISTINCT ON (region_code, income_band) inputs FROM opinion_snapshots WHERE week < $1
+                ORDER BY region_code, income_band, week DESC) l WHERE coalesce((l.inputs->>'affinity')::int, 0) <> 0`,
+            [week],
+          )
+        ).rows[0]!.n,
+      ) > 0);
+  if (points === 0 && !taxOn && owed === 0 && !freezeOn && freezeOwed === 0 && !affOn) return;
   const effect = (extra: Record<string, unknown>) => ({
     approval_points: -points,
     by_band: byBand,
@@ -796,6 +820,7 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
     ...(owed > 0 ? { recovering: owed } : {}),
     ...(freezeOn ? { freeze_by_band: freezePts } : {}),
     ...(freezeOwed > 0 ? { freeze_recovering: freezeOwed } : {}),
+    ...(affOn ? { affinity: true } : {}),
     ...extra,
   });
   const existing = Number((await client.query<{ n: string }>('SELECT count(*) AS n FROM opinion_snapshots WHERE week = $1', [week])).rows[0]!.n);
@@ -813,7 +838,8 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
     `WITH last AS (
        SELECT DISTINCT ON (region_code, income_band) region_code, income_band, week, approval, rules_version,
               coalesce((inputs->>'crisis_owed')::int, 0) AS owed,
-              coalesce((inputs->>'freeze_owed')::int, 0) AS fowed
+              coalesce((inputs->>'freeze_owed')::int, 0) AS fowed,
+              coalesce((inputs->>'affinity')::int, 0) AS aprev
          FROM opinion_snapshots WHERE week < $1
         ORDER BY region_code, income_band, week DESC
      ), step AS (
@@ -821,15 +847,21 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
               CASE WHEN $5::boolean THEN least(1, owed) ELSE 0 END AS back,
               coalesce(($6::jsonb->>income_band)::int, 0) AS tax,
               least(0, coalesce(($7::jsonb->>income_band)::int, 0)) AS frz,
-              CASE WHEN $8::boolean THEN least(1, fowed) ELSE 0 END AS fback
+              CASE WHEN $8::boolean THEN least(1, fowed) ELSE 0 END AS fback,
+              CASE WHEN $9::jsonb IS NULL THEN aprev ELSE coalesce(($9::jsonb->region_code->income_band->>'total')::int, 0) END AS aff,
+              $9::jsonb->region_code->income_band AS acell
          FROM last l
      )
      INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
      SELECT region_code, income_band, $1,
-            greatest(-100, least(100, approval - pen + back + tax + frz + fback)),
+            greatest(-100, least(100, approval - pen + back + tax + frz + fback + aff / 1000 - aprev / 1000)),
             jsonb_build_object('from_week', week, 'crisis_payroll_days_late', $3::int, 'crisis_penalty', pen,
                                'crisis_owed', owed + pen - back, 'crisis_recovered', back, 'crisis_tax', tax,
-                               'crisis_freeze', frz, 'freeze_owed', fowed + (1 - frz) / 2 - fback, 'freeze_recovered', fback),
+                               'crisis_freeze', frz, 'freeze_owed', fowed + (1 - frz) / 2 - fback, 'freeze_recovered', fback)
+              || CASE WHEN aff <> 0 OR aprev <> 0 OR acell IS NOT NULL
+                      THEN jsonb_build_object('affinity', aff, 'affinity_points', aff / 1000 - aprev / 1000)
+                           || CASE WHEN acell IS NOT NULL THEN jsonb_build_object('affinity_sum', acell->'sum', 'affinity_parts', acell->'parts') ELSE '{}'::jsonb END
+                      ELSE '{}'::jsonb END,
             rules_version, $4
        FROM step`,
     [
@@ -841,6 +873,7 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
       JSON.stringify(tax ?? {}),
       JSON.stringify(freezePts ?? {}),
       freezeRecovering,
+      affOn ? JSON.stringify(affinity) : null,
     ],
   );
   return effect({ snapshots: r.rowCount ?? 0 });
@@ -928,6 +961,8 @@ export async function closeCrisisWeek(
     frozenCents?: number;
     /** Congelado de cada área em W: a folha é calculada sobre o gasto da lei (spend + congelado). */
     frozenByArea?: Record<Area, number>;
+    /** Leis da Leva 1 ligadas: a afinidade de cada município e faixa em W (ADR 0014 §4.5). */
+    affinity?: AffinityCells;
   },
   hook: CrisisPenaltyHook = approvalPenalty,
 ): Promise<CrisisWeekSummary> {
@@ -1068,7 +1103,7 @@ export async function closeCrisisWeek(
     };
   }
   // O gancho roda toda semana: sem penalidade, ainda pode devolver o que a folha atrasada tirou.
-  const effect = await hook(client, { week: w.period, vt, penalties: s.penalties });
+  const effect = await hook(client, { week: w.period, vt, penalties: s.penalties, ...(ctx.affinity ? { affinity: ctx.affinity } : {}) });
   if (effect) s.penalty_effect = effect;
   if (anyMilli(taxTotal)) {
     // Semana que já tinha pesquisa: nada foi gravado, o custo inteiro fica pendente (não se perde).

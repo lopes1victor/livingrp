@@ -12,10 +12,10 @@ import {
   releaseCustody,
   resolveAttempt,
   reviewCustody,
+  rulesAtTime,
   settleCustody,
   type JusticeOptions,
 } from './operations.js';
-import { DEFAULT_JUSTICE_RULES } from './rules.js';
 
 export const JUSTICE_JOB_KINDS = [
   'capture_resolve',
@@ -50,7 +50,8 @@ const MAX_ATTEMPTS = 5;
  * - warrant_expire:<mandado>.
  */
 export async function enqueueJusticeDue(client: PoolClient, now: Date, causedBy: string, opts: JusticeOptions = {}, limit = 500): Promise<number> {
-  const rules = opts.rules ?? DEFAULT_JUSTICE_RULES;
+  // Leis da Leva 1: o prazo da triagem (L1-03) vigente agora.
+  const { rules } = await rulesAtTime(client, opts, now);
   const epoch = Math.floor(now.getTime() / 1000).toString();
   const day = now.toISOString().slice(0, 10);
   const pendingSame = (kind: string, ref: string) =>

@@ -49,6 +49,11 @@ export interface EconomyOptions {
   routeFactor: number;
   maxWeeksPerRun: number;
   protectSlice: boolean;
+  /**
+   * Leis da Leva 1 (ADR 0014, L1-08): os valores vigentes na semana fechada que trocam opções desta
+   * (hoje, o prazo de despejo). Fica fora do `optionsVersion`: o que entra é o valor lido, já trocado.
+   */
+  policyAt?: (client: PoolClient, week: Week) => Promise<Partial<Pick<EconomyOptions, 'evictionWeeks'>>>;
   /** Só para testes: falha injetada depois de um pagamento de dívida (antes do COMMIT). */
   hooks?: { afterDebtPayment?: (debtId: string) => Promise<void> };
 }
@@ -71,7 +76,7 @@ export function economyOptions(over: Partial<EconomyOptions> = {}): EconomyOptio
 
 /** Versão da configuração gravada no marcador (o que muda o resultado de uma semana). */
 export function optionsVersion(o: EconomyOptions): string {
-  const { hooks: _h, maxWeeksPerRun: _m, ...rest } = o;
+  const { hooks: _h, maxWeeksPerRun: _m, policyAt: _p, ...rest } = o;
   return configVersion(rest);
 }
 
@@ -659,13 +664,15 @@ function emptySummary(version: string): WeekSummary {
  * Fecha a próxima semana devida da unidade, numa transação já aberta pelo chamador.
  * Devolve null se não há semana devida.
  */
-export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: Date, o: EconomyOptions): Promise<{ week: Week; summary: WeekSummary } | null> {
+export async function closeNextWeek(client: PoolClient, unit: EconomyUnit, now: Date, base: EconomyOptions): Promise<{ week: Week; summary: WeekSummary } | null> {
   const candidates = await lockMembers(client, unit);
   if (unit.kind === 'household') await client.query('SELECT 1 FROM households WHERE id = $1 FOR UPDATE', [unit.key]);
   if (candidates.length === 0) return null;
   const due = await dueWeek(client, unit, candidates.map((m) => m.id), now);
   if (!due) return null;
   const w = due.week;
+  // Leis da Leva 1: o prazo de despejo vigente na semana fechada (entra na versão do marcador).
+  const o: EconomyOptions = base.policyAt ? { ...base, ...(await base.policyAt(client, w)) } : base;
   // Filiação de W pelo histórico: o morto pertence às semanas em que viveu (inclusive a da morte).
   const members = candidates.filter((m) => memberOf(m, w));
   // Ninguém pertence a W: só sobram vínculos fechados por morte, com a morte antes de W ou sem evento

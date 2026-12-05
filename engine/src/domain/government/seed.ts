@@ -6,6 +6,7 @@ import { ensureOwnerAccount } from '../ledger/index.js';
 import { promoteInTx, requestPromotion, seedPopulationMvp, worldVirtualTime } from '../population/index.js';
 import { applyBps, baseApproval, dhondt, opinionFiscalMilli, plurality, splitVotes, approvalOf, type FiscalSnapshot } from './math.js';
 import { recomputeOfficeLock } from './officeLock.js';
+import { catalogConfig } from './lawCatalog.js';
 import { ensureNpcInterests } from './interests.js';
 import { seedOppositionBills } from './bills.js';
 import {
@@ -97,6 +98,8 @@ export function govRulesConfig(o: GovOptions): Record<string, unknown> {
     cap_consumption_per_capita: o.capConsumptionPerCapita,
     turnout_bps: o.turnoutBps,
     term_days: o.termDays,
+    // Catálogo de leis (ADR 0014 §4.2): só com a Leva 1 ligada, para as versões de hoje não mudarem.
+    ...(o.laws ? { laws: catalogConfig(o.laws.seeds) } : {}),
   };
 }
 

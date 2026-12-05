@@ -4,7 +4,8 @@ import { nextWeek, weekByPeriod, weekInstant, weekOf, type Week } from '../econo
 import { issueFromWorld, sinkToWorld } from '../ledger/index.js';
 import { applyBps } from './math.js';
 import { AREAS, type Area, type GovOptions } from './options.js';
-import { closeCrisisWeek, crisisMarker, taxResponsiveBases, type CrisisWeekSummary } from './crisis.js';
+import { approvalPenalty, closeCrisisWeek, crisisMarker, taxResponsiveBases, type CrisisWeekSummary } from './crisis.js';
+import { affinityByRegion } from './policyReaders.js';
 import { frozenOf, freezeFor, anyFreeze, NO_FREEZE, type FreezeBps } from './freeze.js';
 import { cohortBases, treasuryAccountId } from './seed.js';
 
@@ -246,6 +247,11 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
     const law = spendFor(fiscal, revenue, initial);
     summary.freeze = { frozen_bps: freeze, frozen_cents: Object.fromEntries(AREAS.map((a) => [a, law[a] - summary.spend[a]])) as Record<Area, number> };
   }
+  // Leis da Leva 1 (ADR 0014 §4.5): a afinidade de cada célula com os valores vigentes em W. Na crise,
+  // entra na pesquisa do fechamento dela; fora da crise, a pesquisa da semana só sai quando alguma
+  // célula tem afinidade (agora ou na última pesquisa): a última, mais a variação dos pontos.
+  const affinity = o.laws ? await affinityByRegion(client, w.period, o.laws.seeds) : undefined;
+  if (affinity && !(marker && crisisWeek)) await approvalPenalty(client, { week: w.period, vt, penalties: [], affinity });
   if (marker && crisisWeek) {
     const prev = await fiscalParamsFor(client, weekOf(new Date(w.start.getTime() - 1)).period);
     summary.crisis = await closeCrisisWeek(client, {
@@ -260,6 +266,7 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
       freeze,
       frozenCents: summary.freeze ? AREAS.reduce((t, a) => t + summary.freeze!.frozen_cents[a], 0) : 0,
       ...(summary.freeze ? { frozenByArea: summary.freeze.frozen_cents } : {}),
+      ...(affinity ? { affinity } : {}),
     });
   }
   for (const a of summary.crisis ? [] : AREAS) {

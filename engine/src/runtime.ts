@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
+import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis, economyPolicyAt, immigrationMultiplierAt, justiceRulesAt, lawSeeds } from './domain/government/index.js';
 import { ensureSeedDialogues } from './domain/ambient/seed.js';
 import type { AmbientDeps } from './domain/ambient/talk.js';
 import { configurePopulation } from './domain/population/config.js';
@@ -144,6 +144,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     demotionRecentDays: config.LW_POP_DEMOTION_RECENT_DAYS,
     seed: config.LW_POP_SEED,
   });
+  // Catálogo de leis, Leva 1 (ADR 0014): os valores do seed saem da configuração de hoje (justiça e
+  // despejo). Com LW_LAWS_L1_ENABLED (e o governo), a justiça, a economia e a migração leem o vigente.
+  const lawsOn = config.LW_LAWS_L1_ENABLED && config.LW_GOV_ENABLED;
+  if (config.LW_LAWS_L1_ENABLED && !config.LW_GOV_ENABLED) logger.warn('leis: LW_LAWS_L1_ENABLED exige LW_GOV_ENABLED; leis da Leva 1 desligadas');
+  const seedsOfLaws = lawSeeds(loadJusticeRules(process.env), config.LW_ECON_EVICTION_WEEKS);
   registerPopulation(tickRegistry, {
     flows: {
       seed: config.LW_POP_SEED,
@@ -155,6 +160,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       seed: config.LW_POP_SEED,
       rates: resolveMigrationRates(config.LW_POP_MIGRATION_RATES),
       protectSlice: config.LW_POP_PROTECT_SLICE,
+      ...(lawsOn ? { immigrationMultiplier: immigrationMultiplierAt(seedsOfLaws) } : {}),
     },
   });
 
@@ -173,6 +179,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     ? {
         rules: loadJusticeRules(process.env),
         worldSeed: config.LW_POP_SEED,
+        ...(lawsOn ? { rulesAt: justiceRulesAt(seedsOfLaws) } : {}),
         ...(agrOn ? { hooks: aggressionJusticeHooks(activityCfg.agr.rel) } : {}),
       }
     : null;
@@ -415,6 +422,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     // linha de fiscal_params da crise continua valendo; desligar só o fechamento deixaria o custeio da
     // crise sem cheque especial, juros nem nota). Abaixo, alerta no boot.
     fiscalCrisis: config.LW_GOV_ENABLED && (config.LW_GOV_FISCAL_CRISIS || (await crisisSeeded(pool))),
+    ...(lawsOn ? { laws: { seeds: seedsOfLaws } } : {}),
   });
   // Estado quebrado (roteiro v1, §10.1): semeia uma vez o estado inicial da crise (idempotente).
   if (config.LW_GOV_FISCAL_CRISIS && !config.LW_GOV_ENABLED) {
@@ -555,7 +563,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Economia dos NPCs (ADR 0008): fechamento semanal por domicílio, coortes e conferências.
   // Só com LW_ECON_ENABLED (desligada por padrão; calibrada no F4-01, docs/economia-calibracao.md).
   const economy = config.LW_ECON_ENABLED
-    ? new EconomyWorker(pool, economyOptionsFromConfig(config), logger, config.LW_ECON_PASS_INTERVAL_MS)
+    ? new EconomyWorker(
+        pool,
+        { ...economyOptionsFromConfig(config), ...(lawsOn ? { policyAt: economyPolicyAt(seedsOfLaws) } : {}) },
+        logger,
+        config.LW_ECON_PASS_INTERVAL_MS,
+      )
     : null;
   economy?.start();
   const justice = justiceOpts ? new JusticeWorker(pool, justiceOpts, logger) : null;

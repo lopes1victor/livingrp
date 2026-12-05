@@ -28,6 +28,7 @@ import {
   type Institution,
   type JusticeRules,
   type LegalBasis,
+  type JusticeRulesAt,
   type PerceptionChannel,
   type Vec3,
 } from './rules.js';
@@ -564,8 +565,11 @@ export async function decideWarrant(
   client: PoolClient,
   input: { warrant_id: string; at: Date; decided_by: string; judge_citizen_id?: string },
   rules: JusticeRules = DEFAULT_JUSTICE_RULES,
+  /** Leis da Leva 1 (ADR 0014): a validade do mandado (L1-04) vigente na decisão. */
+  rulesAt?: JusticeRulesAt,
 ): Promise<WarrantDecideResult> {
   const cause = causedBy.parse(input.decided_by);
+  if (rulesAt) rules = (await rulesAt(client, rules, input.at, null)).rules;
   const { rows } = await client.query<{ status: string; case_id: string; target_citizen_id: string; requested_at_virtual: Date }>(
     'SELECT status, case_id, target_citizen_id, requested_at_virtual FROM warrants WHERE id = $1 FOR UPDATE',
     [input.warrant_id],

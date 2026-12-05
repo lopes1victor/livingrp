@@ -11,6 +11,7 @@ import type { Decision, NotifyTopic } from '../src/domain/agent/validate/types.j
 import { CARLOS_TRAITS, SEED_CITIZENS } from '../src/seed/carlos.js';
 import { noticeText } from '../src/tasks/notices.js';
 import { makeContext } from './agent/fixtures.js';
+import { describePolicyEffect, LAW_CATALOG, policyBillOptions, policyBillTitle, policySection, seedValues, DEFAULT_LAW_SEEDS, MUNICIPALITIES, type PolicySnapshot } from '../src/domain/government/index.js';
 
 const ctx = { decision_id: 'dec-42', requester_label: 'chefe', npc_name: 'Carlos' };
 const accept: Decision = {
@@ -40,6 +41,26 @@ function sink() {
   };
 }
 
+/** Todos os textos de lei que o jogador vê: rótulos, faixas, títulos e efeitos nos extremos e no seed. */
+function lawTexts(): string[] {
+  const seeds = seedValues(DEFAULT_LAW_SEEDS);
+  const snap: PolicySnapshot = Object.fromEntries(LAW_CATALOG.map((s) => [s.key, { value: seeds[s.key]!, scope: 'seed' }]));
+  const out: string[] = [];
+  for (const s of LAW_CATALOG) {
+    out.push(s.label);
+    for (const v of [s.min, s.max, seeds[s.key]!]) {
+      for (const scope of ['state', ...MUNICIPALITIES]) {
+        const e = { kind: 'set_policy_param' as const, param: s.key, scope, value: v };
+        out.push(describePolicyEffect(e), policyBillTitle(e, seeds[s.key]!));
+      }
+    }
+  }
+  for (const o of policyBillOptions(snap)) out.push(o.label, ...(o.inputs ?? []).map((i) => i.label));
+  const sec = policySection(snap, seeds);
+  out.push(sec.title, ...sec.rows.flatMap((r) => [r.label, r.value]));
+  return out;
+}
+
 describe('IMM-01: nenhum texto do mundo com termo barrado', () => {
   const NOTICE_KINDS = ['pickup_arrived', 'pickup_waiting', 'destination_arrived', 'no_show', 'stuck_failed', 'delayed', 'failed_no_spawn', 'failed_generic', 'ride_done'] as const;
   const TOPICS: NotifyTopic[] = ['arriving_home', 'on_the_way', 'running_late', 'arrived', 'generic_heads_up'];
@@ -56,6 +77,8 @@ describe('IMM-01: nenhum texto do mundo com termo barrado', () => {
     'avisos a terceiros': TOPICS.flatMap((t) => [notifyText(t, { contact_label: 'Marta', npc_name: 'Carlos', requester_label: 'chefe' }), notifyText(t, { contact_label: 'Marta', npc_name: 'Carlos', requester_label: 'chefe', eta_minutes: 5 })]),
     'personas do seed': [...personaStrings(CARLOS_TRAITS), ...SEED_CITIZENS.flatMap((c) => personaStrings(c.traits))],
     'resumo da memória': ['Entre 01/12 e 02/12, 12 lembranças envolvendo essa pessoa.'],
+    // ADR 0014 (Leva 1): rótulos do catálogo, títulos, efeitos e o painel "Propor lei por área".
+    'leis da Leva 1 no painel': lawTexts(),
   };
 
   for (const [name, texts] of Object.entries(surfaces)) {
