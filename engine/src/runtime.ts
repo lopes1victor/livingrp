@@ -43,7 +43,7 @@ import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser, createLlmClient, createPoliticalChooser, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createIntentParser, createLlmClient, createOptionJudge, createPoliticalChooser, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { createDirectorChooser } from './domain/agent/plan/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
@@ -53,6 +53,8 @@ import { directorMount } from './activity/politicsJob.js';
 import { ensureContractors, ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
 import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
+import type { VoiceDeps } from './http/routes/bridge-voice.js';
+import { createVoiceDeps, ensureVoiceSupport } from './voice/index.js';
 
 export interface Engine {
   config: Config;
@@ -376,6 +378,17 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   const replyComposer = createReplyComposer({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) });
   // Pedido político (governo ligado): a IA escolhe a resposta dentro das opções da regra (mesmo orçamento).
   const politicalChooser = config.LW_GOV_ENABLED ? createPoliticalChooser({ env: process.env, budget: aiBudget, log: logger, ...(llmClient ? { client: llmClient } : {}) }) : null;
+  // Voz no jogo (LW_VOICE_ENABLED, desligada por padrão): fala do NPC em áudio e microfone do jogador.
+  // Sem a capacidade `voice` na ponte, as rotas não existem e o boot grava voice.unsupported.
+  let voice: VoiceDeps | undefined;
+  if (config.LW_VOICE_ENABLED) {
+    if (await ensureVoiceSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) {
+      voice = createVoiceDeps(config, { pool, logger, judge: createOptionJudge({ env: process.env, log: logger, budget: aiBudget, ...(llmClient ? { client: llmClient } : {}) }) });
+      if (!config.LW_VOICE_PIPER_EXE) logger.warn('voz: sem LW_VOICE_PIPER_EXE; só falas pré-geradas ou em cache têm áudio');
+    } else {
+      logger.warn({ alert: 'voice.unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'voz: ponte sem a capacidade voice, desligada');
+    }
+  }
   const rulesParser = createIntentParser({ env: { ...process.env, LW_LLM_ENABLED: 'false' }, gov: config.LW_GOV_ENABLED });
   // Prazo do turno acima do pior caso do LLM (timeout × (1 + retries)); senão a tentativa final
   // do SDK seria sempre cortada pelo prazo.
@@ -587,7 +600,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     cfg: relations,
     now: (c) => clock.peek(c),
     logger,
-    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts) } : {}),
+    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts, relations.rules) } : {}),
   });
   relationsConsumer.start();
 
@@ -601,6 +614,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     metrics,
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
     ...(recognition ? { recognition } : {}),
+    ...(voice ? { voice } : {}),
     ...(ambient ? { ambient } : {}),
     // Residência oficial do governador (GET /v1/bridge/residence): só com o governo ligado.
     ...(config.LW_GOV_ENABLED && config.LW_GOV_RESIDENCE_ENABLED ? { residence: { prologueEnabled: config.LW_STORY_PROLOGUE_ENABLED && config.LW_BRIDGE_CAPABILITIES.includes('story') } } : {}),
@@ -639,6 +653,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await relationsConsumer.stop();
       outbox.stopExpiry();
       await app.close();
+      voice?.tts.close();
       redis.disconnect();
       await pool.end();
     },

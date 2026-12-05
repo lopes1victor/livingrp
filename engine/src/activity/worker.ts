@@ -501,9 +501,7 @@ const RUNNERS: Record<JobKind, (ctx: JobContext) => Promise<void>> = {
   layer_c_step: runLayerC,
   agr_eval: runAgrEvalJob,
   agr_close: runAgrCloseJob,
-  agr_restitution: async () => {
-    throw new Error('agr_restitution roda pelo ramo próprio do execute');
-  },
+  agr_restitution: viaOwnRunner('agr_restitution'),
   layer_b_plan: viaOwnRunner('layer_b_plan'),
   pol_select: viaOwnRunner('pol_select'),
   pol_eval: viaOwnRunner('pol_eval'),

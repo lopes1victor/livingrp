@@ -427,14 +427,16 @@ describe('runner de migrações', () => {
       const no53 = '0053_interesses_politicos.sql';
       // A 0055 (residência) recria o CHECK do papel em gov_staff, da 0040.
       const no55 = '0055_governo_residencia.sql';
-      // A 0060 (briga pela ponte) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
-      const no60 = '0060_agressao_ponte.sql';
       // A 0056 (diretor político) usa lw_gov_append_only, da 0033, e bills, da 0036; reescreve o CHECK
-      // de activity_jobs.kind da 0035 com a lista inteira.
+      // de activity_jobs.kind com a lista UNIDA, igual à da 0059. Aqui ela chega DEPOIS da 0059 (que
+      // fica no primeiro lote), e o CHECK tem de sair igual ao da ordem normal.
       const no56 = '0056_diretor_politico.sql';
       // A 0058 (conspiração) usa lw_gov_append_only, da 0033, e political_acts, da 0056: sai junto.
       const no58 = '0058_diretor_conspiracao.sql';
-      // A 0062 (atentado) recria CHECKs de conspiracy_events, da 0058: sai junto.
+      // A 0060 (briga pela ponte) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
+      const no60 = '0060_agressao_ponte.sql';
+      // A 0062 (atentado) recria CHECKs de conspiracy_events, da 0058, e o de activity_jobs.kind no mesmo
+      // texto da 0056 e da 0059: sai junto.
       const no62 = '0062_diretor_atentado.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
@@ -455,11 +457,11 @@ describe('runner de migrações', () => {
       const last = await runMigrations(mid.pool, { dir: full });
       expect(last.applied).toEqual([no34, no44, no49, no50, no60]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
-      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'.*'pol_select'.*'pol_eval'/);
-      // A 0059 (AGR-04) parte da lista unida e acrescenta agr_restitution.
-      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'pol_eval'.*'agr_restitution'/);
-      // A 0062 (DIR-05) parte da lista unida e acrescenta os jobs do atentado.
-      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'pol_eval'.*'pol_strike'.*'dir_contract_pay'.*'agr_restitution'/);
+      // A 0056 (diretor) e a 0059 (AGR-04) escrevem o mesmo texto: a lista unida, terminando em
+      // agr_restitution, na mesma ordem (o pg_get_constraintdef guarda a ordem escrita).
+      expect(await shape(normal.pool)).toMatch(
+        /activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'.*'pol_select'.*'pol_eval'.*'pol_strike'.*'dir_contract_pay'.*'agr_restitution'/,
+      );
     } finally {
       for (const d of dirs) await rm(d, { recursive: true, force: true });
       for (const d of dbs) await d.drop();

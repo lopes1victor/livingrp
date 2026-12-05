@@ -229,6 +229,21 @@ export const ESCORT_RADIO = 'Escolta (rádio)';
 /** Nome na legenda da ligação (P3): a Denise não está na cena, fala pelo telefone. */
 export const DENISE_PHONE = 'Denise (telefone)';
 
+/**
+ * As falas fixas das mulheres do prólogo (a Dora, no Kokoro): sem pré-geração, a primeira vez sai só
+ * com legenda e a voz chega 2 a 4 s depois. `npm run voice:pregen -- --prologue` gera estas antes. O id
+ * do áudio é o da voz com o texto, então o nome aqui só decide a voz (mulher: Dora).
+ */
+export const PROLOGUE_PREGEN_LINES: ReadonlyArray<{ name: string; text: string }> = [
+  { name: 'Fátima Rezende', text: LINES.fatimaPrometeu },
+  { name: 'Lívia Canto', text: LINES.liviaCumprir },
+  { name: 'Nair Bastos', text: LINES.nairPorto },
+  { name: 'Helena Prado', text: LINES.helenaRelatorio },
+  { name: DENISE_PHONE, text: LINES.deniseImproviso },
+  { name: DENISE_PHONE, text: LINES.deniseOtavio },
+  { name: 'Denise Amorim', text: LINES.deniseGoverno },
+];
+
 // ---------------------------------------------------------------------------
 // Tarefas do carro (rascunho em run.data)
 // ---------------------------------------------------------------------------
