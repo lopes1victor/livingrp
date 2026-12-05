@@ -1,6 +1,8 @@
 // Quem age (ADR 0015 §4): o universo dos titulares NPC de cargo, a participação de cada um no fato
 // (D e G do §4.2), o corte por participação mínima, cooldown e custódia, e a ordem determinística.
 import type { PoolClient } from '../../db.js';
+import type { DirectorChooser } from '../agent/plan/chooser.js';
+import type { ImmersionMetricsSink } from '../agent/reply/ImmersionGuard.js';
 import { AREAS, type Area, type GovOptions } from '../government/options.js';
 import { interestsOf, interestTermStates, type Interest } from '../government/interests.js';
 import {
@@ -38,6 +40,13 @@ export interface DirectorDeps {
    * dos ids a cada banco novo). Em produção fica vazio e vale `chooseByRules`.
    */
   choose?: (options: readonly DirOption[]) => DirOption | null;
+  /**
+   * DIR-03 (§7): o escolhedor com LLM, montado pela raiz (plan/factory.ts) só com LW_DIR_USE_LLM e o
+   * orçamento. Sem ele, a regra escolhe. Só a interface: este módulo nunca alcança o SDK.
+   */
+  llm?: DirectorChooser;
+  /** Conta as rejeições do texto do LLM (immersion_guard_rejections_total{surface="director"}). */
+  metrics?: ImmersionMetricsSink;
 }
 
 export interface TriggerRow {

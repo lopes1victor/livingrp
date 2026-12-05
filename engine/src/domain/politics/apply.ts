@@ -30,6 +30,7 @@ import {
   threatSms,
   tipText,
   type BillRef,
+  type FactVictim,
   type LeakFact,
 } from './templates.js';
 
@@ -47,6 +48,9 @@ export interface ActContext {
   /** Relógio real (intervalo dos SMS). */
   now: Date;
 }
+
+/** A vítima do fato da opção (R4); opção sem o campo é de antes da DIR-03: o próprio ator. */
+const victimOf = (p: Record<string, unknown>): FactVictim => (p.victim === 'third' ? 'third' : 'actor');
 
 const billRef = (f: TriggerFacts): BillRef | null => (f.bill ? { number: f.bill.number, title: f.bill.title } : null);
 
@@ -95,19 +99,19 @@ export async function actText(c: Omit<ActContext, 'actId' | 'eventId' | 'now'>):
       text = proposeText(c.actor, String(p.title), Number(p.against_bill));
       break;
     case 'POL_LEAK':
-      text = leakText(c.actor, p.fact as LeakFact, honorific);
+      text = leakText(c.actor, p.fact as LeakFact, honorific, victimOf(p));
       break;
     case 'POL_THREATEN':
       text =
         p.variant === 'obstruct'
           ? threatSms(c.actor, honorific, { variant: 'obstruct', bill: bill && bill.number === Number(p.bill_number) ? bill : { number: Number(p.bill_number), title: String(p.bill_title ?? '') } })
-          : threatSms(c.actor, honorific, { variant: 'cpi', fact: p.fact as LeakFact });
+          : threatSms(c.actor, honorific, { variant: 'cpi', fact: p.fact as LeakFact, victim: victimOf(p) });
       break;
     case 'POL_BETRAY':
       text =
         p.variant === 'vote'
           ? betrayVoteText(c.actor, p.position as 'yes' | 'no' | 'abstain', { number: Number(p.bill_number), title: String(p.bill_title) }, honorific)
-          : leakText(c.actor, p.fact as LeakFact, honorific);
+          : leakText(c.actor, p.fact as LeakFact, honorific, victimOf(p));
       break;
     default:
       throw new Error(`diretor: ato ${o.kind} fora das DIR-01, DIR-02 e DIR-04`);

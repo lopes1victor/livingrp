@@ -277,7 +277,16 @@ export async function collectMetrics(
     q<{ kind: string; n: string }>(`SELECT kind, count(*) AS n FROM political_triggers WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
     q<{ result: string; n: string }>(`SELECT result, count(*) AS n FROM political_evaluations WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
     q<{ tier: string; n: string }>(`SELECT tier, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
-    q<{ chosen_by: string; n: string }>(`SELECT chosen_by, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
+    // dir_chooser_total{by}: rules e llm pelo ato; llm_rejected, llm_timeout, budget e llm_error pelo
+    // rastro do escolhedor na avaliação (DIR-03; o texto reprovado conta como llm_rejected com o ato do LLM).
+    q<{ chosen_by: string; n: string }>(
+      `SELECT chosen_by, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1
+       UNION ALL
+       SELECT inputs->'chooser'->>'outcome', count(*) FROM political_evaluations
+        WHERE ${win} AND inputs->'chooser'->>'outcome' IN ('llm_rejected', 'llm_timeout', 'budget', 'llm_error') GROUP BY 1
+       ORDER BY 1`,
+      [w],
+    ),
     q<{ p50: string | null; p95: string | null }>(
       `SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95
          FROM political_evaluations WHERE ${win}`,

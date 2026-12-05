@@ -188,6 +188,25 @@ describe('runner de migrações', () => {
     expect(rows[1]!.indexdef).toMatch(/USING btree \(virtual_time\) WHERE \(type = 'player\.position'::text\)$/);
   });
 
+  it('0061: índice de memories por caused_by (R6 do #130), e o "já é público" do diretor o usa', async () => {
+    const { rows } = await db.pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'memories_caused_by_idx'`,
+    );
+    expect(rows[0]?.indexdef).toContain('ON public.memories USING btree (caused_by) WHERE (caused_by IS NOT NULL)');
+    // O SET vale só na conexão: a mesma para o SET e para o EXPLAIN.
+    const client = await db.pool.connect();
+    try {
+      await client.query('SET enable_seqscan = off');
+      const forced = await client.query<{ 'QUERY PLAN': string }>(
+        `EXPLAIN SELECT 1 FROM memories p WHERE p.caused_by = 'dir:x' AND starts_with(p.source, 'public:')`,
+      );
+      expect(forced.rows.map((r) => r['QUERY PLAN']).join(' ')).toMatch(/memories_caused_by_idx/);
+    } finally {
+      await client.query('RESET enable_seqscan');
+      client.release();
+    }
+  });
+
   it('é reexecutável sem efeito', async () => {
     const before = await db.pool.query('SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version');
     const second = await runMigrations(db.pool);

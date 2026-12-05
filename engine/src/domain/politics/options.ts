@@ -29,7 +29,7 @@ import { ACTIVE_CONSPIRACY, CONSPIRACY_MEMORY_PREDICATE, conspiracyInvitees, con
 import { counterEffect, counterTitle } from './counter.js';
 import { directionOf, stanceOf, tierOf, type ActStance, type ActTier, type PolKind } from './rules.js';
 import { politicalHolders, type DirectorDeps, type Holder, type Participation, type TriggerFacts } from './select.js';
-import { LEAK_FACT_LABEL, leakFactOf, type LeakFact } from './templates.js';
+import { factVictimOf, LEAK_FACT_LABEL, leakFactOf, type FactVictim, type LeakFact } from './templates.js';
 
 type Q = Pick<PoolClient, 'query'>;
 const HOUR = 3_600_000;
@@ -332,13 +332,14 @@ interface KnownFact {
   moral_weight: number;
   source: string;
   fact: LeakFact;
+  victim: FactVictim;
 }
 
 /**
  * Fatos negativos que o ator SABE do governador (§6.1, POL_LEAK): memória dele com o governador de
  * sujeito, `moral_weight < 0`, fonte `witnessed`, `told_by` ou `conversation`, e o fato ainda não é
  * público (nenhuma memória `public:` com a mesma causa, nenhum vazamento ou traição que já o contou).
- * O pior primeiro; no empate, o mais novo.
+ * O pior primeiro; no empate, o mais novo. O "já é público" usa o índice memories_caused_by_idx (0061).
  */
 async function knownFacts(client: Q, actorId: string, governorId: string, at: Date, sources: readonly string[]): Promise<KnownFact[]> {
   const { rows } = await client.query<{ id: string; caused_by: string; moral_weight: number; source: string; predicate: string | null; content: string }>(
@@ -353,21 +354,36 @@ async function knownFacts(client: Q, actorId: string, governorId: string, at: Da
       ORDER BY m.moral_weight, m.virtual_time DESC, m.id`,
     [actorId, governorId, at, sources],
   );
-  return rows.map((r) => ({ memory_id: r.id, cause: r.caused_by, moral_weight: r.moral_weight, source: r.source, fact: leakFactOf(r) }));
+  return rows.map((r) => ({ memory_id: r.id, cause: r.caused_by, moral_weight: r.moral_weight, source: r.source, fact: leakFactOf(r), victim: factVictimOf(r) }));
 }
 
 const LEAK_SOURCES = ['witnessed', 'told_by', 'conversation'] as const;
+
+/**
+ * Os fatos que o ator sabe do governador, lidos UMA vez por avaliação (R6 da revisão do #130): o
+ * vazamento, a CPI e o segredo usam a mesma lista (o segredo filtra a fonte `conversation`, na mesma
+ * ordem).
+ */
+const knownCache = new WeakMap<OptionInput, Promise<KnownFact[]>>();
+function knownOf(i: OptionInput, governorId: string, onlyConversation = false): Promise<KnownFact[]> {
+  let p = knownCache.get(i);
+  if (!p) {
+    p = knownFacts(i.client, i.actor.citizen_id, governorId, i.at, LEAK_SOURCES);
+    knownCache.set(i, p);
+  }
+  return onlyConversation ? p.then((all) => all.filter((f) => f.source.split(':')[0] === 'conversation')) : p;
+}
 
 /** POL_LEAK (§6.1): N2 hostil; quem sabe um fato negativo do governador o torna público. Um por avaliação (o pior). */
 async function leakOption(i: OptionInput): Promise<DirOption | null> {
   const gov = i.governor?.kind === 'player' ? i.governor.citizen_id : null;
   if (!gov || !allowed(i, 'hostile', 2)) return null;
-  const f = (await knownFacts(i.client, i.actor.citizen_id, gov, i.at, LEAK_SOURCES))[0];
+  const f = (await knownOf(i, gov))[0];
   if (!f) return null;
   return option(i, 'POL_LEAK', `fact:${f.cause}`, 'hostile', 2, {
     target_ref: `citizen:${gov}`,
     bill_id: null,
-    params: { fact_cause: f.cause, fact_memory_id: f.memory_id, fact: f.fact, moral_weight: f.moral_weight, source: f.source },
+    params: { fact_cause: f.cause, fact_memory_id: f.memory_id, fact: f.fact, victim: f.victim, moral_weight: f.moral_weight, source: f.source },
     summary: `vazar em público o que sabe do governador (${LEAK_FACT_LABEL[f.fact]})`,
   });
 }
@@ -385,6 +401,18 @@ export async function blockVotes(client: Q, actorId: string, billNumber: number)
   return rows[0]!.n;
 }
 
+/** O ator tem um acordo `vote yes` aberto com o governador (credor) neste projeto? */
+async function promisedYes(client: Q, actorId: string, governorId: string, billNumber: number): Promise<boolean> {
+  const { rowCount } = await client.query(
+    `SELECT 1 FROM commitments
+      WHERE status = 'open' AND object->>'kind' = 'vote' AND object->>'bill_ref' = $3 AND object->>'position' = 'yes'
+        AND debtor_ref = 'citizen:' || $1 AND creditor_ref = 'citizen:' || $2
+      LIMIT 1`,
+    [actorId, governorId, String(billNumber)],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
 /**
  * POL_THREATEN (§6.1): N3 hostil, deputado, por SMS (`pol_threat`). Obstrução: o projeto do
  * gatilho é do governador, está em votação e o ator já fechou pelo menos `LW_DIR_OBSTRUCT_MIN`
@@ -397,7 +425,16 @@ async function threatenOptions(i: OptionInput): Promise<DirOption[]> {
   if (!i.contact || !i.actor.phone || !i.smsOk) return [];
   const out: DirOption[] = [];
   const bill = i.facts.bill;
-  if (bill && bill.status === 'voting' && i.at.getTime() < bill.deadline.getTime() && bill.author_ref === `mandate:${i.governor!.mandate_id}`) {
+  // R7 da revisão do #130: o SMS diz "os meus" votos contra. O ator precisa estar contra o projeto
+  // (direção < 0) e sem acordo `vote yes` aberto com o governador nele.
+  if (
+    bill &&
+    bill.status === 'voting' &&
+    i.at.getTime() < bill.deadline.getTime() &&
+    bill.author_ref === `mandate:${i.governor!.mandate_id}` &&
+    directionOf(i.part.D, i.part.G, i.side) < 0 &&
+    !(await promisedYes(i.client, i.actor.citizen_id, gov, bill.number))
+  ) {
     const votes = await blockVotes(i.client, i.actor.citizen_id, bill.number);
     const subject = `obstruct:bill:${bill.id}`;
     if (votes >= i.deps.cfg.obstructMin && (await sentSubjects(i.client, 'pol_threat', gov, [subject])).size === 0) {
@@ -411,7 +448,7 @@ async function threatenOptions(i: OptionInput): Promise<DirOption[]> {
       );
     }
   }
-  const f = (await knownFacts(i.client, i.actor.citizen_id, gov, i.at, LEAK_SOURCES))[0];
+  const f = (await knownOf(i, gov))[0];
   if (f) {
     const subject = `cpi:${f.cause}`;
     if ((await sentSubjects(i.client, 'pol_threat', gov, [subject])).size === 0) {
@@ -419,7 +456,7 @@ async function threatenOptions(i: OptionInput): Promise<DirOption[]> {
         option(i, 'POL_THREATEN', `cpi:${f.cause}`, 'hostile', 3, {
           target_ref: `citizen:${gov}`,
           bill_id: null,
-          params: { variant: 'cpi', fact_cause: f.cause, fact: f.fact, channel: 'pol_threat', subject },
+          params: { variant: 'cpi', fact_cause: f.cause, fact: f.fact, victim: f.victim, channel: 'pol_threat', subject },
           summary: `ameaçar o governador, por SMS, de pedir uma CPI (${LEAK_FACT_LABEL[f.fact]})`,
         }),
       );
@@ -479,13 +516,13 @@ async function betrayOptions(i: OptionInput): Promise<DirOption[]> {
     [i.actor.citizen_id, gov],
   );
   if ((deal.rowCount ?? 0) > 0) {
-    const f = (await knownFacts(i.client, i.actor.citizen_id, gov, i.at, ['conversation']))[0];
+    const f = (await knownOf(i, gov, true))[0];
     if (f) {
       out.push(
         option(i, 'POL_BETRAY', `secret:${f.cause}`, 'hostile', 3, {
           target_ref: `citizen:${gov}`,
           bill_id: null,
-          params: { variant: 'secret', fact_cause: f.cause, fact_memory_id: f.memory_id, fact: f.fact, moral_weight: f.moral_weight, source: f.source },
+          params: { variant: 'secret', fact_cause: f.cause, fact_memory_id: f.memory_id, fact: f.fact, victim: f.victim, moral_weight: f.moral_weight, source: f.source },
           summary: `contar em público o que o governador disse em conversa (${LEAK_FACT_LABEL[f.fact]})`,
         }),
       );

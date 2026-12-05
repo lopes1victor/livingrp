@@ -270,7 +270,7 @@ A DIR-02 sobe o teto da escada (`DIR_FORMULA.maxLevel`) de 2 para 3 e liga as qu
 - **Efeito recusado = nada gravado.** Se o `proposeBillAsDeputy` recusa, ou o acordo a romper já não está aberto (resolvido pela sessão ou pela saída do mandato entre a opção e o ato), o ato lança erro e a avaliação inteira volta (rollback). Nenhum ato fantasma conta no teto hostil, nem trava o projeto com um contra-projeto que não existe; o job refaz a avaliação com o mundo de agora.
 - **Tratamento do governador.** "o governador" ou "a governadora" sai do cadastro (`citizens.sex` do titular), não do contato online: o vazamento e o segredo não exigem o governador online, e o texto fica nas memórias, na imprensa e na assessoria.
 - **Contra-projeto na assessoria.** O `deputy_request` ("me ligou pedindo o seu apoio") é só para projeto de deputado que não veio do diretor. O projeto com `caused_by = dir:<ato>` de um `POL_PROPOSE_BILL` vira o assunto `dir_counter`: "apresentou o PL N como contraprojeto ao PL M". Ninguém ligou pedindo nada.
-- **Para a DIR-03** (registrado na revisão do #130): o texto do fato com fonte de terceiros (`told_by`, `witnessed`) ainda põe o ator como vítima (hoje só gravam peso moral o próprio credor e o próprio alvo); o `knownFacts` roda até três vezes por avaliação sem índice por `caused_by`; a ameaça de obstrução não confere a direção do próprio ator nem um `vote yes` dele com o governador no mesmo projeto ("os meus"); e o SMS de template ainda não passa pelo `ImmersionGuard`, que entra quando o texto vier do LLM.
+- **Para a DIR-03** (registrado na revisão do #130): o texto do fato com fonte de terceiros (`told_by`, `witnessed`) ainda põe o ator como vítima (hoje só gravam peso moral o próprio credor e o próprio alvo); o `knownFacts` roda até três vezes por avaliação sem índice por `caused_by`; a ameaça de obstrução não confere a direção do próprio ator nem um `vote yes` dele com o governador no mesmo projeto ("os meus"); e o SMS de template ainda não passa pelo `ImmersionGuard`, que entra quando o texto vier do LLM. Fechado na DIR-03 (§7.5).
 
 ### 6.6 Como a DIR-04 fechou a conspiração e os avisos
 
@@ -353,6 +353,32 @@ O LLM pode escolher uma opção **menor** que a mais forte oferecida (desescalar
 - **Sem LLM** (desligado, sem orçamento, erro, tempo esgotado ou texto reprovado): a regra escolhe a opção de maior escore (`Nh` ou `Y` do nível da opção, com desempate por `hash32` do id da opção) e o template `dir_templates_v1` escreve o texto. O tipo de resultado é o mesmo; só o texto é mais seco.
 - O escolhedor por regras é determinístico: o mesmo banco e a mesma semente dão o mesmo ato (DIR-T10).
 
+### 7.5 Como a DIR-03 fechou o escolhedor com LLM
+
+A DIR-03 liga o escolhedor com LLM atrás de `LW_DIR_USE_LLM` (desligado por padrão). A regra continua decidindo quem age, o nível e as opções. O LLM só escolhe entre elas e escreve o texto. Sem migração de tabela: a 0061 é só um índice (R6 abaixo).
+
+- **Onde mora.** `domain/agent/plan/chooser.ts` traz a interface `DirectorChooser`, a entrada (`DirectorChoiceInput`: persona, faixas, a frase do fato e as opções com o mesmo id que a regra grava) e a saída. `domain/agent/plan/llm/` traz o prompt e o `LlmDirectorChooser`, que fala com o SDK. `plan/factory.ts` monta o escolhedor só com a flag ligada, o LLM do motor válido (`LW_LLM_ENABLED`, a chave no ambiente, o mesmo modelo do parser) e o orçamento persistente. Faltando um deles, a factory loga o motivo, devolve nada e a regra escolhe. `domain/politics/llm.ts` (sem SDK) monta a entrada e confere o texto.
+- **A saída do LLM.** O `DirectorWire` tem só `intents[]` com `{kind, option_id, text}`. Alvo, nível, valor e voto não existem no esquema, e campos a mais são descartados (DIR-T23). Antes do `validatePlan`, cada intenção que não for `NOOP` nem `POL_*` com um `option_id` oferecido vira `R19_OPTION_NOT_OFFERED`. Depois, o `validatePlan(proposals, offered)` do §7.2 confere o `kind` e a regra de um ato por avaliação. Recusada, a regra escolhe pelo fallback (DIR-T07 a–c).
+- **Duas passadas no `pol_eval`.** O LLM não pode ser chamado com transação aberta nem com a advisory do diretor presa.
+  - A primeira passada (`probe`) faz a avaliação inteira até a escolha. Quando há duas ou mais opções e não é resposta a convite, ela para, guarda a entrada e desfaz a transação.
+  - A chamada roda fora de transação, com `AbortController` e corrida contra `LW_DIR_LLM_TIMEOUT_MS`. O job manda heartbeat a cada 5 s, e a chamada nunca lança: erro vira motivo de fallback.
+  - A segunda passada refaz a avaliação com o mundo de agora e aplica a escolha. Os ids das opções são estáveis (§7.2), então a mesma avaliação oferece os mesmos ids. Se o `eventId` mudou entre as passadas, a escolha é descartada (`llm_rejected`, motivo `stale`) e a regra escolhe.
+  - Com uma opção só, ou sem opção, não há chamada.
+- **Texto.** O texto do LLM passa pelo `ImmersionGuard` (modo `output`) e pelo `DirectorTextGuard`. Os números permitidos são o número do projeto e os do resumo da opção. Os nomes permitidos são o do ator, os do resumo, os de `target_names` e o título do projeto. Reprovado, o ato é o escolhido pelo LLM com o texto do template, e a rejeição conta em `immersion_guard_rejections_total{surface="director"}` (DIR-T07 d–e).
+- **Rastro.** `political_evaluations` é só acréscimo, então a escolha é decidida antes do `INSERT`. `inputs.chooser` guarda `{by, outcome, reason?, proposed?, text?, text_rejected?}`.
+  - `by` é `rules` ou `llm`. `outcome` é `llm`, `llm_rejected`, `llm_timeout`, `budget`, `llm_error` ou nulo (LLM não pedido).
+  - O mapeamento do fallback: tempo esgotado vira `llm_timeout`; orçamento vira `budget`; recusa do modelo, JSON fora do esquema e corte por tamanho viram `llm_rejected`; erro de API e circuito aberto viram `llm_error`.
+  - `agent_decisions` grava `parser = 'llm'` quando o LLM escolheu e `fallback_reason` com o motivo quando a regra escolheu. `political_acts.chosen_by` é o mesmo `parser`.
+- **Métrica.** `dir_chooser_total{by}` soma o `chosen_by` dos atos com o `inputs.chooser.outcome` das avaliações em fallback. O rótulo `llm_error` é novo em relação ao §11, e separa a falha da API da resposta rejeitada.
+- **Orçamento.** A reserva é do propósito `plan` com escopo `director`. O teto `director:global` é `min(LW_AI_DIRECTOR_MONTHLY_BUDGET_USD, LW_AI_PLAN_MONTHLY_BUDGET_USD)`, dentro do global. Sem orçamento, não há chamada (`budget`), e uma chamada com erro devolve a reserva (DIR-T09).
+- **Determinismo (DIR-T09, DIR-T10).** Com o LLM desligado, sem orçamento ou com erro, o ato é igual ao do mundo só com regras. Com uma escada já no N2, o LLM pode escolher a opção de nível menor (desescalar) sem mudar a campanha.
+- **Revisão do #130 (o que ficou para cá):**
+  - R4: o fato com fonte de terceiros (`told_by`, `witnessed`) não põe mais o ator como vítima. `factVictimOf` decide: `conversation` e `commitment_outcome` são do próprio ator, o resto é de terceiro e o texto diz o que houve sem dizer contra quem. A opção grava `params.victim`; opção antiga sem o campo vale `actor`.
+  - R6: o `knownFacts` roda uma vez por avaliação (cache por entrada; o segredo filtra `conversation` da mesma lista), e a 0061 cria `memories_caused_by_idx` para o "já é público".
+  - R7: a ameaça de obstrução só é oferecida com o ator contra o projeto (direção < 0) e sem `vote yes` aberto com o governador no mesmo projeto, porque o SMS fala de "os meus" votos.
+  - R11: o texto do LLM passa pelo `ImmersionGuard` em todo ato, as ameaças incluídas. Os templates (os SMS de ameaça incluídos) são conferidos no guard por teste.
+- **Forma.** O corpo do `runPolEval` virou `evalOnce(..., mode)` para as duas passadas. A indentação mudou e o diff do `politicsJob.ts` fica grande, mas a lógica da avaliação é a mesma da DIR-04 fora do ponto de escolha.
+
 ## 8. Orçamento, latência e limites
 
 ### 8.1 Orçamento
@@ -421,7 +447,7 @@ O LLM pode escolher uma opção **menor** que a mais forte oferecida (desescalar
 
 ## 11. Privacidade e métricas
 
-- **`/metrics`**, só contagens globais, sem pessoa nem cargo: `dir_triggers_total{source}` (`bill_event`, `decree`, `rating`, `poll`, `commitment_due`, `act`), `dir_evaluations_total{result}` (`noop`, `act`, `blocked_limit`, `blocked_state`, `not_individual`, `stale`), `dir_acts_total{tier}` (`support`, `low` para N1–N2, `high` para N3–N4, `severe` para N5; sem o `kind`, porque com um jogador só o rótulo diria o que aconteceu com ele), `dir_chooser_total{by}` (`rules`, `llm`, `llm_rejected`, `llm_timeout`, `budget`), `dir_eval_duration_ms` (histograma), `dir_conspiracies_active`.
+- **`/metrics`**, só contagens globais, sem pessoa nem cargo: `dir_triggers_total{source}` (`bill_event`, `decree`, `rating`, `poll`, `commitment_due`, `act`), `dir_evaluations_total{result}` (`noop`, `act`, `blocked_limit`, `blocked_state`, `not_individual`, `stale`), `dir_acts_total{tier}` (`support`, `low` para N1–N2, `high` para N3–N4, `severe` para N5; sem o `kind`, porque com um jogador só o rótulo diria o que aconteceu com ele), `dir_chooser_total{by}` (`rules`, `llm`, `llm_rejected`, `llm_timeout`, `budget`, `llm_error`; §7.5), `dir_eval_duration_ms` (histograma), `dir_conspiracies_active`.
 - **Calibração** (simulação, não `/metrics`): atos por dia virtual, parcela hostil, campanhas por nível, conspirações por 8 semanas e atentados por 8 semanas.
 - **Logs:** só ids técnicos (`act_id`, `evaluation_id`, `campaign_id`) e códigos. Nunca nome, `citizenid`, texto, valor de `H` ou faixa de relação.
 - **Texto ao jogador:** só o do ato, já aprovado pelo `ImmersionGuard`. A IA recebe faixas, nunca números (ADR 0010 §9).

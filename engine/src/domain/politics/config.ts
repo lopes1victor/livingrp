@@ -10,8 +10,9 @@ const int = (def: number, min: number, max: number) => z.coerce.number().int().m
 
 export const dirEnvSchema = z.object({
   LW_DIR_ENABLED: bool.default(false),
-  // O escolhedor com LLM é da DIR-03; nesta fatia a regra e os templates decidem sempre.
+  // DIR-03: o LLM escolhe entre as opções válidas e escreve o texto; desligado, a regra e os templates.
   LW_DIR_USE_LLM: bool.default(false),
+  LW_DIR_LLM_TIMEOUT_MS: int(8000, 100, 120_000),
   LW_DIR_TRIGGER_BATCH: int(50, 1, 10_000),
   LW_DIR_MIN_STAKE: int(250, 0, 2000),
   LW_DIR_POLL_DROP: int(5, 1, 200),
@@ -84,6 +85,8 @@ export const DIR_FORMULA = {
 export interface DirectorConfig {
   enabled: boolean;
   useLlm: boolean;
+  /** Tempo máximo da chamada do LLM (§8.2); esgotado, a regra escolhe na mesma tentativa. */
+  llmTimeoutMs: number;
   triggerBatch: number;
   minStake: number;
   pollDrop: number;
@@ -116,6 +119,7 @@ export function loadDirectorConfig(env: Record<string, string | undefined> = pro
   return {
     enabled: e.LW_DIR_ENABLED,
     useLlm: e.LW_DIR_USE_LLM,
+    llmTimeoutMs: e.LW_DIR_LLM_TIMEOUT_MS,
     triggerBatch: e.LW_DIR_TRIGGER_BATCH,
     minStake: e.LW_DIR_MIN_STAKE,
     pollDrop: e.LW_DIR_POLL_DROP,

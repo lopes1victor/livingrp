@@ -72,4 +72,13 @@ describe('REL-27: leitores do carma', () => {
     expect(decisionFiles.filter((f) => NO_KARMA_READ.has(f.rel))).toHaveLength(NO_KARMA_READ.size);
     for (const f of decisionFiles) expect(f.src, f.rel).not.toMatch(/readKarma|FROM\s+karma_entries/);
   });
+
+  it('DIR-T23: o diretor político (domain/politics/) escreve carma, nunca lê', () => {
+    const politics = files.filter((f) => f.rel.startsWith('domain/politics/'));
+    expect(politics.length).toBeGreaterThanOrEqual(8);
+    for (const f of politics) {
+      expect(f.src, f.rel).not.toMatch(/readKarma|FROM\s+karma_entries|JOIN\s+karma_entries/);
+      expect(importsKarma(f.rel, f.src), f.rel).toBe(false);
+    }
+  });
 });

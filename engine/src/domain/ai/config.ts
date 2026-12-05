@@ -16,6 +16,8 @@ const schema = z.object({
   LW_AI_MONTHLY_BUDGET_USD: num(20),
   LW_AI_PLAN_MONTHLY_BUDGET_USD: num(2),
   LW_AI_PLAN_MONTHLY_TOKENS: int(0),
+  // ADR 0015 §8.1: subteto do diretor político (director:global), dentro do teto do planejamento.
+  LW_AI_DIRECTOR_MONTHLY_BUDGET_USD: num(2),
   LW_VOICE_MONTHLY_BUDGET_USD: num(3),
   LW_VOICE_PLAYER_DAILY_USD: num(0.25),
   LW_LLM_PRICE_IN_PER_MTOK_USD: num(0),
@@ -35,6 +37,8 @@ export function loadAiBudgetEnv(env: NodeJS.ProcessEnv = process.env): Omit<PgAi
     monthlyMicroUsd: micro(e.LW_AI_MONTHLY_BUDGET_USD),
     planMonthlyMicroUsd: micro(e.LW_AI_PLAN_MONTHLY_BUDGET_USD),
     planMonthlyTokens: e.LW_AI_PLAN_MONTHLY_TOKENS,
+    // Nunca acima do teto do planejamento (o diretor vive dentro dele, §8.1).
+    directorMonthlyMicroUsd: Math.min(micro(e.LW_AI_DIRECTOR_MONTHLY_BUDGET_USD), micro(e.LW_AI_PLAN_MONTHLY_BUDGET_USD)),
     voiceMonthlyMicroUsd: micro(e.LW_VOICE_MONTHLY_BUDGET_USD),
     voicePlayerDailyMicroUsd: micro(e.LW_VOICE_PLAYER_DAILY_USD),
     prices: {
