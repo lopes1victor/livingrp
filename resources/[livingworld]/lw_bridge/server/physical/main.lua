@@ -15,6 +15,7 @@ local Registry = require 'modules.physical.registry'
 local Journal = require 'modules.command_journal'
 local RunError = require 'modules.physical.run_error'
 local geo = require 'modules.physical.geo'
+local Vanish = require 'modules.physical.vanish'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
 local Escort = require 'server.physical.escort'
@@ -194,6 +195,33 @@ local function has_passenger(entry)
     return next(Spawn.occupants(entry.veh, player_peds())) ~= nil
 end
 
+---O ped está sentado em OUTRO veículo com jogador a bordo (o segurança no carro oficial, ao lado do
+---governador): apagá-lo seria sumir à vista. Tratado como passageiro a bordo.
+local function rides_with_player(entry)
+    if not Spawn.exists(entry.ped) then return false end
+    local v = GetVehiclePedIsIn(entry.ped, false)
+    if v == 0 or v == entry.veh then return false end
+    return next(Spawn.occupants(v, player_peds())) ~= nil
+end
+
+---Pontos onde o NPC pode ser visto: o carro e, se o ped não está nele, o próprio ped (modules/physical/vanish.lua).
+local function watch_points(entry, snap)
+    local ped_c, in_main = nil, false
+    if Spawn.exists(entry.ped) then
+        local c = GetEntityCoords(entry.ped)
+        ped_c = { x = c.x, y = c.y, z = c.z }
+        in_main = Spawn.exists(entry.veh) and GetVehiclePedIsIn(entry.ped, false) == entry.veh
+    end
+    return Vanish.points(snap and snap.coords or nil, ped_c, in_main)
+end
+
+local function owners_of(entry)
+    local out = {}
+    if Spawn.exists(entry.veh) then out[#out + 1] = NetworkGetEntityOwner(entry.veh) end
+    if Spawn.exists(entry.ped) then out[#out + 1] = NetworkGetEntityOwner(entry.ped) end
+    return out
+end
+
 ---------------------------------------------------------------------------
 -- npc.materialize
 ---------------------------------------------------------------------------
@@ -366,8 +394,9 @@ local function run_dematerialize(entry, job, p)
 
         local snap = Spawn.snapshot(entry.ped, entry.veh)
         local delete, detail = false, p.internal_detail
-        if has_passenger(entry) then
-            -- jogador a bordo: nunca apagar com ele dentro (seria teleporte visível). Freia e espera sair.
+        if has_passenger(entry) or rides_with_player(entry) then
+            -- jogador a bordo (do carro do NPC, ou o NPC no carro de um jogador): nunca apagar (seria
+            -- sumir/teleportar à vista). Freia e espera sair.
             if not entry.safe_stopped and entry.ped then
                 entry.safe_stopped = true
                 if entry.health then entry.health:stop_drive() end
@@ -383,11 +412,12 @@ local function run_dematerialize(entry, job, p)
         elseif p.mode == 'now' then
             delete, detail = true, detail or 'now' -- decisão explícita do motor (pode ser visto)
         else
-            local owner = NetworkGetEntityOwner(entry.veh or entry.ped)
-            local far = nobody_near(entry, snap.coords)
-            if owner == -1 then
+            -- carro E ped (podem estar longe um do outro: o segurança a pé ou em outro carro)
+            local points = watch_points(entry, snap)
+            local far = Vanish.all_far(points, function(pt) return not nobody_near(entry, pt) end)
+            if Vanish.unowned(owners_of(entry)) then
                 delete = true -- fora do escopo de todos: ninguém vê
-            elseif far and not visible_to_someone(entry, snap.coords) then
+            elseif far and not Vanish.any_seen(points, function(pt) return visible_to_someone(entry, pt) end) then
                 delete = true -- inclusive carro quebrado: espera ficar escondido (não some à vista)
             elseif timed_out and far then
                 delete, detail = true, detail or 'forced'

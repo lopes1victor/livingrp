@@ -5,11 +5,13 @@
 -- Estados:
 --   car       dirigindo na escolta (TaskVehicleEscort).
 --   exiting   o governador ficou a pé perto do carro: o segurança desce (op exit).
---   on_foot   ao lado do governador (op bodyguard: grupo do jogador ou seguir com deslocamento).
+--   on_foot   ao lado do governador (op bodyguard: seguir com deslocamento; nunca no grupo do jogador,
+--             cujo membro o jogo embarca sozinho no carro do líder, pela porta da frente do oficial).
 --   entering  o governador embarcou (ou se afastou demais): volta ao próprio carro (op enter).
 -- Ações:
 --   { 'exit' } | { 'bodyguard' } | { 'enter' } | { 'escort' } (republicar o comboio)
---   { 'seat' } (plano B: sentar pelo servidor depois de ENTER_TIMEOUT_MS)
+--   { 'seat' } (plano B: sentar pelo servidor depois de ENTER_TIMEOUT_MS; nunca com o segurança
+--              sentado em OUTRO carro: o teleporte o tiraria de lá à vista. Antes, { 'exit' } dele)
 --   { 'warn' } ("Governador, não se afaste", a pé e longe demais)
 --   { 'alert', intruder = { key, src? } } (alguém a menos de ALERT_RADIUS_M do governador)
 local M = {}
@@ -74,7 +76,7 @@ local function forget_old(self, now)
     return n
 end
 
----@param s { now: integer, gov_present: boolean, gov_on_foot: boolean, gov_dist_car?: number, gov_dist_guard?: number, guard_in_car: boolean, guard_on_foot: boolean, intruder?: { key: any, dist: number, src?: integer } }
+---@param s { now: integer, gov_present: boolean, gov_on_foot: boolean, gov_dist_car?: number, gov_dist_guard?: number, guard_in_car: boolean, guard_on_foot: boolean, guard_in_other_vehicle?: boolean, intruder?: { key: any, dist: number, src?: integer } }
 ---@return table[] actions
 function M:step(s)
     local now, out = s.now, {}
@@ -119,7 +121,12 @@ function M:step(s)
         if not s.gov_present or boarded or far then
             self.resume = nil
             self:to(M.S.ENTERING, now)
-            out[#out + 1] = { 'enter' }
+            if s.guard_in_other_vehicle then
+                self.leaving = now
+                out[#out + 1] = { 'exit' } -- desce do carro errado antes de ir para o próprio
+            else
+                out[#out + 1] = { 'enter' }
+            end
         elseif self.resume then
             -- escolta renovada com o segurança a pé: republica o lado do governador
             self.resume = nil
@@ -143,8 +150,20 @@ function M:step(s)
         end
     elseif st == M.S.ENTERING then
         if s.guard_in_car then
+            self.leaving = nil
             self:to(M.S.CAR, now)
             out[#out + 1] = { 'escort' }
+        elseif s.guard_in_other_vehicle then
+            -- sentado em outro carro (o oficial): desce dele, a pé e à vista; nunca o plano B (teleporte)
+            if not self.leaving or now - self.leaving >= M.EXIT_TIMEOUT_MS then
+                self.leaving = now
+                out[#out + 1] = { 'exit' }
+            end
+        elseif self.leaving then
+            -- desceu do carro errado: agora vai para o próprio (o prazo do plano B recomeça)
+            self.leaving = nil
+            self.since = now
+            out[#out + 1] = { 'enter' }
         elseif self.foot_since and now - self.foot_since >= M.DISMOUNT_AFTER_MS
             and type(s.gov_dist_guard) == 'number' and s.gov_dist_guard <= M.DISMOUNT_RADIUS_M then
             -- o governador desceu de novo antes de o segurança sentar: volta para o lado dele
@@ -161,15 +180,17 @@ end
 ---Como o cliente dono aplica o op bodyguard.
 ---@param governor_is_local boolean o governador é o jogador deste cliente
 ---@param side any 1 = direita (1º carro), 2 = esquerda (2º carro)
----@param governor_seated? boolean o governador (jogador local) já está/entrando num veículo: nada de grupo
----@return { mode: 'group'|'offset'|'hold', x: number, y: number }
+---Nunca 'group': membro do grupo do jogador é embarcado pelo próprio jogo no carro do líder (entrava
+---no carro oficial pela porta da frente) antes de a ponte conseguir tirá-lo do grupo.
+---@param governor_seated? boolean o governador (jogador local) já está/entrando num veículo: fica parado
+---@return { mode: 'offset'|'hold', x: number, y: number }
 function M.follow_plan(governor_is_local, side, governor_seated)
     local sign = (tonumber(side) == 2) and -1.0 or 1.0
     if governor_is_local and governor_seated then
         return { mode = 'hold', x = sign * M.FOLLOW_OFFSET.x, y = M.FOLLOW_OFFSET.y }
     end
     return {
-        mode = governor_is_local and 'group' or 'offset',
+        mode = 'offset',
         x = sign * M.FOLLOW_OFFSET.x,
         y = M.FOLLOW_OFFSET.y,
     }
