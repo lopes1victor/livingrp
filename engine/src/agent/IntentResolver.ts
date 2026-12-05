@@ -6,10 +6,49 @@ import {
   type ContactMention,
   type Intent,
   type PlaceMention,
+  type ResolvedBill,
   type ResolvedContact,
   type ResolvedIntent,
   type ResolvedLocation,
 } from '../domain/agent/index.js';
+
+/** Palavras do tema que não ajudam a achar o projeto. */
+const THEME_STOPWORDS = new Set(['projeto', 'projetos', 'lei', 'leis', 'sobre', 'para', 'contra', 'esse', 'esses', 'aquele', 'governo']);
+
+/** Raiz curta da palavra (5 letras): "impostos" e "imposto" casam; "reducao" e "reduzir" também. */
+const stem = (w: string) => w.slice(0, 5);
+
+/**
+ * Projeto citado num pedido político (fato público da Assembleia): pelo número, ou pelo tema contra os
+ * títulos (projetos em votação primeiro). Tema que casa com mais de um projeto no mesmo grau = null.
+ */
+export async function resolveBill(client: Pick<PoolClient, 'query'>, ref: { number?: number | undefined; theme?: string | undefined }): Promise<ResolvedBill | null> {
+  if (ref.number !== undefined) {
+    const { rows } = await client.query<ResolvedBill>('SELECT number, title, status FROM bills WHERE number = $1', [ref.number]);
+    return rows[0] ?? null;
+  }
+  const words = new Set(
+    normalizeText(ref.theme ?? '')
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 4 && !THEME_STOPWORDS.has(w))
+      .map(stem),
+  );
+  if (words.size === 0) return null;
+  const { rows } = await client.query<ResolvedBill>(
+    `SELECT number, title, status FROM bills ORDER BY (status = 'voting') DESC, number DESC LIMIT 50`,
+  );
+  let best: ResolvedBill | null = null;
+  let bestScore = 0;
+  let tie = false;
+  for (const b of rows) {
+    const title = new Set(normalizeText(b.title).split(/[^a-z0-9]+/).filter((w) => w.length >= 4).map(stem));
+    const score = [...words].filter((w) => title.has(w)).length + (b.status === 'voting' ? 0.5 : 0);
+    if (score <= 0.5) continue;
+    if (score > bestScore) [best, bestScore, tie] = [b, score, false];
+    else if (score === bestScore) tie = true;
+  }
+  return tie ? null : best;
+}
 
 export interface ResolverConfig {
   /** LW_POSITION_MAX_AGE_S: idade máxima do último player.position (s reais). */
@@ -59,6 +98,9 @@ export class IntentResolver {
           break;
         case 'NOTIFY_CONTACT':
           out.push({ intent, contact: await this.contact(client, intent.contact) });
+          break;
+        case 'POLITICAL_REQUEST':
+          out.push({ intent, ...(intent.bill ? { bill: await resolveBill(client, intent.bill) } : {}) });
           break;
         default:
           out.push({ intent });

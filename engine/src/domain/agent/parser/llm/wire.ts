@@ -3,7 +3,7 @@
 // plano e o mapeamento determinístico abaixo produz o `Intent` interno. Qualquer inconsistência
 // lança, e o LlmIntentParser recai nas regras com fallback_reason = "schema_invalid".
 import { z } from 'zod';
-import { ParsedTurn, type Intent, type PlaceMention, type Trigger } from '../../intent.js';
+import { ParsedTurn, POLITICAL_ACTIONS, type Intent, type PlaceMention, type Trigger } from '../../intent.js';
 import { normalizeText } from '../rules/normalize.js';
 import { DeadlineCode, normalizeActs, QuidCode, SOCIAL_ACT_KINDS, SocialAct } from '../../social/acts.js';
 
@@ -35,6 +35,7 @@ const WireIntent = z.object({
     'STATUS_QUERY',
     'ASK_CLARIFICATION',
     'CONFIRM_OFFER',
+    'POLITICAL_REQUEST',
   ]),
   confirm_answer: z.enum(['yes', 'no', 'none']),
   place: WirePlace, // pickup / destination / proposed_place
@@ -62,6 +63,10 @@ const WireIntent = z.object({
   trigger_at: z.string().nullable(),
   missing: z.array(z.enum(['pickup_place', 'destination', 'contact', 'contact_number', 'time', 'intent'])),
   evidence: z.string().nullable(),
+  // POLITICAL_REQUEST (governo ligado). Opcionais: o wire antigo continua válido.
+  political_action: z.enum([...POLITICAL_ACTIONS, 'none']).optional(),
+  bill_number: z.number().int().nullable().optional(),
+  bill_theme: z.string().nullable().optional(),
 });
 export type WireIntent = z.infer<typeof WireIntent>;
 
@@ -200,6 +205,14 @@ function toIntent(w: WireIntent, i: number): unknown {
     case 'CONFIRM_OFFER':
       if (w.confirm_answer === 'none') fail(i, 'CONFIRM_OFFER sem confirm_answer');
       return { kind: w.kind, answer: w.confirm_answer, ...common };
+    case 'POLITICAL_REQUEST': {
+      if (!w.political_action || w.political_action === 'none') fail(i, 'POLITICAL_REQUEST sem political_action');
+      // Número fora da faixa não derruba o turno: fica só o tema (ou nada).
+      const number = w.bill_number !== null && w.bill_number !== undefined && w.bill_number >= 1 && w.bill_number <= 9999 ? w.bill_number : undefined;
+      const theme = w.bill_theme?.trim().slice(0, 80) || undefined;
+      const bill = number !== undefined || theme ? { ...(number !== undefined ? { number } : {}), ...(theme ? { theme } : {}) } : undefined;
+      return { kind: w.kind, action: w.political_action, ...(bill ? { bill } : {}), ...common };
+    }
     case 'STATUS_QUERY':
       return { kind: w.kind, about: 'general', ...common };
     case 'ASK_CLARIFICATION':

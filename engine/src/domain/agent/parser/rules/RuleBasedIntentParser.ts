@@ -1,6 +1,6 @@
 // RuleBasedIntentParser (ADR 0004 §5.1): parser padrão, determinístico e sem rede.
 // Nunca propõe DECLINE (recusar é papel do Validator) e nunca produz coordenadas.
-import { ParsedTurn, type ContactMention, type Intent, type PlaceMention, type Trigger, type Urgency } from '../../intent.js';
+import { ParsedTurn, type ContactMention, type Intent, type PlaceMention, type PoliticalAction, type Trigger, type Urgency } from '../../intent.js';
 import { extractWageOffer } from '../../validate/wage.js';
 import type { IntentParser, ParseInput } from '../IntentParser.js';
 import { capitalizedWords, normalizeText, splitClauses, stripAccents, type Clause } from './normalize.js';
@@ -106,6 +106,48 @@ const SMALL_TALK:ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_
   [/\b(?:tudo bem|tudo certo|beleza|como vai)\b/, 'smalltalk'],
 ];
 
+/**
+ * Pedido político (governo ligado): um verbo de ação política E uma âncora do mundo político (projeto,
+ * PL, lei, votação, Assembleia, bancada, imprensa) em qualquer parte da mensagem. Ordem = prioridade.
+ */
+const POLITICAL_ANCHOR_RE = /\b(?:projetos?|pls?|lei|leis|votacao|assembleia|bancada|deputad[oa]s?|plenario|imprensa|jornalistas?|entrevista)\b/;
+const POLITICAL_ACTION_RES: ReadonlyArray<readonly [RegExp, PoliticalAction]> = [
+  [/\b(?:obstru\w*|barr(?:a|e|ar|em)|derrub(?:a|e|ar|em)|trav(?:a|e|ar|em)|impe(?:ca|dir|de)|parar com)\b/, 'obstruct'],
+  [/\b(?:atras(?:a|e|ar)|adi(?:a|e|ar)|segur(?:a|e|ar)|empurr(?:a|e|ar)|engavet\w*|pedir vista|pede vista|peca vista)\b/, 'delay'],
+  [/\b(?:(?:fala|fale|falar|declar\w*|da|de|dar) (?:uma )?(?:entrevista|declaracao|nota)|(?:fala|fale|falar|declara|declare) (?:com |para |a )?(?:a )?imprensa|nota (?:a|para a) imprensa)\b/, 'press_statement'],
+  [/\b(?:apoi(?:a|e|ar)|defend(?:a|e|er)|aprov(?:a|e|ar)|ajud(?:a|e|ar) a aprovar)\b/, 'support'],
+  [/\b(?:articul\w*|negoci(?:a|e|ar)|costur(?:a|e|ar)|convers(?:a|e|ar) com (?:a bancada|os deputados))\b/, 'articulate'],
+];
+const BILL_NUMBER_RE = /\b(?:pl|projeto(?: de lei)?)\s*(?:n[o]?\.?\s*)?(\d{1,4})\b/;
+const BILL_THEME_RE = /\bprojetos? (?:de lei )?(?:d[aeo]s? |de )([a-z ]{3,60})/;
+const THEME_STOP_RE = /\s(?:que|para|porque|pois|e|na|no|ate|agora|hoje|ja|por favor)\b|,/;
+
+/**
+ * Pedido político na mensagem inteira (normalizada); null se não houver. `original` devolve os
+ * acentos ao tema ("reducao" → "redução"), palavra a palavra.
+ */
+export function politicalRequest(full: string, common: { urgency: Urgency; evidence: string }, original = ''): Intent | null {
+  if (!POLITICAL_ANCHOR_RE.test(full)) return null;
+  const action = POLITICAL_ACTION_RES.find(([re]) => re.test(full))?.[1];
+  if (!action) return null;
+  const n = BILL_NUMBER_RE.exec(full)?.[1];
+  let theme: string | undefined;
+  const t = n ? undefined : BILL_THEME_RE.exec(full)?.[1];
+  if (t) {
+    const stop = THEME_STOP_RE.exec(t);
+    const accented = new Map(original.toLowerCase().split(/[^\p{L}]+/u).map((w) => [stripAccents(w), w] as const));
+    theme =
+      (stop ? t.slice(0, stop.index) : t)
+        .trim()
+        .split(' ')
+        .map((w) => accented.get(w) ?? w)
+        .join(' ')
+        .slice(0, 80) || undefined;
+  }
+  const bill = n && Number(n) >= 1 ? { number: Number(n) } : theme ? { theme } : undefined;
+  return { kind: 'POLITICAL_REQUEST', action, ...(bill ? { bill } : {}), when: { type: 'now' }, ...common };
+}
+
 /** Palavras que encerram um texto de lugar ("na prefeitura agora", "no bar as 22h"). */
 const PLACE_STOP_RE =
   /,|\s(?:as \d|daqui|agora|urgente|por favor|rapido|logo|ja|que|quando|porque|pois|para|e|sem pressa|assim que)\b/;
@@ -144,6 +186,10 @@ export class RuleBasedIntentParser implements IntentParser {
     const urgency = detectUrgency(normalized);
 
     const built: Built[] = [];
+    // Pedido político (governo ligado): lido na mensagem inteira (o verbo e o projeto costumam
+    // cair em orações diferentes: "obstrua e negocie ... para parar com os projetos de X").
+    const political = this.gov ? politicalRequest(normalized, { urgency, evidence: clip(normalized) }, original) : null;
+    if (political) built.push({ intent: political, defaulted: false });
     for (const clause of splitClauses(normalized)) {
       if (built.length >= 3) break;
       const b = this.parseClause(clause, { built, names, now: opts.now, urgency, full: normalized, jobOfferLive: opts.jobOfferLive === true });

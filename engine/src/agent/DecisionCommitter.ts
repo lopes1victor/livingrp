@@ -27,6 +27,8 @@ import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from 
 import {
   DEFAULT_VALIDATOR_CONFIG,
   RuleBasedIntentParser,
+  politicalRequestWords,
+  reasonWords,
   selectReply,
   safeLabel,
   splitMeta,
@@ -53,9 +55,17 @@ import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.j
 import type { PoliticsPort } from '../domain/relations/politics.js';
 import { SocialActRules, type ProvocationHook } from '../domain/relations/SocialActRules.js';
 import { eventDelta } from '../domain/relations/math.js';
-import { writeEntry } from '../domain/relations/repository.js';
+import { readTone, writeEntry } from '../domain/relations/repository.js';
+import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
-import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
+import { readCivic } from './civic.js';
+import {
+  BasicContextAssembler,
+  DEFAULT_MEMORY_CONTEXT,
+  readMemorySnippets,
+  type ContextAssembler,
+  type MemoryContextConfig,
+} from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
 import { readReplyContext } from './ReplyContext.js';
 import type { TurnDelegate, TurnDelegation } from './delegation.js';
@@ -96,6 +106,16 @@ export interface AgentConfig {
    * `npc.say`; sem ela volta pelo SMS normal.
    */
   talkEnabled: boolean;
+  /**
+   * Governo ligado (LW_GOV_ENABLED): o turno lê o cargo público do NPC (civic.ts) para o contexto do
+   * parser e do compositor e para a regra do pedido político.
+   */
+  civic: boolean;
+  /**
+   * LW_AGENT_MEMORY_TOKENS: orçamento das memórias do NPC no contexto do parser e do compositor
+   * (ranking da percepção). 0 = sem memórias no contexto.
+   */
+  memoryTokens: number;
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -105,6 +125,8 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   turnTimeoutMs: 20_000,
   inboundMaxAgeS: 3600,
   talkEnabled: false,
+  civic: false,
+  memoryTokens: 0,
 };
 
 /** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
@@ -419,14 +441,16 @@ export class AgentService {
   private readonly resolver: IntentResolver;
   private readonly social: SocialActRules;
   private readonly relCfg: RelConfig;
+  private readonly memoryCfg: MemoryContextConfig | null;
 
   constructor(private readonly deps: AgentDeps) {
     // Com o worker de turno, o parse roda fora de qualquer transação: o adaptador LLM é aceito
     // (construído por createIntentParser, que exige o teto global, e sempre sob o orçamento).
     this.rules = deps.rulesParser ?? new RuleBasedIntentParser();
     this.parser = deps.parser ?? this.rules;
-    this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
+    this.memoryCfg = this.cfg.memoryTokens > 0 ? { ...DEFAULT_MEMORY_CONTEXT, maxTokens: this.cfg.memoryTokens } : null;
+    this.assembler = deps.assembler ?? new BasicContextAssembler(this.memoryCfg ?? undefined);
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
     this.relCfg = deps.relations ?? DEFAULT_REL_CONFIG;
     this.social = new SocialActRules(this.relCfg, deps.provocation, deps.politics);
@@ -638,7 +662,21 @@ export class AgentService {
           });
           if (role) rc.speaker.public_role = role;
         }
-        return { ...rc, message: msg.rows[0]?.text ?? '' };
+        const message = msg.rows[0]?.text ?? '';
+        // Cargo público (governo ligado) e o que a pessoa lembra (sem a própria conversa desta decisão).
+        const civic = this.cfg.civic ? await readCivic(client, row.citizen_id, row.requester_citizen_id, row.virtual_time) : null;
+        const memories = this.memoryCfg
+          ? await readMemorySnippets(client, {
+              npcId: row.citizen_id,
+              requesterId: row.requester_citizen_id,
+              message,
+              now: row.virtual_time.toISOString(),
+              cfg: this.memoryCfg,
+              excludeSource: `conversation:${row.inbound_event_id}`,
+            })
+          : [];
+        const persona = civic?.title && civic.civic.role !== 'civil' ? { ...rc.persona, role: civic.title } : rc.persona;
+        return { ...rc, persona, message, memories: memories.map((m) => m.text) };
       });
       const candidate = await composer.compose(
         {
@@ -653,6 +691,7 @@ export class AgentService {
           speaker: data.speaker,
           dialogue: data.dialogue,
           message: data.message,
+          ...(data.memories.length > 0 ? { memories: data.memories } : {}),
         },
         AbortSignal.timeout(this.cfg.turnTimeoutMs),
       );
@@ -807,10 +846,13 @@ export class AgentService {
       !served && !req.has_active_contract && this.deps.publicRole
         ? await this.deps.publicRole(client, { npcId, requesterId, at: vt, channel: this.channelOf(msg) === 'presencial' ? 'presencial' : 'sms' })
         : null;
+    // Cargo público ou ocupação da pessoa (governo ligado): o parser sabe o que ela é na política.
+    const civic = this.cfg.civic ? await readCivic(client, npcId, requesterId, vt) : null;
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_label: req.label,
+      ...(civic?.title ? { npc_role: civic.title } : {}),
       // Equipe do governo: o parser sabe que quem escreve é o governador que a pessoa serve.
       ...(served
         ? { requester_relationship: principalRelationship(req.label) }
@@ -887,6 +929,20 @@ export class AgentService {
       requester_citizen_id: requesterId,
       requester_qbox_citizenid: req.qbox_citizenid,
     });
+    // Cargo público do NPC endereçado (governo ligado): registro da resposta e regra do pedido
+    // político. O tom só é lido quando há pedido político (é ele que decide o "relação ruim").
+    const political = turn.intents.some((i) => i.kind === 'POLITICAL_REQUEST');
+    if (this.cfg.civic) {
+      const tone = political ? (this.relCfg.enabled ? await readTone(client, this.relCfg, npcId, requesterId, vt) : NEUTRAL_TONE) : undefined;
+      const civic = await readCivic(client, npcId, requesterId, vt, tone);
+      validationSnap = { ...validationSnap, civic: civic.civic };
+      req.governor = civic.requesterIsGovernor;
+    }
+    // O pedido político já é a intenção do turno: o mesmo pedido como ato social sem objeto (pedir apoio,
+    // pedir favor) não vira pergunta de confirmação no lugar da resposta.
+    if (political && turn.social_acts) {
+      turn = { ...turn, social_acts: turn.social_acts.filter((a) => a.act !== 'ask_favor' && !(a.act === 'ask_support' && !a.object)) };
+    }
     const validated = validate(resolved, validationSnap, req, { now: vt.toISOString() }, this.cfg.validator, {
       message_text: spokenText(msg.text),
       inbound_event_id: eventId,
@@ -1230,12 +1286,20 @@ export class AgentService {
     const meta = split.hadMeta && split.empty;
     const spoken = split.hadMeta ? split.rest : text;
     const clipped = spoken.length > 160 ? `${spoken.slice(0, 157)}...` : spoken;
-    const decided =
-      d.outcome === 'accept'
+    // Em palavras (nunca o código da regra): a memória volta ao contexto do parser e do compositor.
+    const pol = d.reply_facts.political;
+    const why = reasonWords(d.reasons, d.reply_facts);
+    const decided = pol
+      ? pol.answer === 'accepted'
+        ? `Aceitei o pedido de ${label} para ${politicalRequestWords(pol)}.`
+        : pol.answer === 'forwarded'
+          ? `${label} me pediu para ${politicalRequestWords(pol)}; disse que levo o assunto à bancada da base.`
+          : `Recusei o pedido de ${label} para ${politicalRequestWords(pol)}${why ? ` (${why})` : ''}.`
+      : d.outcome === 'accept'
         ? `Aceitei o pedido de ${label}${d.reply_facts.place_label ? ` (${safeLabel(d.reply_facts.place_label, 'um lugar')})` : ''}.`
         : d.outcome === 'decline'
-          ? `Recusei o pedido de ${label} (${d.reasons[0] ?? 'sem motivo'}).`
-          : `Respondi a ${label} (${d.outcome}).`;
+          ? `Recusei o pedido de ${label}${why ? ` (${why})` : ''}.`
+          : `Respondi a ${label}.`;
     const rows: [string, string, number, string][] = [
       [meta ? `${label} falou umas coisas sem sentido.` : `${label} pediu: «${clipped}»`, `event:${eventId}`, smallTalk ? 2 : 3, `conversation:${eventId}`],
       [decided, `decision:${decisionId}`, d.outcome === 'accept' ? 4 : 5, `conversation:${eventId}`],

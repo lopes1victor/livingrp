@@ -112,6 +112,9 @@ export const configFields = z
     LW_AGENT_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(4),
     LW_AGENT_INBOUND_MAX_AGE_S: z.coerce.number().int().min(60).max(7 * 86_400).default(3600),
     LW_AGENT_TURN_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(20_000),
+    // Memórias do NPC no contexto do parser e do compositor (ranking da percepção): teto em tokens
+    // estimados (chars/3.5). 0 = sem memórias no contexto. ~350 = até 8 memórias curtas.
+    LW_AGENT_MEMORY_TOKENS: z.coerce.number().int().min(0).max(2000).default(350),
     // Semente dos fluxos demográficos (nascimentos, óbitos, envelhecimento; F3-03) e do gerador.
     LW_POP_SEED: z.string().min(1).max(64).default('mvp'),
     // Taxas anuais dos fluxos (JSON parcial sobre os padrões de src/domain/population/rates.ts),

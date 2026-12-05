@@ -65,6 +65,11 @@ export const Trigger = z.discriminatedUnion('type', [
 ]);
 export type Trigger = z.infer<typeof Trigger>;
 
+/** Ações de um pedido político (POLITICAL_REQUEST). */
+export const POLITICAL_ACTIONS = ['obstruct', 'support', 'articulate', 'delay', 'press_statement'] as const;
+export const PoliticalAction = z.enum(POLITICAL_ACTIONS);
+export type PoliticalAction = z.infer<typeof PoliticalAction>;
+
 const base = {
   urgency: Urgency.default('normal'),
   when: Trigger.default({ type: 'now' }),
@@ -169,6 +174,24 @@ export const Intent = z.discriminatedUnion('kind', [
   // Extensão do ADR (decisão da guardiã na revisão do #17): resposta do jogador a uma oferta
   // pendente registrada pelo motor ("fechado", "não"). O valor vem SEMPRE da oferta gravada.
   z.object({ kind: z.literal('CONFIRM_OFFER'), answer: z.enum(['yes', 'no']), ...base }).strict(),
+
+  // Pedido político ao cargo da pessoa (governo ligado): obstruir, apoiar, articular ou atrasar um
+  // projeto, ou falar à imprensa. Objeto FECHADO: a ação e a referência ao projeto (número ou tema,
+  // como foi dito). A regra decide aceitar, recusar ou encaminhar; nesta etapa nada muda no voto.
+  z
+    .object({
+      kind: z.literal('POLITICAL_REQUEST'),
+      action: PoliticalAction,
+      bill: z
+        .object({
+          number: z.number().int().min(1).max(9999).optional(),
+          theme: z.string().trim().min(1).max(80).optional(),
+        })
+        .strict()
+        .optional(),
+      ...base,
+    })
+    .strict(),
 ]);
 export type Intent = z.infer<typeof Intent>;
 export type IntentKind = Intent['kind'];

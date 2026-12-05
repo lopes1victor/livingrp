@@ -349,6 +349,8 @@ export class SocialActRules {
     const tone = this.cfg.enabled ? await readTone(client, this.cfg, npcId, speakerId, at) : NEUTRAL_TONE;
     let d: Decision = { ...input.decision, reply_facts: { ...input.decision.reply_facts, tone } };
     if (this.cfg.enabled && this.cfg.upsetDecline && tone.anger === 'furious') d = upsetDecline(d, input.turn);
+    // Pedido político respondido pela regra do cargo: a pergunta/resposta social não toma o lugar dele.
+    if (d.reply_facts.political) return d;
     if (question) {
       d = { ...d, reply_facts: { ...d.reply_facts, social: { question } } };
       if (d.outcome === 'reply_only') d = { ...d, outcome: 'clarify', clarify: ['intent'] };

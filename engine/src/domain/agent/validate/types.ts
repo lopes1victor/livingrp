@@ -27,6 +27,48 @@ export interface ResolvedIntent {
   location?: ResolvedLocation | null;
   then_location?: ResolvedLocation | null;
   contact?: ResolvedContact | null;
+  /** Projeto citado num POLITICAL_REQUEST, achado pelo número ou pelo tema (null = não achado). */
+  bill?: ResolvedBill | null;
+}
+
+/** Projeto de lei como a resposta pode citá-lo (público: número, título e situação). */
+export interface ResolvedBill {
+  number: number;
+  title: string;
+  status: 'voting' | 'passed' | 'rejected' | 'enacted' | 'vetoed';
+}
+
+/**
+ * O cargo público da pessoa (ADR 0011), lido pelo motor. `deputy` com `bloc` (base = mesmo partido
+ * do governador em exercício); `secretary`/`vice_governor` servem o governador; `staff` é a equipe
+ * pessoal dele (motorista, seguranças); `civil` é quem não tem cargo.
+ */
+export interface CivicSelf {
+  role: 'deputy' | 'secretary' | 'vice_governor' | 'governor' | 'mayor' | 'staff' | 'civil';
+  /** Só deputado: base do governo (mesmo partido do governador) ou fora dela. */
+  bloc?: 'base' | 'outside';
+  /**
+   * Como a pessoa está com quem fala, em faixa (do tom do par, antes dos atos do turno): `bad` com
+   * hostilidade, desconfiança forte, fúria ou mágoa amarga.
+   */
+  regard?: 'good' | 'neutral' | 'bad';
+}
+
+/** Resposta da regra a um pedido político (POLITICAL_REQUEST). */
+export type PoliticalAnswer = 'accepted' | 'refused' | 'forwarded' | 'out_of_reach';
+
+/** Fatos de um pedido político que a resposta pode citar. */
+export interface PoliticalFacts {
+  action: Extract<Intent, { kind: 'POLITICAL_REQUEST' }>['action'];
+  answer: PoliticalAnswer;
+  /** Motivo da recusa, em código (o texto sai do template ou do compositor). */
+  why?: 'opposition' | 'relation' | 'not_governor' | 'no_mandate';
+  /** Quem a pessoa é na política (o compositor explica a partir disso). */
+  role: CivicSelf['role'];
+  bill_number?: number;
+  bill_title?: string;
+  /** Tema dito, quando o projeto não foi achado. */
+  bill_theme?: string;
 }
 
 export type TaskStatus = 'pending' | 'accepted' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
@@ -82,6 +124,8 @@ export interface NpcSnapshot {
    * posição lógica a até `near_m` do embarque (o ponto de espera), "já estou chegando".
    */
   standby?: { max_eta_minutes: number; eta_real_minutes: number; near_m: number; requester_xyz: { x: number; y: number; z: number } | null };
+  /** Cargo público da pessoa (pedido político). Ausente = sem cargo (civil). */
+  civic?: CivicSelf;
 }
 
 /**
@@ -131,6 +175,8 @@ export interface RequesterSnapshot {
   turns_last_minute: number;
   /** Pedidos de pressa concedidos por este solicitante a este NPC no dia virtual (teto LW_RUSH_MAX_PER_DAY). */
   rush_requests_today?: number;
+  /** Quem fala é o governador em exercício (titular do mandato ativo), sirva a pessoa a ele ou não. */
+  governor?: boolean;
 }
 
 export interface VirtualClock {
@@ -216,7 +262,11 @@ export type ReasonCode =
   /** ADR 0009 §3.6: ordem de prisão sem mandado vigente, flagrante na janela nem ordem de recaptura. */
   | 'R17_NO_LEGAL_BASIS'
   /** Task E: a equipe de segurança não abandona o posto (pedido de demissão/dispensa do serviço). */
-  | 'R18_STAY_ON_POST';
+  | 'R18_STAY_ON_POST'
+  /** Pedido político fora do alcance de quem recebe (sem mandato: cidadão comum, equipe pessoal). */
+  | 'R19_POLITICAL_OUT_OF_REACH'
+  /** Pedido político recusado (deputado fora da base, relação ruim ou quem pede não é o governador). */
+  | 'R20_POLITICAL_REFUSED';
 
 /** Categoria fechada de aviso a terceiros (§7.4). O `gist` nunca sai daqui. */
 export type NotifyTopic = 'arriving_home' | 'on_the_way' | 'running_late' | 'arrived' | 'generic_heads_up';
@@ -273,6 +323,15 @@ export type SocialAnswer = 'bribe_refused' | 'pressure_refused' | 'noted' | 'not
 export interface ReplyFacts {
   /** Faixas do NPC sobre o falante, depois dos atos do turno (ADR 0010 §8). Nunca números. */
   tone?: Tone;
+  /**
+   * Registro da fala: 'governo' quando a pessoa serve o governador em exercício e fala com ele
+   * (equipe, secretário, vice): tratamento respeitoso, sem gíria nem "foi mal". Ausente = civil.
+   */
+  register?: 'governo';
+  /** Pedido político do turno e o que a regra decidiu (aceitar, recusar, encaminhar). */
+  political?: PoliticalFacts;
+  /** Motivo próprio de uma recusa de persona (DECLINE do parser), para a resposta explicar. */
+  decline_reason?: Extract<Intent, { kind: 'DECLINE' }>['reason_code'];
   /** Pergunta de confirmação de um ato ou resposta a um ato confirmado (ADR 0010 §5.3). */
   social?: { question?: string; answer?: SocialAnswer };
   eta_minutes?: number;

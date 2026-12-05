@@ -429,6 +429,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       inboundMaxAgeS: config.LW_AGENT_INBOUND_MAX_AGE_S,
       // Conversa presencial (npc.say) só com a capacidade `talk` da ponte.
       talkEnabled: config.LW_BRIDGE_CAPABILITIES.includes('talk'),
+      // Cargo público do NPC no turno (pedido político, registro do governo) e memórias no contexto.
+      civic: config.LW_GOV_ENABLED,
+      memoryTokens: config.LW_AGENT_MEMORY_TOKENS,
       validator: {
         ...DEFAULT_VALIDATOR_CONFIG,
         // Apressar só com a flag E a capacidade `rush` da ponte (a ponte antiga recusa o estilo).
