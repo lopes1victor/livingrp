@@ -8,6 +8,7 @@ type Db = Pool | PoolClient;
 import type { EventHandlerRegistry } from '../../events/registry.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
 import {
+  sceneDoneSeq,
   STORY_CAPABILITY,
   type EnterVia,
   type Next,
@@ -129,6 +130,14 @@ export class StoryRunner {
     if (!run) return;
     // Sinal de outra tentativa (cena antiga ainda na tela): ignora.
     if (p.run_id !== undefined && p.run_id !== run.id) return;
+    if (p.kind === 'scene_done') {
+      // A cena rodou até o fim no cliente: o passo pode avançar pela posição (revisão do PR 115, B4).
+      const prev = sceneDoneSeq(run);
+      if (p.seq === undefined || p.seq > run.step_seq || p.seq <= prev) return;
+      run.data = { ...run.data, scene_done_seq: p.seq };
+      await ctx.client.query('UPDATE story_runs SET data = $2::jsonb, updated_at = now() WHERE id = $1', [run.id, JSON.stringify(run.data)]);
+      return;
+    }
     if (p.kind === 'skip_all') {
       await this.finish(ctx, run, 'skipped', 'skip_all');
       return;
@@ -210,7 +219,8 @@ export class StoryRunner {
     const next = await step.enter(env);
     await ctx.client.query('UPDATE story_runs SET data = $2::jsonb WHERE id = $1', [run.id, JSON.stringify(env.data)]);
     run.data = env.data;
-    this.emit(ctx, run, to, seq, env.ops, `story:${run.id}:${seq}`);
+    // Pulo do admin e retomada cortam a cena que estiver rodando; o avanço normal entra na fila do cliente.
+    this.emit(ctx, run, to, seq, env.ops, `story:${run.id}:${seq}`, via === 'skip' || via === 'resume');
     ctx.log.info({ run_id: run.id, story: this.story, step: to, seq, trigger, via, caused_by: ctx.causedBy }, 'história: passo');
     if (next === 'complete') await this.finish(ctx, run, 'completed', 'chain');
     else if (next) {
@@ -238,11 +248,11 @@ export class StoryRunner {
     ctx.log.info({ run_id: run.id, story: this.story, status, trigger, caused_by: ctx.causedBy }, 'história: encerrada');
   }
 
-  private emit(ctx: Ctx, run: StoryRun, step: string, seq: number, ops: StepEnv['ops'], key: string): void {
+  private emit(ctx: Ctx, run: StoryRun, step: string, seq: number, ops: StepEnv['ops'], key: string, cut = false): void {
     if (ops.length === 0) return;
     ctx.enqueue({
       type: 'story.scene',
-      payload: { to_citizenid: run.qbox_citizenid, story: this.story, run_id: run.id, step, seq, ops },
+      payload: { to_citizenid: run.qbox_citizenid, story: this.story, run_id: run.id, step, seq, ...(cut ? { cut: true } : {}), ops },
       causedBy: ctx.causedBy,
       idempotencyKey: key,
     });

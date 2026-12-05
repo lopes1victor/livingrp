@@ -23,6 +23,11 @@ import {
   ARRIVE_RETRIES_MAX,
   ARRIVE_RETRY_S,
   BOARD_REMINDERS_MAX,
+  DISMOUNT_WAIT_S,
+  ESCORT_RADIO,
+  ESCORT_TIRED_AT_S,
+  OPENING_DONE_WAIT_S,
+  OPENING_MIN_S,
   DENISE_CALL_S, DENISE_PHONE, LEGION_AMBIENT, LINES, OBRA_AT_S, POSTO_AT_S, SET_PIECE_AHEAD_M, OATH_OPTION, OATH_PROMPT, LINES_WAIT_MAX_MS, PROLOGUE_FLAGS } from '../src/domain/story/prologue.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
@@ -173,6 +178,16 @@ async function finishScene(key: string, status: 'ok' | 'failed', data: Record<st
   );
 }
 
+/** O cliente avisou que a cena `seq` rodou até o fim (story.signal scene_done). */
+async function sceneDone(runId: string, seq: number, world = w): Promise<void> {
+  await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'scene_done', seq }, world);
+}
+
+/** A cena de chave `key` corta a que está rodando no cliente (pulo do admin, retomada)? */
+async function cutOf(key: string, world = w): Promise<boolean> {
+  return (await world.pool.query<{ cut: boolean | null }>(`SELECT (payload->>'cut')::boolean AS cut FROM bridge_commands WHERE idempotency_key = $1`, [key])).rows[0]!.cut === true;
+}
+
 /** Recua a entrada no passo (o relógio real da cena), sem mudar o passo. */
 async function age(runId: string, seconds: number): Promise<void> {
   await w.pool.query(`UPDATE story_runs SET step_entered_at = now() - make_interval(secs => $2) WHERE id = $1`, [runId, seconds]);
@@ -253,7 +268,38 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(await run(OTHER)).toBeUndefined();
   });
 
+  it('B4: a posição no estacionamento não corta a abertura: só avança com a cena do P1 terminada no cliente e o tempo mínimo no passo', async () => {
+    const parking = await placeXyz(PROLOGUE_PLACES.parking);
+    const atParking = { citizenid: GOVERNOR, coords: { x: parking.x + 1, y: parking.y, z: parking.z }, heading: 0 };
+    // logo depois do teleporte: a abertura ainda roda no cliente (sem scene_done), o passo fica
+    await age(runId, 2);
+    await ingest('player.position', atParking);
+    expect((await run())!.step).toBe('p1_estacionamento');
+    await age(runId, OPENING_DONE_WAIT_S - 5);
+    await ingest('player.position', atParking);
+    expect((await run())!.step).toBe('p1_estacionamento');
+    // aviso de uma cena anterior, de outra tentativa ou de um passo que ainda não veio não vale
+    await sceneDone(runId, 1);
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: randomUUID(), kind: 'scene_done', seq: 2 });
+    await sceneDone(runId, 9);
+    expect((await run())!.data['scene_done_seq']).toBe(1);
+    await ingest('player.position', atParking);
+    expect((await run())!.step).toBe('p1_estacionamento');
+    // a abertura terminou, mas o passo acabou de começar: ainda fica
+    await sceneDone(runId, 2);
+    await age(runId, OPENING_MIN_S - 3);
+    await ingest('player.position', atParking);
+    const r = (await run())!;
+    expect(r).toMatchObject({ step: 'p1_estacionamento', step_seq: 2 });
+    expect(r.data['scene_done_seq']).toBe(2);
+    // o terno foi gravado pela cena que terminou: aplicado
+    expect(r.data['suit_seq']).toBe(2);
+    // o avanço normal não corta nada no cliente
+    expect(await cutOf(`story:${runId}:2`)).toBe(false);
+  });
+
   it('posição longe não avança; a primeira posição no estacionamento chama o carro oficial (busca do Carlos + Legion Square + comitiva)', async () => {
+    await age(runId, OPENING_MIN_S + 1);
     await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0 });
     expect((await run())!.step).toBe('p1_estacionamento');
     const parking = await placeXyz(PROLOGUE_PLACES.parking);
@@ -280,6 +326,7 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     const s = await scenes(runId);
     expect(s.at(-1)!.step).toBe('p1_carro');
     expect(lines(s.at(-1)!.ops)).toEqual([LINES.robertoCarro, LINES.segArea]);
+    expect(await cutOf(s.at(-1)!.key)).toBe(false);
   });
 
   it('o carro chega: o Carlos fala pelo npc.say e o segurança pede para entrar', async () => {
@@ -330,7 +377,7 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
       `story:${runId}:${r.step_seq - 1}:say`, // a fala é do p2_embarcado (o comboio vem encadeado)
     ])).rows;
     expect(say).toEqual([{ text: LINES.carlosAcaminho }]);
-    expect((await run())!.data['suit_on']).toBe(true);
+    expect((await run())!.data).toMatchObject({ suit_seq: 2, scene_done_seq: 2 });
   });
 
   it('reconectar retoma no CP1: corte para a chegada à posse, sem o carro (a ida é cancelada)', async () => {
@@ -346,6 +393,8 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(Math.hypot(tp.coords.x - posse.x, tp.coords.y - posse.y)).toBeCloseTo(18, 0);
     // na retomada o terno só é vestido (nem guarda de novo a roupa, nem grava outra vez)
     expect(opsOf(last.ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit' }]);
+    // a retomada corta o que estiver na tela
+    expect(await cutOf(last.key)).toBe(true);
     const tr = (await w.pool.query<{ to_step: string; trigger: string }>('SELECT to_step, trigger FROM story_transitions WHERE run_id = $1 ORDER BY step_seq DESC LIMIT 2', [runId])).rows;
     expect(tr).toEqual([
       { to_step: 'p4_legion', trigger: 'chain' },
@@ -389,6 +438,8 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(opsOf(last.ops, 'teleport')).toHaveLength(1);
     // tentativa nova pulada antes do estacionamento: a primeira troca dela ainda guarda e grava
     expect(opsOf(last.ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit', backup: true, persist: true }]);
+    // o pulo do admin corta a abertura que estiver rodando
+    expect(await cutOf(last.key)).toBe(true);
     // P4 pula para o CP2 (a escadaria) e a escadaria para o juramento
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
     expect(await run()).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
@@ -437,6 +488,11 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     ).rows;
   const flags = async (world: World, key: string) =>
     (await world.pool.query<{ value: unknown }>(`SELECT f.value FROM story_flags f JOIN citizens c ON c.id = f.citizen_id WHERE c.qbox_citizenid = $1 AND f.key = $2 ORDER BY f.id`, [GOVERNOR, key])).rows.map((r) => r.value);
+  /** A abertura do P1 rodou até o fim no cliente e o passo já durou o mínimo (B4 do PR 115). */
+  const openingDone = async (seq: number) => {
+    await sceneDone(runId, seq, b);
+    await ageB(OPENING_MIN_S + 1);
+  };
 
   beforeAll(async () => {
     b = await makeWorld('prologo_b');
@@ -452,6 +508,7 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
   it('do embarque ao comboio: a ida é até o meio-fio atrás da multidão; a Denise liga depois de uns segundos', async () => {
     await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, b);
     runId = (await run(GOVERNOR, b))!.id;
+    await openingDone(0);
     await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
     const r = (await run(GOVERNOR, b))!;
     const drive = (await b.pool.query<{ dest: Xyz }>(`SELECT params->'destination'->'coords' AS dest FROM tasks WHERE id = $1`, [r.data['drive_task_id']])).rows[0]!;
@@ -491,6 +548,15 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     const n = (await scenes(runId, b)).length;
     await tick(b);
     expect(await scenes(runId, b)).toHaveLength(n);
+    // a escolta cansada (roteiro P3): o rádio pede rendição e o Carlos comenta, uma vez
+    await ageB(ESCORT_TIRED_AT_S + 1);
+    await tick(b);
+    expect(opsOf((await last()).ops, 'line').map((l) => [l.name, l.text, l.tone])).toEqual([
+      [ESCORT_RADIO, LINES.escoltaRadio, 'neutro'],
+      ['Carlos', LINES.carlosEscolta, 'reclamar'],
+    ]);
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n + 1);
     await ageB(OBRA_AT_S + 1);
     await tick(b);
     const s = await last();
@@ -509,9 +575,10 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     // o payload passa no contrato (modelos, ids, limites)
     commandPayloadSchemas['story.scene'].parse({ to_citizenid: GOVERNOR, story: 'prologo', run_id: runId, step: s.step, seq: s.seq, ops: s.ops });
     const order = s.ops.map((o) => o.op);
-    expect(order.slice(0, 3)).toEqual(['fade', 'clear', 'teleport']);
+    // chegou sentado no carro: a praça monta com ele no carro parado no desembarque (sem teleporte)
+    expect(order.slice(0, 3)).toEqual(['fade', 'clear', 'ambient']);
+    expect(opsOf(s.ops, 'teleport')).toEqual([]);
     expect(order.lastIndexOf('actors')).toBeLessThan(order.lastIndexOf('fade'));
-    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
     // no avanço normal o terno já está no corpo
     expect(opsOf(s.ops, 'outfit')).toEqual([]);
     const [crowd, stage] = opsOf(s.ops, 'actors').map((o) => o.actors);
@@ -557,9 +624,24 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     ]);
     const ids = [...crowd!, ...stage!].map((a) => a.id);
     expect(new Set(ids).size).toBe(ids.length);
-    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
-    expect(opsOf(s.ops, 'walk')[0]!.actor).toBe('roberto');
-    expect(opsOf(s.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria', coords: stepsFootOf(posse) });
+    // a escolta cansada: um dos seguranças da chegada sem fôlego
+    expect(stage!.find((a) => a.id === 'seg_2')!.anim).toBe('tired');
+    // o objetivo é descer do carro; o Roberto e a caminhada esperam
+    expect(lines(s.ops)).toEqual([]);
+    expect(opsOf(s.ops, 'objective')).toEqual([{ op: 'objective', text: 'Desça do carro', coords: curbOfPosse(posse), radius_m: 10 }]);
+    // dentro do carro, nada muda
+    const n = (await scenes(runId, b)).length;
+    await ingest('player.position', { citizenid: GOVERNOR, coords: curbOfPosse(posse), heading: 0, in_vehicle_net_id: 77 }, b);
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n);
+    // desceu: Roberto pela esquerda, a caminhada e o objetivo da escadaria (sem teleporte)
+    await pos(curbOfPosse(posse));
+    const walk = await last();
+    expect(walk.step).toBe('p4_legion');
+    expect(walk.ops.map((o) => o.op)).toEqual(['line', 'walk', 'objective']);
+    expect(lines(walk.ops)).toEqual([LINES.robertoEsquerda]);
+    expect(opsOf(walk.ops, 'walk')[0]!.actor).toBe('roberto');
+    expect(opsOf(walk.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria', coords: stepsFootOf(posse) });
   });
 
   it('o Otávio fala baixo quando o jogador passa pela primeira fila (uma vez); o pé da escadaria é o CP2', async () => {
@@ -758,6 +840,7 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
   it('o carro fica pelo caminho: Roberto avisa uma vez e a chegada a pé à praça abre a P4', async () => {
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
     runId = (await run(GOVERNOR, b))!.id;
+    await openingDone(0);
     await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
     const r = (await run(GOVERNOR, b))!;
     await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);
@@ -772,6 +855,40 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     expect((await run(GOVERNOR, b))!.data['no_car']).toBe(true);
     await pos(at(posse, -30, 0));
     expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    // chegou a pé: aparece no começo do corredor, já com a caminhada
+    const s = await last();
+    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
+    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
+    expect(opsOf(s.ops, 'objective')[0]).toMatchObject({ text: 'Caminhe até a escadaria' });
+  });
+
+  it('sem descer do carro no desembarque em 45 s, a tela escurece e o jogador aparece fora dele', async () => {
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
+    runId = (await run(GOVERNOR, b))!.id;
+    await openingDone(0);
+    await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
+    const r = (await run(GOVERNOR, b))!;
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
+    await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0, in_vehicle_net_id: 77 }, b);
+    await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['drive_task_id']]);
+    await tick(b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p4_legion');
+    expect(opsOf((await last()).ops, 'objective')[0]).toMatchObject({ text: 'Desça do carro' });
+    const n = (await scenes(runId, b)).length;
+    await ageB(DISMOUNT_WAIT_S - 5);
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n);
+    await ageB(DISMOUNT_WAIT_S + 1);
+    await tick(b);
+    const s = await last();
+    expect(s.ops.map((o) => o.op)).toEqual(['fade', 'teleport', 'fade', 'line', 'walk', 'objective']);
+    expect(opsOf(s.ops, 'teleport')[0]!.coords).toEqual(arrivalOf(posse));
+    expect(lines(s.ops)).toEqual([LINES.robertoEsquerda]);
+    // o Otávio conta a partir da descida, não da chegada
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n + 1);
   });
 });
 

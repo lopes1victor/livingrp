@@ -10,7 +10,7 @@ import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActor
 import { SEED_IDS } from '../../seed/carlos.js';
 import { choiceOf, choose, flagOf, openDecision, promptOp, setFlag, type DecisionDef } from './decisions.js';
 import { basicTransitionReport } from './report.js';
-import type { Next, StepDef, StepEnv, StoryDef, Vec3 } from './types.js';
+import { sceneDoneSeq, type Next, type StepDef, type StepEnv, type StoryDef, type Vec3 } from './types.js';
 
 /**
  * Prólogo "A Posse" (roteiro v1 §4). Parte (a): P1 (estacionamento do tribunal) e P2 (a porta do
@@ -151,6 +151,13 @@ export const BOARD_REMINDERS_MAX = 3;
  * esperando a criação do personagem terminar.
  */
 export const ARRIVE_RETRY_S = 45;
+/**
+ * Revisão do PR 115, B4: a posição só leva do P1 ao carro depois de a abertura rodar até o fim no cliente
+ * (scene_done) e de um tempo mínimo no passo. Sem o aviso (ponte antiga, aviso perdido), a posição volta a
+ * valer depois de OPENING_DONE_WAIT_S no passo.
+ */
+export const OPENING_MIN_S = 8;
+export const OPENING_DONE_WAIT_S = 120;
 export const ARRIVE_RETRIES_MAX = 2;
 /** Busca que falhou ou foi cancelada: replaneja até 2 vezes; depois, o jogador vai por conta própria. */
 export const PLAN_RETRIES_MAX = 2;
@@ -187,7 +194,7 @@ export const LINES = {
   segCabeca: 'Cabeça baixa, senhor.',
   robertoRepete: 'Senhor, precisamos ir. O carro está esperando.',
   robertoSemCarro: 'O carro não vai chegar a tempo, senhor. Melhor o senhor seguir direto para a Legion Square; eu aviso o cerimonial.',
-  carlosAcaminho: 'Segura aí, governador. Uns minutos até a Legion Square.',
+  carlosAcaminho: 'Vamos para a Legion Square, governador. Chegamos em poucos minutos.',
   // P3
   deniseImproviso: 'Nada de improviso no discurso.',
   deniseOtavio: 'O Otávio ligou de novo. Das dívidas de campanha a gente fala depois da posse.',
@@ -211,7 +218,13 @@ export const LINES = {
   robertoGabinete: 'Gabinete em vinte minutos, senhor.',
   helenaRelatorio: 'Governador, o relatório da transição. Vou resumir o que importa para hoje.',
   deniseGoverno: 'Abre o /governo. É a sua mesa.',
+  // P3, a escolta cansada (roteiro: "a escolta aparece visivelmente cansada")
+  escoltaRadio: 'Central, equipe dois na escuta. Terceiro turno seguido, sem rendição.',
+  carlosEscolta: 'O pessoal da escolta não folga faz três semanas, governador. Não tem gente para render.',
 } as const;
+
+/** Nome na legenda do rádio da escolta (P3). */
+export const ESCORT_RADIO = 'Escolta (rádio)';
 
 /** Nome na legenda da ligação (P3): a Denise não está na cena, fala pelo telefone. */
 export const DENISE_PHONE = 'Denise (telefone)';
@@ -229,24 +242,50 @@ interface CarData {
   reminders?: number;
   last_reminder_s?: number;
   arrive_retries?: number;
-  /** O terno já foi vestido e gravado nesta tentativa (na retomada, só veste). */
-  suit_on?: boolean;
+  /** Seq da cena que guardou a roupa anterior e gravou o terno; aplicado quando ela termina (scene_done). */
+  suit_seq?: number;
   driver_id?: string;
   driver_name?: string;
   denise_called?: boolean;
   posto_shown?: boolean;
   obra_shown?: boolean;
   otavio_said?: boolean;
+  escort_tired?: boolean;
+  /** P3: o último player.position dizia que o jogador estava num veículo. */
+  in_vehicle?: boolean;
+  /** P3 terminou com a ida do carro concluída (o carro parou no desembarque). */
+  arrived_by_car?: boolean;
+  /** P4: esperando o jogador descer do carro no desembarque. */
+  dropoff?: boolean;
+  /** P4: segundos no passo quando o jogador desceu (o Otávio conta a partir daí). */
+  walk_at_s?: number;
 }
 const car = (env: StepEnv) => env.data as CarData;
 
+/** O terno já foi aplicado nesta tentativa: a cena que o gravou rodou até o fim no cliente. */
+export function suitApplied(env: StepEnv): boolean {
+  const s = car(env).suit_seq;
+  return s !== undefined && sceneDoneSeq(env.run) >= s;
+}
+
 /**
- * Terno do governador. Na primeira troca da tentativa, a ponte guarda a roupa atual ("Roupa anterior") e
- * grava o terno; depois (retomada, reenvio de cena já vista), só veste.
+ * Terno do governador. Até ele estar aplicado, a troca guarda a roupa atual ("Roupa anterior") e grava o
+ * terno; depois (retomada, pulo), só veste. A ponte não guarda de novo se o jogador já estiver de terno.
  */
 function suitOp(env: StepEnv): SceneOp {
-  const first = car(env).suit_on !== true;
-  return { op: 'outfit', preset: 'governor_suit', ...(first ? { backup: true, persist: true } : {}) };
+  if (suitApplied(env)) return { op: 'outfit', preset: 'governor_suit' };
+  car(env).suit_seq = env.run.step_seq;
+  return { op: 'outfit', preset: 'governor_suit', backup: true, persist: true };
+}
+
+/** Segundos REAIS desde que se entrou no passo atual. */
+const stepElapsedS = (env: StepEnv) => (Date.now() - env.run.step_entered_at.getTime()) / 1000;
+
+/** A abertura do P1 terminou no cliente (ou o aviso não veio a tempo) e o passo já durou o mínimo. */
+function openingDone(env: StepEnv): boolean {
+  const elapsedS = stepElapsedS(env);
+  if (elapsedS < OPENING_MIN_S) return false;
+  return sceneDoneSeq(env.run) >= env.run.step_seq || elapsedS >= OPENING_DONE_WAIT_S;
 }
 
 async function driverOf(client: PoolClient): Promise<{ id: string; first_name: string } | null> {
@@ -401,7 +440,7 @@ const p1Estacionamento: StepDef = {
   },
   async react(env, t) {
     const parking = await place(env.client, PROLOGUE_PLACES.parking);
-    if (t.kind === 'position') return dist2d(t.coords, parking.coords) <= ARRIVE_RADIUS_M ? 'p1_carro' : null;
+    if (t.kind === 'position') return dist2d(t.coords, parking.coords) <= ARRIVE_RADIUS_M && openingDone(env) ? 'p1_carro' : null;
     if (t.kind === 'tick' && t.elapsedS >= ARRIVE_RETRY_S) {
       // A cena não chegou (falhou, expirou, jogador offline): manda de novo, poucas vezes. Cena aceita fica:
       // o cliente só a roda depois da criação do personagem e com a tela livre.
@@ -423,8 +462,6 @@ const p1Carro: StepDef = {
   async enter(env) {
     const parking = await place(env.client, PROLOGUE_PLACES.parking);
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
-    // Chegou ao estacionamento: a cena com o terno rodou.
-    car(env).suit_on = true;
     await cancelCarTasks(env);
     // O carro para no desembarque (fora da multidão), não no lugar da posse.
     const drop = await place(env.client, PROLOGUE_PLACES.dropoff);
@@ -525,6 +562,8 @@ export const DENISE_CALL_S = 10;
 export const POSTO_AT_S = 22;
 export const OBRA_AT_S = 55;
 export const SET_PIECE_AHEAD_M = 220;
+/** A escolta cansada (rádio e o comentário do motorista) entre o posto e a obra. */
+export const ESCORT_TIRED_AT_S = 38;
 /** Menos gente comum na praça: a cena já põe uns 100 peds (perto do limite do jogo). */
 export const LEGION_AMBIENT = { peds: 0.15, vehicles: 0.25, clearRadiusM: 70 } as const;
 
@@ -543,11 +582,17 @@ const p3Comboio: StepDef = {
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
     // Chegar perto vale a pé (ficou sem carro); de carro, a praça só monta quando a ida termina, para a
     // multidão não nascer em volta do carro andando.
-    if (t.kind === 'position') return !t.inVehicle && dist2d(t.coords, posse.coords) <= ARRIVE_RADIUS_M ? 'p4_legion' : null;
-    if (t.kind !== 'tick') return null;
     const d = car(env);
+    if (t.kind === 'position') {
+      d.in_vehicle = t.inVehicle;
+      return !t.inVehicle && dist2d(t.coords, posse.coords) <= ARRIVE_RADIUS_M ? 'p4_legion' : null;
+    }
+    if (t.kind !== 'tick') return null;
     const st = await taskStatus(env, d.drive_task_id);
-    if (st === 'completed') return 'p4_legion';
+    if (st === 'completed') {
+      d.arrived_by_car = true;
+      return 'p4_legion';
+    }
     if (t.elapsedS >= CONVOY_MAX_S) {
       env.log.warn({ run_id: env.run.id, status: st }, 'prólogo: o comboio não chegou a tempo; corte para a posse');
       return 'p4_legion';
@@ -572,6 +617,12 @@ const p3Comboio: StepDef = {
       d.obra_shown = true;
       env.ops.push({ op: 'set_piece', id: 'p3_obra', kit: 'obra_parada', ahead_m: SET_PIECE_AHEAD_M, say: { name: driver, text: LINES.carlosObra, tone: 'reclamar' } });
     }
+    // A escolta cansada (roteiro P3): o rádio da escolta pede rendição e o motorista comenta. Sem carro, não
+    // há comboio.
+    if (!d.escort_tired && !d.no_car && t.elapsedS >= ESCORT_TIRED_AT_S) {
+      d.escort_tired = true;
+      env.ops.push(line(undefined, ESCORT_RADIO, LINES.escoltaRadio), line(undefined, driver, LINES.carlosEscolta, 'reclamar'));
+    }
     return null;
   },
 };
@@ -590,21 +641,20 @@ async function deputies(client: PoolClient): Promise<Deputy[]> {
  * Monta a Legion Square com a tela escura: o jogador desce do carro em `where` (corte seco do roteiro:
  * "câmera aérea, depois corte para o carro"), a multidão e o degrau nascem juntos.
  */
-async function legionOps(env: StepEnv, posse: Place, where: Vec3): Promise<void> {
+async function legionOps(env: StepEnv, posse: Place, where: Vec3 | null): Promise<void> {
   const crowd = crowdActors(posse);
   const stage = [...deputyActors(posse, await deputies(env.client)), ...castActors(posse)];
   const van = vanOf(posse);
   env.ops.push(
     { op: 'fade', dir: 'out', ms: 800 },
     { op: 'clear', mode: 'now' },
-    { op: 'teleport', coords: where, heading: posse.heading },
+    ...(where ? [{ op: 'teleport' as const, coords: where, heading: posse.heading }] : []),
     { op: 'ambient', peds: LEGION_AMBIENT.peds, vehicles: LEGION_AMBIENT.vehicles, clear: { coords: posse.coords, radius_m: LEGION_AMBIENT.clearRadiusM } },
     { op: 'set_piece', id: 'p4_van', kit: 'van_radio', coords: van.coords, heading: van.heading },
   );
   // Pulo ou retomada: veste o terno (guarda a roupa anterior e grava só se for a primeira troca da tentativa).
   if (env.via === 'skip' || env.via === 'resume') {
     env.ops.push(suitOp(env));
-    car(env).suit_on = true;
   }
   env.ops.push({ op: 'actors', actors: crowd }, { op: 'actors', actors: stage }, { op: 'wait', ms: 600 }, { op: 'fade', dir: 'in', ms: 2000 });
 }
@@ -612,6 +662,17 @@ async function legionOps(env: StepEnv, posse: Place, where: Vec3): Promise<void>
 /** O Otávio fala quando o jogador passa pela primeira fila (ou depois de uns segundos andando). */
 export const OTAVIO_AT_FWD = -9;
 export const OTAVIO_AFTER_S = 15;
+/** Desembarque: sem descer do carro em 45 s, a tela escurece e o jogador já aparece fora dele. */
+export const DISMOUNT_WAIT_S = 45;
+
+/** A caminhada da P4: Roberto à esquerda e o objetivo da escadaria. */
+function walkOps(posse: Place): SceneOp[] {
+  return [
+    line('roberto', 'Roberto', LINES.robertoEsquerda),
+    { op: 'walk', actor: 'roberto', coords: at(posse, LEGION.stepsFootFwd - 0.5, -1.3) },
+    { op: 'objective', text: 'Caminhe até a escadaria', coords: stepsFootOf(posse), radius_m: 3 },
+  ];
+}
 /** Chegou ao pé da escadaria: à frente deste ponto do eixo, perto do corredor. */
 export const STEPS_AT_FWD = -3;
 export const STEPS_HALF_WIDTH_M = 8;
@@ -623,21 +684,37 @@ const p4Legion: StepDef = {
   skip: 'p5_escadaria',
   async enter(env) {
     await cancelCarTasks(env);
-    car(env).otavio_said = false;
+    const d = car(env);
+    d.otavio_said = false;
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
-    await legionOps(env, posse, arrivalOf(posse));
-    env.ops.push(
-      line('roberto', 'Roberto', LINES.robertoEsquerda),
-      { op: 'walk', actor: 'roberto', coords: at(posse, LEGION.stepsFootFwd - 0.5, -1.3) },
-      { op: 'objective', text: 'Caminhe até a escadaria', coords: stepsFootOf(posse), radius_m: 3 },
-    );
+    // Chegou de carro (a ida terminou com ele dentro): a praça monta com ele sentado no carro parado no
+    // desembarque, e o objetivo é descer (roteiro P4: "corte para o carro"). Senão (a pé, pulo, retomada),
+    // aparece já fora do carro, no começo do corredor.
+    const seated = env.via !== 'skip' && env.via !== 'resume' && d.arrived_by_car === true && d.in_vehicle !== false && !d.no_car;
+    d.dropoff = seated;
+    d.walk_at_s = 0;
+    await legionOps(env, posse, seated ? null : arrivalOf(posse));
+    if (seated) env.ops.push({ op: 'objective', text: 'Desça do carro', coords: curbOfPosse(posse), radius_m: 10 });
+    else env.ops.push(...walkOps(posse));
   },
   async react(env, t) {
     const d = car(env);
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
+    if (d.dropoff) {
+      const out = t.kind === 'position' && !t.inVehicle;
+      const late = t.kind === 'tick' && t.elapsedS >= DISMOUNT_WAIT_S;
+      if (!out && !late) return null;
+      d.dropoff = false;
+      d.walk_at_s = stepElapsedS(env);
+      if (late && !out) {
+        env.ops.push({ op: 'fade', dir: 'out', ms: 800 }, { op: 'teleport', coords: arrivalOf(posse), heading: posse.heading }, { op: 'fade', dir: 'in', ms: 1200 });
+      }
+      env.ops.push(...walkOps(posse));
+      return null;
+    }
     const here = t.kind === 'position' ? along(posse, t.coords) : null;
     if (here && here.fwd >= STEPS_AT_FWD && Math.abs(here.right) <= STEPS_HALF_WIDTH_M) return 'p5_escadaria';
-    const passing = (here !== null && here.fwd >= OTAVIO_AT_FWD) || (t.kind === 'tick' && t.elapsedS >= OTAVIO_AFTER_S);
+    const passing = (here !== null && here.fwd >= OTAVIO_AT_FWD) || (t.kind === 'tick' && t.elapsedS >= (d.walk_at_s ?? 0) + OTAVIO_AFTER_S);
     if (!d.otavio_said && passing) {
       d.otavio_said = true;
       env.ops.push(line('otavio', 'Otávio Lessa', LINES.otavioCompromissos));

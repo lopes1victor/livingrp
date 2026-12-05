@@ -154,6 +154,33 @@ describe('pular o prólogo (convar) e sinais', function()
         assert.are.equal('p_b', Scene.signal('QBX1', 'prologo', 'choice', { run_id = RUN, prompt_id = 'p_b', option = 'sim' }).prompt_id)
     end)
 
+    it('scene_done: só com run_id e seq; cena cut passa adiante, cut inválido recusa a cena', function()
+        assert.are.same({ citizenid = 'QBX1', story = 'prologo', kind = 'scene_done', run_id = RUN, seq = 3 },
+            Scene.signal('QBX1', 'prologo', 'scene_done', { run_id = RUN, seq = 3 }))
+        assert.is_nil(Scene.signal('QBX1', 'prologo', 'scene_done', { run_id = RUN }))
+        assert.is_nil(Scene.signal('QBX1', 'prologo', 'scene_done', { seq = 3 }))
+        assert.is_nil(Scene.signal('QBX1', 'prologo', 'scene_done', { run_id = RUN, seq = -1 }))
+        local cut = assert(Scene.parse(scene(P1, { cut = true })))
+        assert.is_true(cut.cut)
+        assert.is_nil(assert(Scene.parse(scene(P1))).cut)
+        assert.is_nil(Scene.parse(scene(P1, { cut = 'sim' })))
+        local ready = Scene.prepare(cut, function() return { parts = {}, speech = {} } end, function() return nil end)
+        assert.is_true(ready.cut)
+    end)
+
+    it('fim de cena: só de uma cena mandada a este jogador, uma vez', function()
+        local d = Scene.Done.new()
+        d:sent(7, { story = 'prologo', run_id = RUN, seq = 2 })
+        assert.is_nil(d:take(8, RUN, 2))
+        assert.is_nil(d:take(7, RUN, 1))
+        assert.is_nil(d:take(7, RUN, 'x'))
+        assert.are.equal('prologo', d:take(7, RUN:upper(), 2))
+        assert.is_nil(d:take(7, RUN, 2))
+        d:sent(7, { story = 'prologo', run_id = RUN, seq = 3 })
+        d:forget(7)
+        assert.is_nil(d:take(7, RUN, 3))
+    end)
+
     it('comando do admin: pular, encerrar e reiniciar', function()
         assert.are.same({ pular = 'skip', encerrar = 'skip_all', reiniciar = 'restart' }, Scene.ADMIN)
     end)
@@ -291,14 +318,68 @@ describe('cenários montados e ambiente', function()
         local posto = Actors.kit_layout('posto_fechado', { x = 0, y = 0, z = 0 }, 0)
         local pump = posto[1]
         assert.are.equal('object', pump.kind)
-        assert.is_true(math.abs(pump.coords.x - 9) < 1e-9 and math.abs(pump.coords.y + 3) < 1e-9)
+        assert.is_true(math.abs(pump.coords.x - 15) < 1e-9 and math.abs(pump.coords.y + 3) < 1e-9)
         local turned = Actors.kit_layout('posto_fechado', { x = 0, y = 0, z = 0 }, 90)[1]
         -- heading 90 (oeste): fwd aponta para -x e right para +y
-        assert.is_true(math.abs(turned.coords.x - 3) < 1e-9 and math.abs(turned.coords.y - 9) < 1e-9)
+        assert.is_true(math.abs(turned.coords.x - 3) < 1e-9 and math.abs(turned.coords.y - 15) < 1e-9)
         local kinds = {}
         for _, p in ipairs(posto) do kinds[p.kind] = (kinds[p.kind] or 0) + 1 end
         assert.are.same({ object = 5, vehicle = 3, ped = 3 }, kinds)
         assert.is_nil(Actors.kit_layout('circo', { x = 0, y = 0, z = 0 }, 0))
+    end)
+
+    it('cenários de estrada ficam fora das faixas: nada a menos de 7,5 m à direita do nó (revisão do PR 116)', function()
+        assert.are.equal(7.5, Actors.ROADSIDE_MIN_RIGHT_M)
+        for kit in pairs(Actors.ROADSIDE_KITS) do
+            local k = Actors.KITS[kit]
+            for _, group in ipairs({ k.objects, k.vehicles, k.peds }) do
+                for _, p in ipairs(group) do
+                    assert.is_true(p.right >= Actors.ROADSIDE_MIN_RIGHT_M, kit .. ' ' .. p.model .. ' a ' .. p.right .. ' m')
+                end
+            end
+        end
+        -- a van da rádio não sai com a pintura da Weazel
+        assert.are.equal('burrito3', Actors.KITS.van_radio.vehicles[1].model)
+    end)
+
+    it('densidade: com o qbx_density rodando, vai pelo SetDensity (base × valor, até 1) e não pede laço próprio', function()
+        local calls = {}
+        local io = { state = 'started', base = 0.8, set = function(k, v) calls[#calls + 1] = { k, v } end }
+        assert.are.equal('qbx', Actors.apply_density({ peds = 0.15, vehicles = 0.25 }, io))
+        local got = {}
+        for _, c in ipairs(calls) do got[c[1]] = c[2] end
+        assert.are.equal(5, #calls)
+        assert.is_true(math.abs(got.peds - 0.12) < 1e-9 and math.abs(got.scenario - 0.12) < 1e-9)
+        assert.is_true(math.abs(got.vehicle - 0.2) < 1e-9 and math.abs(got.randomvehicles - 0.2) < 1e-9 and math.abs(got.parked - 0.2) < 1e-9)
+        -- 1 e 1 devolvem a base (restauração)
+        calls = {}
+        Actors.apply_density({ peds = 1, vehicles = 1 }, io)
+        for _, c in ipairs(calls) do assert.are.equal(0.8, c[2]) end
+        -- nunca passa de 1
+        assert.are.equal(1.0, Actors.density_values({ peds = 1, vehicles = 1 }, 1.0).peds)
+        -- sem o qbx_density (parado, ausente): a ponte roda o próprio laço e não chama o export
+        for _, st in ipairs({ 'stopped', 'missing', 'starting' }) do
+            calls = {}
+            assert.are.equal('loop', Actors.apply_density({ peds = 0.15, vehicles = 0.25 }, { state = st, base = 0.8, set = io.set }))
+            assert.are.equal(0, #calls)
+        end
+        -- base da convar: 0..1, senão 0,8
+        assert.are.equal(0.6, Actors.density_base('0.6'))
+        assert.are.equal(0.8, Actors.density_base('abc'))
+        assert.are.equal(0.8, Actors.density_base('1.5'))
+        assert.are.equal(0.8, Actors.density_base(nil))
+    end)
+
+    it('limpeza da praça: só o ambiente do GTA (2, 4, 5) no raio, sem jogador nem NPC da ponte num banco', function()
+        assert.is_true(Actors.may_clear({ pop = 5, dist = 30 }, 70))
+        assert.is_true(Actors.may_clear({ pop = 2, dist = 69 }, 70))
+        assert.is_true(Actors.may_clear({ pop = 4, dist = 10 }, 70))
+        assert.is_false(Actors.may_clear({ pop = 5, dist = 71 }, 70))
+        -- missão (peds de cena, NPCs da ponte), permanente, desconhecido
+        for _, pop in ipairs({ 0, 1, 3, 6, 7, 8 }) do assert.is_false(Actors.may_clear({ pop = pop, dist = 5 }, 70)) end
+        -- o carro do Carlos no desembarque: com o jogador ou o motorista da ponte dentro, fica
+        assert.is_false(Actors.may_clear({ pop = 5, dist = 5, keep_seat = true }, 70))
+        assert.is_false(Actors.may_clear({ pop = 5, dist = 5, player = true }, 70))
     end)
 
     it('na beira da estrada o cenário vira para o sentido de quem vem', function()
@@ -320,30 +401,51 @@ describe('fila de cenas do cliente', function()
         assert.is_nil(q:pop())
     end)
 
-    it('cena nova tira da fila as anteriores; fala extra do mesmo passo (mesmo seq) fica', function()
+    local function st(run, seq, step, tag, cut) return { run_id = run, seq = seq, step = step, tag = tag, cut = cut } end
+
+    it('passo novo entra depois das que estão na fila; só a cópia anterior do mesmo passo (reenvio) sai', function()
         local q = Actors.Queue.new()
-        q:push(sc(A, 0, 'p1'))
-        q:push(sc(A, 0, 'repete'))
-        q:push(sc(A, 1, 'p1 de novo'))
-        q:push(sc(A, 1, 'repete 2'))
+        q:push(st(A, 0, 'p1_estacionamento', 'p1'))
+        q:push(st(A, 0, 'p1_estacionamento', 'repete'))
+        q:push(st(A, 1, 'p1_estacionamento', 'p1 de novo'))
+        q:push(st(A, 2, 'p1_carro', 'carro'))
         assert.are.equal('p1 de novo', q:pop().tag)
-        assert.are.equal('repete 2', q:pop().tag)
+        assert.are.equal('carro', q:pop().tag)
         assert.is_nil(q:pop())
     end)
 
-    it('a cena rodando fica velha com um passo depois dela ou com outra tentativa', function()
+    it('B4: a posição no meio da cena do P1 não corta a cena; o passo seguinte roda depois dela', function()
         local q = Actors.Queue.new()
-        q:push(sc(A, 0))
+        q:push(st(A, 0, 'p1_estacionamento', 'abertura'))
         local playing = q:pop()
         assert.is_false(q:stale(playing))
-        q:push(sc(A, 0, 'extra'))
+        -- a primeira posição no estacionamento leva o motor ao p1_carro (seq + 1) com a abertura rodando
+        q:push(st(A, 1, 'p1_carro', 'carro'))
         assert.is_false(q:stale(playing))
-        q:push(sc(A, 1))
+        q:push(st(A, 1, 'p1_carro', 'fala extra'))
+        assert.is_false(q:stale(playing))
+        -- terminou a abertura: o p1_carro vem na ordem
+        assert.are.equal('carro', q:pop().tag)
+        assert.are.equal('fala extra', q:pop().tag)
+    end)
+
+    it('cena cut (pulo do admin, retomada) ou outra tentativa interrompem a que roda e esvaziam a fila', function()
+        local q = Actors.Queue.new()
+        q:push(st(A, 0, 'p1_estacionamento'))
+        local playing = q:pop()
+        q:push(st(A, 1, 'p1_carro', 'carro'))
+        q:push(st(A, 2, 'p2_embarcado', 'pulo', true))
         assert.is_true(q:stale(playing))
-        local next_one = q:pop()
-        q:push(sc(B, 0, 'reiniciou'))
-        assert.is_true(q:stale(next_one))
+        local jumped = q:pop()
+        assert.are.equal('pulo', jumped.tag)
+        assert.is_nil(q:pop())
+        assert.is_false(q:stale(jumped))
+        q:push(st(A, 3, 'p3', 'depois'))
+        assert.is_false(q:stale(jumped))
+        q:push(st(B, 0, 'p1_estacionamento', 'reiniciou'))
+        assert.is_true(q:stale(jumped))
         assert.are.equal('reiniciou', q:pop().tag)
+        assert.is_nil(q:pop())
     end)
 end)
 
