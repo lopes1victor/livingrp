@@ -24,7 +24,7 @@ import {
   STAFF_IDS,
 } from '../src/domain/government/index.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
-import { seedCarlos } from '../src/seed/carlos.js';
+import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
 import { buildApp } from '../src/http/app.js';
 import { runMigrations } from '../src/migrate.js';
@@ -36,7 +36,6 @@ const SEED_VT = new Date('2027-01-04T01:00:00.000Z');
 const GOVERNOR = 'QBXGOV';
 const TOKEN = 'token-de-teste-residence-0123456789';
 const GUARD_IDS = RESIDENCE_GUARDS.map((g) => g.id);
-const SEED_IDS_OTHER = '30000000-0000-4000-8000-000000000001';
 const RULES = { thresholdACents: 200_000, thresholdBCents: 800_000, followDistanceM: 12 };
 
 let db: TestDatabase;
@@ -196,30 +195,72 @@ describe('um palácio só', () => {
     expect(await count(`SELECT count(*) AS n FROM citizens WHERE id = ANY($1::uuid[]) AND logical_position->>'place_id' = $2`, [[STAFF_IDS.chief, STAFF_IDS.guard1, STAFF_IDS.guard2], PALACE_PLACE_ID])).toBe(3);
   });
 
-  it('mundo já semeado com a equipe no City Services é movido para o palácio, só quem ainda estava lá', async () => {
-    const hall = (await import('../src/seed/carlos.js')).SEED_IDS.places.cityHall;
-    const old = JSON.stringify({ kind: 'at_place', place_id: hall });
-    const move = async (ids: string[], to: string) => {
+  describe('mundo já semeado (equipe ainda no City Services)', () => {
+    const hall = SEED_IDS.places.cityHall;
+    const posOf = async (id: string) => (await pool.query<{ p: string }>(`SELECT logical_position->>'place_id' AS p FROM citizens WHERE id = $1`, [id])).rows[0]!.p;
+    const carOf = async (id: string) => (await pool.query<{ p: string }>(`SELECT logical_position->>'place_id' AS p FROM vehicles WHERE id = $1`, [id])).rows[0]!.p;
+    async function put(ids: string[], placeId: string) {
       await withTransaction(pool, async (c) => {
         for (const id of ids) {
           await c.query(`SELECT lw_set_cause('position_cause', 'teste:residencia')`);
-          await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [id, to]);
+          await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [id, JSON.stringify({ kind: 'at_place', place_id: placeId })]);
         }
       });
-    };
-    await move([STAFF_IDS.chief, STAFF_IDS.guard1], old);
-    await move([STAFF_IDS.guard2], JSON.stringify({ kind: 'at_place', place_id: SEED_IDS_OTHER }));
-    await seedGovernorStaff(pool, RULES);
-    const at = async (id: string) => (await pool.query<{ p: string }>(`SELECT logical_position->>'place_id' AS p FROM citizens WHERE id = $1`, [id])).rows[0]!.p;
-    expect(await at(STAFF_IDS.chief)).toBe(PALACE_PLACE_ID);
-    expect(await at(STAFF_IDS.guard1)).toBe(PALACE_PLACE_ID);
-    expect(await at(STAFF_IDS.guard2)).toBe(SEED_IDS_OTHER); // movido por outro motivo: fica
-    await move([STAFF_IDS.guard2], JSON.stringify({ kind: 'at_place', place_id: PALACE_PLACE_ID }));
+    }
+    async function putCar(id: string, placeId: string) {
+      await withTransaction(pool, async (c) => {
+        await c.query(`SELECT lw_set_cause('position_cause', 'teste:residencia')`);
+        await c.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1`, [id, JSON.stringify({ kind: 'at_place', place_id: placeId })]);
+      });
+    }
+
+    it('quem está livre vai para o palácio (com o carro); a agenda troca só o id do lugar', async () => {
+      await put([STAFF_IDS.chief, STAFF_IDS.guard1], hall);
+      await putCar(STAFF_IDS.guard1Vehicle, hall);
+      // agenda de um deles com o id antigo e uma observação do admin, que tem de sobreviver
+      await pool.query(
+        `UPDATE citizens SET schedule = replace(schedule::text, $2, $3)::jsonb WHERE id = $1`,
+        [STAFF_IDS.guard1, PALACE_PLACE_ID, hall],
+      );
+      await pool.query(
+        `UPDATE citizens SET schedule = jsonb_set(schedule, '{entries,0,note}', '"anotação do admin"') WHERE id = $1`,
+        [STAFF_IDS.guard1],
+      );
+      const report = await seedGovernorStaff(pool, RULES);
+      expect(report.moved_to_palace).toEqual(expect.arrayContaining([STAFF_IDS.chief, STAFF_IDS.guard1]));
+      expect(await posOf(STAFF_IDS.chief)).toBe(PALACE_PLACE_ID);
+      expect(await posOf(STAFF_IDS.guard1)).toBe(PALACE_PLACE_ID);
+      expect(await carOf(STAFF_IDS.guard1Vehicle)).toBe(PALACE_PLACE_ID);
+      const sched = (await pool.query<{ t: string }>(`SELECT schedule::text AS t FROM citizens WHERE id = $1`, [STAFF_IDS.guard1])).rows[0]!.t;
+      expect(sched).toContain(PALACE_PLACE_ID);
+      expect(sched).not.toContain(hall);
+      expect(sched).toContain('anotação do admin');
+    });
+
+    it('quem está em serviço (entidade no mundo) fica onde está; quem já saiu do City Services não volta', async () => {
+      await put([STAFF_IDS.chief, STAFF_IDS.guard1], hall);
+      await put([STAFF_IDS.guard2], '30000000-0000-4000-8000-000000000001'); // movido por outro motivo
+      await putCar(STAFF_IDS.guard1Vehicle, hall);
+      // a ponte já materializou o guard1 (sinal recente de entidade no mundo)
+      await pool.query(
+        `INSERT INTO world_events (id, type, payload, occurred_at, virtual_time, received_at)
+         VALUES ($1, 'npc.entity.state', $2, now(), $3, now())`,
+        [randomUUID(), JSON.stringify({ citizen_id: STAFF_IDS.guard1, task_id: randomUUID(), state: 'following', coords: { x: 0, y: 0, z: 0 }, heading: 0 }), SEED_VT],
+      );
+      const report = await seedGovernorStaff(pool, RULES);
+      expect(report.moved_to_palace).toEqual([STAFF_IDS.chief]);
+      expect(await posOf(STAFF_IDS.chief)).toBe(PALACE_PLACE_ID);
+      expect(await posOf(STAFF_IDS.guard1)).toBe(hall); // em serviço: fica para o próximo seed
+      expect(await carOf(STAFF_IDS.guard1Vehicle)).toBe(hall);
+      expect(await posOf(STAFF_IDS.guard2)).toBe('30000000-0000-4000-8000-000000000001');
+      await put([STAFF_IDS.guard2], PALACE_PLACE_ID);
+    });
   });
 
-  it('o apelido "prefeitura" leva à fachada do palácio', async () => {
-    const r = await pool.query<{ place_id: string }>(`SELECT place_id FROM place_aliases WHERE alias_norm = 'prefeitura'`);
-    expect(r.rows[0]!.place_id).toBe(PALACE_PLACE_ID);
+  it('o apelido "prefeitura" continua no City Services (qbx_cityhall); o palácio tem os dele', async () => {
+    const alias = async (a: string) => (await pool.query<{ place_id: string }>(`SELECT place_id FROM place_aliases WHERE alias_norm = $1`, [a])).rows[0]?.place_id;
+    expect(await alias('prefeitura')).toBe(SEED_IDS.places.cityHall);
+    for (const a of ['palacio', 'palacio do governo', 'gabinete', 'governo']) expect(await alias(a)).toBe(PALACE_PLACE_ID);
   });
 
   it('a fachada da ponte (modules/places/config.lua) tem a mesma coordenada do lugar do motor', () => {

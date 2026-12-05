@@ -2,6 +2,9 @@ import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { npcPhoneSchema } from '../citizens/phone.js';
 import { traitsSchema, weeklyScheduleSchema, type Traits, type WeeklySchedule } from '../citizens/schemas.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
+import { CitizenInvariantError, moveCitizen } from '../citizens/repository.js';
+import { pgRoutineGuards } from '../routine/guards.js';
+import type { Logger } from 'pino';
 import { SEED_IDS } from '../../seed/carlos.js';
 import { ensurePalacePlace, PALACE_PLACE_ID } from './palace.js';
 import type { GuardTemperament } from '../agent/reply/voice.js';
@@ -221,6 +224,8 @@ export interface StaffSeedReport {
   inserted: { citizens: number; vehicles: number; occupations: number; staff: number };
   rules_id: number;
   rules_inserted: boolean;
+  /** Equipe movida do City Services para o palácio neste seed (só quem estava livre). */
+  moved_to_palace?: string[];
   /** Task E: só com `guards` (LW_GOV_GUARDS_ENABLED). */
   guards?: GuardPersonaReport;
 }
@@ -262,15 +267,17 @@ async function ensureEscortRules(client: PoolClient, r: EscortRulesInput): Promi
  * Semeia a equipe do governador. Exige o seed do Carlos (motorista e prefeitura) e o do governo
  * (o cargo `state.governor` em `offices`).
  */
-export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opts: { guards?: boolean } = {}): Promise<StaffSeedReport> {
+export async function seedGovernorStaff(
+  pool: Pool,
+  rules: EscortRulesInput,
+  opts: { guards?: boolean; logger?: Pick<Logger, 'warn'> } = {},
+): Promise<StaffSeedReport> {
   validateStaffSeed(rules);
-  return withTransaction(pool, async (client) => {
+  const report = await withTransaction(pool, async (client) => {
     const report: StaffSeedReport = { inserted: { citizens: 0, vehicles: 0, occupations: 0, staff: 0 }, rules_id: 0, rules_inserted: false };
     const vt = await worldVirtualTime(client);
     await ensurePalacePlace(client);
     const atCityHall = JSON.stringify({ kind: 'at_place', place_id: CITY_HALL });
-    const oldHall = JSON.stringify({ kind: 'at_place', place_id: SEED_IDS.places.cityHall });
-
     for (const s of STAFF_SEED) {
       const c = await client.query(
         `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, status, traits, schedule, region,
@@ -282,19 +289,17 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
       );
       const inserted = c.rowCount ?? 0;
       report.inserted.citizens += inserted;
-      // Mundo já semeado: a equipe nasceu com o plantão no City Services (cityHall); passa para o palácio.
-      // Só mexe em quem ainda está no lugar antigo (não desfaz o que o jogo ou o admin moveu depois).
+      // Mundo já semeado: a agenda nasceu com o City Services; troca só o id do lugar e preserva o resto
+      // (o que o admin personalizou fica). A posição só muda depois do commit, para quem está livre (movePalaceStaff).
       if (inserted === 0) {
-        await client.query(`SELECT lw_set_cause('position_cause', $1)`, [STAFF_CAUSE]);
-        await client.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1 AND logical_position = $3::jsonb`, [s.id, atCityHall, oldHall]);
         await client.query(
-          `UPDATE citizens SET schedule = $2::jsonb WHERE id = $1 AND schedule::text LIKE '%' || $3 || '%'`,
-          [s.id, JSON.stringify(s.schedule), SEED_IDS.places.cityHall],
+          `UPDATE citizens SET schedule = replace(schedule::text, $2, $3)::jsonb WHERE id = $1 AND schedule::text LIKE '%' || $2 || '%'`,
+          [s.id, SEED_IDS.places.cityHall, CITY_HALL],
         );
-        if (s.vehicle) {
-          await client.query(`SELECT lw_set_cause('position_cause', $1)`, [STAFF_CAUSE]);
-          await client.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1 AND logical_position = $3::jsonb`, [s.vehicle.id, atCityHall, oldHall]);
-        }
+        await client.query(
+          `UPDATE occupations SET schedule = replace(schedule::text, $2, $3)::jsonb WHERE id = $1 AND schedule::text LIKE '%' || $2 || '%'`,
+          [s.occupation_id, SEED_IDS.places.cityHall, CITY_HALL],
+        );
       }
       // Livro demográfico (ADR 0006 §4.4): npc novo só junto de um evento 'seed' (+1 na região).
       if (inserted > 0) {
@@ -318,10 +323,6 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
         [s.occupation_id, s.id, s.title, JSON.stringify(s.schedule), vt, STAFF_CAUSE],
       );
       report.inserted.occupations += o.rowCount ?? 0;
-      await client.query(
-        `UPDATE occupations SET schedule = $2::jsonb WHERE id = $1 AND schedule::text LIKE '%' || $3 || '%'`,
-        [s.occupation_id, JSON.stringify(s.schedule), SEED_IDS.places.cityHall],
-      );
       const st = await client.query(
         `INSERT INTO gov_staff (citizen_id, principal_office, role, slot, valid_from, caused_by)
          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (citizen_id) DO NOTHING`,
@@ -343,4 +344,50 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
     if (opts.guards) report.guards = await applyGuardPersonas(client);
     return report;
   });
+  report.moved_to_palace = await movePalaceStaff(pool, opts.logger ?? { warn: () => undefined });
+  return report;
+}
+
+/**
+ * Mundo já semeado: a equipe nasceu com o plantão no City Services (cityHall); passa para o palácio, mas só
+ * quem está LIVRE agora (como o standby.reposition): sem tarefa de movimento ativa, sem entidade no mundo e
+ * fora de comitiva viva. Quem está em serviço fica onde está e muda no próximo seed. A posição é do motor
+ * (sem a ponte atualizar a do ped em jogo), então um salto no meio da escolta descolaria o motor do jogo.
+ * Salto direto autorizado pela causa `seed:` (a regra do ledger de posição não admite at_place → at_place);
+ * `expectedFrom` garante que só sai de quem ainda está no City Services. Devolve os ids movidos.
+ */
+async function movePalaceStaff(pool: Pool, logger: Pick<Logger, 'warn'>): Promise<string[]> {
+  const ids = STAFF_SEED.map((s) => s.id);
+  const oldHall = { kind: 'at_place' as const, place_id: SEED_IDS.places.cityHall };
+  const target = { kind: 'at_place' as const, place_id: CITY_HALL };
+  const free = await withTransaction(pool, async (client) => {
+    const busy = await pgRoutineGuards.withActiveMovementTask(client, ids);
+    const present = await pgRoutineGuards.materialized(client, ids);
+    const convoy = await client.query<{ id: string }>(
+      `SELECT DISTINCT mm.citizen_id AS id FROM motorcade_members mm JOIN motorcades m ON m.id = mm.motorcade_id
+        WHERE m.state IN ('planned', 'forming', 'following', 'dissolving') AND mm.citizen_id = ANY($1::uuid[])`,
+      [ids],
+    );
+    const inConvoy = new Set(convoy.rows.map((r) => r.id));
+    return ids.filter((id) => !busy.has(id) && !present.has(id) && !inConvoy.has(id));
+  });
+  const moved: string[] = [];
+  for (const id of free) {
+    try {
+      const r = await moveCitizen(pool, { citizenId: id, to: target, causedBy: STAFF_CAUSE, expectedFrom: oldHall, directJump: { authorizedBy: STAFF_CAUSE, logger } });
+      if (!r.changed) continue;
+      moved.push(id);
+      const seed = STAFF_SEED.find((s) => s.id === id);
+      if (seed?.vehicle) {
+        await withTransaction(pool, async (client) => {
+          await client.query(`SELECT lw_set_cause('position_cause', $1)`, [STAFF_CAUSE]);
+          await client.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1 AND logical_position = $3::jsonb`, [seed.vehicle!.id, JSON.stringify(target), JSON.stringify(oldHall)]);
+        });
+      }
+    } catch (e) {
+      // Não estava mais no City Services (position_conflict) ou mudou no meio: fica para o próximo seed.
+      if (!(e instanceof CitizenInvariantError)) throw e;
+    }
+  }
+  return moved;
 }

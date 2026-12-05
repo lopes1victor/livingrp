@@ -120,7 +120,7 @@ locais e não passam pelo orquestrador físico).
 
 ## Atualizar um mundo já semeado
 
-Rodar `npm run seed` de novo move a equipe de escolta (posição, agenda e cargo) do City Services antigo para o palácio, só de quem ainda estava lá, e o apelido "prefeitura" passa a apontar para a fachada do palácio ("city hall" continua no City Services). A migração 0055 não foi aplicada em nenhum banco do servidor; quem aplicou a versão da primeira rodada do PR precisa recriar a linha em `schema_migrations` (checksum mudou).
+Rodar `npm run seed` de novo troca o id do lugar na agenda da equipe de escolta (o resto da agenda fica) e move a posição (e o carro) do City Services antigo para o palácio, mas só de quem está livre: quem tem tarefa de movimento, entidade no mundo ou está numa comitiva viva fica onde está e muda no próximo seed. "prefeitura" continua no City Services (é do prefeito); o palácio responde por "palácio", "palácio do governo", "gabinete" e "governo". A migração 0055 não foi aplicada em nenhum banco do servidor; quem aplicou a versão da primeira rodada do PR precisa recriar a linha em `schema_migrations` (checksum mudou).
 
 ## Como funciona
 

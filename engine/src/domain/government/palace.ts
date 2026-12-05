@@ -20,8 +20,8 @@ export const PALACE = {
 } as const;
 
 /** Apelidos do palácio (place_aliases; texto livre do jogador, normalizado em seedSlicePlaces). */
-/** ("prefeitura" é o prédio da fachada: Prefeitura de Rockford Hills; o City Services segue como "city hall".) */
-export const PALACE_ALIASES = ['prefeitura', 'palacio', 'palacio do governo', 'palacio estadual', 'gabinete'] as const;
+/** ("prefeitura" é do prefeito e fica no City Services do qbx_cityhall; a sede do governador não leva esse apelido.) */
+export const PALACE_ALIASES = ['palacio', 'palacio do governo', 'palacio estadual', 'gabinete', 'governo'] as const;
 
 /** Cria o lugar se faltar (idempotente; não sobrescreve o que o admin ajustou). */
 export async function ensurePalacePlace(db: Pick<PoolClient, 'query'>): Promise<boolean> {
