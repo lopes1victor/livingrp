@@ -6,7 +6,19 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withTransaction, type Pool } from '../src/db.js';
 import {
   applyEffects,
+  appointSecretary,
   baseScore,
+  governorAt,
+  CRISIS_CONSUMPTION_TAX_BPS,
+  CRISIS_INCOME_TAX_BPS,
+  CRISIS_SHARES_BPS,
+  epsilonOf,
+  interestsOf,
+  latestFiscal,
+  partyPrefs,
+  partyTerm,
+  RELATION_TERM,
+  voteOf,
   bindPlayerGovernor,
   decideBill,
   deriveInterests,
@@ -87,31 +99,76 @@ describe('interesses (puro)', () => {
     expect(deriveInterests({ citizen_id: 'c1', office_code: 'x', office_kind: 'deputy', region_code: 'paleto_bay', party: POPULAR }, 'w')).toEqual(dep);
   });
 
-  it('I: média ponderada das direções, truncada; sem interesses, 0; o voto soma trunc(w_interest·I/1000)', () => {
+  it('I: média ponderada das direções escaladas, truncada; sem interesses, 0; o voto soma trunc(w_interest·I/1000)', () => {
     const health: Interest[] = [{ sector: 'health', stance: 1, weight: 600 }];
     const moreHealth: BillEffect[] = [{ kind: 'set_budget_shares', shares_bps: { security: 2500, health: 3000, education: 2500, infrastructure: 2000 } }];
-    expect(interestTerm(moreHealth, BASE, health)).toBe(1000);
-    expect(interestTerm(moreHealth, BASE, [{ sector: 'security', stance: 1, weight: 600 }])).toBe(-1000);
+    // Saúde +20% (d = 2000 bps): 2000 × 2000 × 1000 / 5000² = 160. Segurança −16,67% (d = −1666): −111.
+    expect(interestTerm(moreHealth, BASE, health)).toBe(160);
+    expect(interestTerm(moreHealth, BASE, [{ sector: 'security', stance: 1, weight: 600 }])).toBe(-111);
     expect(interestTerm(moreHealth, BASE, [])).toBe(0);
-    // 600 a favor, 300 contra, 200 parado: (600 − 300) × 1000 / 1100 = 272 (truncado).
+    // 600 a favor (160), 300 contra (−111), 200 parado: (96000 − 33300) / 1100 = 57 (truncado).
     const mixed: Interest[] = [
       { sector: 'health', stance: 1, weight: 600 },
       { sector: 'security', stance: 1, weight: 300 },
       { sector: 'infrastructure', stance: 1, weight: 200 },
     ];
-    expect(interestTerm(moreHealth, BASE, mixed)).toBe(272);
-    // Gasto total maior: toda área com fatia igual cresce; impostos: alíquotas somadas.
+    expect(interestTerm(moreHealth, BASE, mixed)).toBe(57);
+    // Gasto total dobrado: toda área com fatia igual cresce 100% (satura); impostos: alíquotas somadas,
+    // linear: 1800 → 1600 bps é −11,11% (d = −1111), −1111 × 1000 / 5000 = −222.
     expect(interestTerm([{ kind: 'set_spending_total', weekly_cents: 2_000_000 }], BASE, mixed)).toBe(1000);
-    expect(interestTerm([{ kind: 'set_tax_rate', tax: 'income', rate_bps: 800 }], BASE, [{ sector: 'taxes', stance: -1, weight: 500 }])).toBe(1000);
-    // Fatia menor com gasto maior: o gasto da área é o produto (sem arredondamento).
+    expect(interestTerm([{ kind: 'set_tax_rate', tax: 'income', rate_bps: 800 }], BASE, [{ sector: 'taxes', stance: -1, weight: 500 }])).toBe(222);
+    // Fatia menor com gasto maior: o gasto da área é o produto (3000 × 1M → 1600 × 2M, +6,66%: 17).
     const after = applyEffects(BASE, [
       { kind: 'set_spending_total', weekly_cents: 2_000_000 },
       { kind: 'set_budget_shares', shares_bps: { security: 1600, health: 3400, education: 3000, infrastructure: 2000 } },
     ]);
-    expect(interestTermStates(BASE, after, [{ sector: 'security', stance: 1, weight: 1 }])).toBe(1000);
+    expect(interestTermStates(BASE, after, [{ sector: 'security', stance: 1, weight: 1 }])).toBe(17);
     const w = { ...GOV.voteWeights, interest: 250 };
     expect(baseScore({ P: 0, R: 0, g: 0, O: 0, I: 272 }, w)).toBe(68);
     expect(voteScore({ P: 0, R: 0, g: 0, O: 0, I: -999, A: 0, eps: 0 }, w)).toBe(-249);
+  });
+
+  it('B2: o I cresce com o tamanho da mudança; abaixo de 2% não conta', () => {
+    const infra: Interest[] = [{ sector: 'infrastructure', stance: 1, weight: 600 }];
+    const total = (weekly_cents: number) => interestTerm([{ kind: 'set_spending_total', weekly_cents }], BASE, infra);
+    // $1 a menos no gasto semanal (o menor passo): nada. 1%: nada (piso de 2%).
+    expect(total(1_000_000 - 100)).toBe(0);
+    expect(total(990_000)).toBe(0);
+    // Área quadrática: 10% vale 40, 20% vale 160, 30% vale 360, 50% satura.
+    expect([total(900_000), total(800_000), total(700_000), total(500_000), total(100_000)]).toEqual([-40, -160, -360, -1000, -1000]);
+    // Imposto linear: 10% das alíquotas somadas (1800 → 1620) vale 200; 50% satura.
+    const taxes: Interest[] = [{ sector: 'taxes', stance: 1, weight: 500 }];
+    expect(interestTerm([{ kind: 'set_tax_rate', tax: 'income', rate_bps: 820 }], BASE, taxes)).toBe(-200);
+    expect(interestTerm([{ kind: 'set_tax_rate', tax: 'income', rate_bps: 0 }, { kind: 'set_tax_rate', tax: 'consumption', rate_bps: 0 }], BASE, taxes)).toBe(-1000);
+    // Um corte grande na área de alguém pesa nessa pessoa, não em todos (decreto: educação −40%).
+    const decree: BillEffect[] = [{ kind: 'set_budget_shares', shares_bps: { security: 4000, health: 2500, education: 1500, infrastructure: 2000 } }];
+    const sec = (area: string) =>
+      interestTerm(decree, BASE, deriveInterests({ citizen_id: 's', office_code: `state.secretary.${area}`, office_kind: 'secretary', region_code: null, party: RENOVA }, 'w'));
+    expect([sec('education'), sec('health'), sec('infrastructure'), sec('security')]).toEqual([-384, 0, 0, 266]);
+  });
+
+  it('B1: o corte de imposto do estado quebrado tira a receita das pastas; secretários, vice e Renova sentem', () => {
+    const crisis: FiscalState = {
+      income_tax_bps: CRISIS_INCOME_TAX_BPS,
+      consumption_tax_bps: CRISIS_CONSUMPTION_TAX_BPS,
+      spending_weekly_cents: 1_000_000,
+      shares_bps: { ...CRISIS_SHARES_BPS },
+    };
+    // "Alívio no imposto de renda": 14% → 8%; as alíquotas somadas caem 23% (2600 → 2000).
+    const relief: BillEffect[] = [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 800 }];
+    const I = (office_code: string, office_kind: 'deputy' | 'secretary' | 'vice_governor' | 'mayor', region_code: string | null, party: PartyPrefs) =>
+      interestTerm(relief, crisis, deriveInterests({ citizen_id: 'x', office_code, office_kind, region_code, party }, 'w'));
+    // Área: d = −2307 bps (a receita que paga a pasta) → −2307 × 2307 × 1000 / 5000² = −212.
+    expect(I('state.secretary.infrastructure', 'secretary', null, RENOVA)).toBe(-212);
+    for (const area of ['security', 'health', 'education']) expect(I(`state.secretary.${area}`, 'secretary', null, RENOVA)).toBeLessThanOrEqual(-POLICY_MIN_IMPACT);
+    expect(I('state.vice_governor', 'vice_governor', null, RENOVA)).toBeLessThanOrEqual(-POLICY_MIN_IMPACT);
+    for (const region of ['los_santos', 'sandy_shores', 'paleto_bay']) {
+      expect(I(`state.deputy.${region}.1`, 'deputy', region, RENOVA), region).toBeLessThanOrEqual(-POLICY_MIN_IMPACT);
+      expect(I(`city.${region}.mayor`, 'mayor', region, RENOVA), region).toBeLessThanOrEqual(-POLICY_MIN_IMPACT);
+    }
+    // O Popular perde imposto e pastas: −271. O Mercado ganha no imposto (−461 × −1) e as áreas se anulam: +135.
+    expect(I('state.deputy.paleto_bay.1', 'deputy', 'paleto_bay', POPULAR)).toBe(-271);
+    expect(I('state.deputy.los_santos.1', 'deputy', 'los_santos', MERCADO)).toBe(135);
   });
 
   it('medida no par: benefit e harm proporcionais ao impacto; pequeno, sem governador ou velho não grava', () => {
@@ -286,6 +343,59 @@ describe('migração 0053 e seed', () => {
   });
 });
 
+describe('calibração do corte de gasto do governador (revisão do PR 120, B3)', () => {
+  type Band = 'neutral' | 'good' | 'admired';
+  type Tally = { yes: number; no: number; abstain: number; passed: boolean };
+  /** Os 15 deputados do seed votando um corte do gasto total com o governador a favor (g = +1), O = 0. */
+  async function table(cutPct: number, withEps: boolean): Promise<Record<Band, Tally>> {
+    return withTransaction(pool, async (c) => {
+      const ref = await latestFiscal(c);
+      const effects: BillEffect[] = [{ kind: 'set_spending_total', weekly_cents: Math.floor((ref.spending_weekly_cents * (100 - cutPct)) / 100 / 100) * 100 }];
+      const { rows } = await c.query<{ citizen_id: string; office_code: string; party_code: string }>(
+        `SELECT holder_citizen_id AS citizen_id, office_code, party_code FROM mandates WHERE office_code LIKE 'state.deputy.%' AND status = 'active' ORDER BY office_code`,
+      );
+      expect(rows.length).toBe(15);
+      const out = {} as Record<Band, Tally>;
+      for (const band of ['neutral', 'good', 'admired'] as const) {
+        const t: Tally = { yes: 0, no: 0, abstain: 0, passed: false };
+        for (const d of rows) {
+          const P = partyTerm(effects, ref, await partyPrefs(c, d.party_code));
+          const I = interestTerm(effects, ref, await interestsOf(c, d.citizen_id));
+          const eps = withEps ? epsilonOf(GOV.worldSeed, d.office_code, 99, GOV.voteWeights.epsilon) : 0;
+          t[voteOf(voteScore({ P, R: RELATION_TERM[band], g: 1, O: 0, I, A: 0, eps }, GOV.voteWeights), GOV.voteWeights.theta)]++;
+        }
+        t.passed = t.yes > t.no;
+        out[band] = t;
+      }
+      return out;
+    });
+  }
+
+  it('15 deputados: corte moderado passa com reputação boa e o partido alinhado; corte grande só com o governador admirado', async () => {
+    // (sim / não / abstenção), ε = 0, como na revisão. Renova (o partido do governador) não tem
+    // preferência de gasto: o que pesa é o I das áreas dela. Popular é contra cortar; Mercado, a favor.
+    // Corte moderado (10%): o I da Renova é −40 (−10 no voto); a reputação boa (+150) leva a Renova ao sim.
+    expect(await table(10, false)).toEqual({
+      neutral: { yes: 5, no: 5, abstain: 5, passed: false },
+      good: { yes: 10, no: 5, abstain: 0, passed: true },
+      admired: { yes: 10, no: 5, abstain: 0, passed: true },
+    });
+    // Corte grande (40%): o I da Renova é −640 (−160 no voto). Neutra: a Renova vota contra; boa: se
+    // abstém e o projeto cai no empate; admirado: passa.
+    expect(await table(40, false)).toEqual({
+      neutral: { yes: 5, no: 10, abstain: 0, passed: false },
+      good: { yes: 5, no: 5, abstain: 5, passed: false },
+      admired: { yes: 10, no: 5, abstain: 0, passed: true },
+    });
+    // Com o ε de verdade (±20), o resultado de cada faixa não muda.
+    for (const pct of [10, 40]) {
+      const a = await table(pct, false);
+      const b = await table(pct, true);
+      expect([b.neutral.passed, b.good.passed, b.admired.passed]).toEqual([a.neutral.passed, a.good.passed, a.admired.passed]);
+    }
+  });
+});
+
 describe('medidas do governo nas relações (fonte politics)', () => {
   let now = SEED_VT;
   let consumer: RelationshipEventConsumer;
@@ -315,7 +425,7 @@ describe('medidas do governo nas relações (fonte politics)', () => {
       proposeBill(c, GOV, {
         citizenId: player,
         title: 'Mais segurança',
-        effects: [{ kind: 'set_budget_shares', shares_bps: { security: 3500, health: 2000, education: 2500, infrastructure: 2000 } }],
+        effects: [{ kind: 'set_budget_shares', shares_bps: { security: 4000, health: 1500, education: 2500, infrastructure: 2000 } }],
         at: now,
         causedBy: `event:${randomUUID()}`,
       }),
@@ -332,9 +442,10 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     const security = await holder('state.secretary.security');
     const health = await holder('state.secretary.health');
     const rv = await reactions(`bill:${r.bill_id}:vetoed`);
-    // O veto tira da segurança o que o projeto daria: o secretário dela sente rancor; o da saúde, gratidão.
-    expect(rv.find((x) => x.subject_id === security)).toMatchObject({ measure: 'veto', impact: -600, effect: 'harm' });
-    expect(rv.find((x) => x.subject_id === health)).toMatchObject({ measure: 'veto', impact: 600, effect: 'benefit' });
+    // O veto tira da segurança o que o projeto daria (+33%: 444, pasta 900 e infraestrutura 600 parada:
+    // 266): o secretário dela sente rancor. A saúde perderia 40% (−640 → −384): o secretário agradece.
+    expect(rv.find((x) => x.subject_id === security)).toMatchObject({ measure: 'veto', impact: -266, effect: 'harm' });
+    expect(rv.find((x) => x.subject_id === health)).toMatchObject({ measure: 'veto', impact: 384, effect: 'benefit' });
     for (const b of vetoed) {
       const rs = await reactions(`bill:${b.id}:vetoed`);
       expect(rs.length).toBe(23);
@@ -353,7 +464,7 @@ describe('medidas do governo nas relações (fonte politics)', () => {
   it('decreto que tira de segurança e põe em saúde: vale na semana seguinte; gratidão e rancor proporcionais; idempotente', async () => {
     const cause = `decree:${randomUUID()}`;
     const week = nextWeek(weekOf(now));
-    const shares = { security: 2500, health: 3000, education: 2500, infrastructure: 2000 };
+    const shares = { security: 1500, health: 4000, education: 2500, infrastructure: 2000 };
     const f = await withTransaction(pool, async (c) => {
       const ref = (await c.query(`SELECT income_tax_bps, consumption_tax_bps, spending_weekly_cents FROM fiscal_params ORDER BY id DESC LIMIT 1`)).rows[0];
       return (
@@ -375,10 +486,10 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     const rs = await reactions(fcause);
     expect(rs.length).toBe(23);
     expect(rs.every((r) => r.measure === 'decree')).toBe(true);
-    // Secretário da saúde: pasta +900 e infraestrutura parada → I = 900·1000/1500 = 600: gratidão.
+    // Secretário da saúde: a pasta (900) cresce 60% (satura em 1000) e infraestrutura (600) parada → I = 600: gratidão.
     const health = await holder('state.secretary.health');
     expect(rs.find((r) => r.subject_id === health)).toMatchObject({ impact: 600, effect: 'benefit' });
-    // Secretário da segurança: a pasta (900) perde e infraestrutura (600) parada → I = −600: rancor.
+    // Secretário da segurança: a pasta (900) perde 50% (−1000) e infraestrutura (600) parada → I = −600: rancor.
     const security = await holder('state.secretary.security');
     expect(rs.find((r) => r.subject_id === security)).toMatchObject({ impact: -600, effect: 'harm' });
     const es = await entries(fcause);
@@ -414,6 +525,65 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     expect(await entries(`fiscal:${f}`)).toEqual([]);
   });
 
+  it('R1: o objeto da medida é o governador em exercício no instante dela, não o de agora', async () => {
+    const c = await pool.connect();
+    try {
+      await c.query('BEGIN');
+      const t = plus(now, 10 * DAY);
+      // O vice assume em t (sucessão feita à mão, desfeita no fim).
+      const npc = (
+        await c.query<{ id: string }>(
+          `UPDATE mandates SET status = 'ended', ended_reason = 'resignation', ended_virtual = $1
+            WHERE office_code = 'state.vice_governor' AND status = 'active' RETURNING holder_citizen_id AS id`,
+          [t],
+        )
+      ).rows[0]!.id;
+      await c.query(`UPDATE mandates SET status = 'ended', ended_reason = 'resignation', ended_virtual = $1 WHERE office_code = 'state.governor' AND status = 'active'`, [t]);
+      await c.query(
+        `INSERT INTO mandates (office_code, holder_citizen_id, party_code, status, started_virtual, caused_by) VALUES ('state.governor', $1, 'renova', 'active', $2, 'test:r1')`,
+        [npc, t],
+      );
+      expect(await governorAt(c, plus(t, -HOUR))).toBe(player);
+      expect(await governorAt(c, plus(t, HOUR))).toBe(npc);
+    } finally {
+      await c.query('ROLLBACK');
+      c.release();
+    }
+  });
+
+  it('R5: o deputado nomeado secretário ganha a pasta; o suplente que assume a cadeira, os interesses de deputado', async () => {
+    const dep = (await pool.query<{ h: string; office_code: string }>(
+      `SELECT holder_citizen_id AS h, office_code FROM mandates WHERE status = 'active' AND party_code = 'popular' AND office_code LIKE 'state.deputy.los_santos.%' ORDER BY office_code LIMIT 1`,
+    )).rows[0]!;
+    const before = (await pool.query(`SELECT sector, region_code FROM npc_interests WHERE citizen_id = $1 ORDER BY sector`, [dep.h])).rows;
+    expect(before.every((r) => r.region_code === 'los_santos')).toBe(true);
+    const r = await withTransaction(pool, (c) =>
+      appointSecretary(c, { citizenId: player, officeCode: 'state.secretary.education', appointeeId: dep.h, at: now, causedBy: `event:${randomUUID()}` }),
+    );
+    expect(r).toMatchObject({ ok: true, status: 'active' });
+    await runLegislaturePass(pool, REL, GOV, { now, logger: SILENT });
+    const after = await pool.query<{ sector: string; stance: number; weight: number; region_code: string | null; caused_by: string }>(
+      `SELECT sector, stance, weight, region_code, caused_by FROM npc_interests WHERE citizen_id = $1
+        ORDER BY array_position(ARRAY['security', 'health', 'education', 'infrastructure', 'taxes'], sector)`,
+      [dep.h],
+    );
+    expect(after.rows.map(({ sector, stance, weight, region_code }) => ({ sector, stance, weight, region_code }))).toEqual([
+      { sector: 'security', stance: 1, weight: 200, region_code: null },
+      { sector: 'health', stance: 1, weight: 600, region_code: null },
+      { sector: 'education', stance: 1, weight: 900, region_code: null },
+      { sector: 'infrastructure', stance: 1, weight: 200, region_code: null },
+      { sector: 'taxes', stance: 1, weight: 500, region_code: null },
+    ]);
+    expect(after.rows.every((x) => x.caused_by === 'gov:interests:state.secretary.education')).toBe(true);
+    const sub = (await pool.query<{ h: string }>(`SELECT holder_citizen_id AS h FROM mandates WHERE office_code = $1 AND status = 'active'`, [dep.office_code])).rows[0]!.h;
+    expect(sub).not.toBe(dep.h);
+    const subRows = (await pool.query<{ region_code: string | null; caused_by: string }>(`SELECT region_code, caused_by FROM npc_interests WHERE citizen_id = $1`, [sub])).rows;
+    expect(subRows.length).toBeGreaterThan(0);
+    expect(subRows.every((x) => x.region_code === 'los_santos' && x.caused_by.endsWith(`:${dep.office_code}`))).toBe(true);
+    // Idempotente: a próxima passada não mexe em ninguém.
+    expect(await withTransaction(pool, (c) => ensureNpcInterests(c, GOV.worldSeed))).toBe(0);
+  });
+
   it('sem a porta do governo, a fonte politics não roda', async () => {
     const plain = new RelationshipEventConsumer({ pool, cfg: REL, now: async () => now, logger: SILENT });
     expect(await plain.policies()).toBe(0);
@@ -422,7 +592,7 @@ describe('medidas do governo nas relações (fonte politics)', () => {
   it('lei sancionada pelo governador entra como law: o deputado do popular agradece o aumento de imposto que o partido quer', async () => {
     const at = now;
     const r = await withTransaction(pool, (c) =>
-      proposeBill(c, GOV, { citizenId: player, title: 'Renda a 12%', effects: [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 1200 }], at, causedBy: `event:${randomUUID()}` }),
+      proposeBill(c, GOV, { citizenId: player, title: 'Renda a 15%', effects: [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 1500 }], at, causedBy: `event:${randomUUID()}` }),
     );
     if (!r.ok) throw new Error(r.reason);
     const deadline = (await pool.query<{ d: Date }>('SELECT voting_deadline_virtual AS d FROM bills WHERE id = $1', [r.bill_id])).rows[0]!.d;
@@ -441,7 +611,9 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     const mercadoDeputy = (await pool.query<{ h: string }>(
       `SELECT holder_citizen_id AS h FROM mandates WHERE status = 'active' AND party_code = 'mercado' AND office_code LIKE 'state.deputy.%' ORDER BY office_code LIMIT 1`,
     )).rows[0]!.h;
-    expect(rs.find((x) => x.subject_id === popularDeputy)).toMatchObject({ effect: 'benefit' });
-    expect(rs.find((x) => x.subject_id === mercadoDeputy)).toMatchObject({ effect: 'harm' });
+    // Alíquotas somadas +27,7% (1800 → 2300): imposto 555 e a receita das áreas 308. O Popular quer
+    // as duas coisas: 361. O Mercado perde no imposto e nas áreas que quer menores: −163.
+    expect(rs.find((x) => x.subject_id === popularDeputy)).toMatchObject({ impact: 361, effect: 'benefit' });
+    expect(rs.find((x) => x.subject_id === mercadoDeputy)).toMatchObject({ impact: -163, effect: 'harm' });
   });
 });

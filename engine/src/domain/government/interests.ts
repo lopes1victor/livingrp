@@ -105,27 +105,82 @@ export function deriveInterests(h: InterestHolder, worldSeed: string): InterestR
   return INTEREST_SECTORS.flatMap((s) => (out.has(s) ? [out.get(s)!] : []));
 }
 
-const sign = (v: bigint) => (v > 0n ? 1 : v < 0n ? -1 : 0);
+/**
+ * Escala do I (revisão do PR 120, B1 e B2): a mudança de cada setor é RELATIVA, em bps do valor de
+ * antes, e não só o sinal. Um corte de $1 no gasto semanal não vale o mesmo que um corte de metade.
+ */
+export const INTEREST_SCALE = {
+  /** Abaixo de 2% de mudança relativa, o setor não se mexe para a pessoa (piso de irrelevância). */
+  floor_bps: 200,
+  /** Imposto: linear, ±1000 com 50% de mudança nas alíquotas somadas (cada ponto pesa no bolso). */
+  tax_full_bps: 5_000,
+  /**
+   * Área: quadrática, ±1000 com 50% de mudança no orçamento da área. A pasta absorve um corte
+   * moderado (10% vale 40) e sente muito o corte fundo (30% vale 360, 50% satura).
+   */
+  area_full_bps: 5_000,
+  /** Teto da mudança relativa (bps): dobrar o valor já satura; evita estouro na conta em SQL. */
+  rel_cap_bps: 10_000,
+} as const;
 
-/** Direção do setor entre dois estados fiscais: −1, 0 ou 1 (sem arredondamento). */
-export function sectorDirection(sector: InterestSector, before: FiscalState, after: FiscalState): number {
-  if (sector === 'taxes') {
-    return sign(BigInt(after.income_tax_bps + after.consumption_tax_bps) - BigInt(before.income_tax_bps + before.consumption_tax_bps));
-  }
-  return sign(
-    BigInt(after.spending_weekly_cents) * BigInt(after.shares_bps[sector]) - BigInt(before.spending_weekly_cents) * BigInt(before.shares_bps[sector]),
-  );
+const clampBig = (v: bigint, lo: bigint, hi: bigint) => (v < lo ? lo : v > hi ? hi : v);
+const absBig = (v: bigint) => (v < 0n ? -v : v);
+
+/**
+ * Mudança relativa entre dois valores ≥ 0, em bps do de antes, truncada e limitada a ±rel_cap_bps.
+ * Antes 0: 0 se continua 0; o teto se passou a existir.
+ */
+export function relativeBps(before: bigint, after: bigint): bigint {
+  const cap = BigInt(INTEREST_SCALE.rel_cap_bps);
+  if (before === 0n) return after > 0n ? cap : 0n;
+  return clampBig(((after - before) * 10_000n) / before, -cap, cap);
 }
 
 /**
- * I ∈ [−1000, 1000] entre dois estados fiscais: Σ peso × sentido × direção × 1000 / Σ peso, truncada.
+ * Mudança relativa de cada setor entre dois estados fiscais (bps, sem arredondamento):
+ * - `taxes`: alíquota de renda + de consumo.
+ * - área: gasto total × fatia, MAIS a mudança das alíquotas somadas (B1). A receita paga o
+ *   orçamento de cada área: um corte de imposto de 20% tira 20% do que sustenta a pasta, mesmo com
+ *   o gasto nominal igual. A curva da crise (a receita que não acompanha a alíquota) não entra: a
+ *   receita projetada anda na proporção das alíquotas.
+ */
+export function sectorChangeBps(sector: InterestSector, before: FiscalState, after: FiscalState): bigint {
+  const taxes = relativeBps(
+    BigInt(before.income_tax_bps) + BigInt(before.consumption_tax_bps),
+    BigInt(after.income_tax_bps) + BigInt(after.consumption_tax_bps),
+  );
+  if (sector === 'taxes') return taxes;
+  const area = relativeBps(
+    BigInt(before.spending_weekly_cents) * BigInt(before.shares_bps[sector]),
+    BigInt(after.spending_weekly_cents) * BigInt(after.shares_bps[sector]),
+  );
+  const cap = BigInt(INTEREST_SCALE.rel_cap_bps);
+  return clampBig(area + taxes, -cap, cap);
+}
+
+/**
+ * Direção do setor em [−1000, 1000] (B2): 0 abaixo do piso; imposto linear e área quadrática (com o
+ * sinal), saturando em ±1000. Truncada, igual ao SQL.
+ */
+export function sectorDirection(sector: InterestSector, before: FiscalState, after: FiscalState): number {
+  const d = sectorChangeBps(sector, before, after);
+  if (absBig(d) < BigInt(INTEREST_SCALE.floor_bps)) return 0;
+  const raw =
+    sector === 'taxes'
+      ? (d * 1000n) / BigInt(INTEREST_SCALE.tax_full_bps)
+      : (d * absBig(d) * 1000n) / (BigInt(INTEREST_SCALE.area_full_bps) * BigInt(INTEREST_SCALE.area_full_bps));
+  return Number(clampBig(raw, -1000n, 1000n)) + 0;
+}
+
+/**
+ * I ∈ [−1000, 1000] entre dois estados fiscais: Σ peso × sentido × direção / Σ peso, truncada.
  * Sem interesses, 0. O voto usa `after = applyEffects(antes, efeitos do projeto)`.
  */
 export function interestTermStates(before: FiscalState, after: FiscalState, interests: readonly Interest[]): number {
   let num = 0n;
   let den = 0n;
   for (const i of interests) {
-    num += BigInt(i.weight) * BigInt(i.stance) * BigInt(sectorDirection(i.sector, before, after)) * 1000n;
+    num += BigInt(i.weight) * BigInt(i.stance) * BigInt(sectorDirection(i.sector, before, after));
     den += BigInt(i.weight);
   }
   return den === 0n ? 0 : tdiv(num, den) + 0;
@@ -142,9 +197,13 @@ export async function interestsOf(client: Pick<PoolClient, 'query'>, citizenId: 
 }
 
 /**
- * Semeia, uma vez por pessoa, os interesses de quem ocupa um cargo político NPC (mandato `active`
- * ou `pending`) e ainda não tem nenhum. Idempotente: quem já tem linhas não muda (o seed não
- * reescreve uma pessoa). Devolve quantas pessoas ganharam interesses.
+ * Semeia os interesses de quem ocupa um cargo político NPC (mandato `active` ou `pending`; com os
+ * dois, vale o ativo) e ainda não tem nenhum, e REVÊ os de quem mudou de cargo (revisão do PR 120,
+ * R5): um deputado que vira secretário ganha a área da pasta; o secretário demitido que volta à
+ * cadeira perde. A linha guarda o cargo de origem no fim do `caused_by` (`seed:gov:interests:<cargo>`
+ * no seed, `gov:interests:<cargo>` na revisão). Idempotente: quem continua no mesmo cargo não muda.
+ * Roda nos caminhos que gravam: o seed, a posse, a sucessão, o fechamento da sessão e a fila das
+ * medidas; nunca no cálculo do voto (R4). Devolve quantas pessoas ganharam ou mudaram interesses.
  */
 export async function ensureNpcInterests(client: Pick<PoolClient, 'query'>, worldSeed: string, onlyCitizen?: string): Promise<number> {
   const { rows } = await client.query<{
@@ -165,11 +224,20 @@ export async function ensureNpcInterests(client: Pick<PoolClient, 'query'>, worl
        JOIN citizens c ON c.id = m.holder_citizen_id
       WHERE m.status IN ('active', 'pending') AND o.kind = ANY($1::text[]) AND c.kind = 'npc'
         AND ($2::uuid IS NULL OR m.holder_citizen_id = $2::uuid)
-        AND NOT EXISTS (SELECT 1 FROM npc_interests i WHERE i.citizen_id = m.holder_citizen_id)
       ORDER BY m.holder_citizen_id, m.started_virtual DESC NULLS LAST, m.office_code`,
     [INTEREST_OFFICE_KINDS, onlyCitizen ?? null],
   );
-  for (const r of rows) {
+  const stale = await client.query<{ citizen_id: string; office_ok: boolean }>(
+    `SELECT i.citizen_id, bool_and(right(i.caused_by, length(t.o) + 1) = ':' || t.o) AS office_ok
+       FROM npc_interests i JOIN unnest($1::uuid[], $2::text[]) AS t (cid, o) ON i.citizen_id = t.cid
+      GROUP BY i.citizen_id`,
+    [rows.map((r) => r.citizen_id), rows.map((r) => r.office_code)],
+  );
+  const has = new Map(stale.rows.map((s) => [s.citizen_id, s.office_ok]));
+  const todo = rows.filter((r) => has.get(r.citizen_id) !== true);
+  for (const r of todo) {
+    const revising = has.has(r.citizen_id);
+    if (revising) await client.query('DELETE FROM npc_interests WHERE citizen_id = $1', [r.citizen_id]);
     const derived = deriveInterests(
       {
         citizen_id: r.citizen_id,
@@ -184,11 +252,11 @@ export async function ensureNpcInterests(client: Pick<PoolClient, 'query'>, worl
       await client.query(
         `INSERT INTO npc_interests (citizen_id, sector, stance, weight, ambition, region_code, caused_by)
          VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (citizen_id, sector) DO NOTHING`,
-        [r.citizen_id, i.sector, i.stance, i.weight, i.ambition, i.region_code, `seed:gov:interests:${r.office_code}`],
+        [r.citizen_id, i.sector, i.stance, i.weight, i.ambition, i.region_code, `${revising ? 'gov' : 'seed:gov'}:interests:${r.office_code}`],
       );
     }
   }
-  return rows.length;
+  return todo.length;
 }
 
 /** A mesma conta em SQL (lw_gov_interest_term, 0053), para a conferência do GOV-07. */

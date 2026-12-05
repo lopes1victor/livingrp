@@ -628,7 +628,7 @@ Projetos de lei, votação, lobby, nomeações e sucessão do estado. O painel, 
 
 Até aqui o deputado votava pelo partido (`P`), pela relação com o governador (`R × g`), pela base eleitoral (`O`) e pelos acordos (`A`). Nada era dele. Esta emenda dá a cada personagem político um conjunto de interesses próprios, que entra no voto como o termo `I` e faz as medidas do governo mexerem nas relações (fonte `politics` do ADR 0010 §4.4). É a base do diretor político (etapa 5), que lê os mesmos interesses para decidir o que cada um faz.
 
-**1. Interesses (`npc_interests`).** Uma linha por pessoa e setor: `sector` (as 4 áreas do orçamento ou `taxes`), `stance` (+1 quer mais, −1 quer menos), `weight` (milésimos, 1..1000), `ambition` (0..1000, até onde a pessoa vai pela pauta; não entra no voto, é do diretor político) e `region_code` (a base de deputados e prefeitos). Têm interesses os deputados, secretários, vice e prefeitos NPC; o governador não (é quem as medidas atingem). O motor semeia uma vez por pessoa (`ensureNpcInterests`, no seed do governo e na primeira conta de quem assumiu depois), sem reescrever quem já tem linhas. Derivação (padrão do guardião, revisável; num setor citado por duas fontes vale o maior peso):
+**1. Interesses (`npc_interests`).** Uma linha por pessoa e setor: `sector` (as 4 áreas do orçamento ou `taxes`), `stance` (+1 quer mais, −1 quer menos), `weight` (milésimos, 1..1000), `ambition` (0..1000, até onde a pessoa vai pela pauta; não entra no voto, é do diretor político) e `region_code` (a base de deputados e prefeitos). Têm interesses os deputados, secretários, vice e prefeitos NPC; o governador não (é quem as medidas atingem). O motor semeia os interesses de quem ainda não tem e revê os de quem mudou de cargo (`ensureNpcInterests`): um deputado nomeado secretário ganha a área da pasta, e o suplente que assume a cadeira ganha os de deputado. A linha guarda o cargo de origem no fim do `caused_by` (`seed:gov:interests:<cargo>` no seed, `gov:interests:<cargo>` na revisão); quem continua no mesmo cargo não muda. Isso roda só nos caminhos que gravam: o seed, a posse, a sucessão, o fechamento da sessão, o fim da passada do legislativo e a fila das medidas. O cálculo do voto só lê. Derivação (padrão do guardião, revisável; num setor citado por duas fontes vale o maior peso):
 
 | Fonte | Setor | Sentido | Peso |
 |---|---|---|---|
@@ -643,14 +643,21 @@ A ambição-base é determinística, `300 + (md5(semente:ambition:cidadão) mod 
 **2. O termo I (muda o §4.3).** Para o deputado `d` e o projeto `b`, contra a linha de referência de `fiscal_params` (a mesma de `P` e `O`, Emenda 2 item 5):
 
 ```
-I(d, b) = trunc( Σ peso_i × sentido_i × direção_i × 1000 / Σ peso_i )     ∈ [−1000, 1000]; sem interesses, 0
-direção_i = sinal(depois − antes), com "depois" = os efeitos do projeto aplicados na ordem do array:
-  área:  gasto_total × fatia_da_área (bps), sem arredondamento
-  taxes: alíquota de renda + alíquota de consumo
+I(d, b) = trunc( Σ peso_i × sentido_i × direção_i / Σ peso_i )     ∈ [−1000, 1000]; sem interesses, 0
+"depois" = os efeitos do projeto aplicados na ordem do array
+rel(a, b) = trunc((b − a) × 10000 / a), limitada a ±10000 (bps; a = 0: 0 se b = 0, 10000 se b > 0)
+d_taxes  = rel(renda + consumo antes, renda + consumo depois)
+d_área   = rel(gasto_total × fatia antes, gasto_total × fatia depois) + d_taxes, limitada a ±10000
+direção  = 0 se |d| < 200 (2%: piso de irrelevância)
+           taxes: trunc(d × 1000 / 5000)                limitada a ±1000 (linear, satura em 50%)
+           área:  trunc(d × |d| × 1000 / 5000²)         limitada a ±1000 (quadrática, satura em 50%)
 
 B (base) = (w_party × P) / 1000 + (w_gov × R × g) / 1000 + (w_base × O) / 1000 + (w_interest × I) / 1000
 ```
 
+- **Escala (revisão do PR 120, B2).** A direção mede o tamanho da mudança, não só o sinal: um corte de $1 no gasto semanal não conta, e um de metade satura. O imposto é linear (cada ponto da alíquota pesa no bolso). A área é quadrática: a pasta absorve um corte moderado (10% vale 40, ou −10 no voto) e sente muito um corte fundo (30% vale 360; 50% satura). Com isso, um corte moderado do governador passa com reputação boa e o partido alinhado, e um corte grande só com o governador admirado (teste da tabela dos 15 deputados).
+- **A receita pesa nas áreas (B1).** A mudança das alíquotas somadas entra na de cada área, na mesma proporção: um corte de imposto tira a receita que sustenta a pasta, mesmo com o gasto nominal igual. Assim, no estado quebrado, o "Alívio no imposto de renda" (14% → 8%, as alíquotas somadas caem 23%) dá −212 à secretária de Infraestrutura, e todos os secretários, o vice, os prefeitos e os deputados da Renova sentem a perda. A receita projetada anda na proporção das alíquotas: a curva da crise (a receita que não acompanha a alíquota) não entra no `I`.
+- **O `I` repete o `P` no imposto, de propósito (R7).** O `tax_pref` do partido entra no `P` e também no interesse `taxes` de quem é do partido. A sobreposição é intencional: o `P` é a orientação da bancada e o `I` é o que a pessoa sente. Um deputado do Mercado sem cargo segue a bancada nos dois; um secretário do Mercado pesa também a pasta e a receita dela.
 - Peso novo `w_interest` = **250** (milésimos; em `LW_GOV_VOTE_WEIGHTS` e versionado em `gov_rules_versions` com os outros). Com o peso 0, a conta é a do §4.3 original.
 - A mesma conta em SQL: `lw_gov_interest_term(efeitos, renda, consumo, gasto, fatias, interesses)` e a `lw_gov_vote_score` de 8 argumentos (com `p_interest`; a de 7 argumentos da 0036 continua igual). A sessão confere `I` e `S` dos dois lados a cada voto (GOV-07), e `bill_votes.inputs` grava `I`.
 - O aceite do lobby usa a mesma `S`: um deputado cuja pauta o projeto atende aceita mais fácil, e o que perde com ele pede mais.
@@ -665,7 +672,7 @@ B (base) = (w_party × P) / 1000 + (w_gov × R × g) / 1000 + (w_base × O) / 10
 | Veto | `bill:<id>:vetoed` | o evento do veto | a linha vigente no veto → o projeto aplicado | `−I` (quem ganharia perde) |
 
 - Votação e rejeição na Assembleia não entram: ali quem decide são os próprios deputados.
-- O objeto é o governador em exercício. `|I| ≥ 100`: `policy_benefit` (`trust` +6, `affection` +4) ou `policy_harm` (`trust` −5, `anger` +10, com o rancor saindo da raiva pelo temperamento), em pontos para `|I| = 1000` e proporcionais abaixo disso. `|I| < 100`, sem governador, ou medida mais velha que 7 dias virtuais (ADR 0010 §4.5): nada no par.
+- O objeto é o governador em exercício no instante da medida (a coluna Instante acima), não o de quando o consumidor passa: uma sucessão entre a medida e o consumidor não muda a quem ela é atribuída. Uma medida cujo antes e depois não se reconstrói (sem linha fiscal anterior) é registrada com impacto 0 (`none`) e não volta à fila. `|I| ≥ 100`: `policy_benefit` (`trust` +6, `affection` +4) ou `policy_harm` (`trust` −5, `anger` +10, com o rancor saindo da raiva pelo temperamento), em pontos para `|I| = 1000` e proporcionais abaixo disso. `|I| < 100`, sem governador, ou medida mais velha que 7 dias virtuais (ADR 0010 §4.5): nada no par.
 - `gov_policy_reactions` (só acréscimo) guarda o que cada um sentiu, inclusive nada (`effect` = `benefit`, `harm`, `none`, `no_object` ou `stale`), com o impacto e a causa: é a fila reconstruível do consumidor e o rastro que o diretor político lê. A entrada do par usa a causa da medida e a chave `<causa>:eff:<sujeito>:<objeto>`, então reprocessar não grava de novo.
 - `relationship_entries.source` ganha `politics` (CHECK reescrito com a lista inteira).
 
