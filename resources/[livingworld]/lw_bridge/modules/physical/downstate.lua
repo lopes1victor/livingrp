@@ -5,7 +5,9 @@
 -- quando os dois chegam a até 2 s um do outro, em qualquer ordem. Nada do qbx_medical é editado.
 --
 --  * Um evento por transição: o mesmo estado repetido no state bag não gera evento.
---  * O primeiro "vivo" de um jogador (login) é só a base: não gera evento.
+--  * O primeiro estado de um jogador, seja qual for, é só a base: não gera evento (R5 da revisão do #133).
+--    O qbx_medical restaura o deathState no login, e quem entra já morto (3) não abre um `dead` falso.
+--    A ponte que reinicia com o jogador já dentro semeia a base pelo valor atual do state bag (`base`).
 --  * O "vivo" que vem depois do `respawned` (o qbx revive o ped no hospital) é absorvido.
 --  * transition_seq cresce sempre, inclusive depois de a ponte reiniciar: max(último + 1, relógio em ms),
 --    com o último gravado no KVP (como o state_seq do npc.entity.state).
@@ -76,8 +78,8 @@ end
 function Tracker:on_state(cid, state, now_ms, wall_ms, coords)
     local last = self.last[cid]
     if state == last then return false end
-    if state == 'alive' and (last == nil or last == 'respawned') then
-        self.last[cid] = 'alive' -- base do login, ou o revive do hospital depois do respawned
+    if last == nil or (state == 'alive' and last == 'respawned') then
+        self.last[cid] = state -- base (login ou ponte reiniciada), ou o revive do hospital depois do respawned
         return false
     end
     self.last[cid] = state
@@ -93,6 +95,13 @@ function Tracker:on_state(cid, state, now_ms, wall_ms, coords)
     end
     push(self, cid, tr)
     return true
+end
+
+---Só registra o estado, sem transição: a base de quem já estava dentro quando a ponte subiu, e o que
+---muda com a agressão desligada (lw_agr_enabled), para religar sem uma transição falsa.
+---@param state 'alive'|'last_stand'|'dead'|'respawned'
+function Tracker:base(cid, state)
+    self.last[cid] = state
 end
 
 ---`qbx_medical:server:playerRespawned` (o jogador apertou a tecla; o hospital é do qbx_ambulancejob).

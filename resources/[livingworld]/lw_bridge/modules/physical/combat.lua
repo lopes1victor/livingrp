@@ -29,7 +29,7 @@ Applier.__index = Applier
 
 ---@param N table natives (o cliente passa _G)
 function M.applier(N)
-    return setmetatable({ N = N, scenes = {}, orig = {}, rel = nil }, Applier)
+    return setmetatable({ N = N, scenes = {}, orig = {}, armed = {}, rel = nil }, Applier)
 end
 
 ---Hash do relationship group LW_CONFRONT: ódio (5) com o grupo dos jogadores, nos dois sentidos.
@@ -66,10 +66,15 @@ local function start(self, net, npc, target, st)
         N.TaskGoToEntity(npc, target, -1, 1.0, 2.0, 1073741824, 0)
         return 'approach'
     end
-    -- brawl: sem arma, sem fugir, ódio só do jogador (o grupo de antes volta no fim)
+    -- brawl: sem arma, sem fugir, ódio só do jogador (o grupo, a arma e a fuga voltam no fim; R7)
     if self.orig[net] == nil then
         local cur = N.GetPedRelationshipGroupHash(npc)
         if cur ~= self:relationship() then self.orig[net] = cur end
+    end
+    if self.armed[net] == nil then
+        -- a arma principal do ped (policial da patrulha, segurança) e a munição dela, para devolver
+        local w = N.GetBestPedWeapon(npc, false)
+        self.armed[net] = (w and w ~= 0 and w ~= N.GetHashKey('WEAPON_UNARMED')) and { hash = w, ammo = N.GetAmmoInPedWeapon(npc, w) or 0 } or false
     end
     N.RemoveAllPedWeapons(npc, true)
     for _, a in ipairs(M.COMBAT_ATTRIBUTES) do N.SetPedCombatAttributes(npc, a, true) end
@@ -114,21 +119,30 @@ end
 
 ---Fim da cena (o servidor apagou lw:combat, ou trocou de cena): para o combate e devolve o ped ao grupo
 ---de antes (sem o grupo guardado, um dono novo usa o civil padrão do sexo do ped).
+---R1 da revisão do #133: só limpa as tarefas se o lw:drive vigente ainda é o da briga (ou não há
+---nenhum). Um comando que chegou no meio do degrau (npc.dematerialize, drive_to) já gravou o dele, e o
+---ClearPedTasks apagaria a tarefa nova, que só é reaplicada quando a revisão do lw:drive muda.
+---R7: os atributos de combate 5/46/58 voltam a desligados (o padrão do ped da ponte; o jogo não tem
+---leitura deles), a fuga volta a ligada e a arma principal guardada no começo é devolvida. Com a posse
+---migrada no meio, o dono novo não tem a arma guardada: só a fuga e os atributos voltam.
 ---@param owner boolean este cliente é o dono do ped agora
-function Applier:release(net, npc, owner)
+---@param drive_op string? o op do lw:drive vigente do ped
+function Applier:release(net, npc, owner, drive_op)
     local N = self.N
     local s = self.scenes[net]
     self.scenes[net] = nil
-    local orig = self.orig[net]
-    self.orig[net] = nil
+    local orig, armed = self.orig[net], self.armed[net]
+    self.orig[net], self.armed[net] = nil, nil
     if not owner or not npc or npc == 0 or not N.DoesEntityExist(npc) then return end
-    N.ClearPedTasks(npc)
+    if drive_op == nil or drive_op == 'confront' then N.ClearPedTasks(npc) end
     if (s and s.step == 'brawl') or N.GetPedRelationshipGroupHash(npc) == self:relationship() then
         for _, a in ipairs(M.COMBAT_ATTRIBUTES) do N.SetPedCombatAttributes(npc, a, false) end
+        N.SetPedFleeAttributes(npc, 0, true)
         if orig == nil or orig == 0 then
             orig = N.GetHashKey(N.IsPedMale(npc) and 'CIVMALE' or 'CIVFEMALE')
         end
         N.SetPedRelationshipGroupHash(npc, orig)
+        if armed then N.GiveWeaponToPed(npc, armed.hash, armed.ammo, false, false) end
     end
 end
 

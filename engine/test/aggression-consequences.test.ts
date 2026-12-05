@@ -555,6 +555,40 @@ describe('AGR-04: carma só com contato, cena órfã e contato sem coordenada', 
 // Denúncia do jogador (§5.2)
 // ---------------------------------------------------------------------------------------------
 
+describe('B1 da revisão do #133: queda numa cena só de fala', () => {
+  let w: World;
+  beforeAll(async () => {
+    w = await makeWorld('agr4_b1');
+  });
+  afterAll(async () => {
+    await w?.db.drop();
+  });
+
+  it('o atacante de uma cena no degrau 1 (fala) não é atribuído: o episódio nasce sem cena e sem NPC', async () => {
+    const id = await openScene(w, { maxStep: 1 });
+    const ls = await health(w, 'last_stand', w.npc);
+    expect(ls).toMatchObject({ action: 'opened', sceneId: null });
+    expect(await rows(w, 'SELECT scene_id, attacker_citizen_id FROM player_down_episodes WHERE id = $1', [ls.episodeId])).toEqual([
+      { scene_id: null, attacker_citizen_id: null },
+    ]);
+    await health(w, 'respawned');
+    await result(w, id, { hitsDealt: 0, hitsTaken: 0, firstHitBy: null });
+    await advance(w, 10_001);
+    expect((await scene(w, id)).status).toBe('closed');
+    expect(await incidentOf(w, id)).toBeUndefined();
+    expect(await rows(w, 'SELECT 1 FROM karma_entries WHERE caused_by = $1', [`agr:${id}`])).toHaveLength(0);
+  });
+
+  it('no degrau 2 (empurrão) a mesma queda é atribuída à cena', async () => {
+    w.clock.t = plus(w.clock.t, 2 * HOUR);
+    w.real.t += 3_600_000;
+    const id = await openScene(w, { maxStep: 2 });
+    const ls = await health(w, 'last_stand', w.npc);
+    expect(ls).toMatchObject({ action: 'opened', sceneId: id });
+    await health(w, 'respawned');
+  });
+});
+
 describe('AGR-T11: o jogador liga para a polícia', () => {
   let w: World;
   let incident = '';

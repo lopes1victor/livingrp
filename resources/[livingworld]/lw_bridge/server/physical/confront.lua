@@ -9,9 +9,14 @@
 --             conta como um golpe do NPC (hits_dealt 1). Sem empurrão até o timeout_s, termina sem contato.
 --   * brawl:  briga sem arma até o freio (vida do ped do jogador <= stop_hp; armadura não conta), a queda
 --             (`isDead` do qbx_medical), o NPC machucado, o alvo longe ou o timeout_s.
--- Resultado `ok { outcome, hits_dealt, hits_taken, first_hit_by, npc_health }`. A vida e a distância vêm do
--- servidor (ped replicado pelo OneSync); só os golpes vêm dos clientes, conferidos aqui (quem manda,
--- distância, no máximo um relato por lado a cada 750 ms e 3 golpes por relato).
+-- Resultado `ok { outcome, hits_dealt, hits_taken, first_hit_by, npc_health }`.
+--
+-- Modelo de ameaça (B2 da revisão do #133; ADR 0013 §12.3): o servidor confere o REMETENTE de cada relato,
+-- a DISTÂNCIA (4 m) e o RITMO (um relato por lado a cada 750 ms, 3 golpes por relato; um downed por
+-- jogador a cada 500 ms). A vida do ped do jogador é a replicada pelo cliente dono, o deathState do
+-- qbx_medical é escrito pelo cliente do jogador e os golpes são relatados por clientes, que podem omitir
+-- os seus: tudo isso tem a autoridade do cliente, como no resto do Qbox. A queda só é atribuída ao NPC
+-- de cena com empurrão ou briga em que o NPC bateu, com ele a até 4 m no relato (B1).
 --
 -- player.health_state: ponto único de emissão (modules/physical/downstate.lua). Escuta o state bag
 -- qbx_medical:deathState, o qbx_medical:server:playerRespawned e o atacante que o cliente do jogador manda
@@ -49,6 +54,8 @@ local expected = {} -- net id do ped -> valor de lw:combat gravado pelo servidor
 local speech_codes = Confront.parse_speech_codes('')
 local tracker = DownState.new()
 local UNARMED = 0
+local last_downed = {} -- src -> GetGameTimer() do último lw_bridge:confront:downed aceito (R6)
+M.DOWNED_MIN_MS = 500
 
 local function log(level, msg)
     if deps.log then deps.log(level, '[briga] ' .. msg) end
@@ -143,9 +150,11 @@ local function witnesses(C, sc)
     local now = GetGameTimer()
     local st = scene_state(sc.p.scene_id, now)
     local at = pos(sc.ped)
+    local bucket = sc.entry.bucket or 0
     local cands = {}
     for cid, e in pairs(C.entries()) do
-        if cid ~= sc.cid and not st.seen[cid] and e.ped and Spawn.exists(e.ped) then
+        -- R3: só quem está no mesmo routing bucket da cena
+        if cid ~= sc.cid and not st.seen[cid] and e.ped and Spawn.exists(e.ped) and (e.bucket or 0) == bucket then
             local d = geo.dist(pos(e.ped), at)
             if d <= M.WITNESS_M then cands[#cands + 1] = { cid = cid, ped = e.ped, d = d } end
         end
@@ -167,6 +176,18 @@ local function witnesses(C, sc)
             end
         end
     end
+end
+
+---R2 da revisão do #133: a procura (até 8 client_call de 1,5 s) roda numa thread própria, sem travar o
+---juiz nem o freio do stop_hp. Uma por vez por cena; o laço segue.
+local function witnesses_async(C, sc)
+    if sc.scanning then return end
+    sc.scanning = true
+    CreateThread(function()
+        local ok, err = pcall(witnesses, C, sc)
+        sc.scanning = false
+        if not ok then log('warn', 'testemunhas: ' .. tostring(err)) end
+    end)
 end
 
 ---------------------------------------------------------------------------
@@ -247,12 +268,13 @@ local function loop(C, sc)
             last_check = now
             reassert(sc)
             if C.get_source(p.target_citizenid) ~= sc.src then sc.gone = true end
+            -- R3: o alvo entrou noutro routing bucket (apartamento, shell): saiu da cena (target_left)
+            if not sc.gone and GetPlayerRoutingBucket(sc.src) ~= (entry.bucket or 0) then sc.gone = true end
         end
         -- testemunhas: um segundo depois do começo do degrau e de novo no primeiro contato
         if (scans == 0 and now - sc.started >= 1000) or (scans == 1 and sc.contact) then
             scans = scans + 1
-            witnesses(C, sc)
-            if C.stale(job) then return end
+            witnesses_async(C, sc)
         end
         local outcome = Confront.judge(observe(sc, now), p, sc.started)
         if not outcome and sc.shoved_at and now - sc.shoved_at >= M.SHOVE_SETTLE_MS then outcome = 'done' end
@@ -265,7 +287,7 @@ end
 local function close(sc)
     local now = GetGameTimer()
     if scenes[sc.cid] == sc then scenes[sc.cid] = nil end
-    recent[sc.cid] = { ped_net = sc.ped_net, target_src = sc.src, ended_ms = now }
+    recent[sc.cid] = { ped_net = sc.ped_net, ped = sc.ped, target_src = sc.src, ended_ms = now, step = sc.p.step, dealt = sc.tally.dealt }
     local cur = expected[sc.ped_net]
     if type(cur) == 'table' and cur.rev == sc.rev and cur.scene_id == sc.p.scene_id then
         -- o cliente dono vê lw:combat sumir: ClearPedTasks e o grupo de antes
@@ -309,7 +331,9 @@ end
 
 local function close_enough(sc, max_m)
     local tped = player_ped(sc.src)
-    return tped ~= nil and Spawn.exists(sc.ped) and geo.dist(pos(sc.ped), pos(tped)) <= max_m
+    if tped == nil or not Spawn.exists(sc.ped) then return false end
+    if GetPlayerRoutingBucket(sc.src) ~= (sc.entry.bucket or 0) then return false end -- R3
+    return geo.dist(pos(sc.ped), pos(tped)) <= max_m
 end
 
 ---O dono do ped do NPC avisa que o empurrão saiu: conta como golpe e o ped do jogador cai no cliente dele.
@@ -350,16 +374,31 @@ end
 ---------------------------------------------------------------------------
 -- player.health_state (ADR 0013 §6.1)
 ---------------------------------------------------------------------------
+---B1 da revisão do #133: a queda só é do NPC numa cena com contato físico (empurrão ou briga) em que ele
+---bateu, com o ped dele a até 4 m do jogador no momento do relato.
+local function attributable(ped, src, step, dealt)
+    if step ~= 'shove' and step ~= 'brawl' then return false end
+    if (dealt or 0) <= 0 then return false end
+    local tped = player_ped(src)
+    if tped == nil or not Spawn.exists(ped) then return false end
+    return geo.dist(pos(ped), pos(tped)) <= M.HIT_MAX_M
+end
+
 ---citizen_id do NPC atacante: um ped da ponte numa cena npc.confront contra este jogador, em curso ou
----encerrada há até 10 s. Qualquer outro ped (do GTA, da ponte fora de cena) = nil.
+---encerrada há até 10 s, com contato (attributable). Qualquer outro ped (do GTA, da ponte fora de cena,
+---de cena só de fala, sem golpe do NPC ou longe) = nil.
 function M.attacker_for(src, net, now)
     net = math.tointeger(tonumber(net))
     if not net then return nil end
     for cid, sc in pairs(scenes) do
-        if sc.ped_net == net and sc.src == src then return cid end
+        if sc.ped_net == net and sc.src == src then
+            return attributable(sc.ped, src, sc.p.step, sc.tally.dealt) and cid or nil
+        end
     end
     for cid, r in pairs(recent) do
-        if r.ped_net == net and r.target_src == src and now - r.ended_ms <= M.RECENT_MS then return cid end
+        if r.ped_net == net and r.target_src == src and now - r.ended_ms <= M.RECENT_MS then
+            return attributable(r.ped, src, r.step, r.dealt) and cid or nil
+        end
     end
     return nil
 end
@@ -381,16 +420,23 @@ function M.on_death_state(src, value)
     local cid = src and src > 0 and deps.get_citizenid(src)
     local state = DownState.state_of(value)
     if not cid or not state then return end
+    -- R5: com a agressão desligada nada sai; o estado fica como base para religar sem transição falsa
+    if not M.enabled() then return tracker:base(cid, state) end
     if tracker:on_state(cid, state, GetGameTimer(), os.time() * 1000, player_pos(src)) then M.flush() end
 end
 
-function M.on_downed(src, state, net, weapon)
+---O atacante que o cliente do jogador manda. R6: na v1 o NPC briga sem arma, então o weapon_code do
+---atacante é sempre `unarmed` (o valor do cliente é ignorado), e um relato por jogador a cada 500 ms.
+function M.on_downed(src, state, net, _weapon)
+    if not M.enabled() then return end
     if state ~= 'last_stand' and state ~= 'dead' then return end
     local cid = deps.get_citizenid(src)
     if not cid then return end
     local now = GetGameTimer()
+    if now - (last_downed[src] or -math.huge) < M.DOWNED_MIN_MS then return end
+    last_downed[src] = now
     local attacker = M.attacker_for(src, net, now)
-    tracker:on_attacker(cid, state, attacker, attacker and Confront.weapon_code(weapon, UNARMED) or nil, now)
+    tracker:on_attacker(cid, state, attacker, attacker and 'unarmed' or nil, now)
     M.flush()
 end
 
@@ -398,6 +444,7 @@ function M.on_respawned(src)
     src = math.tointeger(tonumber(src))
     local cid = src and deps.get_citizenid(src)
     if not cid then return end
+    if not M.enabled() then return tracker:base(cid, 'respawned') end
     local fee = GetResourceState('qbx_ambulancejob') == 'started' and 'qbx_ambulancejob' or nil
     if tracker:on_respawned(cid, GetGameTimer(), os.time() * 1000, player_pos(src), fee) then M.flush() end
 end
@@ -405,13 +452,25 @@ end
 ---------------------------------------------------------------------------
 -- Início
 ---------------------------------------------------------------------------
+---R5: quem já está dentro quando a ponte sobe tem a base pelo valor atual do deathState (a próxima
+---mudança é uma transição real; sem isso ela viraria base).
+function M.seed_bases()
+    for _, s in ipairs(GetPlayers()) do
+        local src = math.tointeger(tonumber(s))
+        local cid = src and deps.get_citizenid(src)
+        local state = cid and DownState.state_of(Player(src).state['qbx_medical:deathState'])
+        if state then tracker:base(cid, state) end
+    end
+end
+
 ---@param d { emit: function, log: function, store: table, get_citizenid: fun(src: integer): string? }
 function M.start(d)
     deps = d
     speech_codes = Confront.parse_speech_codes(GetConvar('lw_agr_speech_codes', ''))
     UNARMED = GetHashKey('WEAPON_UNARMED')
     tracker = DownState.new({ store = d.store })
-    scenes, recent, per_scene, expected = {}, {}, {}, {}
+    scenes, recent, per_scene, expected, last_downed = {}, {}, {}, {}, {}
+    M.seed_bases()
 
     AddStateBagChangeHandler(M.BAG, nil, function(bag_name, _, value) M.on_bag_change(bag_name, value) end)
     RegisterNetEvent('lw_bridge:confront:shoved', function(net) M.on_shoved(tonumber(source), net) end)

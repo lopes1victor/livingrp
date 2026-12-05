@@ -44,7 +44,9 @@ AddStateBagChangeHandler(BAG, nil, function(bag, _, value)
     if tracked[net] then
         tracked[net] = nil
         local npc = entity_from_net(net)
-        applier:release(net, npc, npc ~= 0 and NetworkGetEntityOwner(npc) == PlayerId())
+        -- R1: o comando seguinte já pode ter gravado o lw:drive dele; a limpeza não apaga a tarefa nova
+        local drive = npc ~= 0 and DoesEntityExist(npc) and Entity(npc).state['lw:drive'] or nil
+        applier:release(net, npc, npc ~= 0 and NetworkGetEntityOwner(npc) == PlayerId(), type(drive) == 'table' and drive.op or nil)
     end
 end)
 

@@ -215,10 +215,14 @@ export async function recordHealthState(client: PoolClient, input: HealthStateIn
   return { action: 'ended', episodeId: open.id, sceneId: open.scene_id };
 }
 
-/** A cena ativa ou em fechamento do NPC contra este jogador (a ponte já conferiu o ped e os 10 s). */
+/**
+ * A cena ativa ou em fechamento do NPC contra este jogador, com contato físico possível (degrau ≥ 2:
+ * empurrão ou briga). A ponte já conferiu o ped, o golpe do NPC, os 4 m e os 10 s; isto é a defesa em
+ * profundidade (B1 da revisão do #133): a queda numa cena só de fala nunca vira agressão do NPC.
+ */
 async function attributableScene(client: Q, npcId: string, citizenid: string): Promise<string | null> {
   const { rows } = await client.query<{ id: string }>(
-    `SELECT id FROM aggression_scenes WHERE npc_citizen_id = $1 AND target_ref = $2 AND status IN ('active', 'closing')
+    `SELECT id FROM aggression_scenes WHERE npc_citizen_id = $1 AND target_ref = $2 AND status IN ('active', 'closing') AND step >= 2
       ORDER BY started_virtual DESC LIMIT 1`,
     [npcId, `player:${citizenid}`],
   );

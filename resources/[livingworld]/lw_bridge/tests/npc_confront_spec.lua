@@ -188,6 +188,8 @@ local function fake_natives(world)
                 if name == 'GetEntityCoords' then return world.pos[(...)] end
                 if name == 'HasAnimDictLoaded' then return true end
                 if name == 'IsPedMale' then return true end
+                if name == 'GetBestPedWeapon' then return world.weapon end
+                if name == 'GetAmmoInPedWeapon' then return world.ammo end
                 return nil
             end
         end,
@@ -260,6 +262,39 @@ describe('confront: cliente dono (lw:combat)', function()
         assert.are.equal(0, count1('ClearPedTasks', NPED))
     end)
 
+    it('R1 (#133): com o lw:drive de outro comando já gravado, a limpeza não apaga a tarefa nova', function()
+        local N, _, count = fake_natives(world)
+        local a = Combat.applier(N)
+        a:tick(NET, NPED, TPED, bag)
+        a:release(NET, NPED, true, 'dematerialize')
+        assert.are.equal(0, count('ClearPedTasks', NPED))
+        assert.are.equal(4242, world.group[NPED]) -- o grupo e os atributos voltam mesmo assim
+        assert.are.equal(1, count('SetPedCombatAttributes', NPED, 5, false))
+        a:tick(NET, NPED, TPED, { scene_id = SCENE, step = 'brawl', target_net = 522, stop_hp = 130, rev = 2 })
+        a:release(NET, NPED, true, 'confront')
+        assert.are.equal(1, count('ClearPedTasks', NPED))
+    end)
+
+    it('R7 (#133): no fim da briga, a fuga volta e a arma principal do ped é devolvida', function()
+        world.weapon, world.ammo = 453432689, 48
+        local N, _, count = fake_natives(world)
+        local a = Combat.applier(N)
+        a:tick(NET, NPED, TPED, bag)
+        world.weapon = #'WEAPON_UNARMED' * 1000 -- o start tirou a arma
+        a:tick(NET, NPED, TPED, { scene_id = SCENE, step = 'brawl', target_net = 522, stop_hp = 130, rev = 2 })
+        assert.is_true(count('SetPedFleeAttributes', NPED, 0, false) >= 1)
+        a:release(NET, NPED, true)
+        assert.are.equal(1, count('SetPedFleeAttributes', NPED, 0, true))
+        assert.are.equal(1, count('GiveWeaponToPed', NPED, 453432689, 48, false, false))
+        -- ped sem arma: nada é dado
+        world.weapon = #'WEAPON_UNARMED' * 1000
+        local N2, _, count2 = fake_natives(world)
+        local b = Combat.applier(N2)
+        b:tick(NET, NPED, TPED, bag)
+        b:release(NET, NPED, true)
+        assert.are.equal(0, count2('GiveWeaponToPed'))
+    end)
+
     it('AGR-TB3: valor de state bag que não é do formato do servidor é ignorado', function()
         assert.is_false(Combat.valid_bag({ scene_id = SCENE, step = 'kill', target_net = 1, stop_hp = 0, rev = 1 }))
         assert.is_false(Combat.valid_bag({ scene_id = SCENE, step = 'brawl', target_net = 'x', stop_hp = 0, rev = 1 }))
@@ -300,6 +335,7 @@ end)
 describe('confront: servidor', function()
     local Server, saved, clock, world, health, owner, states, in_veh, dead, convars, resources
     local emitted, timeouts, client_events, handlers, los, entries, intents, kvp
+    local threads, in_thread, buckets, players, dstate
     local NPED, TPED, WPED, OTHER_PED = 1001, 2001, 3001, 4001
     local NET = NPED + 500
     local GLOBALS = {
@@ -307,7 +343,7 @@ describe('confront: servidor', function()
         'GetPlayerPed', 'DoesEntityExist', 'GetEntityHealth', 'Player', 'GetVehiclePedIsIn', 'GetPlayerRoutingBucket',
         'NetworkGetEntityOwner', 'SetTimeout', 'TriggerClientEvent', 'GetSelectedPedWeapon', 'GetGameTimer', 'Wait',
         'GetHashKey', 'GetResourceState', 'AddStateBagChangeHandler', 'RegisterNetEvent', 'AddEventHandler',
-        'CreateThread', 'GetPlayerFromStateBagName',
+        'CreateThread', 'GetPlayerFromStateBagName', 'GetPlayers',
     }
 
     setup(function()
@@ -332,9 +368,9 @@ describe('confront: servidor', function()
         _G.GetPlayerPed = function(src) return src == 7 and TPED or 0 end
         _G.DoesEntityExist = function(e) return world[e] ~= nil end
         _G.GetEntityHealth = function(e) return health[e] or 200 end
-        _G.Player = function(src) return { state = { isDead = dead[src] == true } } end
+        _G.Player = function(src) return { state = { isDead = dead[src] == true, ['qbx_medical:deathState'] = dstate[src] } } end
         _G.GetVehiclePedIsIn = function(ped) return in_veh[ped] or 0 end
-        _G.GetPlayerRoutingBucket = function() return 0 end
+        _G.GetPlayerRoutingBucket = function(src) return buckets[src] or 0 end
         _G.NetworkGetEntityOwner = function(e) return owner[e] or 7 end
         _G.SetTimeout = function(_, fn) timeouts[#timeouts + 1] = fn end
         _G.TriggerClientEvent = function(...) client_events[#client_events + 1] = { ... } end
@@ -345,7 +381,8 @@ describe('confront: servidor', function()
         _G.AddStateBagChangeHandler = function(key, _, fn) handlers[key] = fn end
         _G.RegisterNetEvent = function(name, fn) handlers[name] = fn end
         _G.AddEventHandler = function(name, fn) handlers[name] = fn end
-        _G.CreateThread = function() end
+        _G.CreateThread = function(fn) threads[#threads + 1] = fn end
+        _G.GetPlayers = function() return players end
         _G.GetPlayerFromStateBagName = function(b) return tonumber(b:match('^player:(%d+)$')) or 0 end
     end)
 
@@ -363,6 +400,7 @@ describe('confront: servidor', function()
         convars, resources = {}, { qbx_ambulancejob = 'started' }
         emitted, timeouts, client_events, handlers, los, intents = {}, {}, {}, {}, {}, {}
         kvp = {}
+        threads, in_thread, buckets, players, dstate = {}, false, {}, {}, {}
         entry = { citizen_id = NPC, state = S.CONFRONTING, ped = NPED, bucket = 0 }
         entries = { [NPC] = entry }
         Server.start({
@@ -371,7 +409,17 @@ describe('confront: servidor', function()
             store = { get = function(k) return kvp[k] end, set = function(k, v) kvp[k] = v end },
             get_citizenid = function(src) return src == 7 and 'ABC123' or nil end,
         })
+        threads = {} -- o laço do flush de start não roda nos testes
     end)
+
+    ---As threads criadas (testemunhas) rodam no próximo Wait, fora do laço do juiz.
+    local function drain_threads()
+        local q = threads
+        threads = {}
+        in_thread = true
+        for _, fn in ipairs(q) do fn() end
+        in_thread = false
+    end
 
     local function of_type(t)
         local out = {}
@@ -410,6 +458,7 @@ describe('confront: servidor', function()
         local tick = 0
         _G.Wait = function(ms)
             clock.now = clock.now + ms
+            drain_threads()
             tick = tick + 1
             script(tick, job)
             if tick > 20000 then error('laço não terminou') end
@@ -589,6 +638,33 @@ describe('confront: servidor', function()
         assert.are.same({ x = 0, y = 0, z = 30 }, seen[1].coords)
     end)
 
+    it('R2 (#133): a procura de testemunhas roda numa thread; o freio do stop_hp sai na hora', function()
+        world[WPED] = { x = 10, y = 0, z = 30 }
+        entries[WIT] = { citizen_id = WIT, ped = WPED }
+        local outside, asked = 0, 0
+        los = setmetatable({}, { __index = function()
+            asked = asked + 1
+            if not in_thread then outside = outside + 1 end
+            return true
+        end })
+        local calls = run({}, function(tick)
+            if tick == 6 then health[TPED] = 125 end
+        end)
+        assert.are.equal('target_floor', calls.finish[3].outcome)
+        assert.are.equal(1500, calls.elapsed) -- 6 voltas de 250 ms: o freio não esperou a procura
+        assert.is_true(asked > 0)
+        assert.are.equal(0, outside) -- nenhum client_call na thread do juiz
+    end)
+
+    it('R3 (#133): o alvo trocou de routing bucket no meio -> target_left; testemunha noutro bucket não conta', function()
+        world[WPED] = { x = 10, y = 0, z = 30 }
+        entries[WIT] = { citizen_id = WIT, ped = WPED, bucket = 3 }
+        los[WPED + 500] = true
+        local calls = run({}, function(tick) if tick == 6 then buckets[7] = 9 end end)
+        assert.are.equal('target_left', calls.finish[3].outcome)
+        assert.are.equal(0, #of_type('npc.perceived'))
+    end)
+
     -----------------------------------------------------------------------
     -- player.health_state (AGR-TB5, AGR-TB6)
     -----------------------------------------------------------------------
@@ -601,6 +677,7 @@ describe('confront: servidor', function()
     it('AGR-TB5: last_stand com o NPC da cena -> atacante; dead sem atacante; respawned; repetido não gera', function()
         Server.on_death_state(7, 1) -- base do login: sem evento
         run({}, function(tick)
+            if tick == 2 then Server.on_hit(7, NET, 'npc') end -- o NPC bateu
             if tick == 3 then
                 Server.on_downed(7, 'last_stand', NET, 0) -- o cliente chegou antes do state bag
                 Server.on_death_state(7, 2)
@@ -628,28 +705,107 @@ describe('confront: servidor', function()
         end
     end)
 
+    ---Uma queda com relato do atacante (net) e o levantar; o relógio anda entre os relatos (ritmo).
+    local function fall(net)
+        clock.now = clock.now + 600
+        Server.on_death_state(7, 2)
+        Server.on_downed(7, 'last_stand', net, 0)
+        clock.now = clock.now + 600
+        Server.on_death_state(7, 1)
+    end
+
     it('AGR-TB5: atacante ped do GTA, ped da ponte fora de cena ou cena antiga (> 10 s) -> sem atacante', function()
-        Server.on_death_state(7, 2)
-        Server.on_downed(7, 'last_stand', 99999, 0) -- ped do GTA
-        Server.on_death_state(7, 1)
-        -- NPC da ponte sem cena contra este jogador
-        Server.on_downed(7, 'last_stand', NET, 0)
-        Server.on_death_state(7, 2)
-        Server.on_death_state(7, 1)
-        -- cena que acabou há 11 s
-        run({ timeout_s = 1 })
+        Server.on_death_state(7, 1) -- base
+        fall(99999) -- ped do GTA
+        fall(NET)   -- NPC da ponte sem cena contra este jogador
+        -- cena que acabou há 11 s (com golpe do NPC)
+        run({ timeout_s = 1 }, function(tick) if tick == 1 then Server.on_hit(7, NET, 'npc') end end)
         clock.now = clock.now + 11000
-        Server.on_death_state(7, 2)
-        Server.on_downed(7, 'last_stand', NET, 0)
-        Server.on_death_state(7, 1)
+        fall(NET)
+        clock.now = clock.now + 3000
         Server.flush()
         local ev = health_events()
         assert.are.equal(6, #ev)
         for _, e in ipairs(ev) do assert.is_nil(e.attacker_citizen_id) end
     end)
 
-    it('AGR-TB5: a cena acabou há menos de 10 s: o NPC ainda é o atacante; state bag antes do cliente', function()
+    it('B1 (#133): cena só de fala, briga sem golpe do NPC ou NPC a 10 m no relato -> sem atacante', function()
+        Server.on_death_state(7, 1)
+        -- fala (verbal): a queda nos 10 s seguintes não é do NPC
+        run({ step = 'verbal' })
+        fall(NET)
+        -- briga em que o NPC não bateu
         run({ timeout_s = 1 })
+        fall(NET)
+        -- briga com golpe do NPC, mas o NPC está a 10 m no relato
+        run({ timeout_s = 1 }, function(tick) if tick == 1 then Server.on_hit(7, NET, 'npc') end end)
+        world[NPED] = { x = 11.5, y = 0, z = 30 }
+        fall(NET)
+        -- de volta a 1,5 m: agora é dele
+        world[NPED] = { x = 0, y = 0, z = 30 }
+        fall(NET)
+        clock.now = clock.now + 3000
+        Server.flush()
+        local ev = health_events()
+        assert.are.equal(8, #ev)
+        for i = 1, 6 do assert.is_nil(ev[i].attacker_citizen_id, i) end
+        assert.are.same({ 'last_stand', NPC, 'unarmed' }, { ev[7].state, ev[7].attacker_citizen_id, ev[7].weapon_code })
+    end)
+
+    it('R6 (#133): o weapon_code do atacante é sempre unarmed; um downed por jogador a cada 500 ms', function()
+        Server.on_death_state(7, 1)
+        run({ timeout_s = 1 }, function(tick) if tick == 1 then Server.on_hit(7, NET, 'npc') end end)
+        Server.on_downed(7, 'last_stand', 99999, 0) -- relato (sem atacante) aceito
+        Server.on_downed(7, 'last_stand', NET, 453432689) -- 0 ms depois: ignorado
+        Server.on_death_state(7, 2)
+        clock.now = clock.now + 3000
+        Server.flush()
+        assert.is_nil(health_events()[1].attacker_citizen_id)
+        clock.now = clock.now + 600
+        Server.on_death_state(7, 1)
+        clock.now = clock.now + 600
+        run({ timeout_s = 1 }, function(tick) if tick == 1 then Server.on_hit(7, NET, 'npc') end end)
+        Server.on_downed(7, 'last_stand', NET, 453432689) -- arma do cliente ignorada
+        Server.on_death_state(7, 2)
+        local ev = health_events()
+        assert.are.same({ NPC, 'unarmed' }, { ev[#ev].attacker_citizen_id, ev[#ev].weapon_code })
+    end)
+
+    it('R5 (#133): lw_agr_enabled desligada não emite; religada, a próxima mudança é a transição real', function()
+        Server.on_death_state(7, 1)
+        convars.lw_agr_enabled = 'false'
+        Server.on_death_state(7, 3)
+        Server.on_respawned(7)
+        Server.on_death_state(7, 1)
+        Server.on_death_state(7, 2)
+        clock.now = clock.now + 3000
+        Server.flush()
+        assert.are.equal(0, #health_events())
+        convars.lw_agr_enabled = 'true'
+        Server.on_death_state(7, 1)
+        clock.now = clock.now + 3000
+        Server.flush()
+        assert.are.same({ 'alive' }, { health_events()[1].state })
+    end)
+
+    it('R5 (#133): quem já estava dentro quando a ponte subiu tem a base pelo deathState atual', function()
+        players, dstate[7] = { '7' }, 2
+        Server.start({
+            emit = function(t, p) emitted[#emitted + 1] = { type = t, payload = p } end,
+            log = function() end,
+            store = { get = function(k) return kvp[k] end, set = function(k, v) kvp[k] = v end },
+            get_citizenid = function(src) return src == 7 and 'ABC123' or nil end,
+        })
+        threads = {}
+        Server.on_death_state(7, 3) -- de last stand para morto: transição real
+        clock.now = clock.now + 3000
+        Server.flush()
+        assert.are.same({ 'dead' }, { health_events()[1].state })
+    end)
+
+    it('AGR-TB5: a cena acabou há menos de 10 s: o NPC ainda é o atacante; state bag antes do cliente', function()
+        Server.on_death_state(7, 1)
+        run({ timeout_s = 1 }, function(tick) if tick == 1 then Server.on_hit(7, NET, 'npc') end end)
         clock.now = clock.now + 5000
         Server.on_death_state(7, 2) -- o state bag chegou antes: espera o cliente até 2 s
         assert.are.equal(0, #health_events())
@@ -660,6 +816,7 @@ describe('confront: servidor', function()
     end)
 
     it('AGR-TB5: sem relato do cliente, a transição sai sozinha depois de 2 s', function()
+        Server.on_death_state(7, 1)
         Server.on_death_state(7, 2)
         clock.now = clock.now + 1999
         Server.flush()
@@ -672,6 +829,7 @@ describe('confront: servidor', function()
 
     it('AGR-TB6: playerRespawned com o qbx_ambulancejob parado -> sem fee_source', function()
         resources.qbx_ambulancejob = 'stopped'
+        Server.on_death_state(7, 1)
         Server.on_death_state(7, 3)
         handlers['qbx_medical:server:playerRespawned'](7)
         clock.now = clock.now + 3000
@@ -684,6 +842,7 @@ describe('confront: servidor', function()
     it('escuta o qbx_medical por state bag e eventos (sem editar o recurso)', function()
         assert.is_function(handlers['qbx_medical:deathState'])
         assert.is_function(handlers['qbx_medical:server:playerRespawned'])
+        handlers['qbx_medical:deathState']('player:7', nil, 1) -- base
         handlers['qbx_medical:deathState']('player:7', nil, 3)
         clock.now = clock.now + 3000
         Server.flush()
@@ -696,9 +855,11 @@ describe('confront: estado de vida (downstate)', function()
         local kvp = {}
         local store = { get = function(k) return kvp[k] end, set = function(k, v) kvp[k] = v end }
         local a = DownState.new({ store = store })
+        a:base('ABC', 'alive')
         a:on_state('ABC', 'dead', 0, 5000000, { x = 0, y = 0, z = 0 })
         a:on_state('ABC', 'alive', 0, 5000000, { x = 0, y = 0, z = 0 })
         local b = DownState.new({ store = store }) -- a ponte reiniciou; o relógio voltou um pouco
+        b:base('ABC', 'alive') -- semeada pelo state bag atual
         b:on_state('ABC', 'dead', 0, 4000000, { x = 0, y = 0, z = 0 })
         local seqs = {}
         for _, t in ipairs(a:flush(5000)) do seqs[#seqs + 1] = t.seq end
@@ -710,11 +871,24 @@ describe('confront: estado de vida (downstate)', function()
 
     it('uma transição presa segura as seguintes do mesmo jogador (ordem)', function()
         local t = DownState.new()
+        t:on_state('A', 'alive', 0, 999, {}) -- base
         t:on_state('A', 'last_stand', 0, 1000, {})
         t:on_state('A', 'alive', 100, 1001, {})
         assert.are.equal(0, #t:flush(500))
         local out = t:flush(2000)
         assert.are.same({ 'last_stand', 'alive' }, { out[1].state, out[2].state })
+    end)
+
+    it('R5: o primeiro estado é só a base (quem entra morto não gera dead); a base semeada vale', function()
+        local t = DownState.new()
+        assert.is_false(t:on_state('A', 'dead', 0, 1000, {}))     -- entrou morto (login)
+        assert.is_false(t:on_state('A', 'dead', 10, 1001, {}))    -- repetido
+        assert.is_true(t:on_state('A', 'alive', 20, 1002, {}))    -- revivido: transição real
+        t:base('B', 'last_stand')                                 -- ponte reiniciada com B caído
+        assert.is_false(t:on_state('B', 'last_stand', 0, 1000, {}))
+        assert.is_true(t:on_state('B', 'dead', 30, 1003, {}))
+        local out = t:flush(5000)
+        assert.are.same({ 'alive', 'dead' }, { out[1].state, out[2].state })
     end)
 
     it('state_of: 1, 2, 3 e o resto ignorado', function()
