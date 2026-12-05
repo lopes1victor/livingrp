@@ -35,8 +35,14 @@ export interface DirectorChoiceInput {
   virtualAt: string;
   persona: { name: string; office: string; party: string };
   bands: DirectorBands;
-  /** O fato que moveu o NPC, em uma frase. */
+  /** O fato que moveu o NPC, em uma frase (o projeto só pelo número). */
   fact: string;
+  /**
+   * O projeto do fato. O título foi escrito por outra pessoa (o jogador, um deputado): vai ao prompt
+   * num bloco próprio, sanitizado, como dado; nunca entra na lista de nomes que o texto pode citar
+   * (R3 da revisão da #134).
+   */
+  bill?: { number: number; title: string };
   /** As opções válidas (NOOP sempre existe e não vem na lista). */
   options: DirectorChoiceOption[];
 }

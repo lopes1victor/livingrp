@@ -24,7 +24,7 @@ function walk(dir: string): string[] {
 }
 
 const IMPORT_RE =
-  /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
+  /\b(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
 const strip = (s: string) => s.replace(/^[ \t]*\/\*[\s\S]*?\*\//gm, '').replace(/^[ \t]*\/\/.*$/gm, '');
 
 function resolveSpec(fromRel: string, spec: string): string {
@@ -68,6 +68,11 @@ describe('DIR-T23: o diretor político é regra; a IA só escolhe', () => {
   it('o teste não é vazio', () => {
     expect(polFiles.length).toBeGreaterThanOrEqual(8);
     expect(polFiles).toContain(`${POL}llm.ts`);
+  });
+
+  it('R8 da #134: o parser pega o import de efeito colateral seguido de outro import', () => {
+    const src = "import './efeito.js';\nimport { a } from './a.js';\nimport type { B } from '../b.js';\nexport * from './c.js';\nimport('./d.js');";
+    expect([...src.matchAll(IMPORT_RE)].map((m) => m[1] ?? m[2])).toEqual(['./efeito.js', './a.js', '../b.js', './c.js', './d.js']);
   });
 
   it('nenhum arquivo de domain/politics alcança o SDK da Anthropic (direta ou transitivamente)', () => {
