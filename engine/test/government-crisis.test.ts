@@ -5,6 +5,8 @@
 // (data.blocks no esquema do contrato) e a E6 da crise. As trajetórias longas estão em
 // government-crisis-trajectory.test.ts.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { govPanelSchema, type GovPanel } from '../src/bridge/contract.js';
@@ -21,8 +23,10 @@ import {
   CRISIS_TAX_RATES,
   estimateRevenue,
   splitTaxMilli,
+  TAX_BASE_CURVE,
   TAX_BASE_FLOOR_BPS,
   taxBaseFactorBps,
+  unresponsiveTaxBase,
   taxOpinionMilli,
   crisisSeeded,
   isPaydayWeek,
@@ -108,6 +112,14 @@ async function act(action: string, params: Record<string, unknown> = {}): Promis
 }
 const rowsOf = (p: GovPanel) => p.sections.flatMap((s) => s.rows.map((r) => `${r.label}: ${r.value}`));
 
+/** A estimativa da tela (html/tax_estimate.js), carregada como a NUI carrega: script solto. */
+type TaxItem = { base_cents?: number; laffer?: { ref_bps: number; base_cents: number; curve: number; floor_bps: number } };
+const nuiEstimate = (() => {
+  const sandbox = { module: { exports: {} as { estimate?: (it: TaxItem, bps: number) => number | null } } };
+  runInNewContext(readFileSync(new URL('../../resources/[livingworld]/lw_bridge/html/tax_estimate.js', import.meta.url), 'utf8'), sandbox);
+  return sandbox.module.exports.estimate!;
+})();
+
 beforeAll(async () => {
   db = await createTestDatabase('govcrisis');
   pool = db.pool;
@@ -181,6 +193,32 @@ describe('contas da crise (inteiras)', () => {
     expect(dOff.expected).toEqual(['Arrecadação estimada: $ 400.000 por semana (+$ 260.000 vs 2027-W05).']);
     expect(dOn.expected![0]).toBe('Arrecadação estimada: $ 100.000 por semana (-$ 40.000 vs 2027-W05).');
     expect(dOn.expected![1]).toContain('a base encolhe');
+  });
+
+  it('B6: a tela estima pela mesma curva do motor, alíquota a alíquota (html/tax_estimate.js)', () => {
+    const crisis = { first_week: '2027-W03' };
+    for (const tax of ['income', 'consumption'] as const) {
+      for (const [base, baseRate, week] of [
+        [123_456_700, tax === 'income' ? 1400 : 1200, '2027-W05'],
+        [98_765_400, 1800, '2027-W05'],
+        [55_555_500, 1000, '2027-W02'],
+      ] as const) {
+        const laffer = { ref_bps: tax === 'income' ? CRISIS_INCOME_TAX_BPS : CRISIS_CONSUMPTION_TAX_BPS, base_cents: unresponsiveTaxBase(tax, base, baseRate, week, crisis.first_week), curve: TAX_BASE_CURVE, floor_bps: TAX_BASE_FLOOR_BPS };
+        for (let bps = 0; bps <= 10_000; bps += 7) {
+          expect(nuiEstimate({ base_cents: base, laffer }, bps)).toBe(estimateRevenue(tax, base, baseRate, bps, week, crisis).cents);
+          expect(nuiEstimate({ base_cents: base }, bps)).toBe(estimateRevenue(tax, base, baseRate, bps, week, null).cents);
+        }
+      }
+    }
+    // O caso medido na revisão: IR de 18% para 40% e consumo de 17% para 40% arrecadam MENOS que hoje.
+    for (const [tax, rate] of [['income', 1800], ['consumption', 1700]] as const) {
+      const ref = tax === 'income' ? CRISIS_INCOME_TAX_BPS : CRISIS_CONSUMPTION_TAX_BPS;
+      const base = applyBps(100_000_000, taxBaseFactorBps(rate, ref));
+      const today = Math.trunc((base * rate) / 10_000);
+      const it = { base_cents: base, laffer: { ref_bps: ref, base_cents: unresponsiveTaxBase(tax, base, rate, '2027-W05', crisis.first_week), curve: TAX_BASE_CURVE, floor_bps: TAX_BASE_FLOOR_BPS } };
+      expect(nuiEstimate(it, 4000)!).toBeLessThan(today);
+      expect(nuiEstimate({ base_cents: base }, 4000)!).toBeGreaterThan(2 * today);
+    }
   });
 
   it('saúde fiscal do estado inicial: 1 + 3 + 1 + 5 + 4 + 8 = 22; a nota-alvo é C, pelo déficit de 78%', () => {
@@ -495,6 +533,21 @@ describe('estado quebrado: seed, fechamento, nota e painel', () => {
     expect(kpis.items.find((i) => i.key === 'result')!.value).toBe(w6.crisis!.revenue - paidOut);
     const series = fiscal.data!.blocks.find((b) => b.kind === 'series' && b.title === 'Receita e despesa por semana') as { lines: Array<{ key: string; points: Array<{ x: string; v: number }> }> };
     expect(series.lines.find((l) => l.key === 'spend')!.points.at(-1)).toEqual({ x: P(6).slice(5), v: paidOut });
+  });
+
+  it('B6: a Receita leva a curva da crise em cada imposto; a 40% a tela estima menos que a arrecadação de hoje', async () => {
+    const revenue = await act('panel.view', { view: 'revenue' });
+    const taxes = revenue.data!.blocks.find((b) => b.kind === 'taxes') as { week: string; items: Array<TaxItem & { key: 'income' | 'consumption'; rate_bps: number; revenue_cents: number }> };
+    expect(taxes.week).toBe(P(6));
+    for (const it of taxes.items) {
+      expect(it.laffer).toEqual({ ref_bps: it.key === 'income' ? CRISIS_INCOME_TAX_BPS : CRISIS_CONSUMPTION_TAX_BPS, base_cents: expect.any(Number), curve: TAX_BASE_CURVE, floor_bps: TAX_BASE_FLOOR_BPS });
+      // Hoje (alíquota da semana), a tela reproduz a arrecadação gravada (a menos do arredondamento por
+      // região, que o fechamento faz e a estimativa sobre a base total não); a 40%, fica abaixo dela.
+      expect(Math.abs(nuiEstimate(it, it.rate_bps)! - it.revenue_cents)).toBeLessThan(1_000);
+      expect(nuiEstimate(it, 4000)!).toBeLessThan(it.revenue_cents);
+      expect(nuiEstimate(it, 4000)).toBe(estimateRevenue(it.key, it.base_cents!, it.rate_bps, 4000, P(6), { first_week: P(3) }).cents);
+    }
+    expect(await count(`SELECT count(*) AS n FROM system_alerts WHERE kind = 'gov.panel_data_invalid'`)).toBe(0);
   });
 
   it('penalidade de folha atrasada: pesada pelos servidores (renda média inteira, baixa metade, alta nada)', async () => {

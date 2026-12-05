@@ -95,6 +95,18 @@ export function taxBaseFactorBps(rateBps: number, refBps: number): number {
   return Math.max(TAX_BASE_FLOOR_BPS, 10_000 - Math.floor((TAX_BASE_CURVE * d * d) / 10_000));
 }
 
+/** Alíquota de referência do roteiro para o imposto (a curva da base parte dela). */
+export const crisisTaxRefBps = (tax: 'income' | 'consumption'): number => (tax === 'income' ? CRISIS_INCOME_TAX_BPS : CRISIS_CONSUMPTION_TAX_BPS);
+
+/**
+ * Base sem resposta ao imposto (revisão do PR 113, B5 e B6): a base gravada numa semana da crise já
+ * respondeu à alíquota daquela semana, então volta ao que seria na alíquota de referência. Semana
+ * antes da crise: a base não respondeu e fica como está.
+ */
+export function unresponsiveTaxBase(tax: 'income' | 'consumption', base: number, baseRateBps: number, baseWeek: string, firstWeek: string): number {
+  return baseWeek >= firstWeek ? mulDiv(base, 10_000, taxBaseFactorBps(baseRateBps, crisisTaxRefBps(tax))) : base;
+}
+
 /** As bases de consumo e renda de uma região depois da resposta ao imposto (só no modo crise). */
 export function taxResponsiveBases(
   bases: { consumption: number; income: number },

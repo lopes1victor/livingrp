@@ -3,8 +3,8 @@ import { AREA_LABEL, authorOf, BILL_EVENT_TEXT, clip, forecastOf, partiesWithSea
 import { AREAS, type Area, type GovOptions } from './options.js';
 import { fmtBps, fmtDate, fmtMoney, spendingBillOptions, taxBillOption, treasuryBalance, type GovView, type PanelOption, type PanelSection } from './panel.js';
 import { latestFiscal, type BillEffect, type FiscalState } from './vote.js';
-import { CRISIS_CONSUMPTION_TAX_BPS, CRISIS_INCOME_TAX_BPS, crisisMarker, taxBaseFactorBps } from './crisis.js';
-import { applyBps, mulDiv } from './math.js';
+import { crisisMarker, crisisTaxRefBps, taxBaseFactorBps, unresponsiveTaxBase } from './crisis.js';
+import { applyBps } from './math.js';
 
 /**
  * Visão Projetos do painel (ADR 0011 §5.2): projetos em votação, com autor (nome, cargo e partido),
@@ -57,9 +57,9 @@ export function estimateRevenue(
   baseWeek: string,
   crisis: { first_week: string } | null,
 ): { cents: number; factor_bps: number; ref_bps: number } {
-  const ref = tax === 'income' ? CRISIS_INCOME_TAX_BPS : CRISIS_CONSUMPTION_TAX_BPS;
+  const ref = crisisTaxRefBps(tax);
   if (!crisis) return { cents: ofBps(base, rateBps), factor_bps: 10_000, ref_bps: ref };
-  const raw = baseWeek >= crisis.first_week ? mulDiv(base, 10_000, taxBaseFactorBps(baseRateBps, ref)) : base;
+  const raw = unresponsiveTaxBase(tax, base, baseRateBps, baseWeek, crisis.first_week);
   const f = taxBaseFactorBps(rateBps, ref);
   return { cents: ofBps(applyBps(raw, f), rateBps), factor_bps: f, ref_bps: ref };
 }
