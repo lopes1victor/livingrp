@@ -436,6 +436,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       // Cargo público do NPC no turno (pedido político, registro do governo) e memórias no contexto.
       civic: config.LW_GOV_ENABLED,
       memoryTokens: config.LW_AGENT_MEMORY_TOKENS,
+      briefChars: config.LW_AGENT_BRIEF_CHARS,
       validator: {
         ...DEFAULT_VALIDATOR_CONFIG,
         // Apressar só com a flag E a capacidade `rush` da ponte (a ponte antiga recusa o estilo).

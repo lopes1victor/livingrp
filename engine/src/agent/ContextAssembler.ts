@@ -68,6 +68,8 @@ export interface AssembleInput {
   pending_offer?: PendingOfferSummary;
   /** Cargo ou ocupação do NPC, em pt-BR (civic.ts). */
   npc_role?: string;
+  /** Resumo do momento do mundo para este NPC (worldBrief.ts), já cortado. */
+  world_brief?: string[];
 }
 
 /** Trocas recentes do par lidas para o contexto (mensagem do contato + resposta do NPC). */
@@ -173,6 +175,7 @@ export class BasicContextAssembler implements ContextAssembler {
       active_tasks: [],
       requester: { known_as: input.requester_label, ...(input.requester_relationship ? { relationship: input.requester_relationship } : {}) },
       memories,
+      ...(input.world_brief?.length ? { world_brief: input.world_brief } : {}),
       recent_dialogue: await readRecentDialogue(client, input.npc_citizen_id, input.requester_citizen_id, input.now_virtual),
       ...(input.pending_offer ? { pending_offer: input.pending_offer } : {}),
       message: { text: input.message_text.slice(0, 500), received_at: input.received_at },
