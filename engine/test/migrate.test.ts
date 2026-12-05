@@ -110,6 +110,11 @@ const EXPECTED_TABLES = [
   'relationship_state',
   'schema_migrations',
   'social_acts',
+  'story_decision_effects',
+  'story_decisions',
+  'story_flags',
+  'story_runs',
+  'story_transitions',
   'system_alerts',
   'target_sightings',
   'task_signals',
@@ -215,12 +220,16 @@ describe('runner de migrações', () => {
       await rm(join(dir, '0026_justica_base_legal.sql'));
       await rm(join(dir, '0034_justica_operacao_custodia.sql'));
       await rm(join(dir, '0044_policia_patrulha.sql'));
+      // A 0049 (história) regrava o CHECK bridge_commands_known_type depois da 0044: entra depois dela
+      // (e a 0050, que referencia a 0049, junto).
+      await rm(join(dir, '0049_historia_cenas.sql'));
+      await rm(join(dir, '0050_historia_efeitos.sql'));
       await runMigrations(late.pool, { dir });
       await late.pool.query(
         `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
       );
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0026_justica_base_legal.sql', '0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql']);
+      expect(second.applied).toEqual(['0026_justica_base_legal.sql', '0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql', '0049_historia_cenas.sql', '0050_historia_efeitos.sql']);
       const shape = async (pool: TestDatabase['pool']) =>
         (
           await pool.query<{ t: string }>(
@@ -250,9 +259,11 @@ describe('runner de migrações', () => {
       // A 0044 (patrulha) regrava a lista de tasks_movement_types da 0034: sai junto e entra depois.
       await rm(join(dir, '0034_justica_operacao_custodia.sql'));
       await rm(join(dir, '0044_policia_patrulha.sql'));
+      await rm(join(dir, '0049_historia_cenas.sql'));
+      await rm(join(dir, '0050_historia_efeitos.sql'));
       await runMigrations(late.pool, { dir });
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql']);
+      expect(second.applied).toEqual(['0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql', '0049_historia_cenas.sql', '0050_historia_efeitos.sql']);
       const tables = ['places', 'flagrante_records', 'tasks', 'police_operations', 'police_operation_members', 'target_sightings', 'capture_attempts',
         'custody_slots', 'custody', 'custody_arrests', 'prison_visits', 'justice_jobs'];
       const shape = async (pool: TestDatabase['pool']) =>
@@ -325,6 +336,10 @@ describe('runner de migrações', () => {
       const no45 = '0045_governo_segurancas.sql';
       // A 0047 (estado quebrado) usa lw_gov_append_only, da 0033, e recria a lista de emissão da 0033.
       const no47 = '0047_governo_crise_fiscal.sql';
+      // A 0049 (história) regrava o CHECK bridge_commands_known_type da 0044: entra depois dela.
+      const no49 = '0049_historia_cenas.sql';
+      // A 0050 (efeitos das decisões) referencia story_decisions, da 0049: sai junto.
+      const no50 = '0050_historia_efeitos.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
@@ -333,16 +348,16 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
       dbs.push(mid);
-      await runMigrations(mid.pool, { dir: await mk({}, [no34, no44]) });
+      await runMigrations(mid.pool, { dir: await mk({}, [no34, no44, no49, no50]) });
       const last = await runMigrations(mid.pool, { dir: full });
-      expect(last.applied).toEqual([no34, no44]);
+      expect(last.applied).toEqual([no34, no44, no49, no50]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
       expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'/);
     } finally {
