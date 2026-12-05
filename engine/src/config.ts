@@ -319,6 +319,14 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
+    // Residência oficial do governador (docs/residencia-palacio.md): semeia quatro seguranças de posto
+    // fixo (papel gov_staff `seguranca_residencia`, fora da escolta) e liga GET /v1/bridge/residence,
+    // que a ponte consulta para saber quem é o governador e quem guarda a casa. DESLIGADO por padrão;
+    // exige LW_GOV_ENABLED. Independe da escolta.
+    LW_GOV_RESIDENCE_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Motorista do governador de prontidão (Task F). LIGADO por padrão e só para o staff do governador
     // (motorista e seguranças da escolta), com o governador em exercício pedindo: no serviço e sem tarefa,
     // o staff espera a 300–600 m da última posição do governador; a busca dele materializa logo depois

@@ -6,6 +6,7 @@ import {
   resolveCohortWage,
   seedGovernment,
   seedGovernorStaff,
+  seedResidenceGuards,
   type CohortWageOverride,
   type EscortRulesInput,
 } from '../domain/government/index.js';
@@ -41,6 +42,8 @@ export interface SeedWorldOptions {
   govStaff?: EscortRulesInput;
   /** Task E (LW_GOV_GUARDS_ENABLED): seguranças com número, jeito e temperamento. Só com `govStaff`. */
   govGuards?: boolean;
+  /** Residência oficial (LW_GOV_RESIDENCE_ENABLED): quatro seguranças de posto fixo. Só com `gov`. */
+  govResidence?: boolean;
   /** Patrulha (polícia física, Leva 1): com ela, 4 PMs com viatura em Mission Row e a regra de viaturas. */
   police?: PatrolRuleInput;
 }
@@ -76,6 +79,9 @@ export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = s
     logger.info(gov, 'governo do estado semeado');
     if (o.govStaff) {
       logger.info(await seedGovernorStaff(pool, o.govStaff, { guards: o.govGuards === true }), 'equipe do governador e regra da escolta semeadas');
+    }
+    if (o.govResidence) {
+      logger.info(await seedResidenceGuards(pool), 'seguranças da residência oficial semeados');
     }
   } else {
     logger.info('governo não semeado (LW_GOV_ENABLED=false e sem --gov)');

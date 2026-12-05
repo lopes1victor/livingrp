@@ -37,6 +37,8 @@ client_scripts {
     'client/clock.lua',
     -- Cenas da história (capacidade story; prólogo): fade, teleporte, roupa, peds de cena, falas e objetivo.
     'client/story.lua',
+    -- Locais do governo (residência oficial e palácio; capacidade só do cliente, `setr lw_places_enabled 1`).
+    'client/places.lua',
 }
 
 -- Tela do painel do governador: HTML/CSS/JS puros, sem CDN nem build.
@@ -51,6 +53,9 @@ files {
     'modules/talk/recognition.lua',
     'modules/physical/guard.lua', -- segurança a pé ao lado do governador (client/physical/main.lua)
     'modules/physical/door.lua', -- segurança abre a porta do carro oficial (client/physical/main.lua)
+    'modules/places/config.lua', -- residência, palácio e postos (client/places.lua)
+    'modules/places/home.lua',
+    'modules/places/materialize.lua',
     'html/index.html',
     'html/style.css',
     'html/tax_estimate.js',
