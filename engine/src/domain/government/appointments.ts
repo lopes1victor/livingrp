@@ -1,6 +1,7 @@
 import type { PoolClient } from '../../db.js';
 import { activeCustodyOf, isHeld } from '../justice/operations.js';
 import { governorIs, reject, type GovResult } from './bills.js';
+import { ensureNpcInterests } from './interests.js';
 import { recomputeOfficeLock } from './officeLock.js';
 import { assignAssemblyPresident, promoteOfficeHolder } from './seed.js';
 import { governorNow } from './vote.js';
@@ -335,9 +336,10 @@ export async function dismissSecretary(
 
 /**
  * Posse de uma nomeação pendente (§4.4, job gov_appointment:<mandate_id>): o deputado entra em
- * licença, o suplente assume, o mandato de secretário vira `active`. Idempotente pelo status.
+ * licença, o suplente assume, o mandato de secretário vira `active`. Idempotente pelo status. Com a
+ * semente do mundo, os interesses de quem assumiu (e do suplente) são semeados ou revistos (R4, R5).
  */
-export async function takeOffice(client: PoolClient, mandateId: string, vt: Date): Promise<boolean> {
+export async function takeOffice(client: PoolClient, mandateId: string, vt: Date, worldSeed?: string): Promise<boolean> {
   const causedBy = `job:gov_appointment:${mandateId}`;
   const head = (await client.query<{ holder: string }>(`SELECT holder_citizen_id AS holder FROM mandates WHERE id = $1`, [mandateId])).rows[0];
   if (!head) return false;
@@ -351,6 +353,7 @@ export async function takeOffice(client: PoolClient, mandateId: string, vt: Date
   const title = (await client.query<{ title: string }>('SELECT title FROM offices WHERE code = $1', [m.office_code])).rows[0]!.title;
   await occupationFor(client, head.holder, title, vt, causedBy);
   await recomputeOfficeLock(client, head.holder);
+  if (worldSeed !== undefined) await ensureNpcInterests(client, worldSeed);
   return true;
 }
 
@@ -407,7 +410,7 @@ export type SuccessionReason = 'criminal_conviction' | 'impeachment' | 'death' |
  */
 export async function succeedGovernor(
   client: PoolClient,
-  input: { reason: SuccessionReason; at: Date; causedBy: string },
+  input: { reason: SuccessionReason; at: Date; causedBy: string; worldSeed?: string },
 ): Promise<{ successor: string; from: 'vice' | 'president' | 'deputy_party' | 'deputy_any'; mandate_id: string } | null> {
   const gov = (await client.query<MandateRow>(`SELECT ${MANDATE_COLUMNS} FROM mandates WHERE office_code = 'state.governor' AND status = 'active'`)).rows[0];
   if (!gov) return null;
@@ -456,5 +459,6 @@ export async function succeedGovernor(
   if (wasPresident) await assignAssemblyPresident(client, (prev.party_code ?? 'renova') as 'renova', input.causedBy, input.at);
   await occupationFor(client, prev.holder_citizen_id!, 'Governador', input.at, input.causedBy);
   await recomputeOfficeLock(client, prev.holder_citizen_id!);
+  if (input.worldSeed !== undefined) await ensureNpcInterests(client, input.worldSeed);
   return { successor: prev.holder_citizen_id!, from: pick.from, mandate_id: id };
 }

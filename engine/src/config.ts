@@ -236,7 +236,7 @@ export const configFields = z
     // Projetos de lei e votação (ADR 0011 §4): prazos em dias virtuais, pesos em milésimos.
     LW_GOV_VOTING_DAYS: z.coerce.number().int().min(1).max(60).default(2),
     LW_GOV_SANCTION_DAYS: z.coerce.number().int().min(1).max(60).default(2),
-    // JSON parcial sobre {"party":400,"gov":300,"base":300,"deal":250,"theta":100,"epsilon":20}.
+    // JSON parcial sobre {"party":400,"gov":300,"base":300,"interest":250,"deal":250,"theta":100,"epsilon":20}.
     LW_GOV_VOTE_WEIGHTS: z
       .string()
       .default('{}')
@@ -244,7 +244,7 @@ export const configFields = z
         try {
           return govVoteWeightsOverrideSchema.parse(JSON.parse(value));
         } catch {
-          ctx.addIssue({ code: 'custom', message: 'JSON de LW_GOV_VOTE_WEIGHTS inválido (party, gov, base, deal, theta, epsilon em milésimos inteiros)' });
+          ctx.addIssue({ code: 'custom', message: 'JSON de LW_GOV_VOTE_WEIGHTS inválido (party, gov, base, interest, deal, theta, epsilon em milésimos inteiros)' });
           return z.NEVER;
         }
       }),

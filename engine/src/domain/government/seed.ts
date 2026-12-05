@@ -6,6 +6,7 @@ import { ensureOwnerAccount } from '../ledger/index.js';
 import { promoteInTx, requestPromotion, seedPopulationMvp, worldVirtualTime } from '../population/index.js';
 import { applyBps, baseApproval, dhondt, opinionFiscalMilli, plurality, splitVotes, approvalOf, type FiscalSnapshot } from './math.js';
 import { recomputeOfficeLock } from './officeLock.js';
+import { ensureNpcInterests } from './interests.js';
 import { seedOppositionBills } from './bills.js';
 import {
   AREAS,
@@ -65,7 +66,7 @@ export const GOVERNOR_PARTY: PartyCode = 'renova';
 export const SEED_ELECTION_CODE = 'seed_election';
 
 /** Pesos padrão do voto (§4.3), em milésimos (a configuração vem de GovOptions.voteWeights). */
-export const VOTE_WEIGHTS = { party: 400, gov: 300, base: 300, deal: 250, theta: 100, epsilon: 20, offer_appoint: 250 } as const;
+export const VOTE_WEIGHTS = { party: 400, gov: 300, base: 300, interest: 250, deal: 250, theta: 100, epsilon: 20, offer_appoint: 250 } as const;
 
 /** Perfil de quem é promovido para um cargo: adulto de 35 a 64 anos, empregado, renda média ou alta. */
 const officeCellFilter = () => ({
@@ -258,6 +259,8 @@ export async function seedGovernment(pool: Pool, o: GovOptions): Promise<GovSeed
   await withTransaction(pool, async (client) => {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:seed'))`);
     await seedOppositionBills(client, o, await worldVirtualTime(client));
+    // Interesses dos personagens políticos (emenda 3): uma vez por pessoa, também em mundo já semeado.
+    await ensureNpcInterests(client, o.worldSeed);
   });
   return report;
 }

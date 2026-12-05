@@ -29,3 +29,5 @@ export * from './fame.js';
 export * from './press.js';
 export * from './principal.js';
 export * from './dashboard.js';
+export * from './interests.js';
+export * from './policyReactions.js';

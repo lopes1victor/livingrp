@@ -35,3 +35,37 @@ export interface PoliticsPort {
   facts(client: PoolClient, speakerId: string, objects: ReadonlyArray<SocialObject | undefined>): Promise<PoliticalFacts>;
   lobby(client: PoolClient, input: LobbyInput): Promise<LobbyOutcome>;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Medidas do governo nas relações (fonte `politics`, ADR 0010 §4.4; emenda 3 do ADR 0011)
+// ---------------------------------------------------------------------------------------------
+
+/** Lei em vigor, decreto, outra mudança fiscal (contingenciamento) ou veto. */
+export type PolicyMeasure = 'law' | 'decree' | 'fiscal' | 'veto';
+
+/** O que uma medida fez com os interesses de uma pessoa (o governo calcula; a relação aplica). */
+export interface PolicyReaction {
+  /** A causa da medida: `fiscal:<id>` ou `bill:<id>:vetoed` (vira o caused_by da entrada do par). */
+  cause: string;
+  measure: PolicyMeasure;
+  /** O personagem político (NPC individualizado e vivo) que sente. */
+  subject: string;
+  /** O governador em exercício a quem a medida é atribuída; null sem titular. */
+  object: string | null;
+  /** I da pessoa para a medida, em [−1000, 1000] (o veto já vem com o sinal trocado). */
+  impact: number;
+  /** Instante virtual da medida (a semana em que entra em vigor, ou o veto). */
+  at: Date;
+}
+
+export type PolicyEffect = 'benefit' | 'harm' | 'none' | 'no_object' | 'stale';
+
+export interface PolicyReactionsPort {
+  /**
+   * Reações das medidas ainda não registradas, até `limit` medidas já valendo em `at` (todos os
+   * sujeitos de cada uma). `causes` diz quantas medidas vieram.
+   */
+  pending(client: PoolClient, at: Date, limit: number): Promise<{ causes: number; reactions: PolicyReaction[] }>;
+  /** Registra o que cada sujeito sentiu (inclusive nada), na mesma transação da entrada do par. */
+  record(client: PoolClient, rows: ReadonlyArray<PolicyReaction & { effect: PolicyEffect }>): Promise<void>;
+}
