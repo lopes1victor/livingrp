@@ -8,6 +8,7 @@ import { silentLogger, type AgentLogger, type IntentParser } from './IntentParse
 import { CircuitBreaker } from './llm/CircuitBreaker.js';
 import { isReplyLlmEnabled, loadLlmEnv } from './llm/config.js';
 import { LlmIntentParser, type LlmMessagesClient } from './llm/LlmIntentParser.js';
+import { LlmOptionJudge } from './llm/LlmOptionJudge.js';
 import { RuleBasedIntentParser } from './rules/RuleBasedIntentParser.js';
 import type { ReplyTextComposer } from '../reply/compose.js';
 import { LlmReplyComposer } from '../reply/llm/LlmReplyComposer.js';
@@ -67,6 +68,17 @@ export function createIntentParser(opts: CreateIntentParserOptions): IntentParse
  */
 export function createLlmClient(env: NodeJS.ProcessEnv): LlmMessagesClient | undefined {
   return loadLlmEnv(env).enabled ? new Anthropic() : undefined;
+}
+
+/**
+ * Juiz da escolha da história por voz (voz no jogo): com o LLM ligado, um cliente e o orçamento, o
+ * LlmOptionJudge (mesmo modelo, orçamento purpose 'intent' e um disjuntor próprio); senão null (só
+ * as regras do src/voice/match.ts).
+ */
+export function createOptionJudge(opts: { env: NodeJS.ProcessEnv; log: { warn: (o: object, m: string) => void }; budget?: AiBudget; client?: LlmMessagesClient }): LlmOptionJudge | null {
+  const env = loadLlmEnv(opts.env);
+  if (!env.enabled || !opts.client || !opts.budget) return null;
+  return new LlmOptionJudge(opts.client, env.settings.llm, opts.budget, new CircuitBreaker(env.settings.breaker), opts.log);
 }
 
 export interface CreateReplyComposerOptions {

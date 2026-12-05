@@ -38,7 +38,7 @@ import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
-import { createIntentParser, createLlmClient, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createIntentParser, createLlmClient, createOptionJudge, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
@@ -319,7 +319,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   let voice: VoiceDeps | undefined;
   if (config.LW_VOICE_ENABLED) {
     if (await ensureVoiceSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) {
-      voice = createVoiceDeps(config, { pool, logger, env: process.env, budget: aiBudget, ...(llmClient ? { llmClient } : {}) });
+      voice = createVoiceDeps(config, { pool, logger, judge: createOptionJudge({ env: process.env, log: logger, budget: aiBudget, ...(llmClient ? { client: llmClient } : {}) }) });
       if (!config.LW_VOICE_PIPER_EXE) logger.warn('voz: sem LW_VOICE_PIPER_EXE; só falas pré-geradas ou em cache têm áudio');
     } else {
       logger.warn({ alert: 'voice.unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'voz: ponte sem a capacidade voice, desligada');

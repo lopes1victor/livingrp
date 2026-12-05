@@ -2,12 +2,8 @@ import { join, resolve } from 'node:path';
 import type { Logger } from 'pino';
 import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
-import type { AiBudget } from '../domain/agent/budget/AiBudget.js';
-import { CircuitBreaker } from '../domain/agent/parser/llm/CircuitBreaker.js';
-import { loadLlmEnv } from '../domain/agent/parser/llm/config.js';
-import type { LlmMessagesClient } from '../domain/agent/parser/llm/LlmIntentParser.js';
 import { VOICE_CAPABILITY, type VoiceDeps } from '../http/routes/bridge-voice.js';
-import { LlmOptionJudge } from './match.js';
+import type { OptionJudge } from './match.js';
 import { PiperPool, type PiperCommand } from './piper.js';
 import { VoiceService } from './tts.js';
 import type { Sex } from './voices.js';
@@ -72,20 +68,17 @@ export function createVoiceService(
   });
 }
 
-/** As dependências das rotas de voz (runtime). O juiz por LLM só existe com o LLM ligado. */
-export function createVoiceDeps(
-  config: VoiceConfig,
-  deps: { pool: Pool; logger: Logger; env: NodeJS.ProcessEnv; budget: AiBudget; llmClient?: LlmMessagesClient },
-): VoiceDeps {
+/**
+ * As dependências das rotas de voz (runtime). O juiz por LLM vem pronto da raiz de composição
+ * (createOptionJudge, só com o LLM ligado); sem ele, só as regras.
+ */
+export function createVoiceDeps(config: VoiceConfig, deps: { pool: Pool; logger: Logger; judge?: OptionJudge | null }): VoiceDeps {
   const tts = createVoiceService(config, { pool: deps.pool, logger: deps.logger });
   const stt = new WhisperClient({ url: config.LW_VOICE_WHISPER_URL, timeoutMs: config.LW_VOICE_WHISPER_TIMEOUT_MS });
-  const llm = loadLlmEnv(deps.env);
-  const judge =
-    llm.enabled && deps.llmClient ? new LlmOptionJudge(deps.llmClient, llm.settings.llm, deps.budget, new CircuitBreaker(llm.settings.breaker), deps.logger) : null;
   return {
     tts,
     stt,
-    judge,
+    judge: deps.judge ?? null,
     playerCitizenId: async (citizenid) => {
       const { rows } = await deps.pool.query<{ id: string }>(`SELECT id FROM citizens WHERE kind = 'player' AND qbox_citizenid = $1`, [citizenid]);
       return rows[0]?.id ?? null;
