@@ -118,3 +118,59 @@ describe('notícias: motor sem a rota', function()
         assert.are.equal('Sem resposta da redação. Tente de novo.', Feed.error_text(0))
     end)
 end)
+
+describe('notícias: vazamento do diretor', function()
+    it('o tipo leak entra na seção Política', function()
+        local item = Feed.item(article({ kind = 'leak', source = { kind = 'leak', ref = ID2 } }))
+        assert.are.equal('Política', item.section)
+    end)
+end)
+
+describe('notícias: pedido do cliente com número', function()
+    it('um pedido por vez; o prazo de um pedido antigo não destrava o novo', function()
+        local p = Feed.pending()
+        local first = Feed.pending_start(p)
+        assert.are.equal(1, first)
+        assert.is_nil(Feed.pending_start(p))
+        Feed.pending_done(p)
+        local second = Feed.pending_start(p)
+        assert.are.equal(2, second)
+        -- o prazo do primeiro vence com o segundo esperando: nada muda
+        assert.is_false(Feed.pending_expired(p, first))
+        assert.is_true(p.waiting)
+        -- o prazo do segundo destrava
+        assert.is_true(Feed.pending_expired(p, second))
+        assert.is_false(p.waiting)
+        assert.is_false(Feed.pending_expired(p, second))
+    end)
+
+    it('pedido barrado pelo limite tem resposta', function()
+        assert.are.equal('Aguarde um instante e tente de novo.', Feed.THROTTLED_TEXT)
+    end)
+end)
+
+describe('telas da NUI: uma por vez', function()
+    local Screens = require 'modules.screens'
+
+    it('abrir uma fecha a outra; fechar não mexe em quem já está fechada', function()
+        local s = Screens.new()
+        local state = { gov = false, news = false }
+        local closes = { gov = 0, news = 0 }
+        for _, name in ipairs({ 'gov', 'news' }) do
+            s:register(name, function() return state[name] end, function()
+                state[name] = false
+                closes[name] = closes[name] + 1
+            end)
+        end
+        assert.are.same({}, s:opening('gov'))
+        state.gov = true
+        assert.are.same({ 'gov' }, s:opening('news'))
+        state.news = true
+        assert.is_false(state.gov)
+        assert.are.same({ 'news' }, s:opening('gov'))
+        assert.are.same({ gov = 1, news = 1 }, closes)
+        -- reabrir a mesma tela não fecha nada
+        state.gov = true
+        assert.are.same({}, s:opening('gov'))
+    end)
+end)

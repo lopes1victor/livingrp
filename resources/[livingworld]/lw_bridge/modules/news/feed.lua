@@ -11,6 +11,8 @@ M.NAME_MAX = 60
 M.SERVER_RATE_MS = 2000   -- servidor: no máximo um pedido do feed por jogador a cada 2 s
 M.HTTP_TIMEOUT_MS = 5000
 M.HOLD_UNSUPPORTED_MS = 5 * 60 * 1000 -- 404/401: o motor está sem a rota; não pergunta por 5 min
+M.CLIENT_TIMEOUT_MS = 8000 -- cliente: sem resposta nesse tempo, destrava o botão
+M.THROTTLED_TEXT = 'Aguarde um instante e tente de novo.' -- pedido barrado pelo limite do servidor
 
 M.TONES = { favorable = true, neutral = true, critical = true }
 M.KIND_LABEL = {
@@ -18,6 +20,7 @@ M.KIND_LABEL = {
     decree = 'Decreto',
     freeze = 'Orçamento',
     crisis = 'Economia',
+    leak = 'Política',
     case = 'Polícia',
     arrest = 'Polícia',
 }
@@ -108,6 +111,38 @@ end
 function M.hold_for(status)
     if status == 404 or status == 401 then return M.HOLD_UNSUPPORTED_MS, true end
     return 0, false
+end
+
+---Pedido do cliente em andamento, com número: o prazo de um pedido antigo não destrava um novo.
+---@return table
+function M.pending()
+    return { n = 0, waiting = false }
+end
+
+---Começa um pedido; nil se já há um esperando resposta.
+---@param p table
+---@return integer?
+function M.pending_start(p)
+    if p.waiting then return nil end
+    p.n = p.n + 1
+    p.waiting = true
+    return p.n
+end
+
+---Chegou a resposta (página ou erro).
+---@param p table
+function M.pending_done(p)
+    p.waiting = false
+end
+
+---O prazo do pedido `id` venceu: true (e destrava) só se ele ainda é o pedido em andamento.
+---@param p table
+---@param id integer
+---@return boolean
+function M.pending_expired(p, id)
+    if not p.waiting or p.n ~= id then return false end
+    p.waiting = false
+    return true
 end
 
 ---Mensagem curta para o jogador quando o feed não veio.

@@ -743,7 +743,11 @@ export interface CrisisPenalty {
 }
 
 /** Gancho das penalidades do atraso (a parte seguinte do roteiro liga serviços, greve, etc.). */
-export type CrisisPenaltyHook = (client: PoolClient, ctx: { week: string; vt: Date; penalties: CrisisPenalty[] }) => Promise<Record<string, unknown> | void>;
+export type CrisisPenaltyHook = (
+  client: PoolClient,
+  /** `publicFacts`: a imprensa está ligada (LW_PRESS_FEED_ENABLED); sem ela, as matérias não pesam (ADR 0016 §2.5). */
+  ctx: { week: string; vt: Date; penalties: CrisisPenalty[]; publicFacts?: boolean },
+) => Promise<Record<string, unknown> | void>;
 
 /**
  * Efeito mínimo na aprovação, "entre servidores" (roteiro §10.1 item 1): com a folha atrasada 8 dias
@@ -764,9 +768,10 @@ export type CrisisPenaltyHook = (client: PoolClient, ctx: { week: string; vt: Da
  * Fatos públicos (ADR 0016 §2.5; ADR 0011 §7): soma às células o `approval_pts` das matérias da
  * imprensa com from_week < opinion_week ≤ W (a semana da última pesquisa da célula até esta), uma vez
  * por fato, e grava `public_facts`. Fora da crise não há pesquisa: o termo fica nas matérias e entra
- * na próxima que rodar.
+ * na próxima que rodar. Só com a imprensa ligada (`publicFacts`): com a flag desligada o termo não
+ * entra, e o que ficou pendente espera a flag voltar.
  */
-export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalties }) => {
+export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalties, publicFacts: pressOn = false }) => {
   const payroll = penalties.find((p) => p.kind === 'payroll_late');
   const tax = penalties.find((p) => p.kind === 'tax_change')?.points_by_band ?? null;
   const freeze = penalties.find((p) => p.kind === 'budget_freeze');
@@ -794,16 +799,18 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
   const freezeRecovering = !freeze;
   const freezeOwed = freezeRecovering ? await owing('freeze_owed') : 0;
   // Matérias com efeito ainda fora de qualquer pesquisa (depois da última, até W).
-  const publicFacts = Number(
-    (
-      await client.query<{ n: string }>(
-        `SELECT count(*) AS n FROM press_articles
-          WHERE approval_pts <> 0 AND opinion_week <= $1
-            AND opinion_week > coalesce((SELECT max(week) FROM opinion_snapshots WHERE week < $1), '')`,
-        [week],
-      )
-    ).rows[0]!.n,
-  );
+  const publicFacts = !pressOn
+    ? 0
+    : Number(
+        (
+          await client.query<{ n: string }>(
+            `SELECT count(*) AS n FROM press_articles
+              WHERE approval_pts <> 0 AND opinion_week <= $1
+                AND opinion_week > coalesce((SELECT max(week) FROM opinion_snapshots WHERE week < $1), '')`,
+            [week],
+          )
+        ).rows[0]!.n,
+      );
   if (points === 0 && !taxOn && owed === 0 && !freezeOn && freezeOwed === 0 && publicFacts === 0) return;
   const effect = (extra: Record<string, unknown>) => ({
     approval_points: -points,
@@ -841,7 +848,7 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
               CASE WHEN $8::boolean THEN least(1, fowed) ELSE 0 END AS fback,
               -- Fatos públicos da imprensa (ADR 0016 §2.5): uma vez por fato, entre a última pesquisa e W.
               (SELECT coalesce(sum(p.approval_pts), 0)::int FROM press_articles p
-                WHERE p.approval_pts <> 0 AND p.opinion_week > l.week AND p.opinion_week <= $1) AS pub
+                WHERE $9::boolean AND p.approval_pts <> 0 AND p.opinion_week > l.week AND p.opinion_week <= $1) AS pub
          FROM last l
      )
      INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
@@ -863,6 +870,7 @@ export const approvalPenalty: CrisisPenaltyHook = async (client, { week, penalti
       JSON.stringify(tax ?? {}),
       JSON.stringify(freezePts ?? {}),
       freezeRecovering,
+      pressOn,
     ],
   );
   return effect({ snapshots: r.rowCount ?? 0 });
@@ -938,6 +946,8 @@ export async function closeCrisisWeek(
     w: Week;
     vt: Date;
     cause: string;
+    /** A imprensa está ligada: as matérias com efeito entram na pesquisa (GovOptions.pressFeed). */
+    publicFacts?: boolean;
     treasury: string;
     revenue: number;
     spend: Record<Area, number>;
@@ -1090,7 +1100,7 @@ export async function closeCrisisWeek(
     };
   }
   // O gancho roda toda semana: sem penalidade, ainda pode devolver o que a folha atrasada tirou.
-  const effect = await hook(client, { week: w.period, vt, penalties: s.penalties });
+  const effect = await hook(client, { week: w.period, vt, penalties: s.penalties, publicFacts: ctx.publicFacts === true });
   if (effect) s.penalty_effect = effect;
   if (anyMilli(taxTotal)) {
     // Semana que já tinha pesquisa: nada foi gravado, o custo inteiro fica pendente (não se perde).

@@ -16,7 +16,7 @@ CREATE TABLE press_articles (
   -- Ordem de publicação (desempate do feed quando a hora virtual empata).
   seq                bigint GENERATED ALWAYS AS IDENTITY UNIQUE,
   outlet             text NOT NULL CHECK (outlet IN ('diario', 'mirante', 'voz')),
-  source_kind        text NOT NULL CHECK (source_kind IN ('bill', 'decree', 'freeze', 'crisis', 'case', 'arrest')),
+  source_kind        text NOT NULL CHECK (source_kind IN ('bill', 'decree', 'freeze', 'crisis', 'leak', 'case', 'arrest')),
   source_ref         text NOT NULL CHECK (source_ref ~ '^[A-Za-z0-9_.:-]{1,120}$'),
   fact_key           text NOT NULL CHECK (fact_key = source_kind || ':' || source_ref),
   headline           text NOT NULL CHECK (length(btrim(headline)) BETWEEN 1 AND 140),

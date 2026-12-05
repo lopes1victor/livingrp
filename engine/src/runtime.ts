@@ -425,6 +425,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     // linha de fiscal_params da crise continua valendo; desligar só o fechamento deixaria o custeio da
     // crise sem cheque especial, juros nem nota). Abaixo, alerta no boot.
     fiscalCrisis: config.LW_GOV_ENABLED && (config.LW_GOV_FISCAL_CRISIS || (await crisisSeeded(pool))),
+    pressFeed: config.LW_GOV_ENABLED && config.LW_PRESS_FEED_ENABLED,
   });
   // Estado quebrado (roteiro v1, §10.1): semeia uma vez o estado inicial da crise (idempotente).
   if (config.LW_GOV_FISCAL_CRISIS && !config.LW_GOV_ENABLED) {

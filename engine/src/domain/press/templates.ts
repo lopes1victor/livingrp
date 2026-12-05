@@ -5,21 +5,23 @@
  * gravada. Nome só de figura pública (o fato traz `publicName` apenas para titular de mandato); o
  * autor de uma ocorrência nunca chega aqui. O corpo é o mesmo nos três veículos (os fatos); a
  * manchete e a abertura mudam com a linha editorial, e o tom gravado vem da linha e do sentido do
- * fato (§2.3).
+ * fato (§2.3). Nenhum texto descreve um estado que pode mudar depois do fato (§2.4): o que a matéria
+ * diz vale para sempre ("chegou a 8 dias de atraso", nunca "está atrasada").
  */
+import { weekByPeriod } from '../economy/weeks.js';
 import { fmtBps, fmtMoney } from '../government/panel.js';
-import type { Area } from '../government/options.js';
+import { AREAS, type Area } from '../government/options.js';
 
 export const OUTLETS = ['diario', 'mirante', 'voz'] as const;
 export type Outlet = (typeof OUTLETS)[number];
 export type Line = 'neutral' | 'governista' | 'oposicao';
 export type Tone = 'favorable' | 'neutral' | 'critical';
 
-export const SOURCE_KINDS = ['bill', 'decree', 'freeze', 'crisis', 'case', 'arrest'] as const;
+export const SOURCE_KINDS = ['bill', 'decree', 'freeze', 'crisis', 'leak', 'case', 'arrest'] as const;
 export type SourceKind = (typeof SOURCE_KINDS)[number];
 
 /** Pauta de governo: o que os três veículos cobrem. Polícia (case, arrest): só o Diário. */
-const GOV_BEAT: readonly SourceKind[] = ['bill', 'decree', 'freeze', 'crisis'];
+const GOV_BEAT: readonly SourceKind[] = ['bill', 'decree', 'freeze', 'crisis', 'leak'];
 
 export const OUTLET_INFO: Record<Outlet, { name: string; line: Line; covers: readonly SourceKind[] }> = {
   diario: { name: 'Diário de San Andreas', line: 'neutral', covers: SOURCE_KINDS },
@@ -57,16 +59,27 @@ export type NewsFact =
   | (FactBase & { kind: 'bill'; status: 'passed' | 'rejected' | 'enacted' | 'vetoed'; number: number; title: string })
   | (FactBase & { kind: 'decree'; week: string })
   | (FactBase & { kind: 'freeze'; week: string; up: Array<{ area: Area; bps: number }>; down: Array<{ area: Area; from: number; to: number }> })
-  | (FactBase & { kind: 'crisis'; sub: 'broke'; firstWeek: string })
   | (FactBase & { kind: 'crisis'; sub: 'rating'; grade: string; outlook: string; prev: string | null })
   | (FactBase & { kind: 'crisis'; sub: 'bond'; principalCents: number; rateBpsWeek: number; grade: string })
   | (FactBase & { kind: 'crisis'; sub: 'payroll'; area: Area; week: string; amountCents: number; days: number })
+  | (FactBase & {
+      kind: 'leak';
+      /** O texto do ato (political_acts.text, ≤ 280): a fala pública de quem vazou. */
+      text: string;
+      /** Quem vazou: sempre titular de mandato (figura pública). */
+      actorName: string;
+      /** Cargo por extenso, em minúsculas e no gênero do cadastro. */
+      actorOffice: string;
+      /** O texto do ato fala da governadora. */
+      governorFemale: boolean;
+    })
   | (FactBase & { kind: 'case'; crime: string })
   | (FactBase & {
       kind: 'arrest';
       crime: string | null;
-      /** Nome e cargo só de titular de mandato ativo (figura pública); senão null. */
+      /** Nome só de titular de mandato ativo que é NPC (o jogador não tem nome no banco); senão null. */
       publicName: string | null;
+      /** Cargo de titular de mandato ativo (figura pública, NPC ou jogador); senão null. */
       office: string | null;
       /** Gênero da concordância ("preso"/"presa"); só vale para figura pública. */
       female: boolean;
@@ -94,6 +107,8 @@ function senseOf(f: NewsFact): Sense {
     case 'crisis':
       if (f.sub === 'rating') return f.prev !== null && GRADE_ORDER.indexOf(f.grade) > GRADE_ORDER.indexOf(f.prev) ? 'good' : f.prev === f.grade ? 'none' : 'bad';
       return 'bad';
+    case 'leak':
+      return 'bad';
     case 'case':
     case 'arrest':
       return f.kind === 'arrest' && f.governor ? 'bad' : 'none';
@@ -114,6 +129,15 @@ export function toneOf(line: Line, f: NewsFact): Tone {
 
 const join = (xs: string[]): string => (xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} e ${xs[xs.length - 1]}`);
 const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
+const p2 = (n: number) => String(n).padStart(2, '0');
+
+/** "semana de 18/01": a segunda-feira da semana ISO (o código da semana não vai para o jornal). */
+export function weekWords(period: string): string {
+  const start = weekByPeriod(period).start;
+  return `semana de ${p2(start.getUTCDate())}/${p2(start.getUTCMonth() + 1)}`;
+}
+
+const governorRef = (female: boolean) => (female ? 'a governadora' : 'o governador');
 
 /** Manchetes por tipo e linha. `n`, `g`, `o`: neutra, governista, oposição. */
 function headlines(f: NewsFact, region: string | null): { n: string; g: string; o: string } {
@@ -144,8 +168,6 @@ function headlines(f: NewsFact, region: string | null): { n: string; g: string; 
     }
     case 'crisis':
       switch (f.sub) {
-        case 'broke':
-          return { n: 'Estado entra em crise fiscal', g: 'Estado entra em crise fiscal', o: 'Estado quebra e entra em crise fiscal' };
         case 'rating': {
           const up = f.prev !== null && GRADE_ORDER.indexOf(f.grade) > GRADE_ORDER.indexOf(f.prev);
           const down = f.prev !== null && GRADE_ORDER.indexOf(f.grade) < GRADE_ORDER.indexOf(f.prev);
@@ -156,19 +178,25 @@ function headlines(f: NewsFact, region: string | null): { n: string; g: string; 
           return { n: `Estado emite título de ${fmtMoney(f.principalCents)}`, g: `Governo capta ${fmtMoney(f.principalCents)} no mercado`, o: `Estado se endivida em mais ${fmtMoney(f.principalCents)}` };
         case 'payroll':
           return {
-            n: `Salário de servidores da ${AREA_LABEL[f.area]} atrasa`,
-            g: `Governo ainda não pagou a folha da ${AREA_LABEL[f.area]}`,
-            o: `Servidores da ${AREA_LABEL[f.area]} seguem sem salário`,
+            n: `Salário de servidores públicos da ${AREA_LABEL[f.area]} atrasa`,
+            g: `Governo atrasa a folha da ${AREA_LABEL[f.area]}`,
+            o: `Servidores públicos da ${AREA_LABEL[f.area]} ficam sem salário`,
           };
       }
       break;
+    case 'leak': {
+      const who = `${cap(f.actorOffice)} ${f.actorName}`;
+      const gov = governorRef(f.governorFemale);
+      return { n: `${who} faz acusação em público contra ${gov}`, g: `${who} faz acusação contra ${gov}`, o: `${who} expõe ${gov} em público` };
+    }
     case 'case': {
       const h = `Polícia investiga ${CRIME_LABEL[f.crime] ?? 'crime'}${region ? ` em ${region}` : ''}`;
       return { n: h, g: h, o: h };
     }
     case 'arrest': {
-      const who = f.publicName ? `${f.office ? `${cap(f.office)} ` : ''}${f.publicName}` : 'Suspeito';
-      const h = `${who} é ${f.publicName && f.female ? 'presa' : 'preso'}${f.crime && CRIME_LABEL[f.crime] ? ` por ${CRIME_LABEL[f.crime]}` : ''}${region && !f.publicName ? ` em ${region}` : ''}`;
+      const figure = f.publicName !== null || f.office !== null;
+      const who = f.publicName ? `${f.office ? `${cap(f.office)} ` : ''}${f.publicName}` : f.office ? cap(f.office) : 'Suspeito';
+      const h = `${who} é ${figure && f.female ? 'presa' : 'preso'}${f.crime && CRIME_LABEL[f.crime] ? ` por ${CRIME_LABEL[f.crime]}` : ''}${region && !figure ? ` em ${region}` : ''}`;
       return { n: h, g: h, o: h };
     }
   }
@@ -182,53 +210,84 @@ function bodyOf(f: NewsFact, region: string | null): string {
       const pl = `O PL ${f.number}, "${f.title}",`;
       switch (f.status) {
         case 'passed':
-          return `${pl} foi aprovado pela Assembleia e segue para sanção ou veto do governo.`;
+          return `${pl} foi aprovado pela Assembleia e seguiu para sanção ou veto do governo.`;
         case 'rejected':
-          return `${pl} foi rejeitado pela Assembleia e vai para o arquivo.`;
+          return `${pl} foi rejeitado pela Assembleia e foi para o arquivo.`;
         case 'enacted':
-          return `${pl} virou lei e passa a valer.`;
+          return `${pl} virou lei.`;
         case 'vetoed':
           return `${pl} foi vetado pelo governo.`;
       }
       break;
     }
     case 'decree':
-      return `Um decreto do governo muda a divisão da verba entre Segurança, Saúde, Educação e Infraestrutura a partir da semana ${f.week}.`;
+      return `Um decreto do governo mudou a divisão da verba entre Segurança, Saúde, Educação e Infraestrutura a partir da ${weekWords(f.week)}.`;
     case 'freeze': {
       if (f.up.length > 0) {
         const list = join(f.up.map((u) => `${fmtBps(u.bps)} da ${AREA_LABEL[u.area]}`));
-        return `Decreto de contingenciamento segura ${list} a partir da semana ${f.week}. O dinheiro fica no tesouro.`;
+        return `Decreto de contingenciamento segurou ${list} a partir da ${weekWords(f.week)}. O dinheiro ficou no tesouro.`;
       }
       const list = join(f.down.map((d) => `da ${AREA_LABEL[d.area]} (de ${fmtBps(d.from)} para ${fmtBps(d.to)})`));
-      return `Decreto libera o gasto contingenciado ${list} a partir da semana ${f.week}.`;
+      return `Decreto liberou o gasto contingenciado ${list} a partir da ${weekWords(f.week)}.`;
     }
     case 'crisis':
       switch (f.sub) {
-        case 'broke':
-          return `O tesouro do estado entrou em crise fiscal na semana ${f.firstWeek}: há contas em atraso e o crédito ficou mais caro.`;
         case 'rating':
-          return `A nota de crédito do estado ${f.prev && f.prev !== f.grade ? `passou de ${f.prev} para ${f.grade}` : `está em ${f.grade}`}, com perspectiva ${OUTLOOK_LABEL[f.outlook] ?? f.outlook}.`;
+          return `A nota de crédito do estado ${f.prev && f.prev !== f.grade ? `passou de ${f.prev} para ${f.grade}` : `ficou em ${f.grade}`}, com perspectiva ${OUTLOOK_LABEL[f.outlook] ?? f.outlook}.`;
         case 'bond':
           return `O estado emitiu um título de ${fmtMoney(f.principalCents)} com nota ${f.grade} e juros de ${fmtBps(f.rateBpsWeek)} por semana.`;
         case 'payroll':
-          return `A folha da ${AREA_LABEL[f.area]} da semana ${f.week}, de ${fmtMoney(f.amountCents)}, está atrasada há ${f.days} dias.`;
+          return `A folha da ${AREA_LABEL[f.area]} da ${weekWords(f.week)}, de ${fmtMoney(f.amountCents)}, chegou a ${f.days} dias de atraso.`;
       }
       break;
+    case 'leak':
+      return f.text;
     case 'case':
-      return `A polícia abriu inquérito por ${CRIME_LABEL[f.crime] ?? 'crime'}${region ? ` em ${region}` : ''}. Ninguém foi indiciado até agora.`;
-    case 'arrest':
-      return f.publicName
-        ? `${f.publicName}${f.office ? `, ${f.office},` : ''} foi ${f.female ? 'presa' : 'preso'}${f.crime && CRIME_LABEL[f.crime] ? ` em operação policial por ${CRIME_LABEL[f.crime]}` : ' em operação policial'}.`
-        : `Um suspeito foi preso em operação policial${f.crime && CRIME_LABEL[f.crime] ? ` por ${CRIME_LABEL[f.crime]}` : ''}${region ? ` em ${region}` : ''}. O nome não foi divulgado.`;
+      return `A polícia abriu inquérito por ${CRIME_LABEL[f.crime] ?? 'crime'}${region ? ` em ${region}` : ''}.`;
+    case 'arrest': {
+      const why = f.crime && CRIME_LABEL[f.crime] ? ` em operação policial por ${CRIME_LABEL[f.crime]}` : ' em operação policial';
+      if (f.publicName) return `${f.publicName}${f.office ? `, ${f.office},` : ''} foi ${f.female ? 'presa' : 'preso'}${why}.`;
+      if (f.office) return `${f.female ? 'A' : 'O'} ${f.office} foi ${f.female ? 'presa' : 'preso'}${why}.`;
+      return `Um suspeito foi preso em operação policial${f.crime && CRIME_LABEL[f.crime] ? ` por ${CRIME_LABEL[f.crime]}` : ''}${region ? ` em ${region}` : ''}. O nome não foi divulgado.`;
+    }
   }
   throw new Error(`fato sem template: ${factKey(f)}`);
 }
 
-/** A abertura da linha editorial antes do corpo (só quando o tom não é neutro). */
-const OPENING: Record<Exclude<Tone, 'neutral'>, Record<'governista' | 'oposicao', string>> = {
-  favorable: { governista: 'Mais uma medida do governo. ', oposicao: '' },
-  critical: { governista: '', oposicao: 'Mais uma conta para o cidadão. ' },
-};
+/**
+ * A abertura da linha editorial antes do corpo (só quando o tom não é neutro), pelo que o fato é:
+ * corte não é liberação, veto não é decreto (§2.3). Vazio quando nenhuma abertura combina.
+ */
+function openingOf(f: NewsFact, line: 'governista' | 'oposicao', tone: Exclude<Tone, 'neutral'>): string {
+  if (line === 'governista') {
+    if (tone !== 'favorable') return '';
+    switch (f.kind) {
+      case 'freeze':
+        return f.up.length > 0 ? 'Responsabilidade com o caixa. ' : 'Mais uma medida do governo. ';
+      case 'bill':
+        return f.status === 'vetoed' ? 'O governo cumpriu o seu papel. ' : 'Mais uma medida do governo. ';
+      case 'decree':
+        return 'Mais uma medida do governo. ';
+      case 'crisis':
+        return f.sub === 'rating' ? 'Boa notícia para as contas do estado. ' : '';
+      default:
+        return '';
+    }
+  }
+  if (tone !== 'critical') return '';
+  switch (f.kind) {
+    case 'freeze':
+      return f.up.length > 0 ? 'Mais uma conta para o cidadão. ' : 'Depois do corte, o recuo. ';
+    case 'bill':
+      return f.status === 'vetoed' ? 'O governo contra a Assembleia. ' : '';
+    case 'decree':
+      return 'De novo, sem passar pela Assembleia. ';
+    case 'crisis':
+      return 'Mais uma conta para o cidadão. ';
+    default:
+      return '';
+  }
+}
 
 /** A matéria do fato no veículo. `regionName` é o nome público da região do fato (ou null). */
 export function renderArticle(f: NewsFact, outlet: Outlet, regionName: string | null): Article {
@@ -236,7 +295,7 @@ export function renderArticle(f: NewsFact, outlet: Outlet, regionName: string | 
   const tone = toneOf(info.line, f);
   const h = headlines(f, regionName);
   const headline = info.line === 'governista' ? h.g : info.line === 'oposicao' ? h.o : h.n;
-  const opening = tone !== 'neutral' && info.line !== 'neutral' ? OPENING[tone][info.line] : '';
+  const opening = tone !== 'neutral' && info.line !== 'neutral' ? openingOf(f, info.line, tone) : '';
   return { headline: clip(headline, 140), body: clip(`${opening}${bodyOf(f, regionName)}`, 700), tone };
 }
 
@@ -247,3 +306,53 @@ function clip(s: string, max: number): string {
 
 /** O veículo cobre esse tipo de fato? */
 export const covers = (outlet: Outlet, f: Pick<NewsFact, 'kind'>): boolean => OUTLET_INFO[outlet].covers.includes(f.kind);
+
+/**
+ * Um fato de cada forma, com toda área e todo crime (a superfície do IMM-01): o teste de imersão
+ * passa todas as matérias de todos os veículos pela guarda. Datas e valores fixos.
+ */
+export function sampleFacts(): NewsFact[] {
+  const at = new Date('2027-01-12T08:00:00.000Z');
+  const b = { at, region: null };
+  const out: NewsFact[] = [];
+  for (const status of ['passed', 'rejected', 'enacted', 'vetoed'] as const) out.push({ ...b, kind: 'bill', ref: `b:${status}`, status, number: 7, title: 'Taxa da orla' });
+  out.push({ ...b, kind: 'decree', ref: 'd1', week: '2027-W03' });
+  for (const area of AREAS) {
+    out.push({ ...b, kind: 'freeze', ref: `fu.${area}`, week: '2027-W03', up: [{ area, bps: 1500 }], down: [] });
+    out.push({ ...b, kind: 'freeze', ref: `fd.${area}`, week: '2027-W03', up: [], down: [{ area, from: 1500, to: 0 }] });
+    out.push({ ...b, kind: 'crisis', sub: 'payroll', ref: `payroll.${area}.2027-W01`, area, week: '2027-W01', amountCents: 1_234_500, days: 8 });
+  }
+  out.push({ ...b, kind: 'freeze', ref: 'fu.all', week: '2027-W03', up: AREAS.map((area) => ({ area, bps: 1000 })), down: [] });
+  for (const [grade, prev] of [['C', 'B-'], ['B', 'B-'], ['B-', 'B-'], ['B-', null]] as const) {
+    out.push({ ...b, kind: 'crisis', sub: 'rating', ref: `rating.${grade}.${prev}`, grade, outlook: 'negative', prev });
+  }
+  out.push({ ...b, kind: 'crisis', sub: 'bond', ref: 'bond.s1', principalCents: 500_000_000, rateBpsWeek: 45, grade: 'B-' });
+  for (const female of [false, true]) {
+    out.push({
+      ...b,
+      kind: 'leak',
+      ref: `leak.${female}`,
+      text: `Deputado estadual Rui Prado contou em público que ${governorRef(female)} ofereceu dinheiro por um favor do cargo.`,
+      actorName: 'Rui Prado',
+      actorOffice: 'deputado estadual',
+      governorFemale: female,
+    });
+  }
+  for (const crime of [...Object.keys(CRIME_LABEL), 'unknown']) {
+    out.push({ ...b, region: 'los_santos', kind: 'case', ref: `case.${crime}`, crime });
+    out.push({ ...b, region: 'los_santos', kind: 'arrest', ref: `op.${crime}`, crime, publicName: null, office: null, female: false, governor: false });
+    out.push({ ...b, kind: 'arrest', ref: `opg.${crime}`, crime, publicName: 'Ana Souza', office: 'governadora', female: true, governor: true });
+    out.push({ ...b, kind: 'arrest', ref: `opp.${crime}`, crime, publicName: null, office: 'governador', female: false, governor: true });
+  }
+  return out;
+}
+
+/** Todas as manchetes e corpos de `sampleFacts` em todos os veículos que cobrem o fato. */
+export function allArticleTexts(): string[] {
+  return sampleFacts().flatMap((f) =>
+    OUTLETS.filter((o) => covers(o, f)).flatMap((o) => {
+      const a = renderArticle(f, o, f.region ? 'Los Santos' : null);
+      return [a.headline, a.body];
+    }),
+  );
+}

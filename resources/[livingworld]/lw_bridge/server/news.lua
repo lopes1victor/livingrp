@@ -21,7 +21,11 @@ function M.start(deps)
         if not enabled then return end
         if not deps.get_citizenid(src) then return end
         local now = GetGameTimer()
-        if not throttle:allow(src, now) then return end
+        if not throttle:allow(src, now) then
+            -- Barrado pelo limite: responde, para o cliente não esperar o prazo dele.
+            TriggerClientEvent('lw_bridge:news:error', src, Feed.THROTTLED_TEXT)
+            return
+        end
         if now < hold_all then
             TriggerClientEvent('lw_bridge:news:error', src, Feed.error_text(404))
             return

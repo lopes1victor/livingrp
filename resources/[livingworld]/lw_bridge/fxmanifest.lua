@@ -55,6 +55,8 @@ files {
     'modules/gov/menu.lua',
     'modules/physical/roadnode.lua', -- flags de nó de estrada (client/physical/main.lua)
     'modules/gov/view.lua',
+    'modules/screens.lua', -- uma tela da NUI por vez (client/gov.lua, client/news.lua)
+    'modules/news/feed.lua', -- pedido do feed com número (client/news.lua)
     'modules/talk/expression.lua',
     'modules/talk/recognition.lua',
     'modules/physical/guard.lua', -- segurança a pé ao lado do governador (client/physical/main.lua)

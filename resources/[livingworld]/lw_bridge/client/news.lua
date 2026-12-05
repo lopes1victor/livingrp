@@ -3,10 +3,13 @@
 -- notícias" pede a seguinte. A tela é a NUI do próprio lw_bridge, num script separado do painel do
 -- governo (html/news.js, mensagens lw_news:*). O cliente não fala com o motor e não manda nada além do
 -- pedido da página (o servidor saneia o feed em modules/news/feed.lua).
--- Convar replicada: lw_press_feed_enabled (0; `setr`).
+-- Convar replicada: lw_press_feed_enabled (0; `setr`); com ela desligada, o /noticias nem existe.
+-- Uma tela por vez (modules/screens.lua): abrir as notícias fecha o painel do governo, e vice-versa.
+local Feed = require 'modules.news.feed'
+
 local ready = false   -- o news.js avisou que carregou
 local open = false
-local waiting = false -- pediu uma página e ainda não chegou
+local pending = Feed.pending() -- a página pedida e ainda não chegada (com número)
 
 local function enabled()
     return GetConvarInt('lw_press_feed_enabled', 0) == 1
@@ -14,25 +17,28 @@ end
 
 local function release()
     open = false
-    waiting = false
+    Feed.pending_done(pending)
     SetNuiFocus(false, false)
     SendNUIMessage({ type = 'lw_news:close' })
 end
 
+LwScreens = LwScreens or require('modules.screens').new()
+LwScreens:register('news', function() return open end, release)
+
 local function fetch(before)
-    if waiting then return end
-    waiting = true
+    local id = Feed.pending_start(pending)
+    if not id then return end
     TriggerServerEvent('lw_bridge:news:fetch', before)
-    -- Sem resposta em 8 s (servidor parado, pedido barrado pelo limite): destrava o botão.
-    SetTimeout(8000, function()
-        if waiting then
-            waiting = false
-            if open then SendNUIMessage({ type = 'lw_news:error', text = 'Sem resposta da redação. Tente de novo.' }) end
+    -- Sem resposta no prazo (servidor parado): destrava o botão. Só vale para ESTE pedido.
+    SetTimeout(Feed.CLIENT_TIMEOUT_MS, function()
+        if Feed.pending_expired(pending, id) and open then
+            SendNUIMessage({ type = 'lw_news:error', text = 'Sem resposta da redação. Tente de novo.' })
         end
     end)
 end
 
 local function show(msg)
+    if not open then LwScreens:opening('news') end
     SendNUIMessage(msg)
     if not open then
         open = true
@@ -41,7 +47,7 @@ local function show(msg)
 end
 
 RegisterNetEvent('lw_bridge:news:feed', function(feed)
-    waiting = false
+    Feed.pending_done(pending)
     if type(feed) ~= 'table' or type(feed.items) ~= 'table' then return end
     if feed.append and not open then return end -- fechou antes de a página seguinte chegar
     if not ready then
@@ -52,7 +58,7 @@ RegisterNetEvent('lw_bridge:news:feed', function(feed)
 end)
 
 RegisterNetEvent('lw_bridge:news:error', function(text)
-    waiting = false
+    Feed.pending_done(pending)
     if type(text) ~= 'string' then return end
     if open then
         SendNUIMessage({ type = 'lw_news:error', text = text })
@@ -81,11 +87,8 @@ AddEventHandler('onResourceStop', function(name)
     if name == GetCurrentResourceName() and open then SetNuiFocus(false, false) end
 end)
 
-RegisterCommand('noticias', function()
-    if not enabled() then
-        lib.notify({ title = 'Notícias', description = 'As notícias não estão disponíveis neste servidor.', type = 'error' })
-        return
-    end
-    fetch(nil)
-end, false)
-RegisterKeyMapping('noticias', 'Abrir as notícias', 'keyboard', '')
+-- Só com a convar ligada: desligada, nenhum comando novo (zero diferença para o servidor).
+if enabled() then
+    RegisterCommand('noticias', function() fetch(nil) end, false)
+    RegisterKeyMapping('noticias', 'Abrir as notícias', 'keyboard', '')
+end

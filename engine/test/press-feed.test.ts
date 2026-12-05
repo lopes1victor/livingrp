@@ -2,7 +2,9 @@
 // e pelo sentido do fato, e nenhum nome de quem não é figura pública. No banco: um fato vira uma matéria
 // por veículo que o cobre, o mais antigo primeiro; teto por hora real; janela de 48 h virtuais; nada do
 // seed; idempotente; a prisão do governador leva o efeito na pesquisa uma vez (public_facts), e as
-// outras matérias levam 0. Rota: feed paginado, 401 sem token, 404 sem a capacidade.
+// outras matérias levam 0; o fato com efeito sai primeiro e, se vencer sem matéria, vira alerta.
+// Vazamento do diretor (POL_LEAK e segredo) vira matéria; a traição de voto não. Rota: feed paginado,
+// 401 sem token, 404 sem a capacidade.
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { pino } from 'pino';
@@ -12,8 +14,8 @@ import { approvalPenalty } from '../src/domain/government/crisis.js';
 import { bindPlayerGovernor, govOptions, seedGovernment } from '../src/domain/government/index.js';
 import { ensureJusticeRules } from '../src/domain/justice/repository.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
-import { approvalPtsOf, ensurePressFeedSupport, listArticles, PressFeed } from '../src/domain/press/feed.js';
-import { OUTLET_INFO, renderArticle, toneOf, type NewsFact } from '../src/domain/press/templates.js';
+import { approvalPtsOf, ensurePressFeedSupport, listArticles, PressFeed, pressQueue } from '../src/domain/press/feed.js';
+import { factKey, OUTLET_INFO, renderArticle, toneOf, weekWords, type NewsFact } from '../src/domain/press/templates.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { buildApp } from '../src/http/app.js';
@@ -48,7 +50,7 @@ describe('templates da imprensa (puros)', () => {
     const v = renderArticle(f, 'voz', null);
     expect(d.headline).toBe('Governo contingencia gasto de Saúde');
     expect(v.headline).toBe('Governo corta verba de Saúde');
-    expect(d.body).toBe('Decreto de contingenciamento segura 15,00% da Saúde a partir da semana 2027-W03. O dinheiro fica no tesouro.');
+    expect(d.body).toBe('Decreto de contingenciamento segurou 15,00% da Saúde a partir da semana de 18/01. O dinheiro ficou no tesouro.');
     expect(m.body.endsWith(d.body)).toBe(true);
     expect(v.body.endsWith(d.body)).toBe(true);
     expect([d.tone, m.tone, v.tone]).toEqual(['neutral', 'favorable', 'critical']);
@@ -70,7 +72,7 @@ describe('templates da imprensa (puros)', () => {
     const c: NewsFact = { ...base, region: 'los_santos', kind: 'case', ref: 'case1', crime: 'assault' };
     expect(renderArticle(c, 'diario', 'Los Santos')).toEqual({
       headline: 'Polícia investiga agressão em Los Santos',
-      body: 'A polícia abriu inquérito por agressão em Los Santos. Ninguém foi indiciado até agora.',
+      body: 'A polícia abriu inquérito por agressão em Los Santos.',
       tone: 'neutral',
     });
     expect(OUTLET_INFO.mirante.covers).not.toContain('case');
@@ -83,7 +85,6 @@ describe('templates da imprensa (puros)', () => {
       { ...base, kind: 'bill', ref: 'b:e', status: 'enacted', number: 3, title: 'Lei' },
       { ...base, kind: 'decree', ref: 'ev2', week: '2027-W04' },
       { ...base, kind: 'freeze', ref: 'ev3', week: '2027-W04', up: [], down: [{ area: 'security', from: 2000, to: 0 }] },
-      { ...base, kind: 'crisis', sub: 'broke', ref: 'broke', firstWeek: '2027-W02' },
       { ...base, kind: 'crisis', sub: 'bond', ref: 'bond.s1', principalCents: 500_000_000, rateBpsWeek: 45, grade: 'B-' },
       { ...base, kind: 'crisis', sub: 'payroll', ref: 'payroll.health.2027-W01', area: 'health', week: '2027-W01', amountCents: 1_234_500, days: 8 },
     ];
@@ -95,7 +96,45 @@ describe('templates da imprensa (puros)', () => {
         expect(a.body.length).toBeLessThanOrEqual(700);
       }
     }
-    expect(renderArticle(facts[6]!, 'diario', null).body).toBe('A folha da Saúde da semana 2027-W01, de $ 12.345, está atrasada há 8 dias.');
+    expect(renderArticle(facts[5]!, 'diario', null).body).toBe('A folha da Saúde da semana de 04/01, de $ 12.345, chegou a 8 dias de atraso.');
+    expect(renderArticle(facts[5]!, 'diario', null).headline).toBe('Salário de servidores públicos da Saúde atrasa');
+    expect(weekWords('2027-W01')).toBe('semana de 04/01');
+  });
+
+  it('vazamento: o texto do ato como corpo, quem vazou pelo nome e cargo; os três veículos cobrem', () => {
+    const text = 'Deputada estadual Lia Cruz contou em público que a governadora ofereceu dinheiro por um favor do cargo.';
+    const f: NewsFact = { ...base, kind: 'leak', ref: 'act1', text, actorName: 'Lia Cruz', actorOffice: 'deputada estadual', governorFemale: true };
+    const [d, m, v] = (['diario', 'mirante', 'voz'] as const).map((o) => renderArticle(f, o, null));
+    expect(d).toEqual({ headline: 'Deputada estadual Lia Cruz faz acusação em público contra a governadora', body: text, tone: 'neutral' });
+    expect([m!.tone, v!.tone]).toEqual(['neutral', 'critical']);
+    expect(v!.body).toBe(text);
+    expect(approvalPtsOf(f)).toBe(0);
+    expect(OUTLET_INFO.mirante.covers).toContain('leak');
+  });
+
+  it('a abertura da oposição combina com o fato (corte, liberação, veto)', () => {
+    const cut: NewsFact = { ...base, kind: 'freeze', ref: 'c', week: '2027-W03', up: [{ area: 'health', bps: 1500 }], down: [] };
+    const free: NewsFact = { ...base, kind: 'freeze', ref: 'f', week: '2027-W03', up: [], down: [{ area: 'health', from: 1500, to: 0 }] };
+    const veto: NewsFact = { ...base, kind: 'bill', ref: 'b:vetoed', status: 'vetoed', number: 7, title: 'Taxa da orla' };
+    expect(renderArticle(cut, 'voz', null).body.startsWith('Mais uma conta para o cidadão. ')).toBe(true);
+    expect(renderArticle(free, 'voz', null).body.startsWith('Depois do corte, o recuo. ')).toBe(true);
+    expect(renderArticle(veto, 'voz', null).body.startsWith('O governo contra a Assembleia. ')).toBe(true);
+    expect(renderArticle(veto, 'voz', null).body).not.toContain('conta para o cidadão');
+  });
+
+  it('a fila: o fato com efeito primeiro, depois a primeira matéria de cada fato, depois o resto', () => {
+    const old: NewsFact = { ...base, at: new Date(AT.getTime() - 3_600_000), kind: 'decree', ref: 'd0', week: '2027-W03' };
+    const seen: NewsFact = { ...base, at: new Date(AT.getTime() - 7_200_000), kind: 'decree', ref: 'd9', week: '2027-W03' };
+    const gov: NewsFact = { ...base, kind: 'arrest', ref: 'op9', crime: 'homicide', publicName: 'Ana Souza', office: 'governadora', female: true, governor: true };
+    const q = pressQueue([seen, old, gov], new Set([`diario|${factKey(seen)}`]), new Set([factKey(seen)]));
+    expect(q.map((x) => `${x.outlet}|${factKey(x.fact)}`)).toEqual([
+      'diario|arrest:op9',
+      'diario|decree:d0',
+      'mirante|decree:d9',
+      'voz|decree:d9',
+      'mirante|decree:d0',
+      'voz|decree:d0',
+    ]);
   });
 });
 
@@ -210,7 +249,7 @@ describe('gerador de matérias (no banco)', () => {
     expect(await articles()).toEqual([]);
   });
 
-  it('fato do governo: uma matéria por veículo, o mais antigo primeiro, com teto por hora real', async () => {
+  it('fato do governo: uma matéria por veículo, a primeira de cada fato antes das outras, com teto por hora real', async () => {
     const b = await pass(3);
     const ev = randomUUID();
     await pool.query(
@@ -224,12 +263,12 @@ describe('gerador de matérias (no banco)', () => {
     let a = await articles();
     expect(a.map((x) => `${x.outlet}|${x.fact_key}`)).toEqual([
       `diario|bill:${b.id}:passed`,
+      `diario|freeze:${ev}`,
       `mirante|bill:${b.id}:passed`,
       `voz|bill:${b.id}:passed`,
-      `diario|freeze:${ev}`,
     ]);
     expect(a[0]!.headline).toBe(`Assembleia aprova o PL ${b.number}`);
-    expect(a[0]!.body).toBe(`O PL ${b.number}, "${b.title}", foi aprovado pela Assembleia e segue para sanção ou veto do governo.`);
+    expect(a[0]!.body).toBe(`O PL ${b.number}, "${b.title}", foi aprovado pela Assembleia e seguiu para sanção ou veto do governo.`);
     expect(a.every((x) => x.approval_pts === 0 && x.opinion_week === null)).toBe(true);
     realNow += 2 * HOUR;
     expect(await step()).not.toBeNull();
@@ -257,24 +296,29 @@ describe('gerador de matérias (no banco)', () => {
     for (let i = 0; i < 4; i++) expect(await step()).not.toBeNull();
     expect(await step()).toBeNull();
     const a = (await articles()).slice(6);
+    // A prisão do governador leva efeito: sai primeiro, mesmo sendo a mais nova.
     expect(a.map((x) => `${x.outlet}|${x.fact_key}`)).toEqual([
+      `diario|arrest:${gov.op}`,
       `diario|case:${anon.caseId}`,
       `diario|arrest:${anon.op}`,
       `diario|case:${gov.caseId}`,
-      `diario|arrest:${gov.op}`,
     ]);
-    expect(a[0]).toMatchObject({ headline: 'Polícia investiga roubo em Sandy Shores', region_code: 'sandy_shores', approval_pts: 0 });
-    expect(a[1]).toMatchObject({ headline: 'Suspeito é preso por roubo em Sandy Shores', approval_pts: 0 });
+    expect(a[1]).toMatchObject({ headline: 'Polícia investiga roubo em Sandy Shores', region_code: 'sandy_shores', approval_pts: 0 });
+    expect(a[2]).toMatchObject({ headline: 'Suspeito é preso por roubo em Sandy Shores', approval_pts: 0 });
     for (const x of a) expect(`${x.headline} ${x.body}`).not.toContain(npc.last_name);
     // o caso do governador não diz o suspeito; a prisão diz, porque ele é figura pública
-    expect(`${a[2]!.headline} ${a[2]!.body}`).not.toContain('Teste');
-    expect(a[3]!.headline).toMatch(/^Governador .+ é preso por homicídio$/);
-    expect(a[3]).toMatchObject({ approval_pts: -5, opinion_week: '2027-W02', tone: 'neutral' });
+    expect(`${a[3]!.headline} ${a[3]!.body}`).not.toContain('Teste');
+    // O governador é jogador: o cargo, sem nome (o banco não guarda o nome do personagem).
+    expect(a[0]).toMatchObject({ headline: 'Governador é preso por homicídio', body: 'O governador foi preso em operação policial por homicídio.' });
+    expect(a[0]).toMatchObject({ approval_pts: -5, opinion_week: '2027-W02', tone: 'neutral' });
   });
 
   it('a pesquisa soma public_facts uma vez só', async () => {
     const before = (await pool.query<{ approval: number }>(`SELECT approval FROM opinion_snapshots WHERE week = '2027-W01' ORDER BY region_code, income_band`)).rows;
-    const r = await withTransaction(pool, (c) => approvalPenalty(c, { week: '2027-W02', vt: PLAY_VT, penalties: [] }));
+    // Imprensa desligada (a flag): o termo não entra, e nada é gravado.
+    expect(await withTransaction(pool, (c) => approvalPenalty(c, { week: '2027-W02', vt: PLAY_VT, penalties: [] }))).toBeUndefined();
+    expect((await pool.query(`SELECT 1 FROM opinion_snapshots WHERE week = '2027-W02'`)).rows).toEqual([]);
+    const r = await withTransaction(pool, (c) => approvalPenalty(c, { week: '2027-W02', vt: PLAY_VT, penalties: [], publicFacts: true }));
     expect(r).toMatchObject({ public_facts_articles: 1, snapshots: before.length });
     const now = (await pool.query<{ approval: number; inputs: { public_facts?: number } }>(
       `SELECT approval, inputs FROM opinion_snapshots WHERE week = '2027-W02' ORDER BY region_code, income_band`,
@@ -282,7 +326,9 @@ describe('gerador de matérias (no banco)', () => {
     expect(now.map((x) => x.approval)).toEqual(before.map((x) => Math.max(-100, x.approval - 5)));
     expect(now.every((x) => x.inputs.public_facts === -5)).toBe(true);
     // a semana seguinte não conta de novo: sem penalidade e sem matéria nova, nada a gravar
-    expect(await withTransaction(pool, (c) => approvalPenalty(c, { week: '2027-W03', vt: new Date(PLAY_VT.getTime() + 7 * 24 * HOUR), penalties: [] }))).toBeUndefined();
+    expect(
+      await withTransaction(pool, (c) => approvalPenalty(c, { week: '2027-W03', vt: new Date(PLAY_VT.getTime() + 7 * 24 * HOUR), penalties: [], publicFacts: true })),
+    ).toBeUndefined();
   });
 });
 
@@ -317,7 +363,8 @@ describe('feed da imprensa (rota)', () => {
     const b1 = p1.json() as { articles: Array<{ id: string; outlet_name: string; source: { kind: string; ref: string } }>; next: string };
     expect(b1.articles.map((x) => x.id)).toEqual(all.articles.slice(0, 4).map((x) => x.id));
     expect(b1.articles[0]!.outlet_name).toBe('Diário de San Andreas');
-    expect(b1.articles[0]!.source.kind).toBe('arrest');
+    // a última publicada: o caso do governador (a prisão dele saiu primeiro, pelo efeito)
+    expect(b1.articles[0]!.source.kind).toBe('case');
     const p2 = await app.inject({ method: 'GET', url: `/v1/bridge/news?limit=4&before=${b1.next}`, headers: auth });
     expect((p2.json() as { articles: Array<{ id: string }> }).articles.map((x) => x.id)).toEqual(all.articles.slice(4, 8).map((x) => x.id));
     expect((await app.inject({ method: 'GET', url: '/v1/bridge/news' })).statusCode).toBe(401);
@@ -329,5 +376,77 @@ describe('feed da imprensa (rota)', () => {
   it('as matérias são só acréscimo', async () => {
     await expect(pool.query(`UPDATE press_articles SET headline = 'x'`)).rejects.toThrow();
     await expect(pool.query('DELETE FROM press_articles')).rejects.toThrow();
+  });
+});
+
+/** Um ato do diretor político, com a avaliação que ele exige. */
+async function politicalAct(actor: string, kind: 'POL_LEAK' | 'POL_BETRAY', params: Record<string, unknown>, text: string, hoursAgo: number): Promise<string> {
+  await pool.query(`INSERT INTO dir_rules_versions (version, config_hash, config) VALUES (99, 'test-press', '{}'::jsonb) ON CONFLICT DO NOTHING`);
+  await pool.query(`INSERT INTO political_triggers (source_key, kind, virtual_time, caused_by) VALUES ('act:test-press', 'act', $1, 'test:press') ON CONFLICT DO NOTHING`, [ago(hoursAgo)]);
+  const trig = (await pool.query<{ seq: string }>(`SELECT seq FROM political_triggers WHERE source_key = 'act:test-press'`)).rows[0]!.seq;
+  const ev = await pool.query<{ seq: string }>(
+    `INSERT INTO political_evaluations (idempotency_key, citizen_id, trigger_seq, inputs, options, h, y, net, level, result, virtual_time, caused_by, rules_version)
+     VALUES ($1, $2, $3, '{}'::jsonb, '[]'::jsonb, 0, 0, 0, 1, 'act', $4, 'test:press', 99) RETURNING seq`,
+    [`test:press:eval:${randomUUID()}`, actor, trig, ago(hoursAgo)],
+  );
+  const id = randomUUID();
+  await pool.query(
+    `INSERT INTO political_acts (id, idempotency_key, evaluation_seq, actor_citizen_id, kind, stance, tier, option, text, chosen_by, virtual_time, caused_by)
+     VALUES ($1, $2, $3, $4, $5, 'hostile', 'low', $6, $7, 'rules', $8, 'test:press')`,
+    [id, `test:press:act:${id}`, ev.rows[0]!.seq, actor, kind, JSON.stringify({ kind, params }), text, ago(hoursAgo)],
+  );
+  return id;
+}
+
+describe('vazamento do diretor e alertas (no banco)', () => {
+  it('POL_LEAK e segredo viram matéria nos três veículos, com efeito 0; traição de voto não; texto barrado não sai', async () => {
+    realNow += 2 * HOUR;
+    const dep = (
+      await pool.query<{ id: string; first_name: string; last_name: string; sex: 'f' | 'm' | null }>(
+        `SELECT c.id::text, c.first_name, c.last_name, c.sex FROM mandates m JOIN offices o ON o.code = m.office_code JOIN citizens c ON c.id = m.holder_citizen_id
+          WHERE o.kind = 'deputy' AND m.status = 'active' ORDER BY c.id LIMIT 1`,
+      )
+    ).rows[0]!;
+    const name = `${dep.first_name} ${dep.last_name}`.trim();
+    const office = dep.sex === 'f' ? 'Deputada estadual' : 'Deputado estadual';
+    const leakText = `${office} ${name} contou em público que o governador ofereceu dinheiro por um favor do cargo.`;
+    const secretText = `${office} ${name} contou em público que o governador pediu para prender alguém sem base.`;
+    const leak = await politicalAct(dep.id, 'POL_LEAK', { fact: 'bribe' }, leakText, 0.5);
+    const secret = await politicalAct(dep.id, 'POL_BETRAY', { variant: 'secret', fact: 'pressure_arrest' }, secretText, 0.4);
+    const vote = await politicalAct(dep.id, 'POL_BETRAY', { variant: 'vote', position: 'no' }, `${office} ${name} rompeu o acordo com o governador de votar sim no PL 1.`, 0.3);
+    const bad = await politicalAct(dep.id, 'POL_LEAK', { fact: 'threat' }, `${office} ${name} contou em público que o governador é um NPC.`, 0.2);
+    for (let i = 0; i < 4; i++) expect(await step()).not.toBeNull();
+    realNow += 2 * HOUR;
+    expect(await step()).not.toBeNull();
+    expect(await step()).not.toBeNull();
+    expect(await step()).toBeNull();
+    const a = (await articles()).filter((x) => x.fact_key.startsWith('leak:'));
+    expect(a.map((x) => `${x.outlet}|${x.fact_key}`)).toEqual([
+      `diario|leak:${leak}`,
+      `diario|leak:${secret}`,
+      `mirante|leak:${leak}`,
+      `voz|leak:${leak}`,
+      `mirante|leak:${secret}`,
+      `voz|leak:${secret}`,
+    ]);
+    expect(a[0]).toMatchObject({ headline: `${office} ${name} faz acusação em público contra o governador`, body: leakText, tone: 'neutral', approval_pts: 0, opinion_week: null });
+    expect(a[4]).toMatchObject({ body: secretText, tone: 'neutral' });
+    expect(a[5]).toMatchObject({ body: secretText, tone: 'critical' });
+    expect(a.every((x) => x.approval_pts === 0)).toBe(true);
+    expect(a.some((x) => x.fact_key === `leak:${vote}`)).toBe(false);
+    expect(a.some((x) => x.fact_key === `leak:${bad}`)).toBe(false);
+    const rejected = (await pool.query<{ detail: { fact_key: string; outlet: string } }>(`SELECT detail FROM system_alerts WHERE kind = 'press.article_rejected'`)).rows;
+    expect(rejected.length).toBeGreaterThan(0);
+    expect(rejected.every((r) => r.detail.fact_key === `leak:${bad}`)).toBe(true);
+    expect(new Set(rejected.map((r) => r.detail.outlet)).size).toBe(rejected.length);
+  });
+
+  it('fato com efeito que vence sem matéria: alerta press.fact_expired, uma vez', async () => {
+    const old = await arrest(governorId, 'corruption', 60, { x: -200, y: -800, region: 'los_santos' });
+    await step();
+    await step();
+    const rows = (await pool.query<{ detail: { fact_key: string; approval_pts: number } }>(`SELECT detail FROM system_alerts WHERE kind = 'press.fact_expired'`)).rows;
+    expect(rows.map((r) => r.detail)).toEqual([expect.objectContaining({ fact_key: `arrest:${old.op}`, approval_pts: -3 })]);
+    expect((await articles()).some((x) => x.fact_key === `arrest:${old.op}`)).toBe(false);
   });
 });

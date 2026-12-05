@@ -72,13 +72,8 @@ export async function newsFacts(client: Db, since: Date, until: Date, deps: Fact
     out.push({ kind: 'freeze', ref: f.event_id, at, region: null, week: f.valid_from_week, up, down });
   }
 
-  // Crise fiscal: quebra, nota, título e folha atrasada.
-  const broke = await client.query<{ first_week: string; at: Date }>(
-    `SELECT first_week, virtual_time AS at FROM gov_fiscal_crisis WHERE virtual_time BETWEEN $1 AND $2 AND NOT starts_with(caused_by, 'seed:')`,
-    [since, until],
-  );
-  for (const r of broke.rows) out.push({ kind: 'crisis', sub: 'broke', ref: 'broke', at: new Date(r.at), region: null, firstWeek: r.first_week });
-
+  // Crise fiscal: nota, título e folha atrasada. A quebra em si (gov_fiscal_crisis) não é notícia: ela
+  // só nasce do seed (o mundo já começa quebrado, ADR 0016 §2.2).
   const ratings = await client.query<{ review_no: number; grade: string; outlook: string; at: Date; prev: string | null }>(
     `SELECT r.review_no, r.grade, r.outlook, r.virtual_time AS at,
             (SELECT p.grade FROM gov_credit_ratings p WHERE p.review_no < r.review_no ORDER BY p.review_no DESC LIMIT 1) AS prev
@@ -123,6 +118,38 @@ export async function newsFacts(client: Db, since: Date, until: Date, deps: Fact
     });
   }
 
+  // Vazamento do diretor político (ADR 0015 §6.1): o POL_LEAK e o segredo contado pelo POL_BETRAY
+  // (variant 'secret'), com o texto do ato, que já é a fala pública de quem vazou. A traição de um
+  // acordo de voto não entra: o acordo era privado. Quem vazou é titular de mandato (figura pública);
+  // sem mandato, o fato fica de fora.
+  const leaks = await client.query<{ id: string; at: Date; text: string; first_name: string; last_name: string; sex: 'f' | 'm' | null; office_kind: string | null }>(
+    `SELECT a.id::text, a.virtual_time AS at, a.text, c.first_name, c.last_name, c.sex, m.kind AS office_kind
+       FROM political_acts a
+       JOIN citizens c ON c.id = a.actor_citizen_id
+       LEFT JOIN LATERAL (
+         SELECT f.kind FROM mandates md JOIN offices f ON f.code = md.office_code
+          WHERE md.holder_citizen_id = a.actor_citizen_id AND md.status IN ('active', 'on_leave')
+          ORDER BY md.started_virtual DESC NULLS LAST LIMIT 1
+       ) m ON true
+      WHERE (a.kind = 'POL_LEAK' OR (a.kind = 'POL_BETRAY' AND a.option->'params'->>'variant' = 'secret'))
+        AND a.text IS NOT NULL AND a.virtual_time BETWEEN $1 AND $2 AND NOT starts_with(a.caused_by, 'seed:')`,
+    [since, until],
+  );
+  for (const r of leaks.rows) {
+    const office = r.office_kind ? OFFICE_LABEL[r.office_kind]?.[r.sex === 'f' ? 1 : 0] : undefined;
+    if (!office) continue;
+    out.push({
+      kind: 'leak',
+      ref: r.id,
+      at: new Date(r.at),
+      region: null,
+      text: r.text,
+      actorName: `${r.first_name} ${r.last_name}`.trim(),
+      actorOffice: office,
+      governorFemale: /\ba governadora\b/i.test(r.text),
+    });
+  }
+
   // Caso aberto: o crime e a região, nunca o suspeito.
   const cases = await client.query<{ id: string; crime: string; at: Date; x: number; y: number }>(
     `SELECT c.id::text, c.crime, c.opened_at_virtual AS at, i.x, i.y
@@ -143,10 +170,11 @@ export async function newsFacts(client: Db, since: Date, until: Date, deps: Fact
     first_name: string;
     last_name: string;
     sex: 'f' | 'm' | null;
+    citizen_kind: 'npc' | 'player';
     office_kind: string | null;
   }>(
     `SELECT a.operation_id::text AS op, a.arrested_at_virtual AS at, o.region,
-            coalesce(lc.crime, lc2.crime) AS crime, c.first_name, c.last_name, c.sex,
+            coalesce(lc.crime, lc2.crime) AS crime, c.first_name, c.last_name, c.sex, c.kind AS citizen_kind,
             m.kind AS office_kind
        FROM custody_arrests a
        JOIN police_operations o ON o.id = a.operation_id
@@ -162,6 +190,7 @@ export async function newsFacts(client: Db, since: Date, until: Date, deps: Fact
       WHERE a.arrested_at_virtual BETWEEN $1 AND $2 AND NOT starts_with(a.caused_by, 'seed:')`,
     [since, until],
   );
+  // O jogador não tem nome no banco (só o genérico, por privacidade): a matéria diz o cargo, sem nome.
   for (const r of arrests.rows) {
     const figure = r.office_kind !== null;
     const female = r.sex === 'f';
@@ -171,7 +200,7 @@ export async function newsFacts(client: Db, since: Date, until: Date, deps: Fact
       at: new Date(r.at),
       region: regionOk(r.region),
       crime: r.crime,
-      publicName: figure ? `${r.first_name} ${r.last_name}`.trim() : null,
+      publicName: figure && r.citizen_kind === 'npc' ? `${r.first_name} ${r.last_name}`.trim() : null,
       office: figure ? (OFFICE_LABEL[r.office_kind!]?.[female ? 1 : 0] ?? null) : null,
       female,
       governor: r.office_kind === 'governor',

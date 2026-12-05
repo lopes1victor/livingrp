@@ -1,9 +1,12 @@
 /**
  * Imprensa (ADR 0016 §2.4, §2.5, §2.6): o gerador de matérias (tick rápido) e a leitura do feed.
  *
- * Uma passada publica no máximo uma matéria: o fato mais antigo da janela (PRESS_FEED_WINDOW_H horas
- * virtuais) com o primeiro veículo que o cobre e ainda não o publicou. Teto de `maxPerHour` matérias
- * por hora REAL (published_at), somando os veículos. Idempotente por UNIQUE (outlet, fact_key).
+ * Uma passada publica no máximo uma matéria, da janela de PRESS_FEED_WINDOW_H horas virtuais, nesta
+ * ordem (§2.4): o fato com efeito na pesquisa ainda sem matéria; depois a primeira matéria de cada
+ * fato; depois as dos outros veículos; em cada grupo, o mais antigo primeiro. Teto de `maxPerHour`
+ * matérias por hora REAL (published_at), somando os veículos. Idempotente por UNIQUE (outlet, fact_key).
+ * Um fato com efeito que sai da janela sem matéria grava o alerta press.fact_expired (uma vez), e uma
+ * matéria que a guarda de imersão reprova não sai (alerta press.article_rejected, uma vez).
  *
  * Efeito na aprovação (fatos_publicos, §2.5): só a primeira matéria do fato o leva, e nesta fatia só a
  * prisão do titular do mandato de governador (−5 por crime grave, −3 pelos outros). Todo outro fato
@@ -12,6 +15,7 @@
 import type { Logger } from 'pino';
 import type { TickRegistry } from '../../clock/scheduler.js';
 import type { PoolClient } from '../../db.js';
+import { checkImmersion } from '../agent/reply/ImmersionGuard.js';
 import { isolated } from '../government/proactive.js';
 import { DEFAULT_JUSTICE_RULES } from '../justice/rules.js';
 import { newsFacts, opinionWeekOf, type FactDeps } from './facts.js';
@@ -26,6 +30,8 @@ export const DEFAULT_PRESS_MAX_PER_HOUR = 6;
 export const GOVERNOR_ARREST_PTS = { grave: -5, other: -3 } as const;
 
 const HOUR_MS = 3_600_000;
+/** Quanto depois da janela ainda se procura fato com efeito que saiu sem matéria (o alerta). */
+export const PRESS_EXPIRY_LOOKBACK_H = 24;
 
 export interface PressFeedConfig {
   enabled: boolean;
@@ -49,6 +55,34 @@ export interface Published {
   approval_pts: number;
 }
 
+/**
+ * A fila da passada (§2.4): os pares (fato, veículo) ainda sem matéria. Primeiro o fato com efeito
+ * na pesquisa e sem matéria; depois a primeira matéria de cada fato; depois as outras. Em cada grupo,
+ * o fato mais antigo primeiro (a ordem de `facts`), e os veículos na ordem de OUTLETS.
+ */
+export function pressQueue(facts: readonly NewsFact[], have: ReadonlySet<string>, started: ReadonlySet<string>): Array<{ fact: NewsFact; outlet: Outlet }> {
+  const pairs: Array<{ fact: NewsFact; outlet: Outlet; rank: number; i: number }> = [];
+  for (const fact of facts) {
+    const key = factKey(fact);
+    const open = OUTLETS.filter((o) => covers(o, fact) && !have.has(`${o}|${key}`));
+    open.forEach((outlet, n) => {
+      const rank = n > 0 || started.has(key) ? 2 : approvalPtsOf(fact) !== 0 ? 0 : 1;
+      pairs.push({ fact, outlet, rank, i: pairs.length });
+    });
+  }
+  return pairs.sort((a, b) => a.rank - b.rank || a.i - b.i).map(({ fact, outlet }) => ({ fact, outlet }));
+}
+
+/** Alerta que grava uma vez por fato (e veículo): o tick roda a cada minuto. */
+async function alertOnce(client: Db, kind: string, causedBy: string, detail: { fact_key: string; outlet?: string } & Record<string, unknown>): Promise<void> {
+  await client.query(
+    `INSERT INTO system_alerts (kind, severity, caused_by, detail)
+     SELECT $1, 'warning', $2, $3::jsonb
+      WHERE NOT EXISTS (SELECT 1 FROM system_alerts WHERE kind = $1 AND detail->>'fact_key' = $4 AND coalesce(detail->>'outlet', '') = $5)`,
+    [kind, causedBy, JSON.stringify(detail), detail.fact_key, detail.outlet ?? ''],
+  );
+}
+
 /** O efeito do fato na pesquisa, se ele levar algum (§2.5). */
 export function approvalPtsOf(f: NewsFact): number {
   if (f.kind !== 'arrest' || !f.governor) return 0;
@@ -63,29 +97,43 @@ export class PressFeed {
     if (!this.deps.cfg.enabled) return null;
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('press:feed'))`);
     const now = (this.deps.now ?? (() => new Date()))();
-    const recent = await client.query<{ n: string }>('SELECT count(*) AS n FROM press_articles WHERE published_at > $1', [new Date(now.getTime() - HOUR_MS)]);
-    if (Number(recent.rows[0]!.n) >= this.deps.cfg.maxPerHour) return null;
-    const facts = await newsFacts(client, new Date(vt.getTime() - PRESS_FEED_WINDOW_H * HOUR_MS), vt, this.deps);
-    if (facts.length === 0) return null;
-    const keys = facts.map(factKey);
-    const done = await client.query<{ outlet: Outlet; fact_key: string }>('SELECT outlet, fact_key FROM press_articles WHERE fact_key = ANY($1::text[])', [keys]);
+    const windowStart = new Date(vt.getTime() - PRESS_FEED_WINDOW_H * HOUR_MS);
+    const all = await newsFacts(client, new Date(windowStart.getTime() - PRESS_EXPIRY_LOOKBACK_H * HOUR_MS), vt, this.deps);
+    if (all.length === 0) return null;
+    const done = await client.query<{ outlet: Outlet; fact_key: string }>('SELECT outlet, fact_key FROM press_articles WHERE fact_key = ANY($1::text[])', [all.map(factKey)]);
     const have = new Set(done.rows.map((r) => `${r.outlet}|${r.fact_key}`));
     const started = new Set(done.rows.map((r) => r.fact_key));
-    let pick: { fact: NewsFact; outlet: Outlet } | null = null;
-    for (const fact of facts) {
-      const outlet = OUTLETS.find((o) => covers(o, fact) && !have.has(`${o}|${factKey(fact)}`));
-      if (outlet) {
-        pick = { fact, outlet };
-        break;
+    // Fato com efeito que saiu da janela sem nenhuma matéria: não some calado.
+    for (const f of all) {
+      if (f.at >= windowStart || started.has(factKey(f)) || approvalPtsOf(f) === 0) continue;
+      await alertOnce(client, 'press.fact_expired', causedBy, { fact_key: factKey(f), event_virtual: f.at.toISOString(), approval_pts: approvalPtsOf(f) });
+    }
+    const recent = await client.query<{ n: string }>('SELECT count(*) AS n FROM press_articles WHERE published_at > $1', [new Date(now.getTime() - HOUR_MS)]);
+    if (Number(recent.rows[0]!.n) >= this.deps.cfg.maxPerHour) return null;
+    const candidates = pressQueue(
+      all.filter((f) => f.at >= windowStart),
+      have,
+      started,
+    );
+    let pick: { fact: NewsFact; outlet: Outlet; art: ReturnType<typeof renderArticle> } | null = null;
+    const regionNames = new Map<string, string | null>();
+    for (const { fact, outlet } of candidates) {
+      if (fact.region && !regionNames.has(fact.region)) {
+        regionNames.set(fact.region, (await client.query<{ name: string }>('SELECT name FROM regions WHERE code = $1', [fact.region])).rows[0]?.name ?? null);
       }
+      const art = renderArticle(fact, outlet, fact.region ? (regionNames.get(fact.region) ?? null) : null);
+      // Título de projeto e texto do vazamento vêm do banco: a matéria passa pela guarda antes de sair.
+      const bad = [...checkImmersion(art.headline, 'output'), ...checkImmersion(art.body, 'output')];
+      if (bad.length > 0) {
+        await alertOnce(client, 'press.article_rejected', causedBy, { fact_key: factKey(fact), outlet, terms: bad.map((v) => v.term) });
+        continue;
+      }
+      pick = { fact, outlet, art };
+      break;
     }
     if (!pick) return null;
-    const { fact, outlet } = pick;
+    const { fact, outlet, art } = pick;
     const key = factKey(fact);
-    const regionName = fact.region
-      ? ((await client.query<{ name: string }>('SELECT name FROM regions WHERE code = $1', [fact.region])).rows[0]?.name ?? null)
-      : null;
-    const art = renderArticle(fact, outlet, regionName);
     // O efeito é do fato: só a primeira matéria dele o leva.
     const pts = started.has(key) ? 0 : approvalPtsOf(fact);
     const ins = await client.query<{ id: string }>(

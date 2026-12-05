@@ -111,6 +111,11 @@ export interface GovOptions {
    * área (bps do gasto da área pela lei vigente) o governador pode congelar.
    */
   freezeMaxBps: number;
+  /**
+   * Imprensa ligada (LW_PRESS_FEED_ENABLED com LW_GOV_ENABLED, ADR 0016 §2.5): só com ela as matérias
+   * com efeito (`approval_pts`) entram na pesquisa.
+   */
+  pressFeed: boolean;
 }
 
 export const DEFAULT_GOV_OPTIONS: GovOptions = {
@@ -132,6 +137,7 @@ export const DEFAULT_GOV_OPTIONS: GovOptions = {
   commitmentDeadlineH: 72,
   fiscalCrisis: false,
   freezeMaxBps: 3000,
+  pressFeed: false,
 };
 
 export function govOptions(over: Partial<GovOptions> = {}): GovOptions {
