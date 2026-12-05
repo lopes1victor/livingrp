@@ -96,7 +96,7 @@ Três veículos fixos no código, com a mesma lista no CHECK:
   - `id`, veículo e nome do veículo, linha, `tone`, manchete, corpo, tipo, região;
   - hora virtual da publicação;
   - a fonte (`source_kind`, `source_ref`).
-- **Paginação:** `before` é o `id` da última matéria recebida. A ordem é `(published_virtual, id)` decrescente, e `limit` vai até 30.
+- **Paginação:** `before` é o `id` da última matéria recebida. A ordem é `(published_virtual, seq)` decrescente (`seq` é a ordem de publicação), e `limit` vai até 30.
 - **Ponte:**
   - `/noticias` (tecla configurável) pede o feed ao servidor;
   - o servidor busca no motor e manda ao cliente uma lista saneada (`modules/news/feed.lua`, lógica pura);
@@ -117,7 +117,7 @@ Três veículos fixos no código, com a mesma lista no CHECK:
   - `event_virtual`, `published_virtual` e `published_at` (real);
   - `approval_pts` (−10..10; diferente de 0 só com `opinion_week`), `opinion_week`, `caused_by`.
 - **Índices:**
-  - `(published_virtual DESC, id DESC)` para o feed;
+  - `(published_virtual DESC, seq DESC)` para o feed;
   - `published_at` para o teto;
   - `opinion_week` parcial (onde `approval_pts <> 0`) para a pesquisa.
 - Não mexe em CHECK de ninguém e não insere NPC.

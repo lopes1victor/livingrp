@@ -313,6 +313,17 @@ export const configFields = z
       .transform((v) => v === 'true' || v === '1'),
     // Segundos reais mínimos entre dois pedidos de declaração da repórter ao governador.
     LW_GOV_PRESS_INTERVAL_S: z.coerce.number().int().min(60).max(86_400).default(600),
+    // Imprensa com matérias (F5-09, ADR 0016): três veículos publicam matérias de template a partir de
+    // fatos gravados (projeto, decreto, contingenciamento, crise, caso, prisão), com teto por hora real;
+    // a prisão do governador entra na pesquisa (fatos_publicos). A tela de Notícias da ponte lê
+    // GET /v1/bridge/news, que exige `press_feed` em LW_BRIDGE_CAPABILITIES. DESLIGADO por padrão;
+    // exige LW_GOV_ENABLED.
+    LW_PRESS_FEED_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Matérias por hora REAL, somando os veículos.
+    LW_PRESS_MAX_PER_HOUR: z.coerce.number().int().min(1).max(60).default(6),
     LW_GOV_ESCORT_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')

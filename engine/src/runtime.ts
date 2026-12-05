@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
 import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
+import { ensurePressFeedSupport, PressFeed } from './domain/press/feed.js';
 import { ensureSeedDialogues } from './domain/ambient/seed.js';
 import type { AmbientDeps } from './domain/ambient/talk.js';
 import { configurePopulation } from './domain/population/config.js';
@@ -296,6 +297,16 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     await ensureSeedDialogues(pool);
     ambient = { pool, regionOf, virtualNow: () => clock.peek(pool) };
   }
+  // Imprensa com matérias (LW_PRESS_FEED_ENABLED, desligada por padrão; ADR 0016): o gerador roda com a
+  // flag (as matérias e o efeito na pesquisa são do mundo); a rota do feed só com `press_feed` na ponte.
+  let news: true | undefined;
+  if (config.LW_PRESS_FEED_ENABLED && !config.LW_GOV_ENABLED) {
+    logger.warn('imprensa: LW_PRESS_FEED_ENABLED exige LW_GOV_ENABLED; desligada');
+  } else if (config.LW_PRESS_FEED_ENABLED) {
+    new PressFeed({ cfg: { enabled: true, maxPerHour: config.LW_PRESS_MAX_PER_HOUR }, logger, regionOf }).register(tickRegistry);
+    if (await ensurePressFeedSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID())) news = true;
+    else logger.warn({ alert: 'press.feed_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'imprensa: ponte sem a capacidade press_feed, sem a rota do feed');
+  }
   // Reconhecimento do governador na rua (LW_STREET_RECOGNITION_ENABLED, desligado por padrão): a ponte
   // pergunta, o motor decide pela aprovação da região e grava street.recognition. Sem a capacidade
   // `recognition` na ponte, as rotas não existem e o boot grava gov.recognition_unsupported.
@@ -558,6 +569,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     metrics,
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
     ...(recognition ? { recognition } : {}),
+    ...(news ? { news } : {}),
     ...(ambient ? { ambient } : {}),
     // Residência oficial do governador (GET /v1/bridge/residence): só com o governo ligado.
     ...(config.LW_GOV_ENABLED && config.LW_GOV_RESIDENCE_ENABLED ? { residence: { prologueEnabled: config.LW_STORY_PROLOGUE_ENABLED && config.LW_BRIDGE_CAPABILITIES.includes('story') } } : {}),
