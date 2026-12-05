@@ -9,7 +9,7 @@ import {
   type CohortWageOverride,
   type EscortRulesInput,
 } from '../domain/government/index.js';
-import { generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
+import { configurePopulation, generateIndividuals, REGIONS, seedPopulationMvp, worldVirtualTime } from '../domain/population/index.js';
 import { seedJusticeFacilities } from '../domain/justice/facilities.js';
 import { seedPolicePatrol, type PatrolRuleInput } from '../domain/police/index.js';
 import { seedCarlos } from './carlos.js';
@@ -49,6 +49,8 @@ type Log = Pick<Logger, 'info'>;
 const silent: Log = { info: () => undefined };
 
 export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = silent): Promise<void> {
+  // A promoção (o eleito e o secretariado do seed) lê a semente da configuração da população.
+  configurePopulation({ seed: o.popSeed ?? 'mvp' });
   logger.info(await seedCarlos(pool), 'seed do Carlos concluído');
   logger.info(await seedSlicePlaces(pool), 'lugares do slice e apelidos semeados');
   if (o.justiceTriggerRadiusM !== undefined) {
