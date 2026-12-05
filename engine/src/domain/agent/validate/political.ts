@@ -35,6 +35,12 @@ export function alignmentOf(action: PoliticalIntent['action'], interest: number)
   return 0;
 }
 
+/**
+ * A partir daqui o pedido vai claramente a favor do interesse dela: mesmo com a relação ruim, ela age
+ * pelo próprio interesse (condiciona ou pede algo em troca), mas nunca se compromete de graça.
+ */
+export const FAVOR_ALIGNMENT = 300;
+
 /** Conjunto de respostas válidas e o motivo de uma recusa (vazio = fora do alcance do cargo). */
 export interface PoliticalSetup {
   options: PoliticalOption[];
@@ -49,7 +55,9 @@ export interface PoliticalSetup {
  *  - deputado: compromete-se só quando a conta do voto (função S, com o pedido) fecha; fora da base,
  *    só com ela fechando e relação que não é ruim;
  *  - secretário e vice: com relação boa podem se comprometer a articular, encaminhar ou condicionar;
- *    neutra, comprometer-se só a favor do interesse dela; ruim, recusar ou pedir algo em troca.
+ *    neutra, comprometer-se só a favor do interesse dela; ruim, recusar ou pedir algo em troca;
+ *  - relação ruim com o pedido a favor do interesse dela (FAVOR_ALIGNMENT): condicionar ou pedir algo
+ *    em troca, sem recusa e sem compromisso de graça (o deputado de fora da base ainda pode recusar).
  * Recusa entra quando a relação é ruim ou o pedido vai contra o interesse dela.
  */
 export function politicalOptions(
@@ -67,14 +75,17 @@ export function politicalOptions(
   const align = alignmentOf(action, stance?.interest ?? 0);
   const set = new Set<PoliticalOption>();
   let why: Why = regard === 'bad' ? 'relation' : 'interest';
+  const badButFavors = regard === 'bad' && align >= FAVOR_ALIGNMENT;
   if (role === 'deputy') {
     const voteBound = VOTE_ACTIONS.has(action) && Boolean(bill);
     const canCommit = !voteBound || stance?.vote_ok !== false;
     if (civic.bloc !== 'base') {
       set.add('refuse').add('ask_return');
-      if (regard !== 'bad') set.add('condition');
+      if (regard !== 'bad' || badButFavors) set.add('condition');
       if (regard !== 'bad' && voteBound && stance?.vote_ok === true) set.add('commit');
       why = regard === 'bad' ? 'relation' : 'opposition';
+    } else if (badButFavors) {
+      set.add('condition').add('ask_return');
     } else if (regard === 'bad') {
       set.add('refuse').add('ask_return');
     } else {
@@ -84,6 +95,8 @@ export function politicalOptions(
       if (!canCommit || align <= -300) set.add('refuse');
       if (!canCommit) why = 'vote';
     }
+  } else if (badButFavors) {
+    set.add('condition').add('ask_return');
   } else if (regard === 'bad') {
     set.add('refuse').add('ask_return');
   } else {
@@ -98,6 +111,24 @@ export function politicalOptions(
 }
 
 const REGARD_VALUE = { good: 1, neutral: 0, bad: -1 } as const;
+
+/** Atos da própria mensagem que pesam contra quem pede (a relação de antes não sabe deles). */
+const HOSTILE_ACTS: ReadonlySet<string> = new Set(['insult', 'threat']);
+
+/**
+ * A relação que vale para o pedido político, com os atos DESTA mensagem: quem ofende ao pedir não é
+ * atendido como antes. Ameaça, ou ofensa forte (intensidade 2 ou mais), deixa a relação ruim; ofensa
+ * leve desce um degrau (boa → neutra → ruim). Elogio não sobe nada (não compra o pedido). Puro.
+ */
+export function regardAfterMessage(
+  regard: NonNullable<CivicSelf['regard']>,
+  acts: ReadonlyArray<{ act: string; intensity: number }>,
+): NonNullable<CivicSelf['regard']> {
+  const hostile = acts.filter((a) => HOSTILE_ACTS.has(a.act));
+  if (hostile.length === 0) return regard;
+  if (hostile.some((a) => a.act === 'threat' || a.intensity >= 2)) return 'bad';
+  return regard === 'good' ? 'neutral' : 'bad';
+}
 
 /**
  * Escore determinístico de uma opção (maior vence; empate segue a ordem de POLITICAL_OPTIONS). Pesa a
@@ -180,6 +211,7 @@ export function politicalVerdict(
     ...(bill ? { bill_number: bill.number, bill_title: bill.title } : it.bill?.number !== undefined ? { bill_number: it.bill.number } : {}),
     ...(!bill && it.bill?.theme ? { bill_theme: it.bill.theme } : {}),
     ...(more.length > 0 ? { more_bills: more } : {}),
+    ...(stance?.left_out?.length ? { left_out_bills: stance.left_out } : {}),
   };
   const setup = politicalOptions(it.action, civic, stance, req.governor === true, bill);
   const chosen = choosePoliticalOption(setup, it.action, civic, stance, ri.political?.choice);

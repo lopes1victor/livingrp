@@ -10,7 +10,9 @@
 import { randomUUID } from 'node:crypto';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_MEMORY_CONTEXT, readMemorySnippets } from '../src/agent/ContextAssembler.js';
 import { AgentService } from '../src/agent/DecisionCommitter.js';
+import { resolveBills } from '../src/agent/IntentResolver.js';
 import { AgentTurnWorker } from '../src/agent/TurnWorker.js';
 import { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
@@ -37,6 +39,9 @@ import { RuleBasedIntentParser } from '../src/domain/agent/parser/rules/RuleBase
 import { renderReplyPrompt } from '../src/domain/agent/reply/llm/prompt.js';
 import { bindPlayerGovernor, ensureAdvisorPhones, GovernmentPolitics, govOptions, seedGovernment } from '../src/domain/government/index.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
+import { latestFiscal } from '../src/domain/government/vote.js';
+import { writeMemory } from '../src/domain/memory/index.js';
+import { DEFAULT_VALIDATOR_CONFIG } from '../src/domain/agent/validate/types.js';
 import { DEFAULT_REL_CONFIG } from '../src/domain/relations/config.js';
 import { writeEntry } from '../src/domain/relations/repository.js';
 import { ingestEvents } from '../src/events/ingest.js';
@@ -229,7 +234,8 @@ beforeAll(async () => {
     replyComposer: composer,
     politicalChooser: chooser,
     politics: new GovernmentPolitics(DEFAULT_REL_CONFIG, govOptions()),
-    config: { civic: true, memoryTokens: 350 },
+    // O caso inteiro é uma conversa longa com a Paula: a taxa por minuto (R11) não é o assunto aqui.
+    config: { civic: true, memoryTokens: 350, validator: { ...DEFAULT_VALIDATOR_CONFIG, maxTurnsPerMinute: 100 } },
   });
   worker = new AgentTurnWorker({ pool, agent, logger }, { pollMs: 60_000, concurrency: 1 });
   worker.register(events);
@@ -375,13 +381,38 @@ describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', 
     nextChoice = null;
   });
 
-  it('o mesmo pedido com a relação ruim: ela não se compromete (diferente da relação boa)', async () => {
+  it('ofensa no mesmo pedido: com a relação boa, ela já não se compromete', async () => {
+    chooserInputs.length = 0;
+    nextChoice = null;
+    nextWire = obstructWire();
+    const d = await sms(`${PAULA_SMS}, sua incompetente idiota`);
+    expect(chooserInputs.at(-1)!.relation).toBe('ruim');
+    expect(d.decision.reply_facts.political?.option).not.toBe('commit');
+    expect(d.outcome).not.toBe('accept');
+  });
+
+  it('o mesmo pedido com a relação ruim: pelo interesse da pasta ela entra, mas só com contrapartida (nunca de graça)', async () => {
     await relation('teste_relacao_ruim', { affection: -100, trust: -100, anger: 90, grudge: 60 });
+    chooserInputs.length = 0;
     nextWire = obstructWire();
     const d = await sms(PAULA_SMS);
-    const answer = d.decision.reply_facts.political?.answer;
-    expect(['refused', 'asked_return']).toContain(answer);
+    expect(chooserInputs.at(-1)!.options.map((o) => o.id)).toEqual(['condition', 'ask_return']);
+    const pol = d.decision.reply_facts.political!;
+    expect(['conditioned', 'asked_return']).toContain(pol.answer);
+    expect(pol.option).not.toBe('commit');
+    expect(pol.counterpart).toBe('mais verba para a Infraestrutura');
+    expect(d.outcome).toBe('reply_only');
     expect(d.decision.plan).toEqual([]);
+    expect(d.reply_target.composed?.text).not.toMatch(SLANG_RE);
+  });
+
+  it('relação ruim e o pedido contra o interesse da pasta (aprovar a redução): recusa entra, e ela não se compromete nem avisa', async () => {
+    chooserInputs.length = 0;
+    nextWire = wire({ kind: 'POLITICAL_REQUEST', political_action: 'support', bill_number: 2, bill_theme: null });
+    const d = await sms('preciso que você ajude a aprovar o PL 2');
+    // A persona (pavio, lealdade) decide entre recusar e pedir algo em troca; condicionar e comprometer-se não existem.
+    expect(chooserInputs.at(-1)!.options.map((o) => o.id)).toEqual(['ask_return', 'refuse']);
+    expect(['refused', 'asked_return']).toContain(d.decision.reply_facts.political?.answer);
     const promise = await pool.query(`SELECT 1 FROM memories WHERE citizen_id = $1 AND kind = 'commitment' AND caused_by = $2`, [paulaId, `decision:${d.id}`]);
     expect(promise.rowCount).toBe(0);
     const told = await pool.query(`SELECT 1 FROM memories WHERE source = $1 AND caused_by = $2`, [`told_by:${paulaId}`, `decision:${d.id}`]);
@@ -440,11 +471,30 @@ describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', 
     await pool.query(`UPDATE citizens SET phone_number = '5550109901' WHERE id = $1`, [dep]);
     // O PL 2 do seed já passou do prazo de votação neste instante do teste: reabre o prazo (a conta do voto vale).
     await pool.query(`UPDATE bills SET voting_deadline_virtual = $1 WHERE number = 2`, [new Date(PLAY_VT.getTime() + 3 * 86_400_000)]);
+    // Dois projetos a mais com "imposto" no título: o PL 7 AUMENTA o imposto sobre consumo (o pedido de
+    // "redução de imposto" nunca pode alcançá-lo) e o PL 9 reduz, mas com o prazo vencido (a conta do voto
+    // não fecha: fica de fora, sem compromisso).
+    const fiscal = await latestFiscal(pool);
+    await pool.query(
+      `INSERT INTO bills (number, author_ref, title, effects, status, voting_deadline_virtual, caused_by, created_virtual)
+       VALUES (7, 'party:mercado', 'Aumento do imposto sobre consumo', $1, 'voting', $3, 'seed:teste_pl7', $4),
+              (9, 'party:mercado', 'Menos imposto no consumo', $2, 'voting', $5, 'seed:teste_pl9', $4)`,
+      [
+        JSON.stringify([{ kind: 'set_tax_rate', tax: 'consumption', rate_bps: fiscal.consumption_tax_bps + 500 }]),
+        JSON.stringify([{ kind: 'set_tax_rate', tax: 'consumption', rate_bps: Math.max(0, fiscal.consumption_tax_bps - 300) }]),
+        new Date(PLAY_VT.getTime() + 3 * 86_400_000),
+        PLAY_VT,
+        new Date(PLAY_VT.getTime() - 86_400_000),
+      ],
+    );
+    // O tema acha pela direção do efeito: os que reduzem alíquota (PL 2 e PL 9), nunca o aumento (PL 7).
+    expect(await resolveBills(pool, { theme: 'redução de imposto', plural: true }, 'obstruct')).toMatchObject({ bills: [{ number: 2 }, { number: 9 }] });
+    expect((await resolveBills(pool, { theme: 'aumento de imposto', plural: true }, 'obstruct')).bill?.number).toBe(7);
     contexts.length = 0;
     chooserInputs.length = 0;
     nextChoice = { option: 'commit', reason: 'o governo precisa da base unida' };
     nextWire = obstructWire();
-    const d = await sms('preciso que o senhor obstrua o PL 2 na votação', '5550109901');
+    const d = await sms('preciso que o senhor obstrua os projetos de redução de imposto na votação', '5550109901');
     expect(d.citizen_id).toBe(dep);
     // O que a Paula contou (sobre o governador) aparece quando é o governador quem fala com ele.
     expect(contexts.at(-1)!.memories.some((m) => m.text.includes('avisou que o governador quer obstruir o PL 2'))).toBe(true);
@@ -460,7 +510,35 @@ describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', 
     expect(pol).toMatchObject({ answer: 'accepted', option: 'commit', chosen_by: 'ia' });
     expect(d.outcome).toBe('accept');
     expect(votes.rows.map((r) => r.object)).toEqual([expect.objectContaining({ bill_ref: '2', position: 'no' })]);
+    // Plural: o PL 7 (aumento) nunca entrou; o PL 9 entrou pelo tema, mas a conta do voto não fecha e ele
+    // fica de fora (sem compromisso, dito na resposta).
+    expect(pol.more_bills).toBeUndefined();
+    expect(pol.left_out_bills).toEqual([{ number: 9, title: 'Menos imposto no consumo' }]);
+    expect(composed.at(-1)?.decision.reply_facts.political?.left_out_bills).toHaveLength(1);
     nextChoice = null;
+  });
+
+  it('o compromisso ligado a um projeto sai do contexto quando a votação fecha', async () => {
+    await withTransaction(pool, (c) =>
+      writeMemory(c, {
+        citizen_id: paulaId,
+        kind: 'commitment',
+        content: 'Combinei com o governador segurar a bancada no PL 2 até a votação.',
+        source: 'conversation:teste',
+        importance: 7,
+        subject_ref: `citizen:${governorId}`,
+        predicate: 'commitment_bill_2',
+        caused_by: `event:${randomUUID()}`,
+        virtual_time: PLAY_VT.toISOString(),
+      }),
+    );
+    const read = () =>
+      withTransaction(pool, (c) =>
+        readMemorySnippets(c, { npcId: paulaId, requesterId: governorId, message: 'e a bancada?', now: PLAY_VT.toISOString(), cfg: { ...DEFAULT_MEMORY_CONTEXT, maxTokens: 2000 } }),
+      );
+    expect((await read()).some((m) => m.text.includes('segurar a bancada no PL 2'))).toBe(true);
+    await pool.query(`UPDATE bills SET status = 'rejected' WHERE number = 2`);
+    expect((await read()).some((m) => m.text.includes('segurar a bancada no PL 2'))).toBe(false);
   });
 
   it('o mesmo pedido anotado pelas regras (LLM fora) também é pedido político', async () => {

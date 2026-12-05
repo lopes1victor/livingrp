@@ -110,8 +110,10 @@ const SMALL_TALK:ReadonlyArray<readonly [RegExp, Extract<Intent, { kind: 'SMALL_
  * Pedido político (governo ligado): um verbo de ação política e uma âncora do mundo político NA MESMA
  * ORAÇÃO. Verbo forte (obstruir, engavetar, aprovar, articular) vale com qualquer âncora (projeto, PL,
  * lei, votação, Assembleia, bancada, imprensa); verbo fraco (segurar, travar, impedir, barrar, apoiar,
- * negociar) só com menção a projeto ou votação: "segura o carro na porta da Assembleia" e "não deixa
- * ninguém impedir a passagem" são pedidos ao motorista. Ordem da lista = prioridade.
+ * negociar) só com o projeto ou a votação como OBJETO do verbo, logo depois dele ("segura o PL 2",
+ * "trava a votação", "impedir que o projeto passe"): "segura o carro na porta da Assembleia", "não deixa
+ * ninguém impedir a passagem" e "segura aí que eu tô indo pra votação do projeto" são pedidos ao
+ * motorista. Ordem da lista = prioridade.
  */
 const POLITICAL_ANCHOR_RE = /\b(?:projetos?|pls?|lei|leis|votacao|pauta|assembleia|bancada|deputad[oa]s?|plenario|imprensa|jornalistas?|entrevista)\b/;
 const BILL_MENTION_RE = /\b(?:projetos?|pls?|lei|leis|votacao|pauta|plenario)\b/;
@@ -127,6 +129,27 @@ const POLITICAL_ACTION_RES: ReadonlyArray<readonly [RegExp, PoliticalAction, 'st
   [/\b(?:articul\w*|convers(?:a|e|ar) com (?:a bancada|os deputados))\b/, 'articulate', 'strong'],
   [/\b(?:negoci(?:a|e|ar)|costur(?:a|e|ar))\b/, 'articulate', 'weak'],
 ];
+/** Palavras que podem ficar entre o verbo fraco e o projeto ("segura ESSE projeto", "impedir QUE O projeto"). */
+const WEAK_OBJECT_FILLER = new Set([
+  'o', 'a', 'os', 'as', 'esse', 'essa', 'esses', 'essas', 'este', 'esta', 'estes', 'estas', 'aquele', 'aquela',
+  'aqueles', 'aquelas', 'que', 'com', 'de', 'do', 'da', 'dos', 'das', 'um', 'uma', 'todo', 'toda', 'todos', 'todas',
+  'nosso', 'nossa', 'meu', 'minha', 'novo', 'nova', 'tal', 'aprovacao',
+]);
+/** Até quantas palavras depois do verbo fraco o projeto pode aparecer. */
+const WEAK_OBJECT_WINDOW = 4;
+
+/** O verbo fraco tem o projeto (ou a votação) como objeto: só artigos e afins entre os dois. */
+function weakVerbOnBill(text: string, re: RegExp): boolean {
+  for (const m of text.matchAll(new RegExp(re.source, 'g'))) {
+    const after = text.slice(m.index + m[0].length).trim().split(/\s+/).slice(0, WEAK_OBJECT_WINDOW);
+    for (const w of after) {
+      if (BILL_MENTION_RE.test(w)) return true;
+      if (!WEAK_OBJECT_FILLER.has(w)) break;
+    }
+  }
+  return false;
+}
+
 const BILL_NUMBER_RE = /\b(?:pl|projeto(?: de lei)?)\s*(?:n[o]?\.?\s*)?(\d{1,4})\b/;
 const BILL_THEME_RE = /\bprojetos? (?:de lei )?(?:d[aeo]s? |de )([a-z ]{3,60})/;
 const THEME_STOP_RE = /\s(?:que|para|porque|pois|e|na|no|ate|agora|hoje|ja|por favor)\b|,/;
@@ -141,7 +164,7 @@ export function politicalRequest(full: string, common: { urgency: Urgency; evide
   for (const { text } of splitClauses(full)) {
     if (!POLITICAL_ANCHOR_RE.test(text)) continue;
     const bill = BILL_MENTION_RE.test(text);
-    const rank = POLITICAL_ACTION_RES.findIndex(([re, , force]) => re.test(text) && (force === 'strong' || bill));
+    const rank = POLITICAL_ACTION_RES.findIndex(([re, , force]) => re.test(text) && (force === 'strong' || (bill && weakVerbOnBill(text, re))));
     if (rank >= 0 && (!found || rank < found.rank)) found = { rank, action: POLITICAL_ACTION_RES[rank]![1], clause: text };
   }
   if (!found) return null;

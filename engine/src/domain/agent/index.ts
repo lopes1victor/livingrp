@@ -10,6 +10,7 @@ export { validate, politicalVerdict } from './validate/Validator.js';
 export { billWords, politicalDecisionWords, politicalRequestWords, politicalWhyWords, reasonWords } from './validate/reasons.js';
 export {
   alignmentOf,
+  regardAfterMessage,
   choosePoliticalOption,
   politicalOptionMeaning,
   politicalOptions,

@@ -182,16 +182,32 @@ async function worldFacts(
   };
 }
 
+/** O que o lobby do turno decidiu, por projeto e posição (a função S já gravou ou negou o voto). */
+export interface LobbyResult {
+  answer: 'support_accepted' | 'support_refused';
+  bill_ref: string;
+  position: 'yes' | 'no' | 'abstain';
+}
+
+const POLITICAL_POSITION: Partial<Record<string, 'yes' | 'no'>> = { obstruct: 'no', delay: 'no', support: 'yes' };
+
 /**
  * Turno com pedido político e atos confirmados. O lobby (a função S, que já gravou ou negou o
- * compromisso de voto) é o que vale para o voto do deputado: a resposta política passa a dizer o
- * mesmo (aceite = comprometeu o voto; recusa = a conta do voto não fecha). A recusa a suborno ou a
- * pressão confirmados vai junto da resposta política; as outras respostas sociais, não.
+ * compromisso de voto) vale para o voto do deputado QUANDO é sobre o mesmo projeto e a mesma posição
+ * do pedido político: aí a resposta política passa a dizer o mesmo (aceite = comprometeu o voto;
+ * recusa = a conta do voto não fecha). Lobby sobre outro projeto, ou na posição contrária, não mexe na
+ * resposta política. A recusa a suborno ou a pressão confirmados vai junto da resposta política; as
+ * outras respostas sociais, não.
  */
-export function withPoliticalAnswer(d: Decision, lobby: 'support_accepted' | 'support_refused' | undefined, answer: SocialAnswer | undefined): Decision {
+export function withPoliticalAnswer(d: Decision, lobbies: readonly LobbyResult[], answer: SocialAnswer | undefined): Decision {
   let political = d.reply_facts.political!;
   let out: Decision = d;
-  if (lobby && political.role === 'deputy') {
+  const position = POLITICAL_POSITION[political.action];
+  const lobby =
+    political.role === 'deputy' && political.bill_number !== undefined && position
+      ? lobbies.findLast((l) => l.bill_ref === String(political.bill_number) && l.position === position)?.answer
+      : undefined;
+  if (lobby) {
     const accepted = lobby === 'support_accepted';
     const { why: _why, choice_reason: _r, counterpart: _c, ...rest } = political;
     political = accepted
@@ -353,7 +369,7 @@ export class SocialActRules {
 
     // 3b) Lobby (ADR 0011 §4.3): o pedido de voto confirmado, com o objeto conferido, é decidido
     // pela MESMA função S da sessão, com o acordo proposto já incluído. A IA não decide nada.
-    let lobbyAnswer: 'support_accepted' | 'support_refused' | undefined;
+    const lobbies: LobbyResult[] = [];
     if (this.politics && this.cfg.enabled) {
       for (const r of lobbyAsks) {
         if (r.object?.kind !== 'vote') continue;
@@ -369,8 +385,11 @@ export class SocialActRules {
           eventId,
           at,
         });
-        if (out === 'accepted') answer = lobbyAnswer = 'support_accepted';
-        else if (out === 'refused') answer = lobbyAnswer = 'support_refused';
+        const res = out === 'accepted' ? 'support_accepted' : out === 'refused' ? 'support_refused' : undefined;
+        if (res) {
+          answer = res;
+          lobbies.push({ answer: res, bill_ref: r.object.bill_ref, position: r.object.position });
+        }
       }
     }
 
@@ -379,7 +398,7 @@ export class SocialActRules {
     let d: Decision = { ...input.decision, reply_facts: { ...input.decision.reply_facts, tone } };
     if (this.cfg.enabled && this.cfg.upsetDecline && tone.anger === 'furious') d = upsetDecline(d, input.turn);
     // Pedido político respondido pela regra do cargo: a pergunta/resposta social não toma o lugar dele.
-    if (d.reply_facts.political) return withPoliticalAnswer(d, lobbyAnswer, answer);
+    if (d.reply_facts.political) return withPoliticalAnswer(d, lobbies, answer);
     if (question) {
       d = { ...d, reply_facts: { ...d.reply_facts, social: { question } } };
       if (d.outcome === 'reply_only') d = { ...d, outcome: 'clarify', clarify: ['intent'] };

@@ -12,17 +12,22 @@
 //  - pedir algo em troca e recusar: só a memória da decisão (gravada com as outras do turno).
 import type { PoolClient } from '../db.js';
 import {
+  alignmentOf,
   choosePoliticalOption,
   politicalDecisionWords,
   politicalOptionMeaning,
   politicalOptions,
   politicalRequestWords,
+  regardAfterMessage,
   type CivicSelf,
   type Decision,
   type PoliticalChoice,
   type PoliticalChoiceInput,
+  type PoliticalStance,
+  type ResolvedBill,
   type ResolvedIntent,
 } from '../domain/agent/index.js';
+import { classifySocial } from '../domain/agent/social/lexicon.js';
 import { writeMemory } from '../domain/memory/index.js';
 import type { RelConfig } from '../domain/relations/config.js';
 import type { PoliticsPort } from '../domain/relations/politics.js';
@@ -32,6 +37,40 @@ import { readPoliticalStance } from './interest.js';
 export const BANCADA_MAX = 5;
 
 const VOTE_POSITION = { obstruct: 'no', delay: 'no', support: 'yes' } as const;
+
+/** Abaixo disto o pedido vai contra o interesse dela naquele projeto: no plural, ele fica de fora. */
+export const PLURAL_MIN_ALIGNMENT = -300;
+
+/**
+ * Pedido no plural: o que pesa é lido PROJETO A PROJETO, e só ficam os que passam (a conta do voto não
+ * fecha contra; o pedido não vai contra o interesse dela). O pedido segue só com esses; os outros vão
+ * para `left_out` e nunca recebem compromisso. Nenhum passa: fica o primeiro, sozinho (a regra responde
+ * por ele, e o efeito nunca alcança os outros).
+ */
+async function pluralStance(
+  client: PoolClient,
+  ri: ResolvedIntent & { intent: { kind: 'POLITICAL_REQUEST' } },
+  bills: ResolvedBill[],
+  a: { npcId: string; civic: CivicSelf; at: Date; relCfg: RelConfig; politics?: PoliticsPort | undefined },
+): Promise<{ bill: ResolvedBill; bills?: ResolvedBill[]; stance: PoliticalStance }> {
+  const each: Array<{ bill: ResolvedBill; stance: PoliticalStance }> = [];
+  for (const bill of bills) {
+    each.push({ bill, stance: await readPoliticalStance(client, { npcId: a.npcId, civic: a.civic, action: ri.intent.action, bill, at: a.at, relCfg: a.relCfg, politics: a.politics }) });
+  }
+  const passes = (x: { stance: PoliticalStance }) => x.stance.vote_ok !== false && alignmentOf(ri.intent.action, x.stance.interest) > PLURAL_MIN_ALIGNMENT;
+  const kept = each.filter(passes);
+  const keep = kept.length > 0 ? kept : each.slice(0, 1);
+  const left = each.filter((x) => !keep.includes(x)).map((x) => ({ number: x.bill.number, title: x.bill.title }));
+  const first = keep[0]!;
+  const stance: PoliticalStance = {
+    ...first.stance,
+    // O interesse no conjunto que ficou: a média (todos passaram no mesmo corte).
+    interest: Math.round(keep.reduce((t, x) => t + x.stance.interest, 0) / keep.length),
+    ...(keep.some((x) => x.stance.vote_ok !== undefined) ? { vote_ok: keep.every((x) => x.stance.vote_ok !== false) } : {}),
+    ...(left.length > 0 ? { left_out: left } : {}),
+  };
+  return { bill: first.bill, ...(keep.length > 1 ? { bills: keep.map((x) => x.bill) } : {}), stance };
+}
 
 /**
  * Junta a cada POLITICAL_REQUEST resolvido o que pesa para a pessoa e a escolha da IA (se houver). Só
@@ -48,10 +87,31 @@ export async function withPoliticalStance(
       out.push(ri);
       continue;
     }
+    const choice = a.choice ? { choice: a.choice } : {};
+    if (ri.bills && ri.bills.length > 1) {
+      const { bills: _all, ...rest } = ri;
+      const p = await pluralStance(client, { ...ri, intent: ri.intent }, ri.bills, a);
+      out.push({ ...rest, bill: p.bill, ...(p.bills ? { bills: p.bills } : {}), political: { stance: p.stance, ...choice } });
+      continue;
+    }
     const stance = await readPoliticalStance(client, { npcId: a.npcId, civic: a.civic, action: ri.intent.action, bill: ri.bill, at: a.at, relCfg: a.relCfg, politics: a.politics });
-    out.push({ ...ri, political: { stance, ...(a.choice ? { choice: a.choice } : {}) } });
+    out.push({ ...ri, political: { stance, ...choice } });
   }
   return out;
+}
+
+/**
+ * A relação para o pedido político: a do par (tom de antes da mensagem) com os atos DESTA mensagem
+ * (os que o parser propôs e os que o léxico acha no texto). Uma ofensa junto do pedido pesa já agora,
+ * antes de os atos sociais do turno mudarem o par.
+ */
+export function messageRegard(
+  regard: NonNullable<CivicSelf['regard']>,
+  proposed: ReadonlyArray<{ act: string; intensity: number }> | undefined,
+  text: string,
+  gov: boolean,
+): NonNullable<CivicSelf['regard']> {
+  return regardAfterMessage(regard, [...(proposed ?? []), ...classifySocial(text, { gov })]);
 }
 
 const REGARD_PT = { good: 'boa', neutral: 'neutra', bad: 'ruim' } as const;
@@ -134,7 +194,9 @@ export async function applyPoliticalEffects(client: PoolClient, a: PoliticalEffe
     }
   }
 
-  // O que a pessoa prometeu (ou condicionou) fica com ela como compromisso, quando não há compromisso cobrável.
+  // O que a pessoa prometeu (ou condicionou) fica com ela como compromisso, quando não há compromisso
+  // cobrável. Com projeto, o compromisso acaba quando a votação dele fecha (o contexto deixa de lê-lo:
+  // predicado commitment_bill_<n>); sem projeto, sai do topo do contexto depois de COMMITMENT_PIN_DAYS.
   if ((pol.option === 'commit' || pol.option === 'condition') && result.vote_commitments === 0) {
     await writeMemory(client, {
       citizen_id: a.npcId,
@@ -143,7 +205,7 @@ export async function applyPoliticalEffects(client: PoolClient, a: PoliticalEffe
       source: `conversation:${a.eventId}`,
       importance: 7,
       subject_ref: `citizen:${a.requesterId}`,
-      predicate: 'commitment',
+      predicate: pol.bill_number !== undefined ? `commitment_bill_${pol.bill_number}` : 'commitment',
       caused_by: causedBy,
       virtual_time: vt,
     });

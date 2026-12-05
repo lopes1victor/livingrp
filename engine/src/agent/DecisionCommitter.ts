@@ -61,7 +61,7 @@ import { readTone, writeEntry } from '../domain/relations/repository.js';
 import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
 import { readCivic, regardOf, type CivicRead } from './civic.js';
-import { applyPoliticalEffects, choiceInput, withPoliticalStance } from './politicalTurn.js';
+import { applyPoliticalEffects, choiceInput, messageRegard, withPoliticalStance } from './politicalTurn.js';
 import {
   BasicContextAssembler,
   DEFAULT_MEMORY_CONTEXT,
@@ -743,6 +743,12 @@ export class AgentService {
     return Math.ceil(this.cfg.turnTimeoutMs / 1000) * 2 + 5;
   }
 
+  /** Relação para o pedido político: o tom do par e os atos desta mensagem (ofensa junto do pedido). */
+  private async politicalRegard(client: PoolClient, npcId: string, requesterId: string, vt: Date, turn: ParsedTurn, text: string) {
+    const tone = await this.toneOf(client, npcId, requesterId, vt);
+    return messageRegard(regardOf(tone), turn.social_acts, spokenText(text), this.deps.politics !== undefined);
+  }
+
   /** Tom do NPC com quem fala (relações desligadas: neutro). */
   private async toneOf(client: PoolClient, npcId: string, requesterId: string, vt: Date) {
     return this.relCfg.enabled ? readTone(client, this.relCfg, npcId, requesterId, vt) : NEUTRAL_TONE;
@@ -761,7 +767,7 @@ export class AgentService {
       await client.query('SET TRANSACTION READ ONLY');
       const requesterId = prep.requesterId;
       const vt = await this.deps.clock.peek(client);
-      const civic = { ...civicRead.civic, regard: regardOf(await this.toneOf(client, prep.npcId, requesterId, vt)) };
+      const civic = { ...civicRead.civic, regard: await this.politicalRegard(client, prep.npcId, requesterId, vt, turn, prep.msg.text) };
       const politicalIntents = turn.intents.filter((i) => i.kind === 'POLITICAL_REQUEST');
       const resolved = await this.resolver.resolve(client, politicalIntents.slice(0, 1), { npc_citizen_id: prep.npcId, requester_citizen_id: requesterId, requester_qbox_citizenid: prep.msg.from_citizenid ?? null });
       const withStance = await withPoliticalStance(client, resolved, { npcId: prep.npcId, civic, at: vt, relCfg: this.relCfg, politics: this.deps.politics });
@@ -982,7 +988,7 @@ export class AgentService {
     // junto com o que pesa para a pessoa (interesse, persona, conta do voto) e a escolha da IA.
     const political = turn.intents.some((i) => i.kind === 'POLITICAL_REQUEST');
     if (this.cfg.civic && prep.civic) {
-      const civic = political ? { ...prep.civic.civic, regard: regardOf(await this.toneOf(client, npcId, requesterId, vt)) } : prep.civic.civic;
+      const civic = political ? { ...prep.civic.civic, regard: await this.politicalRegard(client, npcId, requesterId, vt, turn, msg.text) } : prep.civic.civic;
       validationSnap = { ...validationSnap, civic };
       req.governor = prep.civic.requesterIsGovernor;
       if (political) resolved = await withPoliticalStance(client, resolved, { npcId, civic, at: vt, relCfg: this.relCfg, politics: this.deps.politics, choice });

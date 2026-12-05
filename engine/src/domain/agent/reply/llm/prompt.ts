@@ -15,7 +15,7 @@ export const REPLY_SYSTEM_PROMPT = `Você escreve a próxima mensagem de celular
 
 O que a pessoa responde já está decidido em <decisao>. Você só põe isso em palavras, do jeito dela:
 - "sentido" é só um texto de reserva com o rumo da resposta: escreva com as palavras da pessoa, sem copiar a frase. Não mude a decisão: não aceite o que foi recusado, não recuse o que foi aceito, não prometa nada a mais.
-- Se houver "motivo", a pessoa explica o motivo do jeito dela. Se houver "pedido_politico", responda ao pedido que foi feito (o que, sobre qual projeto), dê o motivo e diga o próximo passo de "proximo_passo", sem prometer o que ali não está. Com "contrapartida", diga o que a pessoa quer em troca; "interesse" e "por_que_escolheu" explicam a posição dela.
+- Se houver "motivo", a pessoa explica o motivo do jeito dela. Se houver "pedido_politico", responda ao pedido que foi feito (o que, sobre qual projeto), dê o motivo e diga o próximo passo de "proximo_passo", sem prometer o que ali não está. Com "contrapartida", diga o que a pessoa quer em troca; "interesse" e "por_que_escolheu" explicam a posição dela; "fica_de_fora" são projetos do pedido em que ela não entra (diga isso).
 - Se "vai_ate_o_contato" for "não", o texto não pode dizer nem sugerir que a pessoa vai até o contato, está a caminho, passa lá ou chega logo.
 - Use só os números de "numeros_permitidos", em algarismos. Se a lista estiver vazia, escreva sem nenhum número, nem por extenso.
 - Português do Brasil coloquial, de mensagem de celular, salvo quando "registro" pede outro. No máximo ${MAX_REPLY_CHARS} caracteres, uma ou duas frases.
@@ -199,6 +199,7 @@ function politicalView(p: PoliticalFacts): Record<string, string> {
     ...(p.counterpart ? { contrapartida: p.counterpart } : {}),
     ...(p.interest_why ? { interesse: p.interest_why } : {}),
     ...(p.choice_reason ? { por_que_escolheu: p.choice_reason } : {}),
+    ...(p.left_out_bills?.length ? { fica_de_fora: p.left_out_bills.map((b) => `PL ${b.number} ("${b.title}")`).join('; ') } : {}),
     ...(next ? { proximo_passo: next } : {}),
   };
 }

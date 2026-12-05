@@ -17,6 +17,9 @@ export const DEFAULT_MEMORY_CONTEXT: MemoryContextConfig = { maxTokens: 200, max
  * percepção e cortadas pelo orçamento. `excludeSource` tira as da própria conversa (o compositor
  * não precisa ler de novo a mensagem e a decisão que ele vai descrever).
  */
+/** Predicado do compromisso de pedido político sobre um projeto (politicalTurn.ts): `commitment_bill_<n>`. */
+export const COMMITMENT_BILL_RE = /^commitment_bill_(\d+)$/;
+
 export async function readMemorySnippets(
   client: PoolClient,
   args: { npcId: string; requesterId: string; message: string; now: string; cfg: MemoryContextConfig; excludeSource?: string },
@@ -33,7 +36,21 @@ export async function readMemorySnippets(
     ? new Set((await client.query<{ id: string }>(`SELECT id FROM citizens WHERE id = ANY($1::uuid[]) AND kind = 'player'`, [others])).rows.map((r) => `citizen:${r.id}`))
     : new Set<string>();
   const visible = players.size ? records.filter((r) => !r.subject_ref || !players.has(r.subject_ref)) : records;
-  return selectMemories(visible, { npcId: args.npcId, requesterId: args.requesterId, message: args.message, now: args.now, budget: args.cfg });
+  // Compromisso ligado a um projeto (pedido político) acaba quando a votação dele fecha: sai do contexto.
+  const billOf = (r: (typeof records)[number]) => (r.kind === 'commitment' ? COMMITMENT_BILL_RE.exec(r.predicate ?? '')?.[1] : undefined);
+  const billNumbers = [...new Set(visible.flatMap((r) => billOf(r) ?? []))].map(Number);
+  const open = billNumbers.length
+    ? new Set(
+        (
+          await client.query<{ number: number }>(
+            `SELECT number FROM bills WHERE number = ANY($1::int[]) AND status = 'voting' AND voting_deadline_virtual > $2`,
+            [billNumbers, args.now],
+          )
+        ).rows.map((r) => String(r.number)),
+      )
+    : new Set<string>();
+  const current = billNumbers.length ? visible.filter((r) => billOf(r) === undefined || open.has(billOf(r)!)) : visible;
+  return selectMemories(current, { npcId: args.npcId, requesterId: args.requesterId, message: args.message, now: args.now, budget: args.cfg });
 }
 
 export interface AssembleInput {

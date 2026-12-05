@@ -42,6 +42,11 @@ interface Candidate {
 }
 
 const DAY_MS = 86_400_000;
+/**
+ * Por quantos dias VIRTUAIS um compromisso fica fixado no contexto. Depois disso ele disputa espaço
+ * como qualquer memória (importância, recência, relevância) e sai sozinho conforme envelhece.
+ */
+export const COMMITMENT_PIN_DAYS = 7;
 /** Mesmo limite do CHECK memories_content_len (0011). */
 const MAX_MEMORY_CHARS = 500;
 
@@ -124,7 +129,8 @@ export class ContextAssembler {
 
 /**
  * Ranking das memórias (ADR §4.2, §9.4): só as do próprio NPC, com fonte válida e importância > 0;
- * fixadas primeiro (fatos sobre o solicitante, compromissos e as 3 mais importantes sobre ele),
+ * fixadas primeiro (fatos sobre o solicitante, compromissos dos últimos COMMITMENT_PIN_DAYS dias e as
+ * 3 mais importantes sobre ele),
  * depois por score (importância, recência e relevância para a mensagem). Puro.
  */
 export function rankMemories(
@@ -149,8 +155,8 @@ export function rankMemories(
   );
   const pinnedFacts = new Set(facts.slice(0, 8).map((r) => r.id));
   const candidates: Candidate[] = own.map((rec) => {
-    const pinned = pinnedFacts.has(rec.id) || rec.kind === 'commitment' || importantAboutRequester.has(rec.id);
     const ageDays = Math.max(0, (now - Date.parse(rec.virtual_time)) / DAY_MS);
+    const pinned = pinnedFacts.has(rec.id) || (rec.kind === 'commitment' && ageDays <= COMMITMENT_PIN_DAYS) || importantAboutRequester.has(rec.id);
     const recency = Math.exp(-ageDays / 7);
     const relevance = overlap(msgTerms, terms(rec.content)) + (rec.subject_ref === requesterRef ? 0.5 : 0);
     const score = 0.5 * (rec.importance / 10) + 0.3 * recency + 0.2 * Math.min(1, relevance);

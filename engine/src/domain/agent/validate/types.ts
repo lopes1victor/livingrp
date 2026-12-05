@@ -58,6 +58,11 @@ export interface PoliticalStance {
   vote_ok?: boolean;
   /** O que a pessoa pediria em troca, em palavras e sem número ("mais verba para a Infraestrutura"). */
   counterpart?: string;
+  /**
+   * Pedido no plural: os projetos que ela deixou de fora (contra o interesse dela ou com a conta do
+   * voto fechando contra). O pedido, as opções e os efeitos valem só para os que ficaram.
+   */
+  left_out?: Array<{ number: number; title: string }>;
 }
 
 /** A escolha da IA entre as opções válidas (fora delas, vale o escore determinístico). */
@@ -121,6 +126,8 @@ export interface PoliticalFacts {
   bill_theme?: string;
   /** Pedido no plural: os outros projetos em votação que o pedido alcança (o primeiro está em bill_number). */
   more_bills?: Array<{ number: number; title: string }>;
+  /** Pedido no plural: os projetos que ela deixou de fora (não entram no compromisso). */
+  left_out_bills?: Array<{ number: number; title: string }>;
 }
 
 export type TaskStatus = 'pending' | 'accepted' | 'en_route' | 'arrived' | 'in_progress' | 'completed' | 'failed' | 'cancelled';
