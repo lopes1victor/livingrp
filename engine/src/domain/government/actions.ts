@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type { EventHandlerRegistry, StoredEvent } from '../../events/registry.js';
 import type { PoolClient } from '../../db.js';
 import { govPanelDataSchema, type GovPanel } from '../../bridge/contract.js';
@@ -5,7 +6,9 @@ import { nextWeek, weekOf } from '../economy/weeks.js';
 import { billsView } from './billsView.js';
 import { LAW_ACTIONS } from './lawActions.js';
 import { AREAS, DEFAULT_GOV_OPTIONS, type Area, type GovOptions } from './options.js';
-import { DEFAULT_GOV_VIEWS, VIEW_ORDER, headOf, lastLawFiscal, type GovView, type PanelBody, type PanelOption, type PanelViewContext } from './panel.js';
+import { DEFAULT_GOV_VIEWS, VIEW_ORDER, fmtBps, fmtMoney, headOf, lastLawFiscal, type GovView, type PanelBody, type PanelOption, type PanelViewContext } from './panel.js';
+import { frozenOf, freezeOf, latestFreezes, sumAreas, type FreezeBps } from './freeze.js';
+import { fiscalParamsFor, spendOf } from './treasury.js';
 
 /**
  * Despacho do painel do governador (ADR 0011 §5): o evento `gov.action` (v0.5) vira uma ação do
@@ -189,10 +192,88 @@ export const budgetDecree: GovActionDef = {
   },
 };
 
+const AREA_NAME: Record<Area, string> = { security: 'Segurança', health: 'Saúde', education: 'Educação', infrastructure: 'Infraestrutura' };
+
+/** "Saúde $ 1.000 e Segurança $ 500": áreas com valor > 0, na ordem fixa. */
+export function areaMoneyList(v: Record<Area, number>): string {
+  const parts = AREAS.filter((a) => v[a] > 0).map((a) => `${AREA_NAME[a]} ${fmtMoney(v[a])}`);
+  return parts.length <= 1 ? (parts[0] ?? '') : `${parts.slice(0, -1).join(', ')} e ${parts[parts.length - 1]}`;
+}
+
+/** bps de uma área: inteiro (ou texto de dígitos, como o menu manda) de 0 a 10000; vazio = mantém. */
+const freezeBpsParam = z
+  .union([z.number(), z.string().trim().regex(/^\d{1,5}$/).transform(Number), z.literal(''), z.null()])
+  .transform((v) => (v === '' || v === null ? undefined : v))
+  .pipe(z.number().int().min(0).max(10_000).optional());
+
+/** Params do `budget.freeze`: só as quatro áreas (chave desconhecida é recusa). */
+export const budgetFreezeParamsSchema = z.strictObject(
+  Object.fromEntries(AREAS.map((a) => [a, freezeBpsParam.optional()])) as Record<Area, z.ZodOptional<typeof freezeBpsParam>>,
+);
+
+/**
+ * Decreto de contingenciamento (freeze.ts; LRF, art. 9): congela parte do gasto semanal de uma ou
+ * mais áreas, sem a Assembleia. Os params são o NOVO estado, em bps do gasto da área (0 = nada
+ * congelado; área ausente fica como está); descongelar é pedir menos. Cada área vai até
+ * `law.freezeMaxBps` (30% por padrão). Uma linha nova em gov_budget_freezes, valendo da semana
+ * seguinte, causa `decree:<event_id>`; um decreto de contingenciamento por semana fiscal (separado
+ * do decreto de remanejamento, que é outro ato). O congelado fica no tesouro (spendFor).
+ */
+export const budgetFreeze: GovActionDef = {
+  mutating: true,
+  governorOnly: true,
+  view: 'fiscal',
+  async run({ client, params, eventId, virtualTime, options }) {
+    const max = (options.law ?? DEFAULT_GOV_OPTIONS).freezeMaxBps;
+    const parsed = budgetFreezeParamsSchema.safeParse(params);
+    if (!parsed.success) throw new GovReject('out_of_range', 'Valor de contingenciamento inválido: use de 0 a 10000 centésimos de % por área. Nada foi alterado.');
+    const given = AREAS.filter((a) => parsed.data[a] !== undefined);
+    if (given.length === 0) throw new GovReject('out_of_range', 'Diga quanto congelar em pelo menos uma área. Nada foi alterado.');
+    const asked = Object.fromEntries(given.map((a) => [a, parsed.data[a]!])) as Partial<FreezeBps>;
+    const over = given.filter((a) => asked[a]! > max);
+    if (over.length > 0) {
+      throw new GovReject('decree_limit', `O contingenciamento passa do limite de ${fmtBps(max)} do gasto da área (${over.map((a) => AREA_NAME[a]).join(', ')}). Nada foi alterado.`);
+    }
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:budget_freeze'))`);
+    const target = nextWeek(weekOf(virtualTime)).period;
+    const done = await client.query('SELECT 1 FROM gov_budget_freezes WHERE valid_from_week = $1 LIMIT 1', [target]);
+    if (done.rows[0]) throw new GovReject('decree_limit', `Já existe um decreto de contingenciamento para a semana ${target}. Nada foi alterado.`);
+    const fiscal = (await fiscalParamsFor(client, target)) ?? null;
+    if (!fiscal) throw new GovReject('wrong_phase', 'O orçamento ainda não foi definido. Nada foi alterado.');
+    const [latest] = await latestFreezes(client, 1);
+    const before: FreezeBps = latest ? latest.frozen_bps : freezeOf(null);
+    const next: FreezeBps = { ...before, ...asked };
+    if (AREAS.every((a) => next[a] === before[a])) throw new GovReject('out_of_range', 'O decreto não muda nada no contingenciamento. Nada foi alterado.');
+    const law = spendOf(fiscal);
+    const frozen = frozenOf(law, next);
+    const was = frozenOf(law, before);
+    await client.query(
+      `INSERT INTO gov_budget_freezes (valid_from_week, frozen_bps, detail, event_id, created_virtual, caused_by)
+       VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, $6)`,
+      [
+        target,
+        JSON.stringify(next),
+        JSON.stringify({ previous_bps: before, law_cents: law, frozen_cents: frozen, previous_frozen_cents: was, fiscal_id: fiscal.id, max_bps: max }),
+        eventId,
+        virtualTime,
+        `decree:${eventId}`,
+      ],
+    );
+    const total = sumAreas(frozen);
+    const delta = total - sumAreas(was);
+    if (total === 0) return { text: `Decreto assinado: todo o gasto volta a ser liberado a partir de ${target}.` };
+    const head = `Contingenciamento assinado: ${fmtMoney(total)} por semana ficam no caixa a partir de ${target}`;
+    const diff = delta === 0 ? 'o mesmo total de hoje' : `${fmtMoney(Math.abs(delta))} ${delta > 0 ? 'a mais' : 'a menos'} que hoje`;
+    const full = `${head} (${areaMoneyList(frozen)}; ${diff}).`;
+    return { text: full.length <= 200 ? full : `${head} (${diff}).` };
+  },
+};
+
 export function defaultGovRegistry(): GovRegistry {
   const r = new GovRegistry();
   for (const v of VIEW_ORDER) r.setView(v, DEFAULT_GOV_VIEWS[v]);
   r.registerAction('budget.decree', budgetDecree);
+  r.registerAction('budget.freeze', budgetFreeze);
   // Parte 2 (F5-14): projetos de lei e nomeações. A recusa do domínio vira GovReject; o savepoint
   // do despacho desfaz o que a ação já tinha gravado.
   r.setView('bills', billsView);
