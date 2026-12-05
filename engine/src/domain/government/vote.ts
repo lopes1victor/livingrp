@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { PoolClient } from '../../db.js';
 import type { RelConfig } from '../relations/config.js';
 import { knownReputation, type ReputationBand } from '../relations/reputation.js';
+import { interestsOf, interestTermStates, type Interest } from './interests.js';
 import { applyBps, clamp, opinionFiscalMilli, tdiv, type FiscalSnapshot } from './math.js';
 import {
   AREAS,
@@ -19,11 +20,12 @@ import {
 /**
  * A função S do voto e do aceite do lobby (ADR 0011 §4.3), toda em inteiros (milésimos). Divisão
  * trunca em direção a zero (`tdiv`, igual ao `/` inteiro do Postgres). A mesma conta existe em SQL
- * (lw_gov_vote_score, lw_gov_vote_of, lw_gov_epsilon, lw_gov_party_term, migração 0036), e a sessão
- * confere as duas a cada voto (GOV-07).
+ * (lw_gov_vote_score, lw_gov_vote_of, lw_gov_epsilon, lw_gov_party_term, migração 0036; o termo I dos
+ * interesses, lw_gov_interest_term e a S com 8 argumentos, migração 0053), e a sessão confere as duas
+ * a cada voto (GOV-07).
  *
  *   S(d, b, t) = B + A + ε
- *   B = trunc(w_party·P/1000) + trunc(w_gov·R·g/1000) + trunc(w_base·O/1000)
+ *   B = trunc(w_party·P/1000) + trunc(w_gov·R·g/1000) + trunc(w_base·O/1000) + trunc(w_interest·I/1000)
  *   A = Σ sinal(posição) × (w_deal + contrapartida), sobre os acordos válidos em t
  *   voto = yes se S ≥ θ; no se S ≤ −θ; abstain no meio
  *
@@ -131,13 +133,20 @@ export interface VoteTermsPure {
   R: number;
   g: number;
   O: number;
+  /** Interesses do deputado (emenda 3): [−1000, 1000]; 0 sem interesses. */
+  I: number;
   A: number;
   eps: number;
 }
 
-/** B (base) do §4.3. */
-export function baseScore(t: Pick<VoteTermsPure, 'P' | 'R' | 'g' | 'O'>, w: VoteWeights): number {
-  return tdiv(w.party * t.P, 1000) + tdiv(w.gov * t.R * t.g, 1000) + tdiv(w.base * t.O, 1000) + 0;
+/** B (base) do §4.3, com o termo I da emenda 3 (ausente = 0). */
+export function baseScore(t: Pick<VoteTermsPure, 'P' | 'R' | 'g' | 'O'> & { I?: number }, w: VoteWeights): number {
+  return tdiv(w.party * t.P, 1000) + tdiv(w.gov * t.R * t.g, 1000) + tdiv(w.base * t.O, 1000) + tdiv(w.interest * (t.I ?? 0), 1000) + 0;
+}
+
+/** I(d, b) do deputado: os efeitos do projeto contra o estado fiscal de referência (emenda 3). */
+export function interestTerm(effects: readonly BillEffect[], base: FiscalState, interests: readonly Interest[]): number {
+  return interestTermStates(base, applyEffects(base, effects), interests);
 }
 
 export function voteScore(t: VoteTermsPure, w: VoteWeights): number {
@@ -151,10 +160,11 @@ export function voteOf(score: number, theta: number): VotePosition {
 /**
  * Faixas para a IA explicar um voto (§4.3): só o voto e categorias, nunca os números de inputs.
  */
-export function explainBands(inputs: { P: number; R: number; O: number; A: number }): {
+export function explainBands(inputs: { P: number; R: number; O: number; A: number; I?: number }): {
   party: 'a favor' | 'contra' | 'neutro';
   relation: ReputationBand;
   base: 'a favor' | 'contra' | 'neutra';
+  interest: 'a favor' | 'contra' | 'neutro';
   deal: 'sim' | 'não';
 } {
   const rel = (Object.entries(RELATION_TERM).find(([, v]) => v === inputs.R)?.[0] ?? 'neutral') as ReputationBand;
@@ -162,6 +172,7 @@ export function explainBands(inputs: { P: number; R: number; O: number; A: numbe
     party: inputs.P > 0 ? 'a favor' : inputs.P < 0 ? 'contra' : 'neutro',
     relation: rel,
     base: inputs.O > 0 ? 'a favor' : inputs.O < 0 ? 'contra' : 'neutra',
+    interest: (inputs.I ?? 0) > 0 ? 'a favor' : (inputs.I ?? 0) < 0 ? 'contra' : 'neutro',
     deal: inputs.A !== 0 ? 'sim' : 'não',
   };
 }
@@ -391,16 +402,19 @@ export async function voteTerms(
   const R = RELATION_TERM[band];
   const g = await governorPositionAt(client, b.id, t);
   const O = await baseTerm(client, [d.region_code], ref, b.effects);
+  // Interesses (emenda 3): só lidos aqui; quem grava é o seed, a posse, a sucessão e a sessão (R4).
+  const I = interestTerm(b.effects, ref, await interestsOf(client, d.citizen_id));
   const deals = dealsSum(await dealsAt(client, d.citizen_id, b.number, t), o.voteWeights, o.offerAppoint);
   const A = deals.A + (extra ? dealValue(extra.position, extra.withOffer, o.voteWeights, o.offerAppoint) : 0);
   const eps = epsilonOf(o.worldSeed, d.office_code, b.number, o.voteWeights.epsilon);
-  const B = baseScore({ P, R, g, O }, o.voteWeights);
+  const B = baseScore({ P, R, g, O, I }, o.voteWeights);
   const S = B + A + eps;
   return {
     P,
     R,
     g,
     O,
+    I,
     A,
     eps,
     B,
@@ -414,20 +428,20 @@ export async function voteTerms(
   };
 }
 
-/** A mesma conta em SQL (migração 0036): S, voto, ε e P. A sessão confere com o TypeScript. */
+/** A mesma conta em SQL (migrações 0036 e 0053): S, voto e ε. A sessão confere com o TypeScript. */
 export async function sqlVote(
   client: Pick<PoolClient, 'query'>,
-  i: Pick<VoteInputs, 'P' | 'R' | 'g' | 'O' | 'A'>,
+  i: Pick<VoteInputs, 'P' | 'R' | 'g' | 'O' | 'I' | 'A'>,
   o: GovOptions,
   deputyKey: string,
   billNumber: number,
 ): Promise<{ S: number; vote: VotePosition; eps: number }> {
   const { rows } = await client.query<{ s: number; vote: VotePosition; eps: number }>(
     `WITH e AS (SELECT lw_gov_epsilon($6, $7, $8, $9) AS eps)
-     SELECT lw_gov_vote_score($1, $2, $3, $4, $5, e.eps, $10::jsonb) AS s,
-            lw_gov_vote_of(lw_gov_vote_score($1, $2, $3, $4, $5, e.eps, $10::jsonb), $11) AS vote, e.eps
+     SELECT lw_gov_vote_score($1, $2, $3, $4, $12, $5, e.eps, $10::jsonb) AS s,
+            lw_gov_vote_of(lw_gov_vote_score($1, $2, $3, $4, $12, $5, e.eps, $10::jsonb), $11) AS vote, e.eps
        FROM e`,
-    [i.P, i.R, i.g, i.O, i.A, o.worldSeed, deputyKey, billNumber, o.voteWeights.epsilon, JSON.stringify(o.voteWeights), o.voteWeights.theta],
+    [i.P, i.R, i.g, i.O, i.A, o.worldSeed, deputyKey, billNumber, o.voteWeights.epsilon, JSON.stringify(o.voteWeights), o.voteWeights.theta, i.I],
   );
   return { S: rows[0]!.s, vote: rows[0]!.vote, eps: rows[0]!.eps };
 }
