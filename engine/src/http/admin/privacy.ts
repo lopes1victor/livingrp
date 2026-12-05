@@ -133,6 +133,8 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
       'passenger_citizenid',
       'park',
       'timeout_s',
+      // DIR-05: perna a pé (sem carro); só um booleano, nada sensível.
+      'on_foot',
     ],
     hide: [],
   },
