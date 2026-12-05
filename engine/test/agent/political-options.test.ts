@@ -397,8 +397,17 @@ describe('ofensa junto do pedido (R8)', () => {
   it('o léxico acha a ofensa no texto mesmo sem o parser propor o ato', () => {
     expect(messageRegard('good', undefined, 'obstrua o PL 2, sua incompetente', true)).toBe('neutral');
     expect(messageRegard('good', undefined, 'obstrua o PL 2, sua incompetente idiota', true)).toBe('bad');
-    expect(messageRegard('good', [{ act: 'insult', intensity: 2 }], 'obstrua o PL 2', true)).toBe('bad');
     expect(messageRegard('good', undefined, 'obstrua o PL 2, por favor', true)).toBe('good');
+  });
+
+  it('ofensa que só a IA propôs (nada no texto confirma) pesa no máximo como leve (ADR 0010 §5.3)', () => {
+    // Insulto forte e ameaça inventados pela IA numa mensagem educada: a relação boa só desce a neutra.
+    expect(messageRegard('good', [{ act: 'insult', intensity: 3 }], 'obstrua o PL 2', true)).toBe('neutral');
+    expect(messageRegard('good', [{ act: 'threat', intensity: 3 }], 'obstrua o PL 2, por favor', true)).toBe('neutral');
+    expect(regardAfterMessage('good', [{ act: 'insult', intensity: 3, confirmed: false }])).toBe('neutral');
+    expect(regardAfterMessage('good', [{ act: 'threat', intensity: 1, confirmed: false }])).toBe('neutral');
+    // Confirmado pelo léxico na mesma mensagem: vale a intensidade proposta.
+    expect(messageRegard('good', [{ act: 'insult', intensity: 2 }], 'obstrua o PL 2, sua incompetente', true)).toBe('bad');
   });
 
   it('Paula com relação boa, ofendida no mesmo pedido: não se compromete', () => {

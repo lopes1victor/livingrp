@@ -43,7 +43,7 @@ import { latestFiscal } from '../src/domain/government/vote.js';
 import { writeMemory } from '../src/domain/memory/index.js';
 import { DEFAULT_VALIDATOR_CONFIG } from '../src/domain/agent/validate/types.js';
 import { DEFAULT_REL_CONFIG } from '../src/domain/relations/config.js';
-import { writeEntry } from '../src/domain/relations/repository.js';
+import { setTemperamentOverride, writeEntry } from '../src/domain/relations/repository.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { runMigrations } from '../src/migrate.js';
@@ -169,6 +169,20 @@ async function relation(kind: string, d: { affection: number; trust: number; ang
   );
 }
 
+/**
+ * Fixa o temperamento da Paula (override do seed, ADR 0010 §3.4). Sem isso, a persona sai do hash do
+ * id dela, que a promoção sorteia por banco: cada banco de teste daria uma Paula diferente.
+ */
+type Traits = { temper: number; loyalty: number; warmth: number; grudge: number; trust_baseline: number };
+const MEDIAN: Traits = { temper: 50, loyalty: 50, warmth: 50, grudge: 50, trust_baseline: 50 };
+/** Pavio curto e pouco leal: com a relação ruim e o pedido contra a pasta, recusa. */
+const HOTHEAD: Traits = { ...MEDIAN, temper: 100, loyalty: 0 };
+/** Calma e leal: no mesmo caso, não fecha a porta; pede algo em troca. */
+const STEADY: Traits = { ...MEDIAN, temper: 0, loyalty: 100 };
+async function persona(t: Traits): Promise<void> {
+  await withTransaction(pool, (c) => setTemperamentOverride(c, DEFAULT_REL_CONFIG, paulaId, t, `seed:teste-paula-${randomUUID()}`, PLAY_VT));
+}
+
 const obstructWire = () => wire({ kind: 'POLITICAL_REQUEST', political_action: 'obstruct', bill_number: null, bill_theme: 'redução de imposto', bill_plural: true });
 
 async function online(citizenid: string): Promise<void> {
@@ -218,6 +232,8 @@ beforeAll(async () => {
   await pool.query(`UPDATE citizens SET first_name = 'Paula', last_name = 'Gomes', sex = 'f' WHERE id = $1`, [paulaId]);
 
   await pool.query('UPDATE world_clock SET virtual_time = $1 WHERE id', [PLAY_VT]);
+  // Persona fixa: o caso inteiro roda com a mesma Paula em qualquer banco.
+  await persona(MEDIAN);
   clock = await VirtualClock.resume(pool, { scale: 60 });
   notifier = new PgCommandNotifier(pool, logger);
   const outbox = new CommandOutbox({ pool, notifier, logger });
@@ -391,33 +407,53 @@ describe('caso Paula Gomes: pedido político à secretária de Infraestrutura', 
     expect(d.outcome).not.toBe('accept');
   });
 
-  it('o mesmo pedido com a relação ruim: pelo interesse da pasta ela entra, mas só com contrapartida (nunca de graça)', async () => {
+  it.each([
+    ['pavio curto', HOTHEAD],
+    ['calma e leal', STEADY],
+  ] as const)('o mesmo pedido com a relação ruim (%s): pelo interesse da pasta ela entra, mas só com contrapartida (nunca de graça)', async (_name, traits) => {
     await relation('teste_relacao_ruim', { affection: -100, trust: -100, anger: 90, grudge: 60 });
-    chooserInputs.length = 0;
-    nextWire = obstructWire();
-    const d = await sms(PAULA_SMS);
-    expect(chooserInputs.at(-1)!.options.map((o) => o.id)).toEqual(['condition', 'ask_return']);
-    const pol = d.decision.reply_facts.political!;
-    expect(['conditioned', 'asked_return']).toContain(pol.answer);
-    expect(pol.option).not.toBe('commit');
-    expect(pol.counterpart).toBe('mais verba para a Infraestrutura');
-    expect(d.outcome).toBe('reply_only');
-    expect(d.decision.plan).toEqual([]);
-    expect(d.reply_target.composed?.text).not.toMatch(SLANG_RE);
+    await persona(traits);
+    try {
+      chooserInputs.length = 0;
+      nextWire = obstructWire();
+      const d = await sms(PAULA_SMS);
+      expect(chooserInputs.at(-1)!.relation).toBe('ruim');
+      expect(chooserInputs.at(-1)!.options.map((o) => o.id)).toEqual(['condition', 'ask_return']);
+      const pol = d.decision.reply_facts.political!;
+      // Com o pedido a favor da pasta não há o que pedir em troca além da verba: condicionar vence
+      // pelo escore em qualquer pavio (pedir algo em troca só empata no pavio máximo, e o empate é
+      // de condicionar, que vem antes).
+      expect(pol).toMatchObject({ answer: 'conditioned', option: 'condition', chosen_by: 'regra' });
+      expect(pol.counterpart).toBe('mais verba para a Infraestrutura');
+      expect(d.outcome).toBe('reply_only');
+      expect(d.decision.plan).toEqual([]);
+      expect(d.reply_target.composed?.text).not.toMatch(SLANG_RE);
+    } finally {
+      await persona(MEDIAN);
+    }
   });
 
-  it('relação ruim e o pedido contra o interesse da pasta (aprovar a redução): recusa entra, e ela não se compromete nem avisa', async () => {
-    chooserInputs.length = 0;
-    nextWire = wire({ kind: 'POLITICAL_REQUEST', political_action: 'support', bill_number: 2, bill_theme: null });
-    const d = await sms('preciso que você ajude a aprovar o PL 2');
-    // A persona (pavio, lealdade) decide entre recusar e pedir algo em troca; condicionar e comprometer-se não existem.
-    expect(chooserInputs.at(-1)!.options.map((o) => o.id)).toEqual(['ask_return', 'refuse']);
-    expect(['refused', 'asked_return']).toContain(d.decision.reply_facts.political?.answer);
-    const promise = await pool.query(`SELECT 1 FROM memories WHERE citizen_id = $1 AND kind = 'commitment' AND caused_by = $2`, [paulaId, `decision:${d.id}`]);
-    expect(promise.rowCount).toBe(0);
-    const told = await pool.query(`SELECT 1 FROM memories WHERE source = $1 AND caused_by = $2`, [`told_by:${paulaId}`, `decision:${d.id}`]);
-    expect(told.rowCount).toBe(0);
-    expect(d.reply_target.composed?.text).not.toMatch(SLANG_RE);
+  it.each([
+    ['pavio curto e pouco leal: recusa', HOTHEAD, 'refused'],
+    ['calma e leal: pede algo em troca', STEADY, 'asked_return'],
+  ] as const)('relação ruim e o pedido contra o interesse da pasta (aprovar a redução), %s; não se compromete nem avisa', async (_name, traits, answer) => {
+    await persona(traits);
+    try {
+      chooserInputs.length = 0;
+      nextWire = wire({ kind: 'POLITICAL_REQUEST', political_action: 'support', bill_number: 2, bill_theme: null });
+      const d = await sms('preciso que você ajude a aprovar o PL 2');
+      // A persona (pavio, lealdade) decide entre recusar e pedir algo em troca; condicionar e comprometer-se não existem.
+      expect(chooserInputs.at(-1)!.relation).toBe('ruim');
+      expect(chooserInputs.at(-1)!.options.map((o) => o.id)).toEqual(['ask_return', 'refuse']);
+      expect(d.decision.reply_facts.political).toMatchObject({ answer, chosen_by: 'regra' });
+      const promise = await pool.query(`SELECT 1 FROM memories WHERE citizen_id = $1 AND kind = 'commitment' AND caused_by = $2`, [paulaId, `decision:${d.id}`]);
+      expect(promise.rowCount).toBe(0);
+      const told = await pool.query(`SELECT 1 FROM memories WHERE source = $1 AND caused_by = $2`, [`told_by:${paulaId}`, `decision:${d.id}`]);
+      expect(told.rowCount).toBe(0);
+      expect(d.reply_target.composed?.text).not.toMatch(SLANG_RE);
+    } finally {
+      await persona(MEDIAN);
+    }
   });
 
   it('suborno junto do pedido político não abre pergunta: o "sim" seguinte não confirma nada', async () => {

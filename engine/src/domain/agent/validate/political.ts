@@ -119,14 +119,17 @@ const HOSTILE_ACTS: ReadonlySet<string> = new Set(['insult', 'threat']);
  * A relação que vale para o pedido político, com os atos DESTA mensagem: quem ofende ao pedir não é
  * atendido como antes. Ameaça, ou ofensa forte (intensidade 2 ou mais), deixa a relação ruim; ofensa
  * leve desce um degrau (boa → neutra → ruim). Elogio não sobe nada (não compra o pedido). Puro.
+ * Ato que só a IA propôs e nada confirmou (`confirmed: false`) pesa como ofensa leve: como no
+ * SocialActRules (ADR 0010 §5.3), a IA sozinha não aplica mais que intensidade 1, e a ameaça sem
+ * confirmação não vale como ameaça.
  */
 export function regardAfterMessage(
   regard: NonNullable<CivicSelf['regard']>,
-  acts: ReadonlyArray<{ act: string; intensity: number }>,
+  acts: ReadonlyArray<{ act: string; intensity: number; confirmed?: boolean }>,
 ): NonNullable<CivicSelf['regard']> {
   const hostile = acts.filter((a) => HOSTILE_ACTS.has(a.act));
   if (hostile.length === 0) return regard;
-  if (hostile.some((a) => a.act === 'threat' || a.intensity >= 2)) return 'bad';
+  if (hostile.some((a) => a.confirmed !== false && (a.act === 'threat' || a.intensity >= 2))) return 'bad';
   return regard === 'good' ? 'neutral' : 'bad';
 }
 

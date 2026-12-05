@@ -14,6 +14,7 @@ import type { PoolClient } from '../db.js';
 import {
   alignmentOf,
   choosePoliticalOption,
+  confirmAct,
   politicalDecisionWords,
   politicalOptionMeaning,
   politicalOptions,
@@ -26,6 +27,7 @@ import {
   type PoliticalStance,
   type ResolvedBill,
   type ResolvedIntent,
+  type SocialAct,
 } from '../domain/agent/index.js';
 import { classifySocial } from '../domain/agent/social/lexicon.js';
 import { writeMemory } from '../domain/memory/index.js';
@@ -102,16 +104,23 @@ export async function withPoliticalStance(
 
 /**
  * A relação para o pedido político: a do par (tom de antes da mensagem) com os atos DESTA mensagem
- * (os que o parser propôs e os que o léxico acha no texto). Uma ofensa junto do pedido pesa já agora,
- * antes de os atos sociais do turno mudarem o par.
+ * (os que o léxico acha no texto e os que o parser propôs). Uma ofensa junto do pedido pesa já agora,
+ * antes de os atos sociais do turno mudarem o par. O ato que só a IA propôs vale como no
+ * SocialActRules (ADR 0010 §5.3): confirmado pelo léxico ou padrão da mesma mensagem, com a
+ * intensidade proposta; sem confirmação, no máximo intensidade 1 e marcado como não confirmado.
  */
 export function messageRegard(
   regard: NonNullable<CivicSelf['regard']>,
-  proposed: ReadonlyArray<{ act: string; intensity: number }> | undefined,
+  proposed: ReadonlyArray<SocialAct> | undefined,
   text: string,
   gov: boolean,
 ): NonNullable<CivicSelf['regard']> {
-  return regardAfterMessage(regard, [...(proposed ?? []), ...classifySocial(text, { gov })]);
+  const detected = classifySocial(text, { gov });
+  const fromAi = (proposed ?? []).map((p) => {
+    const conf = confirmAct(p, detected);
+    return { act: p.act, intensity: Math.min(p.intensity, conf.corroboration), confirmed: conf.confirmed };
+  });
+  return regardAfterMessage(regard, [...detected, ...fromAi]);
 }
 
 const REGARD_PT = { good: 'boa', neutral: 'neutra', bad: 'ruim' } as const;
