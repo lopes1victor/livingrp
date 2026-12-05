@@ -1,0 +1,131 @@
+// Configuração do diretor político (ADR 0015 §12). Desligado por padrão (LW_DIR_ENABLED=false): com
+// ele desligado o `dir.enqueue` não grava nada e o worker não pega job do diretor. Os pesos e
+// limiares das fórmulas do §4.2 e do §5 ficam em `DIR_FORMULA` e, com os parâmetros de decisão da
+// configuração, entram no hash de `dir_rules_versions` (cada avaliação grava a versão usada).
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+
+const bool = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
+const int = (def: number, min: number, max: number) => z.coerce.number().int().min(min).max(max).default(def);
+
+export const dirEnvSchema = z.object({
+  LW_DIR_ENABLED: bool.default(false),
+  // O escolhedor com LLM é da DIR-03; nesta fatia a regra e os templates decidem sempre.
+  LW_DIR_USE_LLM: bool.default(false),
+  LW_DIR_TRIGGER_BATCH: int(50, 1, 10_000),
+  LW_DIR_MIN_STAKE: int(250, 0, 2000),
+  LW_DIR_POLL_DROP: int(5, 1, 200),
+  LW_DIR_MAX_CANDIDATES_PER_EVENT: int(5, 1, 100),
+  LW_DIR_MAX_ACTS_PER_DAY: int(6, 0, 1000),
+  LW_DIR_MAX_HOSTILE_PER_DAY: int(3, 0, 1000),
+  LW_DIR_MAX_ACTS_PER_REAL_H: int(4, 0, 1000),
+  LW_DIR_NPC_COOLDOWN_H: int(12, 0, 10_000),
+  LW_DIR_STEP_DWELL_H: int(24, 0, 10_000),
+  LW_DIR_HYSTERESIS: int(100, 0, 1000),
+  LW_DIR_MSG_INTERVAL_S: int(900, 0, 1_000_000),
+  LW_DIR_LOBBY_TARGETS: int(2, 1, 15),
+  LW_DIR_COLLECT_WINDOW_H: int(24, 1, 10_000),
+  LW_ACTIVITY_WORKERS_DIR: int(1, 0, 16),
+});
+
+/**
+ * Pesos e limiares (milésimos, inteiros e truncados). Mudar um deles muda o replay: nova versão.
+ *   stake = |D| + trunc(w_Rs × |R| / 1000), com D = clamp(trunc((w_I × I + w_P × P) / 1000))   (§4.2)
+ *   H = clamp(trunc(600 K / 1000) + trunc(300 max(0, −R) / 1000) + Gr, 0, 1000)                  (§5.2)
+ *   C = trunc(150 × warmth × 10 / 1000) + same × trunc(250 × loyalty × 10 / 1000) + 100 rec
+ *       − trunc(100 × (temper − 50) × 10 / 1000)
+ *   Y = clamp(trunc(600 L / 1000) + trunc(300 max(0, R) / 1000) + 100 same, 0, 1000)
+ */
+export const DIR_FORMULA = {
+  wI: 700,
+  wP: 300,
+  wRs: 300,
+  hK: 600,
+  hR: 300,
+  cWarmth: 150,
+  cLoyalty: 250,
+  cRec: 100,
+  cTemper: 100,
+  yL: 600,
+  yR: 300,
+  ySame: 100,
+  /** Faixas do rancor e da raiva do par NPC → governador (Gr). */
+  grudge: { none: 0, resentful: 100, bitter: 200 },
+  anger: { calm: 0, irritated: 50, furious: 100 },
+  /** Limiar de Nh para cada nível (N1..N5). */
+  thresholds: [150, 300, 450, 650, 850],
+  /** Apoio: Y para N1 e N2 (sem campanha nem sorteio). */
+  support: [150, 300],
+  /** Nível máximo da campanha nesta fatia (DIR-01: posição, lobby, cobrar; N3+ nas DIR-02 a DIR-05). */
+  maxLevel: 2,
+  /** Fecha a campanha no nível 0 depois de tantos dias virtuais com Nh abaixo de thresholds[0] − histerese. */
+  closeAfterD: 7,
+  /** Decreto, nota e pesquisa: participação por degrau da nota e pela pesquisa. */
+  ratingStep: 500,
+  pollScale: 10,
+  /** Fato recente (horas virtuais) para a posição pública sem projeto em votação. */
+  positionWindowH: 48,
+} as const;
+
+export interface DirectorConfig {
+  enabled: boolean;
+  useLlm: boolean;
+  triggerBatch: number;
+  minStake: number;
+  pollDrop: number;
+  maxCandidates: number;
+  maxActsPerDay: number;
+  maxHostilePerDay: number;
+  maxActsPerRealH: number;
+  npcCooldownH: number;
+  stepDwellH: number;
+  hysteresis: number;
+  msgIntervalS: number;
+  lobbyTargets: number;
+  collectWindowH: number;
+  workers: number;
+}
+
+export function loadDirectorConfig(env: Record<string, string | undefined> = process.env): DirectorConfig {
+  const clean = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== undefined && v !== ''));
+  const e = dirEnvSchema.parse(clean);
+  return {
+    enabled: e.LW_DIR_ENABLED,
+    useLlm: e.LW_DIR_USE_LLM,
+    triggerBatch: e.LW_DIR_TRIGGER_BATCH,
+    minStake: e.LW_DIR_MIN_STAKE,
+    pollDrop: e.LW_DIR_POLL_DROP,
+    maxCandidates: e.LW_DIR_MAX_CANDIDATES_PER_EVENT,
+    maxActsPerDay: e.LW_DIR_MAX_ACTS_PER_DAY,
+    maxHostilePerDay: e.LW_DIR_MAX_HOSTILE_PER_DAY,
+    maxActsPerRealH: e.LW_DIR_MAX_ACTS_PER_REAL_H,
+    npcCooldownH: e.LW_DIR_NPC_COOLDOWN_H,
+    stepDwellH: e.LW_DIR_STEP_DWELL_H,
+    hysteresis: e.LW_DIR_HYSTERESIS,
+    msgIntervalS: e.LW_DIR_MSG_INTERVAL_S,
+    lobbyTargets: e.LW_DIR_LOBBY_TARGETS,
+    collectWindowH: e.LW_DIR_COLLECT_WINDOW_H,
+    workers: e.LW_ACTIVITY_WORKERS_DIR,
+  };
+}
+
+export const DEFAULT_DIR_CONFIG: DirectorConfig = loadDirectorConfig({});
+
+/** O que entra na versão das regras: a fórmula e os parâmetros que mudam a decisão. */
+export function dirRulesParams(cfg: DirectorConfig): Record<string, unknown> {
+  return {
+    formula: DIR_FORMULA,
+    minStake: cfg.minStake,
+    pollDrop: cfg.pollDrop,
+    maxCandidates: cfg.maxCandidates,
+    npcCooldownH: cfg.npcCooldownH,
+    stepDwellH: cfg.stepDwellH,
+    hysteresis: cfg.hysteresis,
+    lobbyTargets: cfg.lobbyTargets,
+    collectWindowH: cfg.collectWindowH,
+  };
+}
+
+export function dirRulesHash(cfg: DirectorConfig): string {
+  return createHash('sha256').update(JSON.stringify(dirRulesParams(cfg))).digest('hex');
+}

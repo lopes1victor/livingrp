@@ -232,6 +232,19 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
     });
   }
 
+  // Aviso de um aliado do governador (ADR 0015 §6.4, POL_TIP do diretor): o mais novo das últimas
+  // 48 h virtuais vai na frente, pelo vice. A tabela só existe com a 0056 (o diretor nasce desligado).
+  const tip = (
+    await client.query<{ id: string; text: string }>(
+      `SELECT a.id, a.text FROM political_acts a
+        WHERE a.kind = 'POL_TIP' AND a.text IS NOT NULL
+          AND a.virtual_time <= $1::timestamptz AND a.virtual_time > $1::timestamptz - interval '48 hours'
+        ORDER BY a.virtual_time DESC, a.id LIMIT 1`,
+      [vt],
+    )
+  ).rows[0];
+  if (tip) out.unshift({ key: 'dir_tip', subject: `dir:${tip.id}`, office: vice, body: tip.text });
+
   const closed = (await client.query<{ week: string }>(`SELECT week FROM gov_treasury_weeks ORDER BY week DESC LIMIT 1`)).rows[0];
   if (closed) {
     const balance = (await getBalance(client as PoolClient, { account_id: await treasuryAccountId(client as PoolClient) })).balance_cents;

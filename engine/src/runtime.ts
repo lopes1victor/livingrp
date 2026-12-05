@@ -43,6 +43,7 @@ import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
+import { ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
 import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
 
@@ -380,6 +381,18 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
       logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
     }
+  }
+  // Diretor político (ADR 0015): gatilhos no tick médio (só SQL) e os jobs pol_select / pol_eval no
+  // worker das camadas. Exige o governo e as camadas; desligado por padrão (LW_DIR_ENABLED).
+  const dirCfg = loadDirectorConfig(process.env);
+  if (dirCfg.enabled && (!config.LW_GOV_ENABLED || !activity)) {
+    logger.warn({ gov: config.LW_GOV_ENABLED, activity: activity !== null }, 'diretor: LW_DIR_ENABLED exige LW_GOV_ENABLED e as camadas de atividade; diretor desligado');
+  } else if (dirCfg.enabled && activity) {
+    await ensureDirectorCitizen(pool);
+    const phones = await ensureDirectorPhones(pool);
+    registerDirectorTicks(tickRegistry, dirCfg, { lockMs: activityCfg.tickLockTimeoutMs, statementMs: activityCfg.tickStatementTimeoutMs });
+    activity.worker.setPolitics({ cfg: dirCfg, gov: govOpts, rel: relations });
+    logger.info({ phones_assigned: phones, workers: dirCfg.workers }, 'diretor: político ligado (DIR-01, só regras)');
   }
   // Provocação da agressão autônoma (insulto/ameaça confirmados): só com LW_AGR_ENABLED.
   const provocation = activityCfg.enabled ? provocationHook(activityCfg.agr, logger) : undefined;

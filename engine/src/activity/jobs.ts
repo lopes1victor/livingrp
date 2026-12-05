@@ -21,7 +21,7 @@ export interface JobRow {
   id: string;
   dedupe_key: string;
   citizen_id: string;
-  kind: 'layer_a' | 'layer_b_plan' | 'layer_c_step' | 'relevance' | 'agr_eval' | 'agr_close';
+  kind: 'layer_a' | 'layer_b_plan' | 'layer_c_step' | 'relevance' | 'agr_eval' | 'agr_close' | 'pol_select' | 'pol_eval';
   virtual_time: Date;
   caused_by: string;
   attempts: number;
