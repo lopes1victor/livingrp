@@ -408,6 +408,8 @@ Entradas novas no livro do ADR 0010 (`relationship_entries.kind`), todas com `ca
 
 Proposta. Entra em `docs/CONTRACT.md` no PR da ponte (AGR-03).
 
+**Nota da AGR-03: capacidade nomeada no lugar da cadeia numérica.** O `docs/CONTRACT.md` passou a valer por capacidades nomeadas (`LW_BRIDGE_CAPABILITIES`), sem reservar número de versão para extensão. Por isso o "v0.7" deste ADR entrou como a capacidade **`confront`**: o portão da AGR-02 é `confront` em `LW_BRIDGE_CAPABILITIES` (não `LW_BRIDGE_CONTRACT_VERSION ≥ 0.7`), e a briga não espera mais as partes de ponte do ADR 0009, do 0011 e do 0012. O alerta `agr.bridge_unsupported` continua (agressão ligada sem a capacidade). Onde este ADR diz "v0.7" ou "ponte antiga", leia "com" ou "sem a capacidade `confront`". A cadeia abaixo fica como registro da proposta.
+
 **Cadeia de versões.** O `main` está na v0.2. O ADR 0009 reserva a v0.3 e a v0.4. O ADR 0011 reserva a v0.5, que pressupõe a v0.3 e a v0.4. O ADR 0012 reserva a v0.6, que pressupõe a v0.5. O portão é numérico (`LW_BRIDGE_CONTRACT_VERSION ≥ 0.7`), então **uma ponte v0.7 implementa a v0.3, a v0.4, a v0.5 e a v0.6** além do que este ADR acrescenta.
 
 Por isso a AGR-03 vem **depois** das partes de ponte do ADR 0009 (v0.3, v0.4), do governo (v0.5, painel `/governo`) e dos efeitos visíveis (v0.6, `world.ambient` do VIS-02a). As fatias AGR-01, AGR-02 e AGR-04 (motor) não esperam por isso. Se o usuário quiser a briga antes do painel e do ambiente, a saída é trocar a ordem da cadeia, com nota neste ADR, no 0011 e no 0012. Este ADR não faz essa troca.
@@ -597,6 +599,20 @@ Tudo atrás de `LW_AGR_ENABLED` (segue desligado). A ponte não muda: o v0.7 e a
 - **`arrested_after_report`:** pelo gancho `onArrest` da justiça (`JusticeOptions.hooks`, ligado no `runtime.ts` só com a agressão ligada), na transação da prisão: para cada observador cuja percepção no caso identificou o preso, `grudge` +10 × (0,5 + rancor/100) do temperamento do preso.
 - **Indenização:** o gancho `onSentence` só enfileira o job `agr_restitution:<legal_case_id>` (citizen = o agressor). O job roda depois do COMMIT da sentença: trava o agressor, o domicílio e a conta (ADR 0008 §5.3), paga `min(teto, disponível)` arredondado para baixo a reais inteiros (o `money.pay_player` só aceita múltiplos de 100) e grava o marcador `agr.restitution` (id estável por caso), que impede pagar de novo.
 - **Pendências do ADR 0009 (não desta fatia):** a regra interna da polícia que transforma flagrante ou mandado em `ARREST_ORDER`, o julgamento automático e a etapa 3 física. O AGR-T10 passa pelo caminho abstrato, chamando `orderArrest` e `sentenceCustody` direto. A parte de visita do AGR-T10 espera a etapa 4.
+
+### 12.3 Notas de implementação da AGR-03 (migração 0060)
+
+Tudo atrás de `LW_AGR_ENABLED` (segue desligado) e da capacidade `confront` (nota do §7). Contrato em `docs/CONTRACT.md` (extensão `confront`).
+
+- **Motor** (`domain/aggression/bridge.ts`): o emissor real do `npc.confront` (um por degrau, chave `agr:<cena>:step:<n>`), o resultado ligado à cena (só o degrau corrente de uma cena `active`; `superseded` e reconciliação não mudam nada) e o handler do `player.health_state`, que confere `LW_AGR_ENABLED` antes de chamar o `recordHealthState` (o portão do §12.2). Falha da ponte: `ped_dead` → `npc_hurt`; `too_far` e `target_not_found` → `target_left`; o resto fecha a cena com `bridge_failed`. Um degrau `ok` `done` antes da briga soma os golpes e grava o gatilho `scene_step` (com o golpe do jogador no NPC, P = 30).
+- **Migração 0060:** só o CHECK `bridge_commands_known_type`, com a lista inteira do `main` mais `npc.confront`.
+- **`transition_seq` em ms** (R3 da revisão da AGR-04): a ponte usa `max(último + 1, relógio em ms)`, gravado em KVP. O motor lê `last_seq` sem passar por `int` (`max(last_seq)::text` e `last_seq::float8`, exato até 2^53): com `::int`, o segundo evento de um episódio estourava "integer out of range".
+- **Vida e queda pelo servidor da ponte:** o §7.2 previa o cliente do jogador medindo a própria vida. A ponte lê a vida do ped replicado (OneSync) e o `isDead` do state bag no servidor, que o cliente não forja. Os clientes só relatam golpes, conferidos no servidor (remetente, até 4 m, um relato por lado a cada 750 ms, 3 golpes por relato). A arma do golpe do jogador é lida no servidor.
+- **Empurrão conta como golpe:** no `shove`, o empurrão é um golpe do NPC (`hits_dealt` 1, `first_hit_by` `npc`), então um D2 com empurrão tem contato (incidente `assault` leve, §5.1).
+- **Limites do payload:** `stop_hp` 0–1000, `max_distance_m` 1–1000 e `timeout_s` 1–3600, os mesmos intervalos da configuração (§9), nos dois lados. `first_hit_by` ausente vale `null` (a ponte não manda `null` num campo de tabela Lua).
+- **Testemunhas:** só o `npc.perceived` `witnessed_act`, emitido durante a cena (NPCs da ponte a até 40 m com linha de visão, uma vez por observador e por cena). O `target_sighted` e o resto ficam com a polícia física (ADR 0009).
+- **Grupo `LW_CONFRONT`:** só na briga. O dono do ped guarda o grupo de antes; um dono novo, sem ele, devolve ao civil padrão do sexo do ped (`CIVMALE`/`CIVFEMALE`).
+- **Testes:** AGR-TB1 a AGR-TB8 em `lw_bridge/tests/npc_confront_spec.lua` (busted, natives falsas); motor em `engine/test/aggression-bridge.test.ts`.
 
 ## 13. Padrões do guardião, revisáveis pelo usuário
 

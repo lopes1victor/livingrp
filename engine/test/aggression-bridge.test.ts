@@ -286,10 +286,14 @@ describe('AGR-03: emissor, resultado do npc.confront e player.health_state', () 
     const eps = await rows<{ scene_id: string; attacker_citizen_id: string; last_seq: string }>(w, 'SELECT scene_id, attacker_citizen_id, last_seq FROM player_down_episodes');
     expect(eps).toEqual([{ scene_id: id, attacker_citizen_id: w.npc, last_seq: expect.anything() }]);
     expect(Number(eps[0]!.last_seq)).toBe(seq);
+    // transition_seq em ms (a ponte usa o relógio): o episódio aberto é lido de novo sem estourar int
+    await run({ ...payload, state: 'dead', transition_seq: seq + 1 });
+    const dead = await rows<{ last_state: string; last_seq: string }>(w, 'SELECT last_state, last_seq FROM player_down_episodes');
+    expect(dead.map((r) => [r.last_state, Number(r.last_seq)])).toEqual([['dead', seq + 1]]);
 
     const off = new EventHandlerRegistry();
     registerConfrontBridge({ outbox: { onResult: () => undefined }, events: off, logger: silent }, { cfg: { ...w.agr, enabled: false }, virtualNow: async () => w.clock.t });
-    await run({ ...payload, state: 'dead', transition_seq: seq + 1 }, off);
-    expect((await rows<{ last_state: string }>(w, 'SELECT last_state FROM player_down_episodes'))[0]!.last_state).toBe('last_stand');
+    await run({ ...payload, state: 'last_stand', transition_seq: seq + 2 }, off);
+    expect((await rows<{ last_state: string }>(w, 'SELECT last_state FROM player_down_episodes'))[0]!.last_state).toBe('dead');
   });
 });

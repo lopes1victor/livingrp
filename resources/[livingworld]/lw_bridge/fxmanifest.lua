@@ -24,6 +24,8 @@ client_scripts {
     '@ox_lib/init.lua',
     'client/phone.lua',
     'client/physical/main.lua',
+    -- Briga no mundo (capacidade confront; ADR 0013): aplica lw:combat no dono, empurrão, golpes e qbx_medical.
+    'client/physical/confront.lua',
     -- Painel do governador (/governo; ADR 0011 §5): tela própria em NUI (html/) a partir do
     -- gov.panel; `setr lw_gov_ui menu` volta ao menu do ox_lib.
     'client/gov.lua',
@@ -53,6 +55,7 @@ files {
     'modules/talk/recognition.lua',
     'modules/physical/guard.lua', -- segurança a pé ao lado do governador (client/physical/main.lua)
     'modules/physical/door.lua', -- segurança abre a porta do carro oficial (client/physical/main.lua)
+    'modules/physical/combat.lua', -- briga no mundo no dono do ped (client/physical/confront.lua)
     'modules/places/config.lua', -- residência, palácio e postos (client/places.lua)
     'modules/places/home.lua',
     'modules/places/materialize.lua',

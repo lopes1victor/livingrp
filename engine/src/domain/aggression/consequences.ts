@@ -118,7 +118,7 @@ export interface EpisodeRow {
   fee_source: string | null;
 }
 
-const EPISODE_COLS = `id, citizenid, started_at, ended_at, started_virtual, ended_virtual, last_state, last_seq::int AS last_seq, scene_id,
+const EPISODE_COLS = `id, citizenid, started_at, ended_at, started_virtual, ended_virtual, last_state, last_seq::float8 AS last_seq, scene_id,
   attacker_citizen_id, x, y, z, fee_source`;
 
 /** O episódio atribuído à cena (o mais recente), sem trava. */

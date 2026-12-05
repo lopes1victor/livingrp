@@ -333,6 +333,8 @@ local function apply(ped, st)
     SetPedConfigFlag(ped, 32, false) -- não sair pelo para-brisa
     SetDriverAbility(ped, tonumber(st.ability) or 1.0)
     SetDriverAggressiveness(ped, tonumber(st.aggressiveness) or 0.0)
+    -- briga no mundo (capacidade confront): as tarefas vêm de lw:combat (client/physical/confront.lua)
+    if st.op == 'confront' then return end
     if st.op == 'wander_foot' then
         -- a pé e sem voltar ao carro (saída da ponte, server/physical/main.lua recall_on_foot):
         -- sai andando até ninguém ver, em vez de ficar parado ao lado do carro

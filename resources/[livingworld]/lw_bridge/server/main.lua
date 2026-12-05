@@ -268,6 +268,8 @@ local physical = require('server.physical.main')
 physical.start({
     dispatcher = dispatcher, emit = emit, log = log, store = kvp_store,
     get_source = Qbox.get_source, position_interval_ms = cfg.position_interval_ms,
+    -- player.health_state (capacidade confront): citizenid de quem mudou de estado, pelo mapa da ponte
+    get_citizenid = function(src) return online[tonumber(src)] end,
     -- legenda do segurança a pé (Task E): nome do diretório de números
     name_of = function(cid)
         local e = phone.directory:by_citizen(cid)

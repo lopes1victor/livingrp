@@ -936,7 +936,8 @@ export const commandResultDataSchemas = {
     outcome: z.enum(CONFRONT_OUTCOMES),
     hits_dealt: z.number().int().nonnegative(),
     hits_taken: z.number().int().nonnegative(),
-    first_hit_by: z.enum(['npc', 'target']).nullable(),
+    // Ausente = null: a ponte (Lua) não tem como mandar null num campo de tabela.
+    first_hit_by: z.enum(['npc', 'target']).nullable().optional(),
     npc_health: z.number().int().nonnegative().optional(),
   }),
 } as const satisfies Record<CommandType, z.ZodType>;

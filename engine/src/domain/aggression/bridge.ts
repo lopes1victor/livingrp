@@ -126,7 +126,7 @@ export async function onConfrontResult(ctx: CommandResultContext, deps: Confront
   const r = d.data;
   const hitsDealt = scene.hits_dealt + r.hits_dealt;
   const hitsTaken = scene.hits_taken + r.hits_taken;
-  const firstHitBy = scene.first_hit_by ?? r.first_hit_by;
+  const firstHitBy = scene.first_hit_by ?? r.first_hit_by ?? null;
   if (r.outcome !== 'done' || step === 'brawl') {
     await recordSceneResult(client, { sceneId, outcome: r.outcome, hitsDealt, hitsTaken, firstHitBy, realAt });
     return;

@@ -1,6 +1,7 @@
 -- Orquestrador físico do NPC (ADR 0002; F2-08 + F2-09). Direção, estacionar, espera e a escada
 -- de stuck ficam em server/physical/drive.lua; a escolta em comboio (extensão escort) em
--- server/physical/escort.lua; a patrulha e a abordagem da polícia (extensão patrol) em server/physical/police.lua.
+-- server/physical/escort.lua; a patrulha e a abordagem da polícia (extensão patrol) em server/physical/police.lua;
+-- a briga no mundo (capacidade confront) em server/physical/confront.lua.
 -- Comandos npc.* são ASSÍNCRONOS: o handler aceita, roda numa thread própria e reporta o
 -- resultado no fim; o progresso vai por eventos npc.entity.state.
 -- A ponte só executa e reporta: decidir abortar, trocar de carro etc. é do motor.
@@ -25,6 +26,7 @@ local Police = require 'server.physical.police'
 local Riders = require 'server.physical.rider'
 local Guards = require 'server.physical.guards'
 local PolicePayload = require 'modules.physical.police'
+local Confronts = require 'server.physical.confront'
 
 local M = {}
 
@@ -440,6 +442,8 @@ end
 ---------------------------------------------------------------------------
 local function run_patrol(entry, job, p) return Police.run_patrol(C, entry, job, p) end
 local function run_stop(entry, job, p) return Police.run_stop(C, entry, job, p) end
+-- npc.confront (capacidade confront; server/physical/confront.lua)
+local function run_confront(entry, job, p) return Confronts.run(C, entry, job, p) end
 
 ---------------------------------------------------------------------------
 -- npc.dematerialize (when_hidden | now) e despawn interno (safety_ttl)
@@ -688,6 +692,8 @@ local RUNNERS = {
     ['npc.escort_follow'] = { validate = Payload.escort_follow, run = run_escort },
     ['npc.patrol'] = { validate = PolicePayload.patrol_payload, run = run_patrol },
     ['npc.stop_target'] = { validate = PolicePayload.stop_payload, run = run_stop },
+    -- com lw_agr_enabled desligada, o validate responde aggression_disabled e limpa lw:combat
+    ['npc.confront'] = { validate = Confronts.validate, run = run_confront },
 }
 
 local function count_physical()
@@ -735,6 +741,12 @@ local function make_handler(cmd_type)
             if not t or not Fsm.has_entity(t.state) or not Spawn.exists(t.ped) then
                 return 'rejected', 'target_not_materialized'
             end
+        end
+        -- Briga (capacidade confront): NPC a pé, alvo online no mesmo bucket e a até max_distance_m.
+        if cmd_type == 'npc.confront' then
+            local src, why = Confronts.precheck(C, entry, p)
+            if not src then return 'rejected', why end
+            p.target_src = src
         end
         -- Jogador dentro do carro (bug 18: "cancela"/"para aqui" a bordo): nunca apaga com ele dentro,
         -- mas PARA o carro com segurança e espera ele sair (run_dematerialize); com o jogador ainda
@@ -929,6 +941,8 @@ C = {
     client_call = client_call, nobody_near = nobody_near, visible_to_someone = visible_to_someone,
     get_source = function(cid) return deps.get_source(cid) end,
     entry_of = function(cid) return entries[cid] end,
+    -- todos os NPCs da ponte (só leitura: testemunhas da briga)
+    entries = function() return entries end,
     -- comboio do governador: carros de escolta em escorting presos a este líder (com carro no mundo)
     convoy_of = function(leader_cid)
         local out = {}
@@ -976,7 +990,7 @@ end
 ---------------------------------------------------------------------------
 -- Início
 ---------------------------------------------------------------------------
----@param d { dispatcher: table, emit: function, log: function, store: table, get_source: fun(cid: string): integer?, position_interval_ms: integer, name_of?: fun(cid: string): string? }
+---@param d { dispatcher: table, emit: function, log: function, store: table, get_source: fun(cid: string): integer?, get_citizenid: fun(src: integer): string?, position_interval_ms: integer, name_of?: fun(cid: string): string? }
 function M.start(d)
     deps = d
     cfg = PhysConfig.load(GetConvar, GetConvarInt)
@@ -1006,6 +1020,8 @@ function M.start(d)
     C.position_interval_ms = d.position_interval_ms
     C.cfg = cfg
     CreateThread(monitor)
+    -- briga no mundo e player.health_state (escuta do qbx_medical só por eventos e state bags)
+    Confronts.start({ emit = d.emit, log = d.log, store = d.store, get_citizenid = d.get_citizenid })
 
     -- IsPedDeadOrDying só existe no cliente: o dono avisa; só vale vindo do dono atual do ped.
     RegisterNetEvent('lw_bridge:physical:ped_dead', function(ped_net)
