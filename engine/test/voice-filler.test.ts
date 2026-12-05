@@ -883,3 +883,99 @@ describe('revisão do PR: resposta sem segundo cumprimento, disjuntor e reconhec
     expect(bankText('street', 'ack').has(String(fillers[1]!.payload.text))).toBe(true);
   });
 });
+
+describe('revisão delta: limpeza do cumprimento, reconhecimento e ordem', () => {
+  const spokenG = { kind: 'greeting' as const, text: 'Pois não, governador? Pode falar.', line_id: 'x' };
+
+  it('BD1: abertura que é verbo ou conector fica intacta ("Pois não vou", "Fala com", "Salve o", "E aí ele")', () => {
+    for (const t of [
+      'Pois não vou fazer isso.',
+      'Pois não sei, governador, preciso ver.',
+      'Fala com o Roberto que ele resolve.',
+      'Fala sério, governador, isso não dá.',
+      'Salve o número do Carlos aí.',
+      'E aí ele disse que não vinha.',
+      'Oitenta reais é o preço.',
+      'Ei você, venha cá.',
+    ]) {
+      expect(stripLeadingGreeting(t), t).toBe(t);
+      expect(afterFiller(t, { kind: 'greeting', text: 'Olá! Tudo bem?', line_id: 'x' }), t).toBe(t);
+    }
+  });
+
+  it('BD1: abertura seguida de pontuação, do fim ou de vocativo com pontuação sai', () => {
+    expect(stripLeadingGreeting('Fala, governador. O que precisa?')).toBe('O que precisa?');
+    expect(stripLeadingGreeting('Pois não, governador. Eu levo.')).toBe('Eu levo.');
+    expect(stripLeadingGreeting('Olá! Ótimo te ver.')).toBe('Ótimo te ver.');
+    expect(stripLeadingGreeting('Às ordens, governadora. Àquela hora não dá.')).toBe('Àquela hora não dá.');
+    expect(stripLeadingGreeting('Opa! Ônibus só às oito.')).toBe('Ônibus só às oito.');
+    expect(stripLeadingGreeting('Olá, sobre o seu pedido, já resolvi.')).toBe('Sobre o seu pedido, já resolvi.');
+    expect(stripLeadingGreeting('Opa, amigo! Em que posso ajudar?')).toBe('Em que posso ajudar?');
+    expect(stripLeadingGreeting('Bom dia. Pode entrar.')).toBe('Pode entrar.');
+  });
+
+  it('RD3: vocativo composto sai inteiro ("senhor governador")', () => {
+    expect(stripLeadingGreeting('Oi, senhor governador, tudo certo.')).toBe('Tudo certo.');
+    expect(stripLeadingGreeting('Olá, meu caro chefe! Eu levo você.')).toBe('Eu levo você.');
+  });
+
+  it('RD2: a sobra mínima não repete o que a fala de espera acabou de dizer', () => {
+    expect(afterFiller('Oi, governador!', spokenG)).not.toMatch(/pode falar/i);
+    expect(afterFiller('Às ordens, governador.', spokenG)).toBe('Diga.');
+    expect(afterFiller('Opa, amigo!', { kind: 'greeting', text: 'Olá! Não esperava te ver por aqui.', line_id: 'x' })).toBe('Pode falar.');
+    expect(afterFiller('Oi!', { kind: 'greeting', text: 'Diga, governador. Pode falar, estou ouvindo.', line_id: 'x' })).toBe('Em que posso ajudar?');
+  });
+
+  it('BD2: só é reconhecimento quando a mensagem inteira é agradecimento ou despedida curta', () => {
+    for (const t of ['O Carlos falou que você me leva', 'eu fui ao palácio ontem, o que houve?', 'não sou obrigado a aceitar isso', 'agradeço se puder me levar ao palácio', 'valeu, mas me leva ao palácio']) {
+      expect(isAckMessage(t), t).toBe(false);
+      expect(fillerKindFor(t, false), t).toBe('thinking');
+    }
+    for (const t of ['até amanhã', 'Até amanhã!', 'falou', 'fui', 'valeu!', 'Muito obrigado, governador.', 'obrigada pela ajuda', 'tchau']) {
+      expect(isAckMessage(t), t).toBe(true);
+      expect(fillerKindFor(t, false), t).toBe('ack');
+    }
+    expect(isAckMessage('')).toBe(false);
+  });
+
+  it('BD2: as frases de reconhecimento não soam como concordância com o que vem depois', () => {
+    for (const reg of REGISTERS) for (const t of textsOf(reg, 'ack')) expect(t, t).not.toMatch(/beleza|tranquilo|tudo bem|t[aá] bom|t[aá] certo|muito bem|ent[aã]o t[aá]|pois bem/i);
+  });
+
+  it('RD1: a fala de espera presa e o parse instantâneo: a resposta espera, e a fala de espera tem seq menor', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((res) => (release = res));
+    const probe: FillerAudioProbe = { fillerAudios: async (_s, texts) => (await gate, texts.map(() => true)) };
+    const r = rig({ probe });
+    const player = await newPlayer();
+    const npc = await newNpc();
+    const done = say(r, talk(npc, player, 'oi Carlos, tudo bem?'));
+    await new Promise((res) => setTimeout(res, 1500)); // o parse (instantâneo) já terminou há muito
+    expect(await saysOf(npc)).toEqual([]); // nem a resposta sai antes da fala de espera
+    release();
+    await done;
+    const s = await saysOf(npc);
+    expect(s).toHaveLength(2);
+    expect(s[0]!.payload.filler).toBe(true);
+    expect(s[1]!.payload.filler).toBeUndefined();
+    expect(BigInt(s[0]!.seq)).toBeLessThan(BigInt(s[1]!.seq));
+  });
+
+  it('RD1: o planejador que lança, ou o envio da fala que falha, não derruba o turno: a resposta sai sem a fala', async () => {
+    const player = await newPlayer();
+    const cases: Record<string, FillerPlanner> = {
+      'planejador lança': { plan: async () => { throw new Error('boom'); } } as unknown as FillerPlanner,
+      'envio rejeitado': {
+        plan: async () => ({ plan: { text: 'Hum, certo.', tone: 'invalido', kind: 'thinking', register: 'street', line_id: 'street.thinking.1' } }),
+      } as unknown as FillerPlanner,
+    };
+    for (const [name, planner] of Object.entries(cases)) {
+      const r = rig({ planner });
+      const npc = await newNpc();
+      await say(r, talk(npc, player, 'oi Carlos, tudo bem?'));
+      const s = await saysOf(npc);
+      expect(s, name).toHaveLength(1);
+      expect(s[0]!.payload.filler, name).toBeUndefined();
+    }
+  });
+});

@@ -11,7 +11,6 @@
 // allTemplateTexts (IMM-01) e no lote voice:pregen.
 import { createHash } from 'node:crypto';
 import type { Tone } from '../social/tone.js';
-import { THANKS_RE } from './speech.js';
 
 /**
  * Primeiro contato da conversa (cumprimento), turno seguinte com pergunta ou pedido (a pessoa pensando) ou
@@ -86,8 +85,8 @@ export const FILLER_BANK: Record<FillerRegister, Record<FillerKind, readonly Fil
     ack: [
       L('service', 'ack', 1, 'Compreendido, {req}.'),
       L('service', 'ack', 2, 'Entendido. Às ordens.'),
-      L('service', 'ack', 3, 'Certo, {req}. Às ordens.'),
-      L('service', 'ack', 4, 'Muito bem, {req}.'),
+      L('service', 'ack', 3, 'Compreendo, {req}. Às ordens.'),
+      L('service', 'ack', 4, 'Anotado, {req}.'),
     ],
   },
   formal: {
@@ -116,10 +115,10 @@ export const FILLER_BANK: Record<FillerRegister, Record<FillerKind, readonly Fil
       L('formal', 'thinking', 10, 'Um instante, só vou conferir uma coisa.'),
     ],
     ack: [
-      L('formal', 'ack', 1, 'Entendido. Tudo bem então.'),
+      L('formal', 'ack', 1, 'Entendido, compreendo.'),
       L('formal', 'ack', 2, 'Certo, compreendo.'),
-      L('formal', 'ack', 3, 'Muito bem, entendido.'),
-      L('formal', 'ack', 4, 'Pois bem, certo.'),
+      L('formal', 'ack', 3, 'Hum, compreendo.'),
+      L('formal', 'ack', 4, 'Entendo. Certo.'),
     ],
   },
   street: {
@@ -148,10 +147,10 @@ export const FILLER_BANK: Record<FillerRegister, Record<FillerKind, readonly Fil
       L('street', 'thinking', 10, 'É... me dá só um segundinho pra pensar.'),
     ],
     ack: [
-      L('street', 'ack', 1, 'Beleza, tranquilo.'),
-      L('street', 'ack', 2, 'Tá certo, tá tudo bem.'),
-      L('street', 'ack', 3, 'Certo, certo, beleza.'),
-      L('street', 'ack', 4, 'Hum, tá bom então.'),
+      L('street', 'ack', 1, 'Hum, certo, entendi.'),
+      L('street', 'ack', 2, 'Ah, entendi.'),
+      L('street', 'ack', 3, 'Hum, entendi.'),
+      L('street', 'ack', 4, 'Certo, entendi.'),
     ],
   },
   cold: {
@@ -172,9 +171,9 @@ export const FILLER_BANK: Record<FillerRegister, Record<FillerKind, readonly Fil
       L('cold', 'thinking', 6, 'Não tenho o dia todo. Já vejo.'),
     ],
     ack: [
-      L('cold', 'ack', 1, 'Hum. Tá.'),
-      L('cold', 'ack', 2, 'Certo. Então tá.'),
-      L('cold', 'ack', 3, 'Hum. Tá bom.'),
+      L('cold', 'ack', 1, 'Hum. Certo.'),
+      L('cold', 'ack', 2, 'Certo. Entendi.'),
+      L('cold', 'ack', 3, 'Hum. Anotado.'),
       L('cold', 'ack', 4, 'Tá. Entendi.'),
     ],
   },
@@ -228,11 +227,17 @@ export function fillerRegisterFor(input: { tone?: Tone | undefined; served?: boo
   return 'street';
 }
 
-const FAREWELL_RE = /\b(tchau|at[eé] (mais|logo|breve|amanh[aã]|depois)|fui|falou|flw|vou nessa|j[aá] vou|adeus)\b/i;
+// Agradecimento ou despedida: só quando a MENSAGEM INTEIRA é isso (curta). "O Carlos falou que você me leva",
+// "não sou obrigado a aceitar" e "agradeço se puder me levar" são pedidos e passam pela IA. As palavras são
+// conferidas na mensagem inteira (âncoras), então o fim de palavra com acento ("amanhã") não depende de \b.
+const ACK_CORE = String.raw`(?:(?:muito|mto|mt)\s+)?(?:valeu|obrigad[oa]|obrigad[aã]o|brigad[oa]|brigad[aã]o|tmj|agrade[cç]o)|tchau|adeus|flw|falou|fui|vou nessa|j[aá] vou|at[eé] (?:mais|logo|breve|amanh[aã]|depois)`;
+const ACK_FILL = String.raw`(?:e|mesmo|demais|viu|ok|pela ajuda|por tudo|de novo|chefe|governador[a]?|amigo|amiga|senhor[a]?)`;
+const ACK_RE = new RegExp(String.raw`^(?:${ACK_FILL}\s+)*(?:${ACK_CORE})(?:\s+(?:${ACK_FILL}|${ACK_CORE}))*$`, 'u');
 
-/** Agradecimento ou despedida: o NPC só reconhece, não "pensa". */
+/** Agradecimento ou despedida curta (a mensagem inteira): o NPC só reconhece, não "pensa". */
 export function isAckMessage(text: string): boolean {
-  return THANKS_RE.test(text) || FAREWELL_RE.test(text);
+  const t = text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+  return t.length > 0 && t.length <= 48 && t.split(' ').length <= 6 && ACK_RE.test(t);
 }
 
 /** O tipo da fala de espera deste turno. */
@@ -280,19 +285,46 @@ export interface FillerSpoken {
   line_id: string;
 }
 
-// Abertura de cumprimento ("Opa, amigo!", "Oi, governador.", "Pois não, governador."), com o vocativo e a
-// pontuação que vêm junto.
+// Abertura de cumprimento ("Opa, amigo!", "Oi, governador.", "Pois não, governador."). Várias aberturas são também
+// verbo ou conector ("Fala com o Roberto", "Pois não vou fazer isso", "Salve o número", "E aí ele disse"): a
+// abertura só sai quando vem seguida de pontuação ou do fim do texto, ou de um vocativo seguido de pontuação ou
+// do fim ("Fala, governador." sim; "Fala com" não). Na dúvida, não tira.
 const OPENER = String.raw`(?:oi+|ol[aá]|opa|e a[ií]|eae|fala|salve|ei|hey|hello|bom dia|boa tarde|boa noite|pois n[aã]o|[aà]s ordens)`;
-const VOCATIVE = String.raw`(?:amigo|amiga|chefe|governador[a]?|senhor[a]?|cara|meu caro|companheiro|patr[aã]o)`;
-// O \b do JS é só ASCII ("Olá" não fecha com ele): o fim da palavra é conferido com um lookahead de letra.
+const VOC1 = String.raw`(?:amigo|amiga|chefe|governador[a]?|senhor[a]?|cara|meu caro|companheiro|patr[aã]o)`;
+const PUNCT = String.raw`[,!.?…;:\-–]`;
+// o \b do JS é só ASCII ("Olá" não fecha com ele): o fim da palavra é um lookahead de letra
 const END = String.raw`(?![\p{L}\p{N}])`;
-const LEADING_GREETING_RE = new RegExp(String.raw`^\s*(?:${OPENER}${END}[\s,!.?\-–]*)+(?:${VOCATIVE}${END}[\s,!.?\-–]*)?`, 'iu');
-const NOTHING_LEFT = 'Pode falar.';
+const OPENER_RE = new RegExp(String.raw`^\s*${OPENER}${END}`, 'iu');
+// vocativo (um ou mais: "senhor governador") seguido de pontuação ou do fim
+const VOCATIVE_RE = new RegExp(String.raw`^[\s,]*${VOC1}(?:\s+${VOC1})*${END}\s*(?:${PUNCT}+|$)\s*`, 'iu');
+const PUNCT_RE = new RegExp(String.raw`^\s*(?:${PUNCT}+|$)\s*`, 'u');
+// "Pode falar." e variantes que o banco da fala de espera já usa; a sobra mínima escolhe uma que ela não disse
+const LEFTOVERS = ['Pode falar.', 'Diga.', 'Estou ouvindo.', 'Em que posso ajudar?'];
 
-/** Tira o cumprimento do começo do texto (e devolve o que sobra com a primeira letra maiúscula). */
-export function stripLeadingGreeting(text: string): string {
-  const rest = text.replace(LEADING_GREETING_RE, '').trim();
-  if (rest.length < 3) return NOTHING_LEFT;
+/**
+ * Tira o cumprimento do começo do texto (e devolve o que sobra com a primeira letra maiúscula). Se só sobra o
+ * cumprimento, devolve uma sobra mínima que não repete o que a fala de espera acabou de dizer (`already`).
+ */
+export function stripLeadingGreeting(text: string, already?: string): string {
+  let rest = text;
+  for (let i = 0; i < 4; i++) {
+    const m = OPENER_RE.exec(rest);
+    if (!m) break;
+    const after = rest.slice(m[0].length);
+    const p = PUNCT_RE.exec(after);
+    const v = p ? null : VOCATIVE_RE.exec(after);
+    const hit = p ?? v;
+    if (!hit) break; // "Pois não vou", "Fala com", "Salve o", "E aí ele": é conteúdo
+    rest = after.slice(hit[0].length);
+    const voc = VOCATIVE_RE.exec(rest); // "Opa, amigo! ..." / "Oi, senhor governador, ..."
+    if (voc) rest = rest.slice(voc[0].length);
+  }
+  rest = rest.trim();
+  if (rest === text.trim()) return text;
+  if (rest.length < 3) {
+    const said = (already ?? '').toLowerCase();
+    return LEFTOVERS.find((l) => !said.includes(l.toLowerCase().replace(/[.?]$/, ''))) ?? LEFTOVERS[3]!;
+  }
   return CAP(rest);
 }
 
@@ -302,7 +334,7 @@ export function stripLeadingGreeting(text: string): string {
  */
 export function afterFiller(text: string, spoken: FillerSpoken | undefined): string {
   if (!spoken || spoken.kind !== 'greeting') return text;
-  return stripLeadingGreeting(text);
+  return stripLeadingGreeting(text, spoken.text);
 }
 
 /** O tom da resposta depois da fala de espera: o aceno de cumprimento já saiu na frase, a resposta não repete. */
