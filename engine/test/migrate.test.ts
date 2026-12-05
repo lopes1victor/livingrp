@@ -231,6 +231,8 @@ describe('runner de migrações', () => {
       // A 0059 (AGR-04) acrescenta colunas e CHECKs em incidents e perceptions, da 0026: sai junto e entra
       // por último (o CHECK do informante sem nome é achado pela definição).
       await rm(join(dir, '0059_agressao_consequencias.sql'));
+      // A 0060 (AGR-03) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
+      await rm(join(dir, '0060_agressao_ponte.sql'));
       await runMigrations(late.pool, { dir });
       await late.pool.query(
         `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
@@ -243,6 +245,7 @@ describe('runner de migrações', () => {
         '0049_historia_cenas.sql',
         '0050_historia_efeitos.sql',
         '0059_agressao_consequencias.sql',
+        '0060_agressao_ponte.sql',
       ]);
       const shape = async (pool: TestDatabase['pool']) =>
         (
@@ -275,9 +278,16 @@ describe('runner de migrações', () => {
       await rm(join(dir, '0044_policia_patrulha.sql'));
       await rm(join(dir, '0049_historia_cenas.sql'));
       await rm(join(dir, '0050_historia_efeitos.sql'));
+      await rm(join(dir, '0060_agressao_ponte.sql'));
       await runMigrations(late.pool, { dir });
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql', '0049_historia_cenas.sql', '0050_historia_efeitos.sql']);
+      expect(second.applied).toEqual([
+        '0034_justica_operacao_custodia.sql',
+        '0044_policia_patrulha.sql',
+        '0049_historia_cenas.sql',
+        '0050_historia_efeitos.sql',
+        '0060_agressao_ponte.sql',
+      ]);
       const tables = ['places', 'flagrante_records', 'tasks', 'police_operations', 'police_operation_members', 'target_sightings', 'capture_attempts',
         'custody_slots', 'custody', 'custody_arrests', 'prison_visits', 'justice_jobs'];
       const shape = async (pool: TestDatabase['pool']) =>
@@ -362,6 +372,8 @@ describe('runner de migrações', () => {
       const no53 = '0053_interesses_politicos.sql';
       // A 0055 (residência) recria o CHECK do papel em gov_staff, da 0040.
       const no55 = '0055_governo_residencia.sql';
+      // A 0060 (briga pela ponte) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
+      const no60 = '0060_agressao_ponte.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
@@ -370,16 +382,16 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no60]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no60]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
       dbs.push(mid);
-      await runMigrations(mid.pool, { dir: await mk({}, [no34, no44, no49, no50]) });
+      await runMigrations(mid.pool, { dir: await mk({}, [no34, no44, no49, no50, no60]) });
       const last = await runMigrations(mid.pool, { dir: full });
-      expect(last.applied).toEqual([no34, no44, no49, no50]);
+      expect(last.applied).toEqual([no34, no44, no49, no50, no60]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
       expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'/);
       // A 0059 (AGR-04) parte da lista unida e acrescenta agr_restitution.

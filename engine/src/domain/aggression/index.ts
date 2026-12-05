@@ -6,3 +6,4 @@ export * from './confront.js';
 export * from './triggers.js';
 export * from './jobs.js';
 export * from './consequences.js';
+export * from './bridge.js';

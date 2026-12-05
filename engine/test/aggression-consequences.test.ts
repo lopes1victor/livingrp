@@ -137,7 +137,7 @@ async function withJob(w: World, title: string, first = 'Agente'): Promise<strin
 async function perceived(w: World, observer: string, sceneId: string, at = w.clock.t): Promise<void> {
   await w.db.pool.query(`INSERT INTO world_events (id, type, payload, occurred_at, virtual_time) VALUES ($1, 'npc.perceived', $2::jsonb, now(), $3)`, [
     randomUUID(),
-    JSON.stringify({ citizen_id: observer, scene_id: sceneId, kind: 'witnessed_act', actor_citizen_id: w.npc }),
+    JSON.stringify({ observer_citizen_id: observer, subject_citizen_id: w.npc, kind: 'witnessed_act', scene_id: sceneId, coords: NPC_POS, at: new Date().toISOString() }),
     at,
   ]);
 }

@@ -36,6 +36,7 @@ import { DEFAULT_VALIDATOR_CONFIG } from './domain/agent/index.js';
 import { AgentTurnWorker } from './agent/TurnWorker.js';
 import { provocationHook } from './domain/aggression/triggers.js';
 import { aggressionJusticeHooks } from './domain/aggression/consequences.js';
+import { bridgeConfrontEmitter, registerConfrontBridge } from './domain/aggression/bridge.js';
 import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
@@ -156,6 +157,12 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Com a agressão ligada (ADR 0013, AGR-04), a prisão e a condenação avisam o domínio dela: o
   // `arrested_after_report` no par e o job da indenização.
   const agrOn = activityCfg.enabled && activityCfg.agr.enabled;
+  // A briga no mundo (AGR-03): só com a capacidade `confront` na ponte. Sem ela, a cena nem nasce e o
+  // job grava uma vez o alerta agr.bridge_unsupported (AGR-T17).
+  const confrontOn = agrOn && activityCfg.agr.bridgeConfront;
+  if (agrOn && !confrontOn) {
+    logger.warn({ alert: 'agr.bridge_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'agressão: ponte sem a capacidade confront; a raiva fica só no tom');
+  }
   const justiceOpts: JusticeOptions | null = config.LW_JUSTICE_ENABLED
     ? {
         rules: loadJusticeRules(process.env),
@@ -188,6 +195,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       budget: aiBudget,
       agr: {
         tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) },
+        ...(confrontOn ? { emitter: bridgeConfrontEmitter() } : {}),
         ...(justiceOpts?.rules ? { justice: justiceOpts.rules } : {}),
       },
     });
@@ -339,6 +347,9 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Camadas depois do motor de tarefas: na transação do evento, a ordem de travas é cidadão →
   // trava de C → linha de camada (src/activity/store.ts), a mesma do gatilho de posição.
   activity?.register(tickRegistry, eventRegistry);
+  if (confrontOn) {
+    registerConfrontBridge({ outbox, events: eventRegistry, logger }, { cfg: activityCfg.agr, virtualNow: (c) => clock.peek(c) });
+  }
   // O turno roda no worker, fora da transação do evento (ADR 0004 §4.1). Parser: regras por
   // padrão; com LW_LLM_ENABLED=true, LW_LLM_MODEL e teto global efetivo, o adaptador LLM, que
   // reserva no orçamento persistente antes de cada chamada e recai nas regras sem saldo.

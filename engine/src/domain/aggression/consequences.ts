@@ -138,7 +138,6 @@ export interface HealthStateInput {
   coords?: { x: number; y: number; z: number } | null;
   /** Hora virtual da transição. */
   at: Date;
-  /** Hora REAL da transição (carência e teto do episódio); padrão: agora. */
   /** Hora REAL da transição, pelo relógio injetado (`cfg.realNowMs`); nunca `new Date()` aqui. */
   realAt: Date;
   /** Só no `respawned`: quem cobrou a conta do hospital (§6.4). */
@@ -242,7 +241,7 @@ export interface Witness {
 export async function sceneWitnesses(client: Q, sceneId: string, exclude: readonly string[]): Promise<Witness[]> {
   const { rows } = await client.query<{ citizen_id: string; kind: 'npc' | 'player'; at: Date }>(
     `SELECT c.id AS citizen_id, c.kind, min(e.virtual_time) AS at
-       FROM world_events e JOIN citizens c ON c.id::text = e.payload->>'citizen_id'
+       FROM world_events e JOIN citizens c ON c.id::text = e.payload->>'observer_citizen_id'
       WHERE e.type = 'npc.perceived' AND e.payload->>'scene_id' = $1 AND e.payload->>'kind' = 'witnessed_act'
         AND c.status = 'alive' AND NOT (c.id = ANY($2::uuid[]))
       GROUP BY c.id, c.kind ORDER BY c.id`,
