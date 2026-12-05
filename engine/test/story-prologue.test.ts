@@ -143,7 +143,7 @@ async function scenes(runId: string, world = w): Promise<{ step: string; seq: nu
   return (
     await world.pool.query<{ step: string; seq: number; ops: SceneOp[]; key: string }>(
       `SELECT payload->>'step' AS step, (payload->>'seq')::int AS seq, payload->'ops' AS ops, idempotency_key AS key FROM bridge_commands
-        WHERE type = 'story.scene' AND payload->>'run_id' = $1 ORDER BY seq`,
+        WHERE type = 'story.scene' AND payload->>'run_id' = $1 ORDER BY (payload->>'seq')::int, bridge_commands.seq`,
       [runId],
     )
   ).rows;
