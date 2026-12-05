@@ -43,6 +43,7 @@ import {
   type LeakFact,
 } from '../src/domain/politics/templates.js';
 import { seedPopulationMvp } from '../src/domain/population/index.js';
+import { writeMemory } from '../src/domain/memory/repository.js';
 import { DEFAULT_REL_CONFIG } from '../src/domain/relations/config.js';
 import { lockCitizens, writeEntry } from '../src/domain/relations/repository.js';
 import { collectMetrics } from '../src/http/admin/metrics.js';
@@ -679,6 +680,107 @@ describe('R5 da #134: a segunda passada refaz a conta e só usa a escolha que ai
         held.map((h) => h.citizen_id),
       ]),
     ).toBe(0);
+  });
+
+  it('O1: heartbeat false DURANTE a chamada ao LLM: o job termina lease_lost, sem falha e sem segunda passada', async () => {
+    w.vt = plus(w.vt, 13 * HOUR);
+    const evalsBefore = await count(w.pool, `SELECT coalesce(max(seq), 0) AS n FROM political_evaluations`);
+    // O LLM não responde: só o abort do heartbeat (antes do prazo de 8 s) o solta.
+    const slow = new FakeChooser((_input, _call, signal) => new Promise<DirectorChoice>((resolve) => signal?.addEventListener('abort', () => resolve({ ok: false, reason: 'timeout' }))));
+    const worker = newWorker(w, { llm: slow });
+    // O primeiro job que chama o LLM passa a checagem de antes da chamada; o heartbeat seguinte
+    // (no intervalo, durante a chamada) devolve false. Os outros jobs já param antes do LLM (R6).
+    let first: string | null = null;
+    const beats: string[] = [];
+    (worker as unknown as { heartbeat: (id: string) => Promise<boolean> }).heartbeat = async (id) => {
+      beats.push(id);
+      if (first === null) {
+        first = id;
+        return true;
+      }
+      return false;
+    };
+    const fail = vi.spyOn(worker, 'fail');
+    await propose(w, [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 1000 }], 'Imposto de renda menor 3');
+    await tick(w);
+    await worker.drain();
+    expect(first).not.toBeNull();
+    expect(slow.calls).toHaveLength(1);
+    expect(slow.signals[0]!.aborted).toBe(true);
+    expect(beats.filter((b) => b === first).length).toBeGreaterThanOrEqual(2);
+    // lease_lost: nenhuma falha contada; o job fica com quem tem o lease (aqui, ninguém o fecha).
+    expect(fail).not.toHaveBeenCalled();
+    const job = (await w.pool.query<{ citizen_id: string; status: string; last_error: string | null; attempts: number }>(
+      `SELECT citizen_id, status, last_error, attempts FROM activity_jobs WHERE id = $1`,
+      [first],
+    )).rows[0]!;
+    expect(job).toMatchObject({ status: 'running', last_error: null, attempts: 1 });
+    // Sem segunda passada: nenhuma avaliação nova do cidadão, nenhum api_error.
+    expect(await count(w.pool, `SELECT count(*) AS n FROM political_evaluations WHERE seq > $1 AND citizen_id = $2`, [evalsBefore, job.citizen_id])).toBe(0);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM political_evaluations WHERE seq > $1 AND inputs->'chooser'->>'outcome' = 'llm_error'`, [evalsBefore])).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// O2 da revisão delta da #134: o LLM escolhe o vazamento e o texto do ato continua o do template
+// ---------------------------------------------------------------------------------------------
+
+describe('O2 da #134: o LLM escolhe POL_LEAK e political_acts.text é o template', () => {
+  let w: World;
+  const SAID = 'Vou contar para todo mundo o que eu sei do governador.';
+  const llm = new FakeChooser((input) => {
+    const leak = input.options.find((o) => o.kind === 'POL_LEAK');
+    if (!leak) return { ok: true, intents: [{ kind: 'NOOP' }] };
+    return { ok: true, intents: [{ kind: leak.kind, option_id: leak.id, text: SAID }] };
+  });
+
+  beforeAll(async () => {
+    w = await makeWorld('dir03_o2');
+    w.worker = newWorker(w, { llm });
+    await hostileAtN2(w);
+    // Cada titular viu o governador oferecer dinheiro por um favor (fato próprio, causa própria).
+    const holders = (await w.pool.query<{ h: string }>(`SELECT holder_citizen_id AS h FROM mandates WHERE status = 'active' AND holder_citizen_id <> $1`, [w.governor])).rows;
+    for (const { h } of holders) {
+      await writeMemory(w.pool, {
+        citizen_id: h,
+        kind: 'episodic',
+        content: 'O governador ofereceu dinheiro em troca de um favor do cargo.',
+        source: `witnessed:event:${randomUUID()}`,
+        importance: 7,
+        subject_ref: `citizen:${w.governor}`,
+        caused_by: `event:${randomUUID()}`,
+        virtual_time: plus(w.vt, -HOUR).toISOString(),
+        moral_weight: -6,
+      });
+    }
+    await propose(w, TAX_BILL, 'Imposto de renda menor');
+    await tick(w);
+    await w.worker.drain();
+  });
+
+  afterAll(async () => {
+    await w?.db.drop();
+  });
+
+  it('a escolha é do LLM, mas o texto do ato, o fato público e as memórias saem do template', async () => {
+    const picked = llm.calls.filter((c) => c.options.some((o) => o.kind === 'POL_LEAK'));
+    expect(picked.length).toBeGreaterThan(0);
+    let leaks = 0;
+    for (const c of picked) {
+      const { ev, act } = await traceOf(w.pool, c.eventId);
+      if (!act) continue;
+      leaks++;
+      expect(act).toMatchObject({ kind: 'POL_LEAK', chosen_by: 'llm' });
+      expect(act.text).not.toBe(SAID);
+      expect(ev.inputs.chooser).toMatchObject({ by: 'llm', outcome: 'llm', text: 'template' });
+      const id = (await w.pool.query<{ id: string }>(`SELECT id FROM political_acts WHERE evaluation_seq = $1`, [ev.seq])).rows[0]!.id;
+      const mem = (await w.pool.query<{ content: string }>(`SELECT DISTINCT content FROM memories WHERE caused_by = $1`, [`dir:${id}`])).rows;
+      expect(mem.length).toBeGreaterThan(0);
+      expect(mem.map((m) => m.content)).toEqual([act.text]);
+    }
+    expect(leaks).toBeGreaterThan(0);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM political_acts WHERE text = $1`, [SAID])).toBe(0);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM memories WHERE content = $1`, [SAID])).toBe(0);
   });
 });
 
