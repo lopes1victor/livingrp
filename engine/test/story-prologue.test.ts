@@ -23,7 +23,7 @@ import {
   ARRIVE_RETRIES_MAX,
   ARRIVE_RETRY_S,
   BOARD_REMINDERS_MAX,
-  DENISE_CALL_S, DENISE_PHONE, LEGION_AMBIENT, LINES, OBRA_AT_S, POSTO_AT_S, SET_PIECE_AHEAD_M, OATH_OPTION, OATH_PROMPT, OATH_READ_MS } from '../src/domain/story/prologue.js';
+  DENISE_CALL_S, DENISE_PHONE, LEGION_AMBIENT, LINES, OBRA_AT_S, POSTO_AT_S, SET_PIECE_AHEAD_M, OATH_OPTION, OATH_PROMPT, LINES_WAIT_MAX_MS, PROLOGUE_FLAGS } from '../src/domain/story/prologue.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { registerReplayableHandlers } from '../src/events/replay-check.js';
@@ -122,6 +122,16 @@ interface RunRow {
   checkpoint: string | null;
   attempt: number;
   data: Record<string, unknown>;
+}
+
+/** Valores gravados da flag, em ordem (o vigente é o último). */
+async function flagRows(key: string, world = w): Promise<unknown[]> {
+  return (
+    await world.pool.query<{ value: unknown }>(
+      `SELECT f.value FROM story_flags f JOIN citizens c ON c.id = f.citizen_id WHERE c.qbox_citizenid = $1 AND f.key = $2 ORDER BY f.id`,
+      [GOVERNOR, key],
+    )
+  ).rows.map((r) => r.value);
 }
 
 async function run(qbox = GOVERNOR, world = w): Promise<RunRow | undefined> {
@@ -356,6 +366,10 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
       { op: 'ambient', peds: 1, vehicles: 1 },
       { op: 'fade', dir: 'in', ms: 500 },
     ]);
+    // história pulada: fica empossado e no capítulo 1, sem decisões
+    expect(await flagRows('prologo_concluido')).toEqual([true]);
+    expect(await flagRows('capitulo')).toEqual([1]);
+    expect(await flagRows('tom_discurso')).toEqual([]);
     const n = (await scenes(runId)).length;
     await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 });
     expect(await scenes(runId)).toHaveLength(n);
@@ -413,6 +427,14 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
   const pos = (coords: Xyz) => ingest('player.position', { citizenid: GOVERNOR, coords, heading: 0 }, b);
   const ageB = (seconds: number) => b.pool.query(`UPDATE story_runs SET step_entered_at = now() - make_interval(secs => $2) WHERE id = $1`, [runId, seconds]);
   const last = async () => (await scenes(runId, b)).at(-1)!;
+  const effects = async (world: World, key: string) =>
+    (
+      await world.pool.query<{ choice: string; status: string; effects: unknown }>(
+        `SELECT e.choice, e.status, e.effects FROM story_decision_effects e JOIN story_decisions d ON d.id = e.decision_id
+          WHERE d.run_id = $1 AND e.decision_key = $2`,
+        [runId, key],
+      )
+    ).rows;
   const flags = async (world: World, key: string) =>
     (await world.pool.query<{ value: unknown }>(`SELECT f.value FROM story_flags f JOIN citizens c ON c.id = f.citizen_id WHERE c.qbox_citizenid = $1 AND f.key = $2 ORDER BY f.id`, [GOVERNOR, key])).rows.map((r) => r.value);
 
@@ -562,10 +584,13 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     ]);
   });
 
-  it('a P-B fecha a escadaria: as falas, uma pausa e o cartão do Porto Livre com três opções', async () => {
+  it('a P-B fecha a escadaria: as falas, a espera da fila de falas e o cartão do Porto Livre com três opções', async () => {
     const stairs = await last();
     const order = stairs.ops.map((o) => o.op);
-    expect(order.slice(-2)).toEqual(['wait', 'prompt']);
+    // o cartão só vem quando a fila de falas e legendas esvazia (não num tempo fixo)
+    expect(order.slice(-2)).toEqual(['wait_lines', 'prompt']);
+    expect(order.indexOf('wait_lines')).toBeGreaterThan(order.lastIndexOf('line'));
+    expect(opsOf(stairs.ops, 'wait_lines')[0]!.max_ms).toBe(LINES_WAIT_MAX_MS);
     const prompt = opsOf(stairs.ops, 'prompt')[0]!;
     expect(prompt.prompt_id).toBe('p_b');
     expect(prompt.options.map((o) => o.id)).toEqual(['sim', 'duvida', 'silencio']);
@@ -575,7 +600,7 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     expect((await run(GOVERNOR, b))!.step).toBe('p5_escadaria');
   });
 
-  it('a resposta à Nair grava a decisão e a flag porto_promessa (uma vez); vem o juramento: texto fixo, 3 s, e só "Juro." (sem pulo)', async () => {
+  it('a resposta à Nair grava a decisão, a flag porto_promessa e os efeitos (uma vez); vem o juramento: texto só no cartão, depois das falas, e só "Juro." (sem pulo)', async () => {
     const choice = (prompt_id: string, option: string) => ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'choice', prompt_id, option }, b);
     await choice('p_b', 'talvez');
     expect((await run(GOVERNOR, b))!.step).toBe('p5_escadaria');
@@ -588,10 +613,10 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     // cartão antigo respondido de novo: ignorado
     await choice('p_b', 'sim');
     expect(await flags(b, 'porto_promessa')).toEqual(['duvida']);
+    expect(await effects(b, 'p_b')).toEqual([{ choice: 'duvida', status: 'pending', effects: { sindicato_porto: 'alerta' } }]);
     const s = await last();
     expect(s.ops).toEqual([
-      { op: 'line', name: 'Juramento', text: LINES.juramento, tone: 'neutro' },
-      { op: 'wait', ms: OATH_READ_MS },
+      { op: 'wait_lines', max_ms: LINES_WAIT_MAX_MS },
       { op: 'prompt', prompt_id: OATH_PROMPT, title: 'Juramento', text: LINES.juramento, options: [{ id: OATH_OPTION, label: 'Juro.' }] },
     ]);
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip' }, b);
@@ -607,13 +632,21 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     expect(lines(s.ops)).toEqual([LINES.juro, LINES.ademarEmpossado]);
     const prompt = opsOf(s.ops, 'prompt')[0]!;
     expect(prompt.prompt_id).toBe('p_c');
+    // o cartão do discurso vem depois do "Juro." e da declaração do Ademar (fila vazia)
+    expect(s.ops.map((o) => o.op).slice(-2)).toEqual(['wait_lines', 'prompt']);
     expect(prompt.options.map((o) => o.id)).toEqual(['obras', 'seguranca', 'contas']);
     expect(prompt.options.every((o) => o.label.length <= 120)).toBe(true);
+    // o cartão não promete número que ninguém aplica; "contas" diz orçamento mais apertado
+    expect(prompt.options.some((o) => /[+-]\d/.test(o.label))).toBe(false);
+    expect(prompt.options.find((o) => o.id === 'contas')!.label).toContain('orçamento mais apertado');
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'choice', prompt_id: 'p_c', option: 'contas' }, b);
     expect((await run(GOVERNOR, b))!.step).toBe('p7_saida');
     expect(await flags(b, 'tom_discurso')).toEqual(['contas']);
     const eff = (await b.pool.query<{ effects: unknown }>(`SELECT o->'effects' AS effects FROM story_decisions d, jsonb_array_elements(d.options) o WHERE d.run_id = $1 AND d.key = 'p_c' AND o->>'id' = d.choice`, [runId])).rows[0]!;
     expect(eff.effects).toMatchObject({ aprovacao: { los_santos: -1 } });
+    // os efeitos ficam numa tabela própria, uma linha por decisão, esperando quem os aplique
+    expect(await effects(b, 'p_c')).toEqual([{ choice: 'contas', status: 'pending', effects: { orcamento: 'apertado', helena: 'forte', aprovacao: { los_santos: -1 } } }]);
+    await expect(b.pool.query(`DELETE FROM story_decision_effects`)).rejects.toThrow(/não apaga/);
   });
 
   it('P7: o Carlos encosta atrás da multidão, a Helena lê o relatório no carro, e chegar ao gabinete abre o capítulo 1', async () => {
@@ -636,7 +669,9 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     const rep = await last();
     const said = opsOf(rep.ops, 'line').map((l) => [l.name, l.text]);
     expect(said[0]).toEqual(['Helena Prado', LINES.helenaRelatorio]);
-    expect(said.some(([n, t]) => n === 'Helena Prado' && (t ?? '').startsWith('Caixa do estado: '))).toBe(true);
+    // a Helena fala como gente: o caixa numa frase, sem "três páginas" nem linha de planilha
+    expect(said.some(([n, t]) => n === 'Helena Prado' && /caixa/.test(t ?? '') && /\$ [\d.]+/.test(t ?? ''))).toBe(true);
+    expect(said.some(([, t]) => /páginas|: \$|saldo de [+-]/.test(t ?? ''))).toBe(false);
     expect(said.at(-1)).toEqual(['Denise Amorim', LINES.deniseGoverno]);
     expect(opsOf(rep.ops, 'objective')[0]!.text).toBe('Chegar ao Palácio Estadual');
     await tick(b);
@@ -671,6 +706,9 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
     const r = (await run(GOVERNOR, b))!;
     runId = r.id;
+    // a tentativa nova começa sem as flags da anterior (o valor vigente vira null)
+    for (const key of PROLOGUE_FLAGS) expect((await flags(b, key)).at(-1)).toBeNull();
+    expect(await flags(b, 'prologo_concluido')).toEqual([true, null]);
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip' }, b);
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip' }, b);
     expect(await run(GOVERNOR, b)).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
@@ -699,9 +737,10 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, b);
     const s = await last();
     expect(s.step).toBe('p6_jurado');
-    expect(s.ops.map((o) => o.op)).toEqual(['prompt']);
-    // a flag do juramento é gravada uma vez por personagem
-    expect((await flags(b, 'prologo_concluido')).length).toBe(1);
+    // só o cartão (a espera da fila volta na hora: não há fala na fila)
+    expect(s.ops.map((o) => o.op)).toEqual(['wait_lines', 'prompt']);
+    // a flag do juramento é gravada uma vez por tentativa (a anterior foi desfeita no reiniciar)
+    expect(await flags(b, 'prologo_concluido')).toEqual([true, null, true]);
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'skip' }, b);
     expect((await run(GOVERNOR, b))!.step).toBe('p7_relatorio');
     const rep = opsOf((await last()).ops, 'line');
@@ -756,6 +795,9 @@ describe('prólogo A Posse (a): governador que já existia', () => {
     const r = (await run(GOVERNOR, legacy))!;
     expect(r).toMatchObject({ status: 'legacy', attempt: 1 });
     expect(await scenes(r.id, legacy)).toEqual([]);
+    // já governava: fica empossado e no capítulo 1
+    expect(await flagRows('prologo_concluido', legacy)).toEqual([true]);
+    expect(await flagRows('capitulo', legacy)).toEqual([1]);
     await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, legacy);
     expect((await legacy.pool.query('SELECT count(*)::int AS n FROM story_runs')).rows[0].n).toBe(1);
   });

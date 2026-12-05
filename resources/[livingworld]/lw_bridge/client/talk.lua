@@ -101,3 +101,7 @@ RegisterNetEvent('lw_bridge:talk:say', enqueue)
 -- Fala de cena da história (client/story.lua): a MESMA fila (uma fala por vez), com o ped local da cena.
 -- Evento local (AddEventHandler): o servidor não dispara este.
 AddEventHandler('lw_bridge:talk:say_local', enqueue)
+
+-- A cena da história (client/story.lua, op wait_lines) espera a fila esvaziar antes de um cartão.
+-- Global do recurso (os client_scripts do lw_bridge dividem o mesmo Lua).
+LwTalkIdle = function() return not running and queue:size() == 0 end

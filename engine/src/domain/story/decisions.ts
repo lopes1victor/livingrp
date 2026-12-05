@@ -4,7 +4,9 @@ import type { StepEnv } from './types.js';
 /**
  * Decisões-chave da história (roteiro v1 §10.3) e flags de continuidade (§5), nas tabelas da 0049:
  * `story_decisions` (três opções com os efeitos declarados; a escolha é gravada uma vez) e
- * `story_flags` (só acréscimo; o valor vigente é a linha mais nova da chave).
+ * `story_flags` (só acréscimo; o valor vigente é a linha mais nova da chave). Os efeitos da opção
+ * escolhida vão para `story_decision_effects` (0050, uma linha por decisão, `pending` até alguém os
+ * aplicar).
  */
 
 export interface DecisionOption {
@@ -12,7 +14,10 @@ export interface DecisionOption {
   label: string;
   /** Flags que a opção grava (§5.3). */
   flags: Record<string, string | number | boolean>;
-  /** Efeitos declarados que ainda não têm quem os aplique (ex.: aprovação por região), para o registro. */
+  /**
+   * Efeitos declarados (ex.: aprovação por região, prioridade do orçamento). Gravados em
+   * story_decision_effects na escolha, para o aplicador (o estado quebrado, PR 113) aplicar uma vez.
+   */
   effects?: Record<string, unknown>;
 }
 
@@ -53,6 +58,13 @@ export async function choose(env: StepEnv, d: DecisionDef, optionId: string): Pr
   const id = rows[0]?.id;
   if (!id) return null;
   for (const [key, value] of Object.entries(opt.flags)) await setFlag(env, key, value, id);
+  if (opt.effects && Object.keys(opt.effects).length > 0) {
+    await env.client.query(
+      `INSERT INTO story_decision_effects (decision_id, citizen_id, decision_key, choice, effects, caused_by, virtual_time)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) ON CONFLICT (decision_id) DO NOTHING`,
+      [id, env.run.citizen_id, d.key, opt.id, JSON.stringify(opt.effects), env.causedBy, env.at],
+    );
+  }
   env.log.info({ run_id: env.run.id, decision: d.key, choice: opt.id, flags: opt.flags, effects: opt.effects ?? null }, 'história: decisão');
   return opt;
 }

@@ -23,6 +23,7 @@ local P1 = {
         { id = 'seg_1', model = 's_m_m_highsec_01', coords = { x = -514.2, y = -270.0, z = 35.4 }, heading = 25, name = 'Segurança', anim = 'guard' },
     } },
     { op = 'wait', ms = 600 },
+    { op = 'wait_lines', max_ms = 45000 },
     { op = 'fade', dir = 'in', ms = 3000 },
     { op = 'line', actor = 'roberto', name = 'Roberto', text = 'Bom dia, senhor. A posse é às dez. O trânsito lá embaixo já travou.', tone = 'saudacao' },
     { op = 'objective', text = 'Acompanhe o Roberto até o carro', coords = { x = -516.1, y = -271.2, z = 35.4 }, radius_m = 6 },
@@ -67,6 +68,8 @@ describe('story.scene: validação', function()
             { op = 'prompt', prompt_id = 'p_b', title = 'Porto', options = { { id = 'a', label = '1' }, { id = 'b', label = '2' }, { id = 'c', label = '3' }, { id = 'd', label = '4' } } },
             { op = 'prompt', prompt_id = 'p_b', title = 'Porto', options = { { id = 'a', label = '1' }, { id = 'a', label = '2' } } },
             { op = 'wait', ms = 60000 },
+            { op = 'wait_lines', max_ms = 60001 },
+            { op = 'wait_lines' },
             { op = 'clear', mode = 'later' },
         }
         for i, o in ipairs(bad) do

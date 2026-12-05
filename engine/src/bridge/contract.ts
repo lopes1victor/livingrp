@@ -582,6 +582,9 @@ export const sceneOpSchema = z.discriminatedUnion('op', [
     options: z.array(z.object({ id: storyId, label: sceneLine(120) })).min(1).max(3),
   }),
   z.object({ op: z.literal('wait'), ms: z.number().int().min(0).max(30_000) }),
+  // Espera a fila de falas e legendas (a da conversa presencial) esvaziar, até max_ms: o cartão de uma
+  // decisão só aparece depois das falas que o motivam.
+  z.object({ op: z.literal('wait_lines'), max_ms: z.number().int().min(0).max(60_000) }),
   // Cenário montado num ponto (coords + heading) ou à frente do jogador, na beira da estrada (ahead_m;
   // um dos dois). say: fala (legenda) quando o jogador passa perto. Some com clear pelo id.
   z.object({

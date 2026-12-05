@@ -95,7 +95,8 @@ export class StoryRunner {
       [ctx.causedBy, citizen],
     );
     if ((boundNow.rowCount ?? 0) === 0) {
-      await this.insertRun(ctx, citizen, 1, 'legacy');
+      const legacy = await this.insertRun(ctx, citizen, 1, 'legacy');
+      await this.deps.def.legacy?.(this.env(ctx, legacy, 'start'));
       ctx.log.info({ citizen_id: citizen, story: this.story }, 'história: governador já existia; não refaz o prólogo');
       return;
     }
@@ -120,6 +121,7 @@ export class StoryRunner {
       const last = await this.lastRun(ctx.client, citizen);
       if (last?.status === 'active') await this.finish(ctx, last, 'skipped', 'restart');
       const run = await this.insertRun(ctx, citizen, (last?.attempt ?? 0) + 1, 'active');
+      await this.deps.def.reset?.(this.env(ctx, run, 'start'));
       await this.enter(ctx, run, this.deps.def.first, 'restart', 'start', 0);
       return;
     }
@@ -219,7 +221,7 @@ export class StoryRunner {
 
   private async finish(ctx: Ctx, run: StoryRun, status: 'completed' | 'skipped', trigger: string): Promise<void> {
     const env = this.env(ctx, run, 'advance');
-    await this.deps.def.finish(env, status);
+    await this.deps.def.finish(env, status, trigger);
     const seq = run.step_seq + 1;
     await ctx.client.query(
       `UPDATE story_runs SET status = $2, step_seq = $3, data = $4::jsonb, finished_at = now(), updated_at = now() WHERE id = $1`,

@@ -120,6 +120,13 @@ export interface StoryDef {
   story: string;
   first: string;
   steps: Record<string, StepDef>;
-  /** Ao terminar (completa ou pulada): limpa a cena e fecha o que o passo abriu. */
-  finish(env: StepEnv, status: 'completed' | 'skipped'): Promise<void>;
+  /**
+   * Ao terminar (completa ou pulada): limpa a cena e fecha o que o passo abriu. `trigger`: o que
+   * encerrou (skip_all, restart, o gatilho do último passo...).
+   */
+  finish(env: StepEnv, status: 'completed' | 'skipped', trigger: string): Promise<void>;
+  /** Personagem que já existia quando a história entrou (legacy): grava o que a história daria. */
+  legacy?(env: StepEnv): Promise<void>;
+  /** Reiniciar do admin: antes da tentativa nova, desfaz o que a anterior gravou (flags). */
+  reset?(env: StepEnv): Promise<void>;
 }

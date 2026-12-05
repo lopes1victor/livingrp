@@ -176,6 +176,11 @@ local PARSE = {
         if not int_in(o.ms, 0, 30000) then return nil end
         return { op = 'wait', ms = math.floor(o.ms) }
     end,
+    -- Espera a fila de falas e legendas esvaziar (até max_ms): o cartão vem depois das falas.
+    wait_lines = function(o)
+        if not int_in(o.max_ms, 0, 60000) then return nil end
+        return { op = 'wait_lines', max_ms = math.floor(o.max_ms) }
+    end,
     -- Cenário montado (posto, obra, van): num ponto (coords + heading) ou à frente do jogador (ahead_m).
     set_piece = function(o)
         if not is_id(o.id) or Actors.KITS[o.kit] == nil then return nil end

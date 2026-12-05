@@ -209,7 +209,7 @@ export const LINES = {
   carlosObra: 'Essa obra parou faz dois meses. Dizem que o Estado não pagou a empreiteira.',
   // P7
   robertoGabinete: 'Gabinete em vinte minutos, senhor.',
-  helenaRelatorio: 'Governador, o relatório de transição. São três páginas.',
+  helenaRelatorio: 'Governador, o relatório da transição. Vou resumir o que importa para hoje.',
   deniseGoverno: 'Abre o /governo. É a sua mesa.',
 } as const;
 
@@ -663,7 +663,11 @@ export const DECISION_PB: DecisionDef = {
   ],
 };
 
-/** Decisão P-C (roteiro P6): o tom do discurso define a prioridade inicial do orçamento (K16). */
+/**
+ * Decisão P-C (roteiro P6): o tom do discurso define a prioridade inicial do orçamento (K16). O rótulo
+ * diz só a direção: a aprovação por região e o orçamento ficam em story_decision_effects (pending) até o
+ * estado quebrado (PR 113) aplicá-los; o cartão não promete número que ninguém aplica.
+ */
 export const DECISION_PC: DecisionDef = {
   key: 'p_c',
   title: 'Discurso de posse',
@@ -671,27 +675,31 @@ export const DECISION_PC: DecisionDef = {
   options: [
     {
       id: 'obras',
-      label: 'Vamos construir obras nas três regiões. (+2 em Sandy Shores; a pressão das obras cresce)',
+      label: 'Vamos construir obras nas três regiões. (prioridade: infraestrutura)',
       flags: { tom_discurso: 'obras' },
       effects: { orcamento: 'infraestrutura', aprovacao: { sandy_shores: 2 } },
     },
     {
       id: 'seguranca',
-      label: 'A segurança do cidadão vem primeiro. (+2 em Paleto Bay; a conta da polícia cresce)',
+      label: 'A segurança do cidadão vem primeiro. (prioridade: segurança)',
       flags: { tom_discurso: 'seguranca' },
       effects: { orcamento: 'seguranca', aprovacao: { paleto_bay: 2 } },
     },
     {
       id: 'contas',
-      label: 'Vou colocar as contas em dia. (-1 em Los Santos; a Helena ganha força)',
+      label: 'Vou colocar as contas em dia. (orçamento mais apertado)',
       flags: { tom_discurso: 'contas' },
       effects: { orcamento: 'apertado', helena: 'forte', aprovacao: { los_santos: -1 } },
     },
   ],
 };
 
-/** As quatro falas da escadaria passam antes do cartão da P-B. */
-export const STAIRS_LINES_MS = 9000;
+/**
+ * O cartão de uma decisão só aparece depois das falas que o motivam: a ponte espera a fila de falas e
+ * legendas esvaziar (op wait_lines), até este teto.
+ */
+export const LINES_WAIT_MAX_MS = 45_000;
+const waitLines = { op: 'wait_lines', max_ms: LINES_WAIT_MAX_MS } as const;
 
 /** P5: a escadaria (CP2). Ademar, Fátima, Lívia e o grito da Nair; a resposta é a P-B. */
 const p5Escadaria: StepDef = {
@@ -714,7 +722,7 @@ const p5Escadaria: StepDef = {
       line('fatima', 'Fátima Rezende', LINES.fatimaPrometeu, 'reclamar'),
       line('livia', 'Lívia Canto', LINES.liviaCumprir),
       line('nair', 'Nair Bastos', LINES.nairPorto),
-      { op: 'wait', ms: STAIRS_LINES_MS },
+      waitLines,
       promptOp(DECISION_PB),
     );
     return null;
@@ -727,27 +735,22 @@ const p5Escadaria: StepDef = {
 
 export const OATH_PROMPT = 'juramento';
 export const OATH_OPTION = 'juro';
-/** O texto do juramento fica 3 s na tela antes do "Juro." (roteiro §4.2: não pula, mas avança). */
-export const OATH_READ_MS = 3000;
 
-/** P6: o juramento. Não tem pulo; só o "Juro." avança. */
+/**
+ * P6: o juramento. Não tem pulo; só o "Juro." avança. O texto fica só no cartão (não na legenda), e o
+ * cartão espera as falas da escadaria terminarem.
+ */
 const p6Juramento: StepDef = {
   id: 'p6_juramento',
   resume: 'p5_escadaria',
   async enter(env) {
-    env.ops.push(
-      line(undefined, 'Juramento', LINES.juramento),
-      { op: 'wait', ms: OATH_READ_MS },
-      { op: 'prompt', prompt_id: OATH_PROMPT, title: 'Juramento', text: LINES.juramento, options: [{ id: OATH_OPTION, label: LINES.juro }] },
-    );
+    env.ops.push(waitLines, { op: 'prompt', prompt_id: OATH_PROMPT, title: 'Juramento', text: LINES.juramento, options: [{ id: OATH_OPTION, label: LINES.juro }] });
   },
   react: async (_env, t) => (t.kind === 'choice' && t.promptId === OATH_PROMPT && t.option === OATH_OPTION ? 'p6_jurado' : null),
 };
 
 /** Flag gravada no juramento (roteiro §4.2): o prólogo nunca se repete depois dela. */
 export const PROLOGUE_DONE_FLAG = 'prologo_concluido';
-/** A declaração do Ademar passa antes do cartão do discurso. */
-export const SPEECH_PROMPT_AFTER_MS = 4000;
 
 /** CP3 (fim de P6): empossado (`prologo_concluido`). O discurso é a P-C. */
 const p6Jurado: StepDef = {
@@ -763,10 +766,9 @@ const p6Jurado: StepDef = {
       env.ops.push(
         line(undefined, 'Governador', LINES.juro),
         line('ademar', 'Ademar Sudré', LINES.ademarEmpossado, 'saudacao'),
-        { op: 'wait', ms: SPEECH_PROMPT_AFTER_MS },
       );
     }
-    env.ops.push(promptOp(DECISION_PC));
+    env.ops.push(waitLines, promptOp(DECISION_PC));
     return null;
   },
   async react(env, t) {
@@ -829,6 +831,18 @@ async function reachOffice(env: StepEnv): Promise<Next> {
   return 'complete';
 }
 
+/** As flags que o prólogo grava (o reiniciar desfaz todas). */
+export const PROLOGUE_FLAGS = [PROLOGUE_DONE_FLAG, CHAPTER_FLAG, 'porto_promessa', 'tom_discurso'] as const;
+
+/**
+ * Governador que já existia (legacy) ou história pulada (skip_all): fica empossado e no capítulo 1,
+ * como quem terminou, sem as decisões (não escolheu nada).
+ */
+async function markDone(env: StepEnv): Promise<void> {
+  if ((await flagOf(env.client, env.run.citizen_id, PROLOGUE_DONE_FLAG)) !== true) await setFlag(env, PROLOGUE_DONE_FLAG, true);
+  if ((await flagOf(env.client, env.run.citizen_id, CHAPTER_FLAG)) == null) await setFlag(env, CHAPTER_FLAG, 1);
+}
+
 /** P7: a Helena lê o relatório de transição (no carro, ou por telefone); a Denise manda abrir o /governo. */
 const p7Relatorio: StepDef = {
   id: 'p7_relatorio',
@@ -863,8 +877,17 @@ export const PROLOGUE_DEF: StoryDef = {
   steps: Object.fromEntries(
     [p1Estacionamento, p1Carro, p2Porta, p2Embarcado, p3Comboio, p4Legion, p5Escadaria, p6Juramento, p6Jurado, p7Saida, p7Relatorio].map((s) => [s.id, s]),
   ),
-  async finish(env, status) {
+  // Reiniciar (teste do admin): a tentativa nova começa sem as flags da anterior (story_flags é só
+  // acréscimo: o valor vigente passa a ser null).
+  async reset(env) {
+    for (const key of PROLOGUE_FLAGS) {
+      if ((await flagOf(env.client, env.run.citizen_id, key)) != null) await setFlag(env, key, null);
+    }
+  },
+  legacy: markDone,
+  async finish(env, status, trigger) {
     await cancelCarTasks(env);
+    if (status === 'skipped' && trigger !== 'restart') await markDone(env);
     env.ops.push(
       { op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' },
       { op: 'objective', text: null },

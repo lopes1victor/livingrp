@@ -459,6 +459,14 @@ local RUN = {
     objective = function(_, op) set_objective(op) end,
     prompt = function(scene, op) prompt(scene.run_id, op) end,
     wait = function(_, op) Wait(op.ms) end,
+    -- Até a fila de falas (client/talk.lua) esvaziar, ou max_ms; uma cena mais nova corta a espera.
+    wait_lines = function(scene, op)
+        local deadline = GetGameTimer() + op.max_ms
+        Wait(0)
+        while LwTalkIdle and not LwTalkIdle() and GetGameTimer() < deadline and not queue:stale(scene) do
+            Wait(200)
+        end
+    end,
     set_piece = function(_, op)
         set_piece(op, function(say) line({ actor = nil, parts = say.parts, speech = say.speech, tone = say.tone }) end)
     end,
