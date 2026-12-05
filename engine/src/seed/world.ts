@@ -48,8 +48,8 @@ export interface SeedWorldOptions {
   police?: PatrolRuleInput;
 }
 
-type Log = Pick<Logger, 'info'>;
-const silent: Log = { info: () => undefined };
+type Log = Pick<Logger, 'info' | 'warn'>;
+const silent: Log = { info: () => undefined, warn: () => undefined };
 
 export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = silent): Promise<void> {
   logger.info(await seedCarlos(pool), 'seed do Carlos concluído');
@@ -78,7 +78,7 @@ export async function seedWorld(pool: Pool, o: SeedWorldOptions, logger: Log = s
     );
     logger.info(gov, 'governo do estado semeado');
     if (o.govStaff) {
-      logger.info(await seedGovernorStaff(pool, o.govStaff, { guards: o.govGuards === true, logger: { warn: (...a: unknown[]) => logger.info({ aviso: a }, 'salto direto autorizado da equipe') } as never }), 'equipe do governador e regra da escolta semeadas');
+      logger.info(await seedGovernorStaff(pool, o.govStaff, { guards: o.govGuards === true, logger }), 'equipe do governador e regra da escolta semeadas');
     }
     if (o.govResidence) {
       logger.info(await seedResidenceGuards(pool), 'seguranças da residência oficial semeados');

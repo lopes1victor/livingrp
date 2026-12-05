@@ -252,7 +252,7 @@ Motor: `LW_GOV_ENABLED=true`, `LW_GOV_ESCORT_ENABLED=true`, `LW_GOV_GUARDS_ENABL
 6. **Se afastar:** corra para mais de 30 m dos seguranças: aparece a legenda "Diego Moura: Governador, não se afaste." e a boca dele mexe. Repete no máximo a cada 20 s. Mais de 80 m: ele desiste e volta ao carro.
 7. **Embarcar:** entre no carro do Carlos. Os seguranças não tentam entrar no seu carro: cada um volta ao próprio e a escolta segue o comboio de novo.
 8. **Conversa presencial:** a pé ao lado de um segurança, `/falar` "tá tudo tranquilo?": a resposta vem em legenda, no jeito dele.
-9. **Polícia por perto:** com a patrulha ligada (`LW_POLICE_PATROL_ENABLED`), ande a pé com os seguranças perto de uma viatura: ninguém fica hostil (seguranças no relationship group `LW_GUARDS`, com respeito a jogadores e à polícia). Depois de embarcar, a formação do seu grupo volta ao normal.
+9. **Polícia por perto:** com a patrulha ligada (`LW_POLICE_PATROL_ENABLED`), ande a pé com os seguranças perto de uma viatura: ninguém fica hostil (seguranças no relationship group `LW_GUARDS`, com respeito a jogadores e à polícia). Os seguranças nunca entram no seu grupo de jogador.
 
 ### 3.v Motorista do governador de prontidão (ETA de no máximo 1 minuto)
 
@@ -265,6 +265,9 @@ Motor: `LW_GOV_ENABLED=true`; `LW_GOV_DRIVER_STANDBY_ENABLED` já vem `true` e `
 5. **Outro jogador:** pedindo ao chefe, nada muda (a recusa de sempre).
 6. **Busca longe de você:** "me busca no aeroporto" (você longe do aeroporto): fluxo de sempre, "chego em uns N minutos" com a viagem inteira, e nenhum carro aparecendo perto de você.
 7. **Escolta na chamada direta** (`LW_GOV_ESCORT_ENABLED=true` e `escort` na ponte): mande "me busca aqui" direto para o Carlos (por SMS ou `/falar` ao lado dele; o Carlos precisa ter aceitado o seu contrato, como sempre). As viaturas da escolta (1 ou 2, pela verba de segurança) aparecem escondidas perto do carro do Carlos logo que ele surge e seguem em comboio, como no pedido pelo chefe. Banco: `motorcades` ganha uma linha com o `decision_id` da conversa com o Carlos. Pedindo pelo chefe, continua uma comitiva só por pedido.
+8. **Escolta chega junto com o Carlos** (os dois fluxos: pelo chefe e direto ao Carlos; verba para 1 ou 2 carros): longe do ponto de táxi, peça "me busca aqui". As SUVs nascem fora da vista uns 35 m atrás do carro do Carlos (a 2ª uns 70 m) no mesmo instante em que ele surge, e chegam em fila atrás dele, sem esperar o tick. Quando o Carlos para, o segurança do 1º carro desce e abre a porta traseira do carro oficial do seu lado.
+9. **Escolta a corrida inteira:** embarque e peça "agora me leva pra prefeitura" (ou outro destino). As SUVs seguem até o destino e só saem quando você desce do carro do Carlos e a corrida termina; aí saem dirigindo e somem fora da vista. Uma SUV que ficou para trás (preso no trânsito) sai da vista e nasce de novo atrás do Carlos. Banco: em `motorcade_transitions`, nenhum `dissolving` antes de você descer; `rejoin` quando uma SUV renasce.
+10. **Segurança não some à vista:** desça perto dos carros, deixe os seguranças virem para o seu lado e entre no carro do Carlos. Nenhum segurança entra no carro oficial (eles ficam ao seu lado sem entrar no grupo do jogador e depois voltam às SUVs). Se algum ficar sentado em outro carro, ele desce dele a pé; nunca é apagado nem teleportado à sua vista.
 
 ### 3.z Reconhecimento do governador na rua (recognition)
 

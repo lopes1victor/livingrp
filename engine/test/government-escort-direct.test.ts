@@ -197,8 +197,9 @@ describe('escolta na chamada direta ao motorista', () => {
       )
     ).rows.map((x) => x.payload);
     expect(cars).toMatchObject([
-      { citizen_id: STAFF_IDS.guard1, relevant_citizenid: GOVERNOR, coords: { x: -200.5, y: -900.25, z: 30 } },
-      { citizen_id: STAFF_IDS.guard2, relevant_citizenid: GOVERNOR },
+      // atrás do Carlos (heading 90): o 1º a 35 m, o 2º a 70 m
+      { citizen_id: STAFF_IDS.guard1, relevant_citizenid: GOVERNOR, coords: { x: -165.5, y: -900.25, z: 30 } },
+      { citizen_id: STAFF_IDS.guard2, relevant_citizenid: GOVERNOR, coords: { x: -130.5, y: -900.25, z: 30 } },
     ]);
   });
 

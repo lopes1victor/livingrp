@@ -30,3 +30,5 @@ export * from './principal.js';
 export * from './dashboard.js';
 export * from './palace.js';
 export * from './residence.js';
+export * from './interests.js';
+export * from './policyReactions.js';

@@ -270,7 +270,7 @@ async function ensureEscortRules(client: PoolClient, r: EscortRulesInput): Promi
 export async function seedGovernorStaff(
   pool: Pool,
   rules: EscortRulesInput,
-  opts: { guards?: boolean; logger?: Pick<Logger, 'warn'> } = {},
+  opts: { guards?: boolean; logger?: Pick<Logger, 'info' | 'warn'> } = {},
 ): Promise<StaffSeedReport> {
   validateStaffSeed(rules);
   const report = await withTransaction(pool, async (client) => {
@@ -344,7 +344,7 @@ export async function seedGovernorStaff(
     if (opts.guards) report.guards = await applyGuardPersonas(client);
     return report;
   });
-  report.moved_to_palace = await movePalaceStaff(pool, opts.logger ?? { warn: () => undefined });
+  report.moved_to_palace = await movePalaceStaff(pool, opts.logger ?? { info: () => undefined, warn: () => undefined });
   return report;
 }
 
@@ -356,38 +356,52 @@ export async function seedGovernorStaff(
  * Salto direto autorizado pela causa `seed:` (a regra do ledger de posição não admite at_place → at_place);
  * `expectedFrom` garante que só sai de quem ainda está no City Services. Devolve os ids movidos.
  */
-async function movePalaceStaff(pool: Pool, logger: Pick<Logger, 'warn'>): Promise<string[]> {
+/** Quem está ocupado agora (tarefa de movimento, entidade no mundo ou comitiva viva). */
+async function busyStaff(client: PoolClient, ids: string[]): Promise<Set<string>> {
+  const busy = await pgRoutineGuards.withActiveMovementTask(client, ids);
+  const present = await pgRoutineGuards.materialized(client, ids);
+  const convoy = await client.query<{ id: string }>(
+    `SELECT DISTINCT mm.citizen_id AS id FROM motorcade_members mm JOIN motorcades m ON m.id = mm.motorcade_id
+      WHERE m.state IN ('planned', 'forming', 'following', 'dissolving') AND mm.citizen_id = ANY($1::uuid[])`,
+    [ids],
+  );
+  return new Set([...busy, ...present, ...convoy.rows.map((r) => r.id)]);
+}
+
+async function movePalaceStaff(pool: Pool, logger: Pick<Logger, 'info' | 'warn'>): Promise<string[]> {
   const ids = STAFF_SEED.map((s) => s.id);
   const oldHall = { kind: 'at_place' as const, place_id: SEED_IDS.places.cityHall };
   const target = { kind: 'at_place' as const, place_id: CITY_HALL };
   const free = await withTransaction(pool, async (client) => {
-    const busy = await pgRoutineGuards.withActiveMovementTask(client, ids);
-    const present = await pgRoutineGuards.materialized(client, ids);
-    const convoy = await client.query<{ id: string }>(
-      `SELECT DISTINCT mm.citizen_id AS id FROM motorcade_members mm JOIN motorcades m ON m.id = mm.motorcade_id
-        WHERE m.state IN ('planned', 'forming', 'following', 'dissolving') AND mm.citizen_id = ANY($1::uuid[])`,
-      [ids],
-    );
-    const inConvoy = new Set(convoy.rows.map((r) => r.id));
-    return ids.filter((id) => !busy.has(id) && !present.has(id) && !inConvoy.has(id));
+    const busy = await busyStaff(client, ids);
+    return ids.filter((id) => !busy.has(id));
   });
   const moved: string[] = [];
   for (const id of free) {
+    const seed = STAFF_SEED.find((s) => s.id === id);
     try {
-      const r = await moveCitizen(pool, { citizenId: id, to: target, causedBy: STAFF_CAUSE, expectedFrom: oldHall, directJump: { authorizedBy: STAFF_CAUSE, logger } });
-      if (!r.changed) continue;
-      moved.push(id);
-      const seed = STAFF_SEED.find((s) => s.id === id);
-      if (seed?.vehicle) {
-        await withTransaction(pool, async (client) => {
-          await client.query(`SELECT lw_set_cause('position_cause', $1)`, [STAFF_CAUSE]);
-          await client.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1 AND logical_position = $3::jsonb`, [seed.vehicle!.id, JSON.stringify(target), JSON.stringify(oldHall)]);
-        });
-      }
+      // Re-checagem de ocupado e carro na MESMA transação do dono (inTransaction): se o processo morrer no meio,
+      // nada fica pela metade; se ficou ocupado desde a primeira consulta, desfaz tudo (rollback) e fica para depois.
+      const r = await moveCitizen(
+        pool,
+        { citizenId: id, to: target, causedBy: STAFF_CAUSE, expectedFrom: oldHall, directJump: { authorizedBy: STAFF_CAUSE, logger } },
+        {
+          inTransaction: async (client, res) => {
+            if (!res.changed) return;
+            if ((await busyStaff(client, [id])).has(id)) throw new CitizenInvariantError('position_conflict', 'ficou ocupado durante o seed');
+            if (seed?.vehicle) {
+              await client.query(`SELECT lw_set_cause('position_cause', $1)`, [STAFF_CAUSE]);
+              await client.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1 AND logical_position = $3::jsonb`, [seed.vehicle.id, JSON.stringify(target), JSON.stringify(oldHall)]);
+            }
+          },
+        },
+      );
+      if (r.changed) moved.push(id);
     } catch (e) {
-      // Não estava mais no City Services (position_conflict) ou mudou no meio: fica para o próximo seed.
+      // Não estava mais no City Services, ou ficou ocupado: fica para o próximo seed.
       if (!(e instanceof CitizenInvariantError)) throw e;
     }
   }
+  if (moved.length > 0) logger.info({ moved }, 'equipe do governador movida do City Services para o palácio');
   return moved;
 }

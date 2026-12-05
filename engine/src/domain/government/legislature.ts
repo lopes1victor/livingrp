@@ -3,6 +3,7 @@ import { withTransaction, type Pool } from '../../db.js';
 import type { RelConfig } from '../relations/config.js';
 import { duePossessions, takeOffice } from './appointments.js';
 import { closeBillSession, settlePassedBill } from './bills.js';
+import { ensureNpcInterests } from './interests.js';
 import type { GovOptions } from './options.js';
 
 export interface LegislaturePassReport {
@@ -18,7 +19,8 @@ type Log = Pick<Logger, 'error' | 'warn' | 'info'>;
  * Passada do legislativo (ADR 0011 §4.2, §4.4; Emenda 2): fecha as sessões vencidas, resolve as
  * sanções pendentes (governador NPC, sanção tácita) e dá posse às nomeações que não esperam mais
  * nenhuma sessão. Cada item numa transação própria; uma falha vira system_alert e não trava os
- * outros. Idempotente: cada passo confere o status sob lock antes de mudar.
+ * outros. Idempotente: cada passo confere o status sob lock antes de mudar. No fim, os interesses de
+ * quem mudou de cargo por outro caminho (nomeação imediata, exoneração) são revistos (emenda 3).
  */
 export async function runLegislaturePass(pool: Pool, relCfg: RelConfig, o: GovOptions, opts: { now?: Date; logger?: Log } = {}): Promise<LegislaturePassReport> {
   const now = opts.now ?? (await pool.query<{ v: Date }>('SELECT virtual_time AS v FROM world_clock WHERE id')).rows[0]!.v;
@@ -53,10 +55,15 @@ export async function runLegislaturePass(pool: Pool, relCfg: RelConfig, o: GovOp
   }
   for (const p of await duePossessions(pool)) {
     try {
-      if (await withTransaction(pool, (c) => takeOffice(c, p.mandate_id, p.at))) report.possessions.push(p.mandate_id);
+      if (await withTransaction(pool, (c) => takeOffice(c, p.mandate_id, p.at, o.worldSeed))) report.possessions.push(p.mandate_id);
     } catch (err) {
       await fail(err, `posse ${p.mandate_id}`);
     }
+  }
+  try {
+    await withTransaction(pool, (c) => ensureNpcInterests(c, o.worldSeed));
+  } catch (err) {
+    await fail(err, 'interesses');
   }
   return report;
 }
