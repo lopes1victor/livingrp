@@ -617,8 +617,9 @@ describe('fiscal_params (§6.2)', () => {
 describe('GOV-17: REL-27 no governo', () => {
   it('nenhum módulo do governo lê carma', () => {
     const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/domain/government');
-    for (const f of readdirSync(dir)) {
-      const src = readFileSync(join(dir, f), 'utf8');
+    // Recursivo: subpastas (agenda/, F5-20) também são do governo.
+    for (const f of readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name))) {
+      const src = readFileSync(f, 'utf8');
       expect(src, f).not.toMatch(/karma/i);
     }
   });
