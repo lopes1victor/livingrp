@@ -31,13 +31,63 @@ describe('voz: pedido e resposta do áudio da fala', function()
         local a, reason, pending = Voice.parse_render(200, { reason = 'pending', id = 'abc', retry_ms = 1000 })
         assert.is_nil(a)
         assert.are.equal('pending', reason)
-        assert.are.same({ id = 'abc', retry_ms = 1000 }, pending)
+        assert.are.same({ id = 'abc', retry_ms = 1000, wait_ms = Voice.PENDING_MAX_MS }, pending)
         assert.are.equal(Voice.PENDING_RETRY_MIN_MS, select(3, Voice.parse_render(200, { reason = 'pending', id = 'abc', retry_ms = 1 })).retry_ms)
         assert.are.equal(Voice.PENDING_RETRY_MAX_MS, select(3, Voice.parse_render(200, { reason = 'pending', id = 'abc', retry_ms = 999999 })).retry_ms)
         assert.are.equal(1000, select(3, Voice.parse_render(200, { reason = 'pending', id = 'abc' })).retry_ms)
         assert.are.equal('id_invalid', select(2, Voice.parse_render(200, { reason = 'pending', id = 'a b' })))
         -- outros motivos não trazem pendência
         assert.is_nil(select(3, Voice.parse_render(200, { reason = 'synth_failed', id = 'abc' })))
+    end)
+
+    it('o prazo da fala pendente vem do motor (wait_ms), dentro dos limites, e é revisto a cada resposta (B5)', function()
+        local function wait(v) return select(3, Voice.parse_render(200, { reason = 'pending', id = 'abc', retry_ms = 1000, wait_ms = v })).wait_ms end
+        assert.are.equal(8000, wait(8000))
+        assert.are.equal(Voice.PENDING_WAIT_MIN_MS, wait(10))
+        assert.are.equal(Voice.PENDING_WAIT_MAX_MS, wait(10 ^ 7))
+        assert.are.equal(Voice.PENDING_MAX_MS, wait('x'))
+        -- o prazo anda com a estimativa nova, nunca além do teto desde o primeiro pedido
+        assert.are.equal(1000 + 8000, Voice.late_deadline(1000, 1000, 8000))
+        assert.are.equal(5000 + 4000, Voice.late_deadline(1000, 5000, 4000))
+        assert.are.equal(1000 + Voice.PENDING_WAIT_MAX_MS, Voice.late_deadline(1000, 40000, 45000))
+        assert.are.equal(1000 + Voice.PENDING_MAX_MS, Voice.late_deadline(1000, 1000, nil))
+    end)
+end)
+
+describe('voz: fila do áudio atrasado no cliente (nota 1 da revisão do PR 118)', function()
+    it('toca depois da fala que está tocando, nunca por cima', function()
+        local p = Voice.Playback.new()
+        p:said(1, 0, nil) -- fala 1 sem áudio (Kokoro pendente)
+        p:said(nil, 100, 3000) -- outra voz qualquer tocando até 3100 (sem número: voz desligada não muda a ordem)
+        assert.are.equal(2100, p:late(1, 1000, 2000)) -- espera a outra acabar
+        assert.is_nil(p:late(1, 1000 + Voice.LATE_AUDIO_MAX_MS * 2, 500))
+    end)
+
+    it('áudio de uma fala velha é descartado; o de uma fala que ainda não saiu fica guardado', function()
+        local p = Voice.Playback.new()
+        p:said(1, 0, nil)
+        p:said(2, 500, 1500) -- a fala 2 já saiu, com áudio
+        assert.is_nil(p:late(1, 900, 2000)) -- a 1 tocaria depois da 2: fora de ordem
+        assert.are.equal('stash', p:late(3, 900, 2000)) -- a 3 ainda está na fila da legenda
+        assert.is_nil(p:late(nil, 900, 2000))
+    end)
+
+    it('áudio que chegaria muito depois da legenda não toca (a cena já seguiu)', function()
+        local p = Voice.Playback.new()
+        p:said(4, 0, nil)
+        assert.are.equal(0, p:late(4, Voice.LATE_AUDIO_MAX_MS, 1000))
+        local q = Voice.Playback.new()
+        q:said(4, 0, nil)
+        assert.is_nil(q:late(4, Voice.LATE_AUDIO_MAX_MS + 1, 1000))
+    end)
+
+    it('a ponte numera as falas e manda o número com o áudio atrasado', function()
+        local src = io.open('server/voice.lua'):read('a')
+        assert.truthy(src:find('data.seq = seqs[src]', 1, true))
+        assert.truthy(src:find('seq = job.data.seq', 1, true))
+        local cli = io.open('client/talk.lua'):read('a')
+        assert.truthy(cli:find('playback:late(', 1, true))
+        assert.truthy(cli:find('playback:said(', 1, true))
     end)
 end)
 

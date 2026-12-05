@@ -10,6 +10,8 @@ import { wavInfo } from './wav.js';
 export const MAX_UTTERANCE_MS = 20_000;
 /** Menos que isso é clique no botão, não fala. */
 export const MIN_UTTERANCE_MS = 250;
+/** O vocabulário da cena é curto de propósito: prompt longo puxa o Whisper a repetir o prompt. */
+export const MAX_PROMPT_CHARS = 200;
 
 export type TranscribeResult = { ok: true; text: string; audio_ms: number } | { ok: false; reason: 'bad_audio' | 'too_short' | 'too_long' | 'stt_unavailable' | 'stt_timeout' | 'empty' };
 
@@ -38,7 +40,11 @@ export class WhisperClient {
     this.fetch = opts.fetch ?? fetch;
   }
 
-  async transcribe(wav: Buffer): Promise<TranscribeResult> {
+  /**
+   * prompt: o vocabulário da cena (as opções na tela, "sim" e "não" na confirmação), que puxa o Whisper
+   * para as palavras esperadas (revisão do PR 118, nota 3: um "Sim." curto virava "Até a próxima!").
+   */
+  async transcribe(wav: Buffer, opts: { prompt?: string | undefined } = {}): Promise<TranscribeResult> {
     const info = wavInfo(wav);
     if (!info || info.dataBytes === 0) return { ok: false, reason: 'bad_audio' };
     if (info.ms < MIN_UTTERANCE_MS) return { ok: false, reason: 'too_short' };
@@ -48,6 +54,7 @@ export class WhisperClient {
     form.append('file', new Blob([new Uint8Array(wav)], { type: 'audio/wav' }), 'fala.wav');
     form.append('response_format', 'text');
     form.append('temperature', '0');
+    if (opts.prompt) form.append('prompt', opts.prompt.slice(0, MAX_PROMPT_CHARS));
     const url = new URL('/inference', this.opts.url).toString();
     let res: Response;
     try {

@@ -371,7 +371,8 @@ export const configFields = z
       .default('pt_BR-faber-medium-v1,pt_BR-cadu-medium-v1')
       .transform((v) => v.split(',').map((x) => x.trim()).filter((x) => x !== '')),
     // Processos Piper vivos ao mesmo tempo (um por variação de voz; os menos usados fecham).
-    LW_VOICE_PIPER_MAX_PROCS: z.coerce.number().int().min(1).max(12).default(6),
+    // 8: as 4 variações do Faber e as 3 do Cadu, aquecidas no boot, cabem sem fechar nenhuma (revisão do PR 118).
+    LW_VOICE_PIPER_MAX_PROCS: z.coerce.number().int().min(1).max(12).default(8),
     // Cache em disco (hash de voz + texto) e a pasta das falas pré-geradas (Kokoro, voice-pregen).
     LW_VOICE_CACHE_DIR: z.string().min(1).default('.voice-cache'),
     LW_VOICE_PREGEN_DIR: z.string().min(1).default('.voice-pregen'),
@@ -384,6 +385,10 @@ export const configFields = z
     // Kokoro (Dora, Alex, Santa): comando com {voice}, {text_file} e {out}. O lote (npm run voice:pregen)
     // e o motor na hora, em segundo plano (a legenda sai antes, o áudio 2 a 4 s depois).
     LW_VOICE_KOKORO_CMD: z.string().min(1).optional(),
+    // Kokoro persistente (tools/kokoro/kokoro.mjs --serve): o modelo carregado e aquecido no boot, uma
+    // linha JSON por fala. É o da hora (revisão do PR 118, B5); sem ele, a hora usa o LW_VOICE_KOKORO_CMD
+    // (um processo por fala, que recarrega o modelo e passa do prazo da ponte).
+    LW_VOICE_KOKORO_WORKER: z.string().min(1).optional(),
     // Versão do contrato da ponte instalada (docs/CONTRACT.md). O motor só emite comandos de uma
     // versão que a ponte entende: o painel do governo (gov.panel) exige 0.5 (ADR 0011 §5.1).
     LW_BRIDGE_CONTRACT_VERSION: z

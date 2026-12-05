@@ -16,8 +16,11 @@ export interface OptionMatch {
   /** 0 a 1. */
   confidence: number;
   by: 'rules' | 'llm';
-  /** Veio de um ordinal ("a segunda"): pure = só a escolha; mixed = com mais coisa dita junto. */
-  ordinal?: 'pure' | 'mixed';
+  /**
+   * Veio de um ordinal ("a segunda"): pure = só a escolha; mixed = com mais coisa dita junto; negated =
+   * com negação junto ("não quero a segunda", "a segunda não"): não escolhe nada (revisão do PR 118, B4).
+   */
+  ordinal?: 'pure' | 'mixed' | 'negated';
 }
 
 /** A partir daqui a escolha vale sem confirmação. */
@@ -75,13 +78,26 @@ function ordinalPatterns(i: number | 'last'): RegExp[] {
   return out;
 }
 
-/** O que pode sobrar numa fala que é só a escolha ("não, a segunda", "pode ser a primeira", "quero a última"). */
+/**
+ * O que pode sobrar numa fala que é só a escolha ("pode ser a primeira", "quero a última"). "Não" NÃO é
+ * enchimento (revisão do PR 118, B4): "não quero a segunda" nega a opção. A correção "Não, a segunda" da
+ * confirmação passa por `correctionOrdinal`.
+ */
 const CHOICE_FILLER = new Set(
-  'a o e eu quero queria fico escolho prefiro vou com essa esse pode ser entao acho melhor ok ta bom sim nao isso mesmo por favor opcao numero agora governador senhor seria vai la'.split(' '),
+  'a o e eu quero queria fico escolho prefiro vou com essa esse pode ser entao acho melhor ok ta bom sim isso mesmo por favor opcao numero agora governador senhor seria vai la'.split(' '),
 );
 
-/** "a segunda", "opção dois", "a última": o índice da opção e se a fala é só isso (pure). */
-export function ordinalChoice(text: string, count: number): { index: number; pure: boolean } | null {
+/** Palavras que negam o que vem junto ("não quero a segunda", "qualquer uma menos a primeira"). */
+const NEGATION = new Set('nao nem nunca jamais negativo menos exceto'.split(' '));
+
+/** A fala tem negação? (Normalizada: "não" vira "nao".) */
+export const hasNegation = (text: string) => normalize(text).split(' ').some((w) => NEGATION.has(w));
+
+/**
+ * "a segunda", "opção dois", "a última": o índice da opção, se a fala é só isso (pure) e se há negação
+ * junto (negated: "não quero a segunda", "a segunda não", "eu não escolho a primeira").
+ */
+export function ordinalChoice(text: string, count: number): { index: number; pure: boolean; negated: boolean } | null {
   const t = normalize(text);
   if (t === '' || count === 0) return null;
   const tries: { i: number; re: RegExp }[] = [];
@@ -91,9 +107,28 @@ export function ordinalChoice(text: string, count: number): { index: number; pur
     const m = re.exec(t);
     if (!m) continue;
     const rest = (t.slice(0, m.index) + ' ' + t.slice(m.index + m[0].length)).split(' ').filter((w) => w !== '');
-    return { index: i, pure: rest.every((w) => CHOICE_FILLER.has(w)) };
+    const negated = rest.some((w) => NEGATION.has(w));
+    return { index: i, pure: !negated && rest.every((w) => CHOICE_FILLER.has(w)), negated };
   }
   return null;
+}
+
+/** "Não," (ou "Negativo.") no começo da fala, com a pausa que o Whisper marca com pontuação. */
+const CORRECTION_PREFIX = /^\s*(?:n[ãa]o|negativo)\s*[,.;:!—–-]+\s*/i;
+
+/** A fala sem o "não" do começo ("Não, a de segurança" -> "a de segurança"); com ou sem pontuação. */
+export const withoutLeadingNo = (text: string) => text.normalize('NFC').replace(/^\s*(?:n[ãa]o|negativo)(?![\p{L}\d])[\s,.;:!—–-]*/iu, '');
+
+/**
+ * A correção na confirmação (B4): só "Não, a segunda" (o "não" no começo, separado por pontuação, e o
+ * ordinal sem outra negação depois). "Não quero a segunda" e "Não, a segunda não" não são correção.
+ */
+export function correctionOrdinal(text: string, count: number): { index: number; pure: boolean; negated: boolean } | null {
+  text = text.normalize('NFC');
+  const m = CORRECTION_PREFIX.exec(text);
+  if (!m) return null;
+  const ord = ordinalChoice(text.slice(m[0].length), count);
+  return ord && !ord.negated ? ord : null;
 }
 
 /** O índice do ordinal na forma de escolha (ou null). */
@@ -122,6 +157,14 @@ export function classifyConfirm(text: string): 'yes' | 'no' | null {
 
 export const isCancel = (text: string) => hasPhrase(normalize(text), CANCEL);
 
+/**
+ * "Esquece, quero a segunda" (o Whisper escreve `Esquece "Quero a segunda"`): o cancelar no começo,
+ * separado por pontuação ou aspas, descarta a pergunta; o ordinal depois é uma escolha nova, não a opção
+ * descartada (revisão do PR 118, nota 2). "Esquece a primeira, quero vetar" (sem pausa) segue igual.
+ */
+export const cancelThenNew = (text: string) =>
+  /^\s*(?:cancela(?:r)?|deixa (?:pra|para) l[áa]|esquece(?: isso)?)\s*[,.;:!"“”'—–-]/iu.test(text.normalize('NFC'));
+
 /** A fala sem as palavras de cancelar ("esquece a primeira, quero vetar" -> "a primeira quero vetar"). */
 export function withoutCancel(text: string): string {
   let t = ` ${normalize(text)} `;
@@ -137,8 +180,12 @@ export function matchRules(text: string, options: readonly PromptOption[], opts:
   if (options.length === 0) return { option: null, confidence: 0, by: 'rules' };
   if (opts.ordinals !== false) {
     const ord = ordinalChoice(text, options.length);
+    if (ord?.negated) return { option: null, confidence: 0, by: 'rules', ordinal: 'negated' };
     if (ord) return { option: options[ord.index]!.id, confidence: ord.pure ? 0.95 : ORDINAL_MIXED, by: 'rules', ordinal: ord.pure ? 'pure' : 'mixed' };
   }
+  // Com negação na fala, as palavras do rótulo no máximo levam à pergunta do NPC ("não quero vetar" não
+  // veta; "vamos aprovar, não dá pra esperar" pergunta antes).
+  const cap = hasNegation(text) ? ORDINAL_MIXED : 1;
 
   const said = tokens(text);
   const saidNorm = ` ${normalize(text)} `;
@@ -157,7 +204,7 @@ export function matchRules(text: string, options: readonly PromptOption[], opts:
   const second = ranked[1]?.s ?? 0;
   if (best.s === 0) return { option: null, confidence: 0, by: 'rules' };
   // Empate entre opções derruba a confiança (o NPC pergunta).
-  const confidence = best.s === second ? Math.min(best.s, PLAUSIBLE) : best.s * (1 - second / 2);
+  const confidence = Math.min(cap, best.s === second ? Math.min(best.s, PLAUSIBLE) : best.s * (1 - second / 2));
   return { option: options[best.i]!.id, confidence: Math.round(confidence * 100) / 100, by: 'rules' };
 }
 
@@ -173,7 +220,8 @@ export async function matchOption(
 ): Promise<OptionMatch> {
   const rules = matchRules(text, options, { ordinals: ctx.ordinals !== false });
   // Ordinal com mais coisa junto: o NPC pergunta (o LLM não sobe a confiança de uma escolha irreversível).
-  if (rules.confidence >= CONFIDENT || !ctx.judge || rules.ordinal === 'mixed') return rules;
+  // Ordinal negado: não escolhe nada, nem pelo LLM (B4).
+  if (rules.confidence >= CONFIDENT || !ctx.judge || rules.ordinal === 'mixed' || rules.ordinal === 'negated') return rules;
   const llm = await ctx.judge.judge({ text, options, citizenId: ctx.citizenId ?? null, ...(ctx.title ? { title: ctx.title } : {}) }).catch(() => null);
   if (!llm || llm.confidence <= rules.confidence) return rules;
   return llm;

@@ -2,7 +2,7 @@ import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { VoiceService } from './tts.js';
-import { kokoroSynth } from './kokoro.js';
+import { kokoroSynth, kokoroWorkerSynth, type KokoroProcess } from './kokoro.js';
 import { audioId, speakerKey, spokenText, voiceFor, type Speaker } from './voices.js';
 
 export { kokoroArgv } from './kokoro.js';
@@ -60,6 +60,8 @@ export async function runPregen(opts: {
   models: readonly string[];
   pregenDir: string;
   kokoroCmd?: string | undefined;
+  /** O worker persistente (LW_VOICE_KOKORO_WORKER): o modelo carrega uma vez para o lote todo. */
+  kokoroWorker?: KokoroProcess | null;
   kokoroTimeoutMs?: number;
   onLine?: (i: number, status: string) => void;
 }): Promise<PregenReport> {
@@ -81,7 +83,10 @@ export async function runPregen(opts: {
       continue;
     }
     try {
-      if (voice.engine === 'kokoro') await kokoroSynth(opts.kokoroCmd, voice, text, final, opts.pregenDir, opts.kokoroTimeoutMs ?? 120_000);
+      if (voice.engine === 'kokoro') {
+        if (opts.kokoroWorker) await kokoroWorkerSynth(opts.kokoroWorker, voice, text, final, opts.pregenDir);
+        else await kokoroSynth(opts.kokoroCmd, voice, text, final, opts.pregenDir, opts.kokoroTimeoutMs ?? 120_000);
+      }
       else {
         const r = await opts.service.render(speaker, text);
         if (!r.ok) throw new Error(r.reason);

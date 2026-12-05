@@ -4,7 +4,7 @@ import type { Config } from '../config.js';
 import type { Pool } from '../db.js';
 import { ADVISOR_PHONES } from '../domain/government/briefing.js';
 import { VOICE_CAPABILITY, type VoiceDeps } from '../http/routes/bridge-voice.js';
-import { KokoroLive } from './kokoro.js';
+import { KokoroLive, KokoroProcess, workerArgv } from './kokoro.js';
 import type { OptionJudge } from './match.js';
 import { PiperPool, type PiperCommand } from './piper.js';
 import { VoiceService, type CastInfo } from './tts.js';
@@ -21,6 +21,7 @@ export type VoiceConfig = Pick<
   | 'LW_VOICE_CACHE_MAX_MB'
   | 'LW_VOICE_CACHE_MAX_DAYS'
   | 'LW_VOICE_KOKORO_CMD'
+  | 'LW_VOICE_KOKORO_WORKER'
   | 'LW_VOICE_WHISPER_URL'
   | 'LW_VOICE_WHISPER_TIMEOUT_MS'
 >;
@@ -99,6 +100,7 @@ export function createVoiceService(
     logger: Pick<Logger, 'warn' | 'info' | 'debug'>;
     piperCommand?: PiperCommand | null;
     kokoroCmd?: string | undefined;
+    kokoroWorker?: string | undefined;
     /** false no lote (voice:pregen): lá o Kokoro roda direto, não em segundo plano. */
     liveKokoro?: boolean;
   },
@@ -107,12 +109,18 @@ export function createVoiceService(
   const pool = deps.pool;
   const cacheDir = resolve(config.LW_VOICE_CACHE_DIR);
   const kokoroCmd = deps.kokoroCmd !== undefined ? deps.kokoroCmd : config.LW_VOICE_KOKORO_CMD;
+  const workerCmd = deps.kokoroWorker !== undefined ? deps.kokoroWorker : config.LW_VOICE_KOKORO_WORKER;
+  let kokoro: KokoroLive | null = null;
+  if (deps.liveKokoro !== false && (workerCmd || kokoroCmd)) {
+    if (!workerCmd) deps.logger.warn({}, 'voz: Kokoro na hora sem LW_VOICE_KOKORO_WORKER: um processo por fala, o áudio passa do prazo da ponte');
+    kokoro = new KokoroLive({ ...(workerCmd ? { worker: new KokoroProcess(workerArgv(workerCmd), deps.logger) } : {}), ...(kokoroCmd ? { cmd: kokoroCmd } : {}), cacheDir, log: deps.logger });
+  }
   return new VoiceService({
     piper: cmd ? new PiperPool(cmd, config.LW_VOICE_PIPER_MAX_PROCS, deps.logger) : null,
     models: config.LW_VOICE_PIPER_VOICES,
     cacheDir,
     pregenDir: resolve(config.LW_VOICE_PREGEN_DIR),
-    kokoro: kokoroCmd && deps.liveKokoro !== false ? new KokoroLive({ cmd: kokoroCmd, cacheDir, log: deps.logger }) : null,
+    kokoro,
     ...(pool ? castLookups(pool) : {}),
     log: deps.logger,
   });
@@ -127,8 +135,9 @@ export const VOICE_CACHE_PRUNE_EVERY_MS = 6 * 3_600_000;
  */
 export function createVoiceDeps(config: VoiceConfig, deps: { pool: Pool; logger: Logger; judge?: OptionJudge | null }): VoiceDeps {
   const tts = createVoiceService(config, { pool: deps.pool, logger: deps.logger });
-  // Piper do elenco aquecido e cache limpo, sem segurar o boot.
-  void tts.warm().then((n) => deps.logger.info({ voices: n }, 'voz: Piper do elenco aquecido'));
+  // Piper (Faber e Cadu) e Kokoro aquecidos e cache limpo, sem segurar o boot.
+  const t0 = Date.now();
+  void tts.warm().then((n) => deps.logger.info({ ...n, ms: Date.now() - t0 }, 'voz: vozes aquecidas'));
   tts.startCachePrune({ maxBytes: config.LW_VOICE_CACHE_MAX_MB * 1024 * 1024, maxAgeMs: config.LW_VOICE_CACHE_MAX_DAYS * 86_400_000 }, VOICE_CACHE_PRUNE_EVERY_MS);
   const stt = new WhisperClient({ url: config.LW_VOICE_WHISPER_URL, timeoutMs: config.LW_VOICE_WHISPER_TIMEOUT_MS });
   return {

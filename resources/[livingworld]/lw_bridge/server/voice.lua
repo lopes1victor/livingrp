@@ -25,6 +25,7 @@ function M.start(deps)
     local pending = Voice.Pending.new(Voice.CONFIRM_TTL_MS)
     local throttle = Throttle.new(Voice.UTTERANCE_RATE_MS)
     local busy = Voice.Busy.new()
+    local seqs = {}
     local warned = false
 
     local function render(speaker, text)
@@ -45,7 +46,9 @@ function M.start(deps)
     ---manda ao cliente para tocar no ped de quem falou (a legenda já saiu).
     local function late_audio(src, job, pending)
         CreateThread(function()
-            local deadline = GetGameTimer() + Voice.PENDING_MAX_MS
+            local start = GetGameTimer()
+            -- O prazo vem do motor (wait_ms, pela posição na fila do Kokoro) e é revisto a cada resposta.
+            local deadline = Voice.late_deadline(start, start, pending.wait_ms)
             local wait_ms = pending.retry_ms
             while GetGameTimer() + wait_ms <= deadline do
                 Wait(wait_ms)
@@ -54,11 +57,12 @@ function M.start(deps)
                 if not ok then return end
                 if audio then
                     TriggerLatentClientEvent('lw_bridge:talk:audio', src, Voice.LATENT_BPS,
-                        { name = job.data.name, ped_net_id = job.data.ped_net_id, audio = audio })
+                        { name = job.data.name, ped_net_id = job.data.ped_net_id, seq = job.data.seq, audio = audio })
                     return
                 end
                 if not again then return end
                 wait_ms = again.retry_ms
+                deadline = Voice.late_deadline(start, GetGameTimer(), again.wait_ms)
             end
         end)
     end
@@ -84,6 +88,9 @@ function M.start(deps)
             TriggerClientEvent('lw_bridge:talk:say', src, data)
             return
         end
+        -- O número da fala: o cliente põe o áudio atrasado na ordem certa (Voice.Playback).
+        seqs[src] = (seqs[src] or 0) + 1
+        data.seq = seqs[src]
         local start, accepted = serial:push(src, { data = data, speaker = speaker, text = text })
         if not accepted then
             TriggerClientEvent('lw_bridge:talk:say', src, data) -- fila cheia: legenda na hora, sem voz
@@ -151,6 +158,7 @@ function M.start(deps)
     AddEventHandler('playerDropped', function()
         local src = source
         serial:forget(src)
+        seqs[src] = nil
         pending:clear(src)
         throttle:forget(src)
         busy:release(src)

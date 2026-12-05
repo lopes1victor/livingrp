@@ -140,6 +140,12 @@ export function faberVoices(models: readonly string[]): PiperVoice[] {
   return model ? FABER_VARIANTS.map((v) => ({ engine: 'piper' as const, model, ...v })) : [];
 }
 
+/** As vozes do Cadu (rua; aquecer o Piper no boot). */
+export function caduVoices(models: readonly string[]): PiperVoice[] {
+  const model = caduModel(models);
+  return model ? PIPER_VARIANTS.map((v) => ({ engine: 'piper' as const, model, ...v })) : [];
+}
+
 /**
  * Do elenco masculino principal? Pelo papel no banco (`main`) quando se sabe; pelo primeiro nome só
  * para personagem de roteiro sem cidadão (revisão do PR 118, B3: homônimo da rua não pega voz do elenco).

@@ -18,6 +18,10 @@ local Scene = require 'modules.voice.scene'
 -- Igual ao alcance do state bag (client/expression.lua): o ped que recebe o rosto também recebe a boca.
 local SPEECH_RANGE_M = 60.0
 
+-- Áudio que chega depois da legenda (Kokoro na hora): em fila, sem sobrepor nem trocar de ordem.
+local playback = Voice.Playback.new()
+local stashed = {} -- seq -> áudio que chegou antes da legenda sair
+
 ---Direção horizontal da câmera do jogo (x, y).
 local function camera_facing()
     local rot = GetGameplayCamRot(2)
@@ -74,6 +78,15 @@ end
 
 local function play(data)
     local ped = speaker_ped(data)
+    local seq = math.tointeger(data.seq)
+    if seq and type(data.audio) ~= 'table' and stashed[seq] then
+        data.audio = stashed[seq]
+        data.parts = Voice.scale_parts(data.parts, data.audio.ms)
+    end
+    if seq then
+        for k in pairs(stashed) do if k <= seq then stashed[k] = nil end end
+    end
+    playback:said(seq, GetGameTimer(), type(data.audio) == 'table' and data.audio.ms or nil)
     -- O áudio começa junto com a primeira parte da legenda.
     if type(data.audio) == 'table' then TriggerEvent('lw_bridge:voice:play', data.audio, ped) end
     -- Começa junto com a primeira parte da legenda e dura a soma das partes.
@@ -108,7 +121,17 @@ end
 -- quem falou, com a mesma voz; a legenda já saiu.
 RegisterNetEvent('lw_bridge:talk:audio', function(data)
     if type(data) ~= 'table' or type(data.audio) ~= 'table' then return end
-    TriggerEvent('lw_bridge:voice:play', data.audio, speaker_ped(data))
+    local seq = math.tointeger(data.seq)
+    local r = playback:late(seq, GetGameTimer(), data.audio.ms)
+    if r == 'stash' then
+        stashed[seq] = data.audio
+        return
+    end
+    if not r then return end -- outra fala já saiu, ou a cena seguiu: tocaria fora de ordem
+    CreateThread(function()
+        if r > 0 then Wait(r) end
+        TriggerEvent('lw_bridge:voice:play', data.audio, speaker_ped(data))
+    end)
 end)
 
 RegisterNetEvent('lw_bridge:talk:say', function(data)

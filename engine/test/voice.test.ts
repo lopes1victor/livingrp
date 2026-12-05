@@ -9,13 +9,28 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CommandOutbox } from '../src/commands/outbox.js';
 import type { Pool } from '../src/db.js';
 import { buildApp } from '../src/http/app.js';
-import { confirmLine, interpretUtterance, type VoiceDeps } from '../src/http/routes/bridge-voice.js';
-import { classifyConfirm, isCancel, matchOption, matchRules, normalize, ordinalChoice, ordinalOf, spokenLabel, withoutCancel, type OptionJudge } from '../src/voice/match.js';
+import { confirmLine, interpretUtterance, sttPrompt, type VoiceDeps } from '../src/http/routes/bridge-voice.js';
+import {
+  classifyConfirm,
+  correctionOrdinal,
+  cancelThenNew,
+  hasNegation,
+  isCancel,
+  matchOption,
+  matchRules,
+  normalize,
+  ordinalChoice,
+  ordinalOf,
+  spokenLabel,
+  withoutCancel,
+  withoutLeadingNo,
+  type OptionJudge,
+} from '../src/voice/match.js';
 import { PiperPool, type PiperCommand } from '../src/voice/piper.js';
-import { KOKORO_FAIL_TTL_MS, KokoroLive } from '../src/voice/kokoro.js';
+import { KOKORO_EST_MS, KOKORO_FAIL_TTL_MS, KOKORO_WAIT_MAX_MS, KokoroLive, KokoroProcess, pendingWaitMs, workerArgv } from '../src/voice/kokoro.js';
 import { kokoroArgv, parseManifest, runPregen } from '../src/voice/pregen.js';
 import { VoiceService, type CastInfo } from '../src/voice/tts.js';
-import { audioId, FABER_VARIANTS, faberVoices, piperVoiceFor, sexOf, speakerKey, voiceFor, type PiperVoice } from '../src/voice/voices.js';
+import { audioId, FABER_VARIANTS, faberVoices, PIPER_VARIANTS, piperVoiceFor, sexOf, speakerKey, voiceFor, type PiperVoice } from '../src/voice/voices.js';
 import { silenceWav, wavInfo } from '../src/voice/wav.js';
 import { WhisperClient, cleanTranscript } from '../src/voice/whisper.js';
 
@@ -56,7 +71,16 @@ function fakePiper(env: Record<string, string> = {}): PiperCommand {
 afterEach(() => {
   delete process.env.FAKE_PIPER_MODE;
   delete process.env.FAKE_PIPER_LOG;
+  delete process.env.FAKE_KOKORO_LOG;
+  delete process.env.FAKE_KOKORO_LOAD_MS;
+  delete process.env.FAKE_KOKORO_GEN_MS;
 });
+
+/** O worker do Kokoro falso (protocolo de tools/kokoro/kokoro.mjs --serve). */
+function fakeKokoroWorker(env: Record<string, string> = {}, opts: { bootTimeoutMs?: number; lineTimeoutMs?: number } = {}): KokoroProcess {
+  for (const [k, v] of Object.entries(env)) process.env[k] = v;
+  return new KokoroProcess([process.execPath, join(FIXTURES, 'fake-kokoro-worker.cjs')], log, opts);
+}
 
 const logLines = async (f: string) => (await readFile(f, 'utf8').catch(() => '')).split('\n').filter((l) => l !== '');
 
@@ -303,6 +327,68 @@ describe('VoiceService', () => {
     }
   });
 
+  it('Kokoro persistente: o modelo carrega uma vez; uma fala por vez; falha, prazo e saída (B5)', async () => {
+    const klog = join(dir, 'kokoro.log');
+    const w = fakeKokoroWorker({ FAKE_KOKORO_LOG: klog, FAKE_KOKORO_LOAD_MS: '150' }, { lineTimeoutMs: 800 });
+    try {
+      await w.boot();
+      const out = (n: string) => join(dir, `${n}.wav`);
+      await Promise.all([w.synth('pf_dora', 'Bom dia.', out('a')), w.synth('pm_alex', 'Boa noite.', out('b'))]);
+      expect(wavInfo(await readFile(out('a')))?.ms).toBe('Bom dia.'.length * 50);
+      expect(wavInfo(await readFile(out('b')))).not.toBeNull();
+      // Um processo só para as duas falas (o modelo não recarrega).
+      expect((await logLines(klog)).filter((l) => l === 'spawn')).toHaveLength(1);
+      await expect(w.synth('pf_dora', 'FALHA', out('c'))).rejects.toThrow('falha de teste');
+      // Travado: passa do prazo, é fechado, e a próxima fala abre outro.
+      await expect(w.synth('pf_dora', 'TRAVA', out('d'))).rejects.toThrow('kokoro_timeout');
+      await w.synth('pf_dora', 'De novo.', out('e'));
+      expect((await logLines(klog)).filter((l) => l === 'spawn')).toHaveLength(2);
+      // Saiu no meio: a fala falha, e a seguinte abre outro.
+      await expect(w.synth('pf_dora', 'MORRE', out('f'))).rejects.toThrow();
+      await w.synth('pf_dora', 'Voltei.', out('g'));
+      expect((await logLines(klog)).filter((l) => l === 'spawn')).toHaveLength(3);
+      // Worker que não fica pronto no prazo.
+      const slow = fakeKokoroWorker({ FAKE_KOKORO_LOAD_MS: '2000' }, { bootTimeoutMs: 200 });
+      await expect(slow.synth('pf_dora', 'Oi.', out('h'))).rejects.toThrow('kokoro_boot_timeout');
+      slow.close();
+      expect(workerArgv('node "C:/Living World/tools/kokoro/kokoro.mjs" --serve')).toEqual(['node', 'C:/Living World/tools/kokoro/kokoro.mjs', '--serve']);
+    } finally {
+      w.close();
+    }
+  });
+
+  it('Kokoro na hora pelo worker: aquece as três vozes e dá à ponte o prazo pela posição na fila (B5)', async () => {
+    const klog = join(dir, 'kokoro.log');
+    const worker = fakeKokoroWorker({ FAKE_KOKORO_LOG: klog, FAKE_KOKORO_GEN_MS: '300' });
+    const k = new KokoroLive({ worker, cacheDir: join(dir, 'cache'), log, estMs: 1000 });
+    const s = new VoiceService({ piper: null, models: MODELS, cacheDir: join(dir, 'cache'), pregenDir: join(dir, 'pregen'), kokoro: k, castOf: async () => ({ sex: 'f', main: false }), log });
+    try {
+      expect(await s.warm()).toEqual({ piper: 0, kokoro: 3 });
+      expect((await logLines(klog)).filter((l) => l.startsWith('line'))).toEqual(['line pf_dora Pronto.', 'line pm_alex Pronto.', 'line pm_santa Pronto.']);
+      // O aquecimento não deixa nada no cache.
+      expect(await readdir(join(dir, 'cache'))).toEqual([]);
+      // Três falas pedidas juntas: a primeira em síntese, as outras esperando; o prazo cresce com a fila.
+      const r = await Promise.all(['Um.', 'Dois.', 'Três.'].map((t, i) => s.render({ citizen_id: `f${i}` }, t)));
+      const waits = r.map((x) => (x.ok ? 0 : (x.wait_ms ?? 0)));
+      for (const x of r) expect(x).toMatchObject({ ok: false, reason: 'pending', retry_ms: 1000 });
+      expect(waits[0]!).toBeLessThan(waits[1]!);
+      expect(waits[1]!).toBeLessThan(waits[2]!);
+      expect(waits[2]!).toBeLessThanOrEqual(KOKORO_WAIT_MAX_MS);
+      // A média é a do worker (300 ms aqui), não a estimativa inicial.
+      const done = async () => (await Promise.all(['Um.', 'Dois.', 'Três.'].map((t, i) => s.render({ citizen_id: `f${i}` }, t)))).every((x) => x.ok);
+      const end = Date.now() + 5000;
+      while (!(await done())) {
+        if (Date.now() > end) throw new Error('as falas não ficaram prontas');
+        await new Promise((res) => setTimeout(res, 50));
+      }
+      expect(k.averageMs).toBeLessThan(1000);
+      expect(pendingWaitMs(KOKORO_EST_MS)).toBe(8000);
+      expect(pendingWaitMs(10 ** 6)).toBe(KOKORO_WAIT_MAX_MS);
+    } finally {
+      s.close();
+    }
+  });
+
   it('chave canônica: "Roberto" do roteiro e o cidadão Roberto Siqueira são a mesma voz (B3)', async () => {
     const ROBERTO = '20000000-0000-4000-8000-000000000001';
     const STREET = '20000000-0000-4000-8000-000000000002';
@@ -329,8 +415,9 @@ describe('VoiceService', () => {
   it('aquece o Faber do elenco e limpa o cache por idade e tamanho', async () => {
     const s = service();
     try {
-      expect(await s.warm()).toBe(FABER_VARIANTS.length);
-      expect((await logLines(join(dir, 'piper.log'))).filter((l) => l.startsWith('spawn'))).toHaveLength(FABER_VARIANTS.length);
+      // O Faber do elenco e o Cadu da rua (nota 4 da revisão: o Cadu frio levava ~5 s).
+      expect(await s.warm()).toEqual({ piper: FABER_VARIANTS.length + PIPER_VARIANTS.length, kokoro: 0 });
+      expect((await logLines(join(dir, 'piper.log'))).filter((l) => l.startsWith('spawn'))).toHaveLength(FABER_VARIANTS.length + PIPER_VARIANTS.length);
       const cache = join(dir, 'cache');
       expect((await readdir(cache)).filter((f) => f.includes('warm'))).toEqual([]);
       const now = Date.now();
@@ -439,6 +526,19 @@ describe('whisper-server', () => {
     expect(last?.body).toContain('name="file"; filename="fala.wav"');
     expect(last?.body).toContain('name="response_format"');
     expect(last?.body).toContain('RIFF');
+    expect(last?.body).not.toContain('name="prompt"');
+  });
+
+  it('manda o vocabulário da cena no prompt, curto (nota 3)', async () => {
+    reply = { status: 200, body: 'Sim.' };
+    await new WhisperClient({ url, timeoutMs: 5000 }).transcribe(silenceWav(600, 16000), { prompt: 'Sim, senhor. Isso. Pode. Não. Aprovar. Adiar. Vetar.' });
+    expect(last?.body).toContain('name="prompt"');
+    // O corpo é lido em latin1 (tem o WAV): o texto em UTF-8 aparece byte a byte.
+    expect(last?.body).toContain(Buffer.from('Sim, senhor. Isso. Pode. Não. Aprovar. Adiar. Vetar.', 'utf8').toString('latin1'));
+    const prompt = { prompt_id: 'gabinete', options: PD };
+    expect(sttPrompt({})).toBeUndefined();
+    expect(sttPrompt({ prompt })).toBe('Aprovar. Adiar. Vetar. A primeira. A segunda. A última.');
+    expect(sttPrompt({ prompt, confirming: { prompt_id: 'gabinete', option: 'adiar' } })).toBe('Sim, senhor. Isso. Pode. Não. Aprovar. Adiar. Vetar.');
   });
 
   it('silêncio, áudio curto, servidor fora e prazo', async () => {
@@ -475,15 +575,16 @@ describe('fala casada com as opções', () => {
   });
 
   it('ordinal só na forma de escolha: "um segundo" e "Primeiro, eu quero..." não escolhem (B2)', async () => {
-    expect(ordinalChoice('a segunda', 3)).toEqual({ index: 1, pure: true });
-    expect(ordinalChoice('o segundo', 3)).toEqual({ index: 1, pure: true });
-    expect(ordinalChoice('opção dois', 3)).toEqual({ index: 1, pure: true });
-    expect(ordinalChoice('opção número 3', 3)).toEqual({ index: 2, pure: true });
-    expect(ordinalChoice('a primeira opção', 3)).toEqual({ index: 0, pure: true });
-    expect(ordinalChoice('segunda opção', 3)).toEqual({ index: 1, pure: true });
-    expect(ordinalChoice('fico com a última', 3)).toEqual({ index: 2, pure: true });
-    expect(ordinalChoice('Não, a segunda', 3)).toEqual({ index: 1, pure: true });
-    expect(ordinalChoice('pode ser a segunda?', 3)).toEqual({ index: 1, pure: true });
+    expect(ordinalChoice('a segunda', 3)).toEqual({ index: 1, pure: true, negated: false });
+    expect(ordinalChoice('o segundo', 3)).toEqual({ index: 1, pure: true, negated: false });
+    expect(ordinalChoice('opção dois', 3)).toEqual({ index: 1, pure: true, negated: false });
+    expect(ordinalChoice('opção número 3', 3)).toEqual({ index: 2, pure: true, negated: false });
+    expect(ordinalChoice('a primeira opção', 3)).toEqual({ index: 0, pure: true, negated: false });
+    expect(ordinalChoice('segunda opção', 3)).toEqual({ index: 1, pure: true, negated: false });
+    expect(ordinalChoice('fico com a última', 3)).toEqual({ index: 2, pure: true, negated: false });
+    expect(ordinalChoice('Não, a segunda', 3)).toEqual({ index: 1, pure: false, negated: true });
+    expect(correctionOrdinal('Não, a segunda', 3)).toEqual({ index: 1, pure: true, negated: false });
+    expect(ordinalChoice('pode ser a segunda?', 3)).toEqual({ index: 1, pure: true, negated: false });
     expect(ordinalChoice('a terceira', 2)).toBeNull();
     for (const t of ['Me dá um segundo para pensar', 'Primeiro, eu quero ouvir o secretário', 'Calma, deixa eu pensar um segundo', 'segundo o secretário']) {
       expect(ordinalChoice(t, 3)).toBeNull();
@@ -492,7 +593,7 @@ describe('fala casada com as opções', () => {
     }
     // Ordinal com mais coisa junto: o NPC pergunta (faixa PLAUSIBLE), nem com o juiz LLM vira escolha direta.
     const judge: OptionJudge = { judge: async () => ({ option: 'vetar', confidence: 0.99, by: 'llm' }) };
-    expect(ordinalChoice('a segunda, porque a obra pode esperar o orçamento', 3)).toEqual({ index: 1, pure: false });
+    expect(ordinalChoice('a segunda, porque a obra pode esperar o orçamento', 3)).toEqual({ index: 1, pure: false, negated: false });
     expect(await matchOption('a segunda, porque a obra pode esperar o orçamento', PD, { judge })).toMatchObject({ option: 'adiar', confidence: 0.5, ordinal: 'mixed', by: 'rules' });
     expect(await interpretUtterance('a segunda, porque a obra pode esperar o orçamento', { prompt: { prompt_id: 'gabinete', options: PD } }, { judge })).toMatchObject({ kind: 'confirm', option: 'adiar' });
   });
@@ -513,7 +614,67 @@ describe('fala casada com as opções', () => {
     expect(await interpretUtterance('Esquece a primeira, quero vetar', { prompt }, {})).toMatchObject({ kind: 'choice', option: 'vetar' });
     expect(await interpretUtterance('Esquece a primeira, quero vetar', pending('aprovar'), {})).toMatchObject({ kind: 'choice', option: 'vetar' });
     expect(await interpretUtterance('esquece a primeira', { prompt }, {})).toMatchObject({ kind: 'cancel' });
+    // "Esquece, quero a segunda" (o Whisper: `Esquece "Quero a segunda"`): a segunda é a escolha nova, e o NPC pergunta (nota 2)
+    for (const t of ['Esquece "Quero a segunda"', 'Esquece, quero a segunda.', 'Deixa pra lá. A segunda.']) {
+      expect(cancelThenNew(t), t).toBe(true);
+      expect(await interpretUtterance(t, { prompt }, {}), t).toMatchObject({ kind: 'confirm', option: 'adiar' });
+      expect(await interpretUtterance(t, pending('aprovar'), {}), t).toMatchObject({ kind: 'confirm', option: 'adiar' });
+    }
+    expect(cancelThenNew('Esquece a primeira, quero vetar')).toBe(false);
+    expect(await interpretUtterance('Esquece, não quero a segunda.', { prompt }, {})).toMatchObject({ kind: 'cancel' });
     expect(await interpretUtterance('deixa pra lá', pending('vetar'), {})).toMatchObject({ kind: 'cancel' });
+  });
+
+  it('ordinal negado não escolhe: vira pergunta do NPC, com ou sem confirmação pendente (B4)', async () => {
+    const prompt = { prompt_id: 'gabinete', options: PD };
+    const pending = (option: string) => ({ prompt, confirming: { prompt_id: 'gabinete', option } });
+    // As falas reais do Whisper da revisão: antes aplicavam a opção negada com 0,95.
+    const cases: [string, number][] = [
+      ['Não quero a segunda.', 1],
+      ['A segunda não.', 1],
+      ['Eu não escolho a primeira.', 0],
+      ['Não vou com a última.', 2],
+      ['Qualquer uma, menos a primeira.', 0],
+      ['Nem a segunda.', 1],
+    ];
+    const judge: OptionJudge = { judge: async () => ({ option: 'adiar', confidence: 0.99, by: 'llm' }) };
+    for (const [t, i] of cases) {
+      expect(ordinalChoice(t, 3), t).toEqual({ index: i, pure: false, negated: true });
+      expect(correctionOrdinal(t, 3), t).toBeNull();
+      expect(matchRules(t, PD), t).toEqual({ option: null, confidence: 0, by: 'rules', ordinal: 'negated' });
+      // nem o juiz LLM transforma a fala negada em escolha
+      expect(await matchOption(t, PD, { judge }), t).toMatchObject({ option: null, ordinal: 'negated' });
+      const r = await interpretUtterance(t, { prompt }, { judge });
+      expect(r, t).toEqual({ kind: 'unclear', text: t, reason: 'negated_ordinal', line: 'Então qual é a sua escolha?' });
+      for (const p of ['aprovar', 'adiar', 'vetar']) {
+        expect(await interpretUtterance(t, pending(p), { judge }), `${t} (${p})`).toMatchObject({ kind: 'unclear', reason: 'negated_ordinal' });
+      }
+    }
+    // Só "não, a X" no começo, durante a confirmação, continua valendo como correção.
+    for (const t of ['Não, a segunda.', 'não, a segunda', 'Não. A segunda.', 'Negativo, a segunda.']) {
+      expect(await interpretUtterance(t, pending('aprovar'), {}), t).toMatchObject({ kind: 'choice', option: 'adiar' });
+    }
+    // ...mas não se negar de novo depois, nem sem a pausa ("Não quero a segunda" tem o não colado no verbo).
+    expect(await interpretUtterance('Não, a segunda não.', pending('aprovar'), {})).toMatchObject({ kind: 'unclear', reason: 'negated_ordinal' });
+    expect(await interpretUtterance('Não quero a segunda', pending('aprovar'), {})).toMatchObject({ kind: 'unclear', reason: 'negated_ordinal' });
+    // Fora da confirmação, "Não, a segunda" também não escolhe (não há pergunta a corrigir).
+    expect(await interpretUtterance('Não, a segunda.', { prompt }, {})).toMatchObject({ kind: 'unclear', reason: 'negated_ordinal' });
+  });
+
+  it('negação com as palavras do rótulo: no máximo a pergunta do NPC (B4)', async () => {
+    const prompt = { prompt_id: 'gabinete', options: PD };
+    expect(hasNegation('Não quero vetar')).toBe(true);
+    expect(hasNegation('Vamos aprovar')).toBe(false);
+    // "vetar" dito inteiro valia 1: com a negação, pergunta.
+    expect(matchRules('vetar', PD)).toMatchObject({ option: 'vetar', confidence: 1 });
+    expect(matchRules('Não quero vetar.', PD)).toMatchObject({ option: 'vetar', confidence: 0.5 });
+    expect(await interpretUtterance('Não quero vetar.', { prompt }, {})).toMatchObject({ kind: 'confirm', option: 'vetar' });
+    expect(await interpretUtterance('Vamos aprovar, não dá pra esperar.', { prompt }, {})).toMatchObject({ kind: 'confirm', option: 'aprovar' });
+    // Na confirmação, o "não" do começo é a resposta: "Não, vetar." escolhe vetar.
+    expect(withoutLeadingNo('Não, vetar.')).toBe('vetar.');
+    expect(withoutLeadingNo('Nãovetar')).toBe('Nãovetar');
+    expect(await interpretUtterance('Não, vetar.', { prompt, confirming: { prompt_id: 'gabinete', option: 'aprovar' } }, {})).toMatchObject({ kind: 'choice', option: 'vetar' });
+    expect(await interpretUtterance('Não, não quero vetar.', { prompt, confirming: { prompt_id: 'gabinete', option: 'aprovar' } }, {})).toMatchObject({ kind: 'unclear', reason: 'confirm_denied' });
   });
 
   it('confirmação: sim, não e cancelar', () => {

@@ -2,9 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Logger } from 'pino';
-import { KOKORO_RETRY_MS, type KokoroLive } from './kokoro.js';
+import { KOKORO_EST_MS, KOKORO_RETRY_MS, pendingWaitMs, type KokoroLive } from './kokoro.js';
 import type { PiperPool } from './piper.js';
-import { audioId, baseName, faberVoices, sexOf, speakerKey, spokenText, voiceFor, type PiperVoice, type Sex, type Speaker, type VoiceChoice } from './voices.js';
+import { audioId, baseName, caduVoices, faberVoices, KOKORO_FEMALE, KOKORO_STREET, sexOf, speakerKey, spokenText, voiceFor, type PiperVoice, type Sex, type Speaker, type VoiceChoice } from './voices.js';
 import { wavInfo } from './wav.js';
 
 /**
@@ -37,7 +37,8 @@ export type RenderFailure =
 
 export type RenderResult =
   | { ok: true; id: string; ms: number; wav: Buffer; source: RenderSource; voice: VoiceChoice }
-  | { ok: false; reason: RenderFailure; id?: string; retry_ms?: number };
+  /** pending: retry_ms = quando pedir de novo; wait_ms = até quando esperar (pela fila do Kokoro, B5). */
+  | { ok: false; reason: RenderFailure; id?: string; retry_ms?: number; wait_ms?: number };
 
 /** Elenco pelo banco: o sexo e se é do elenco principal (papel em gov_staff ou mandato de assessor). */
 export interface CastInfo {
@@ -111,22 +112,28 @@ export class VoiceService {
       const live = this.opts.kokoro;
       if (!live) return { ok: false, reason: 'kokoro_unavailable', id };
       const state = live.request(id, voice, text);
-      if (state === 'pending') return { ok: false, reason: 'pending', id, retry_ms: KOKORO_RETRY_MS };
+      if (state === 'pending') return { ok: false, reason: 'pending', id, retry_ms: KOKORO_RETRY_MS, wait_ms: pendingWaitMs(live.etaMs(id) ?? KOKORO_EST_MS) };
       return { ok: false, reason: state === 'failed' ? 'synth_failed' : 'kokoro_busy', id };
     }
     return this.renderPiper(voice, text);
   }
 
   /**
-   * Aquece o Piper do elenco no boot: abre o processo de cada variação do Faber e sintetiza uma fala
-   * curta (o primeiro pedido frio leva uns 5 s, mais que o prazo de 3 s da ponte). Devolve quantas.
+   * Aquece no boot: o Piper do Faber (elenco) e do Cadu (rua), um processo por variação com uma fala
+   * curta (o primeiro pedido frio leva uns 5 s, mais que o prazo de 3 s da ponte), e o worker do Kokoro
+   * com a Dora, o Alex e o Santa (B5). Devolve quantas vozes ficaram prontas.
    */
-  async warm(): Promise<number> {
+  async warm(): Promise<{ piper: number; kokoro: number }> {
+    await this.ensureDirs();
+    const [piper, kokoro] = await Promise.all([this.warmPiper(), this.opts.kokoro ? this.opts.kokoro.warm([KOKORO_FEMALE, ...KOKORO_STREET]) : Promise.resolve(0)]);
+    return { piper, kokoro };
+  }
+
+  private async warmPiper(): Promise<number> {
     const piper = this.opts.piper;
     if (!piper) return 0;
-    await this.ensureDirs();
     const done = await Promise.all(
-      faberVoices(this.opts.models).map(async (v, i) => {
+      [...faberVoices(this.opts.models), ...caduVoices(this.opts.models)].map(async (v, i) => {
         const tmp = join(this.opts.cacheDir, `warm-${i}.${randomBytes(4).toString('hex')}.tmp.wav`);
         try {
           await piper.synth(v, 'Pronto.', tmp);

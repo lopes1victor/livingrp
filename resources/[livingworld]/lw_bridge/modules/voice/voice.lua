@@ -12,8 +12,12 @@ M.CAPABILITY = 'voice'
 -- O motor tem até isto para devolver o áudio de uma fala; depois, a fala sai só com legenda.
 M.RENDER_TIMEOUT_MS = 3000
 -- Voz do Kokoro em síntese no motor (reason 'pending'): a legenda sai na hora e a ponte pede o áudio de
--- novo a cada retry_ms (entre os limites abaixo) até PENDING_MAX_MS; chegou, toca no ped (talk:audio).
+-- novo a cada retry_ms (entre os limites abaixo) até wait_ms, o prazo que o motor estima pela posição da
+-- fala na fila (revisão do PR 118, B5); sem ele, PENDING_MAX_MS. Chegou, toca no ped (talk:audio).
 M.PENDING_MAX_MS = 10000
+M.PENDING_WAIT_MIN_MS, M.PENDING_WAIT_MAX_MS = 3000, 45000
+-- Áudio atrasado que começaria mais que isto depois da legenda dele não toca (a cena já seguiu).
+M.LATE_AUDIO_MAX_MS = 15000
 M.PENDING_RETRY_MIN_MS, M.PENDING_RETRY_MAX_MS = 250, 3000
 -- Quem fala a confirmação quando a cena não disse (não deveria acontecer: clean_prompt e Scene.open
 -- exigem o nome) e não há NPC por perto: a legenda sai com este nome, nunca um pop-up.
@@ -67,7 +71,7 @@ function M.render_request(speaker, text)
 end
 
 ---Resposta do /voice/render. Dado não confiável (vem do motor).
----@return table? audio { id, ms, b64 }, string? reason, table? pending { id, retry_ms } (reason 'pending')
+---@return table? audio { id, ms, b64 }, string? reason, table? pending { id, retry_ms, wait_ms } (reason 'pending')
 function M.parse_render(status, body)
     if status ~= 200 then return nil, 'http_' .. tostring(status) end
     if type(body) ~= 'table' then return nil, 'body_invalid' end
@@ -79,7 +83,10 @@ function M.parse_render(status, body)
             local retry = math.tointeger(body.retry_ms) or 1000
             if retry < M.PENDING_RETRY_MIN_MS then retry = M.PENDING_RETRY_MIN_MS end
             if retry > M.PENDING_RETRY_MAX_MS then retry = M.PENDING_RETRY_MAX_MS end
-            return nil, reason, { id = body.id, retry_ms = retry }
+            local wait = math.tointeger(body.wait_ms) or M.PENDING_MAX_MS
+            if wait < M.PENDING_WAIT_MIN_MS then wait = M.PENDING_WAIT_MIN_MS end
+            if wait > M.PENDING_WAIT_MAX_MS then wait = M.PENDING_WAIT_MAX_MS end
+            return nil, reason, { id = body.id, retry_ms = retry, wait_ms = wait }
         end
         return nil, reason
     end
@@ -318,6 +325,56 @@ end
 function Serial:forget(key)
     self.q[key] = nil
     self.busy[key] = nil
+end
+
+---Até quando pedir de novo o áudio pendente: o prazo do motor (wait_ms), recalculado a cada resposta,
+---nunca além de PENDING_WAIT_MAX_MS desde o primeiro pedido (B5).
+---@param start integer o primeiro pedido (GetGameTimer)
+---@param now integer
+---@param wait_ms integer? o wait_ms da última resposta (já limitado por parse_render)
+function M.late_deadline(start, now, wait_ms)
+    local d = now + (math.tointeger(wait_ms) or M.PENDING_MAX_MS)
+    local cap = start + M.PENDING_WAIT_MAX_MS
+    return d < cap and d or cap
+end
+
+---Fila do áudio no cliente (revisão do PR 118, nota 1): o áudio que chega depois da legenda (Kokoro na
+---hora) não toca por cima de outra fala nem fora de ordem. Cada fala tem um número (seq, do servidor):
+--- * a legenda da fala ainda não saiu: o áudio fica guardado e sai junto com ela ('stash');
+--- * outra fala mais nova já saiu: o áudio é descartado (tocaria fora de ordem);
+--- * é a fala atual: toca quando a anterior acabar, se ainda for perto da legenda dela.
+local Playback = {}
+Playback.__index = Playback
+M.Playback = Playback
+
+function Playback.new()
+    return setmetatable({ last_seq = 0, last_at = 0, busy_until = 0 }, Playback)
+end
+
+---A legenda da fala seq saiu agora (com o áudio de audio_ms, se tiver).
+function Playback:said(seq, now, audio_ms)
+    seq = math.tointeger(seq)
+    if seq and seq > self.last_seq then
+        self.last_seq = seq
+        self.last_at = now
+    end
+    audio_ms = math.tointeger(audio_ms)
+    if audio_ms then self.busy_until = math.max(self.busy_until, now) + audio_ms end
+end
+
+---O áudio atrasado da fala seq chegou: 'stash' (guardar até a legenda sair), nil (descartar) ou quantos
+---ms esperar antes de tocar.
+---@return 'stash'|integer|nil
+function Playback:late(seq, now, audio_ms)
+    seq = math.tointeger(seq)
+    audio_ms = math.tointeger(audio_ms) or 0
+    if not seq then return nil end
+    if seq > self.last_seq then return 'stash' end
+    if seq < self.last_seq then return nil end
+    local start = math.max(now, self.busy_until)
+    if start - self.last_at > M.LATE_AUDIO_MAX_MS then return nil end
+    self.busy_until = start + audio_ms
+    return start - now
 end
 
 return M
