@@ -1,5 +1,6 @@
 import type { Logger } from 'pino';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
+import { freezeFor } from './freeze.js';
 import { AREAS } from './options.js';
 import { stateJurisdictionId } from './seed.js';
 import { applyBps } from './math.js';
@@ -17,8 +18,9 @@ import { cohortTaxOf, fiscalParamsFor, initialTreasuryWeek, spendFor } from './t
  *    na semana (mudar a config depois não quebra a E6 de semanas antigas), e o lançamento existe
  *    se e só se o valor > 0;
  *  - `gov:spend:` de cada área em W = floor100(gasto semanal × fatia / 10000) da linha vigente em
- *    W (zero só na semana inicial do tesouro sem receita gravada), exatamente um por área com
- *    valor > 0, e nenhum outro;
+ *    W (zero só na semana inicial do tesouro sem receita gravada), menos o contingenciamento
+ *    vigente em W (gov_budget_freezes), exatamente um por área com valor > 0, e nenhum outro (em
+ *    modo crise, as contas a pagar de competência W, com o mesmo desconto);
  *  - `gov:tax:income:` / `gov:tax:consumption:`: a retenção no fechamento do domicílio ainda não
  *    existe nesta versão (parte seguinte do ADR 0011); qualquer linha dessas famílias é divergência
  *    até o verificador da fonte (econ:wage:/econ:expense:) entrar com ela.
@@ -135,7 +137,7 @@ export async function computeTreasuryCheck(client: Pick<PoolClient, 'query'>, we
 
   // Gasto: exatamente um por área com valor > 0, com o valor da linha vigente em W (zero só na
   // semana inicial sem receita).
-  const expected = fiscal ? spendFor(fiscal, revenue, week === (await initialTreasuryWeek(client))) : null;
+  const expected = fiscal ? spendFor(fiscal, revenue, week === (await initialTreasuryWeek(client)), await freezeFor(client, week)) : null;
   const crisisWeek = (await client.query('SELECT 1 FROM gov_crisis_weeks WHERE week = $1', [week])).rows.length > 0;
   const spendKeys = new Set<string>();
   for (const a of AREAS) {

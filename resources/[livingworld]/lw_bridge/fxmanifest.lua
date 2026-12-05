@@ -35,6 +35,8 @@ client_scripts {
     'client/talk.lua',
     -- Relógio do jogo = hora virtual do motor (opt-in: lw_sync_game_clock 1).
     'client/clock.lua',
+    -- Cenas da história (capacidade story; prólogo): fade, teleporte, roupa, peds de cena, falas e objetivo.
+    'client/story.lua',
 }
 
 -- Tela do painel do governador: HTML/CSS/JS puros, sem CDN nem build.
@@ -53,4 +55,5 @@ files {
     'html/style.css',
     'html/tax_estimate.js',
     'html/app.js',
+    'modules/story/actors.lua', -- peds de cena: animações e regras de nascer/sumir (client/story.lua)
 }

@@ -292,6 +292,13 @@ require('server.talk').start({
     npcs = physical.npcs, ped_net_of = physical.ped_net_of,
 })
 
+-- Cenas da história (capacidade story; prólogo "A Posse"): story.scene, escolhas e /lw_prologo do admin.
+require('server.story').start({
+    emit = emit, dispatcher = dispatcher, log = log,
+    get_citizenid = function(src) return online[tonumber(src)] end,
+    get_source = active_source,
+})
+
 -- Reconhecimento do governador na rua (capacidade recognition): o motor decide, a ponte executa.
 require('server.recognition').start({
     http = http, log = log,
