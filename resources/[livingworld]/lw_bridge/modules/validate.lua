@@ -24,6 +24,8 @@ M.COMMAND_TYPES = {
     ['npc.stop_target'] = true,
     -- conversa-presencial: fala presencial do NPC (legenda + fala ambiente). Sempre com handler.
     ['npc.say'] = true,
+    -- capacidade story (prólogo, roteiro v1 §4): cena da história no cliente do jogador. Sempre com handler.
+    ['story.scene'] = true,
 }
 
 local function is_short_string(v, max)
