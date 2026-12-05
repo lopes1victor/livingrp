@@ -184,27 +184,33 @@ function M.ambient_active(a)
 end
 
 -- ---------------------------------------------------------------------------
--- Fila de cenas do cliente. Cada cena traz run_id (a tentativa) e seq (o passo). Uma cena da mesma
--- tentativa com seq menor que a última aceita é velha (reenvio atrasado): descartada. Cena nova tira da
--- fila as anteriores dela; cena de outra tentativa (reiniciar) troca a tentativa e esvazia a fila. A cena
--- que está rodando confere stale() entre as operações e para quando ficou velha.
+-- Fila de cenas do cliente. Cada cena traz run_id (a tentativa), seq (o passo) e step. Uma cena da mesma
+-- tentativa com seq menor que a última aceita é velha (reenvio atrasado): descartada. Cena nova da mesma
+-- tentativa entra DEPOIS das que já estão na fila e não interrompe a que está rodando (revisão do PR 115,
+-- B4: a posição que avança o passo não corta a abertura); só tira da fila uma cópia anterior do mesmo
+-- passo que ainda não começou (reenvio). Interrompem: cena de outra tentativa (reiniciar), que troca a
+-- tentativa e esvazia a fila, e cena marcada cut (pulo do admin, retomada), que esvazia a fila e corta a
+-- que está rodando. A cena que está rodando confere stale() entre as operações.
 -- ---------------------------------------------------------------------------
 local Queue = {}
 Queue.__index = Queue
 M.Queue = Queue
 
 function Queue.new()
-    return setmetatable({ items = {}, run = nil, seq = -1 }, Queue)
+    return setmetatable({ items = {}, run = nil, seq = -1, cut_seq = -1 }, Queue)
 end
 
----@param scene { run_id: string, seq: integer }
+---@param scene { run_id: string, seq: integer, step?: string, cut?: boolean }
 ---@return boolean accepted
 function Queue:push(scene)
     if scene.run_id == self.run and scene.seq < self.seq then return false end
     local keep = {}
-    for _, s in ipairs(self.items) do
-        if s.run_id == scene.run_id and s.seq >= scene.seq then keep[#keep + 1] = s end
+    if scene.run_id == self.run and not scene.cut then
+        for _, s in ipairs(self.items) do
+            if not (s.step ~= nil and s.step == scene.step and s.seq < scene.seq) then keep[#keep + 1] = s end
+        end
     end
+    if scene.run_id ~= self.run or scene.cut then self.cut_seq = scene.seq end
     keep[#keep + 1] = scene
     self.items = keep
     self.run, self.seq = scene.run_id, scene.seq
@@ -216,9 +222,10 @@ function Queue:pop()
     return table.remove(self.items, 1)
 end
 
----A cena (que está rodando) ficou velha: chegou outra tentativa ou um passo depois dela?
+---A cena (que está rodando ou esperando o portão) ficou velha: chegou outra tentativa ou uma cena cut
+---depois dela? Um passo seguinte sem cut não a torna velha: entra na fila e roda depois.
 function Queue:stale(scene)
-    return scene.run_id ~= self.run or scene.seq < self.seq
+    return scene.run_id ~= self.run or scene.seq < self.cut_seq
 end
 
 -- ---------------------------------------------------------------------------

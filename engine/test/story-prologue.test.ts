@@ -23,6 +23,8 @@ import {
   ARRIVE_RETRIES_MAX,
   ARRIVE_RETRY_S,
   BOARD_REMINDERS_MAX,
+  OPENING_DONE_WAIT_S,
+  OPENING_MIN_S,
   DENISE_CALL_S, DENISE_PHONE, LEGION_AMBIENT, LINES, OBRA_AT_S, POSTO_AT_S, SET_PIECE_AHEAD_M, OATH_OPTION, OATH_PROMPT, OATH_READ_MS, STAIRS_HOLD_S } from '../src/domain/story/prologue.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
@@ -163,6 +165,16 @@ async function finishScene(key: string, status: 'ok' | 'failed', data: Record<st
   );
 }
 
+/** O cliente avisou que a cena `seq` rodou até o fim (story.signal scene_done). */
+async function sceneDone(runId: string, seq: number, world = w): Promise<void> {
+  await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'scene_done', seq }, world);
+}
+
+/** A cena de chave `key` corta a que está rodando no cliente (pulo do admin, retomada)? */
+async function cutOf(key: string, world = w): Promise<boolean> {
+  return (await world.pool.query<{ cut: boolean | null }>(`SELECT (payload->>'cut')::boolean AS cut FROM bridge_commands WHERE idempotency_key = $1`, [key])).rows[0]!.cut === true;
+}
+
 /** Recua a entrada no passo (o relógio real da cena), sem mudar o passo. */
 async function age(runId: string, seconds: number): Promise<void> {
   await w.pool.query(`UPDATE story_runs SET step_entered_at = now() - make_interval(secs => $2) WHERE id = $1`, [runId, seconds]);
@@ -243,7 +255,38 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(await run(OTHER)).toBeUndefined();
   });
 
+  it('B4: a posição no estacionamento não corta a abertura: só avança com a cena do P1 terminada no cliente e o tempo mínimo no passo', async () => {
+    const parking = await placeXyz(PROLOGUE_PLACES.parking);
+    const atParking = { citizenid: GOVERNOR, coords: { x: parking.x + 1, y: parking.y, z: parking.z }, heading: 0 };
+    // logo depois do teleporte: a abertura ainda roda no cliente (sem scene_done), o passo fica
+    await age(runId, 2);
+    await ingest('player.position', atParking);
+    expect((await run())!.step).toBe('p1_estacionamento');
+    await age(runId, OPENING_DONE_WAIT_S - 5);
+    await ingest('player.position', atParking);
+    expect((await run())!.step).toBe('p1_estacionamento');
+    // aviso de uma cena anterior, de outra tentativa ou de um passo que ainda não veio não vale
+    await sceneDone(runId, 1);
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: randomUUID(), kind: 'scene_done', seq: 2 });
+    await sceneDone(runId, 9);
+    expect((await run())!.data['scene_done_seq']).toBe(1);
+    await ingest('player.position', atParking);
+    expect((await run())!.step).toBe('p1_estacionamento');
+    // a abertura terminou, mas o passo acabou de começar: ainda fica
+    await sceneDone(runId, 2);
+    await age(runId, OPENING_MIN_S - 3);
+    await ingest('player.position', atParking);
+    const r = (await run())!;
+    expect(r).toMatchObject({ step: 'p1_estacionamento', step_seq: 2 });
+    expect(r.data['scene_done_seq']).toBe(2);
+    // o terno foi gravado pela cena que terminou: aplicado
+    expect(r.data['suit_seq']).toBe(2);
+    // o avanço normal não corta nada no cliente
+    expect(await cutOf(`story:${runId}:2`)).toBe(false);
+  });
+
   it('posição longe não avança; a primeira posição no estacionamento chama o carro oficial (busca do Carlos + Legion Square + comitiva)', async () => {
+    await age(runId, OPENING_MIN_S + 1);
     await ingest('player.position', { citizenid: GOVERNOR, coords: { x: 0, y: 0, z: 70 }, heading: 0 });
     expect((await run())!.step).toBe('p1_estacionamento');
     const parking = await placeXyz(PROLOGUE_PLACES.parking);
@@ -270,6 +313,7 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     const s = await scenes(runId);
     expect(s.at(-1)!.step).toBe('p1_carro');
     expect(lines(s.at(-1)!.ops)).toEqual([LINES.robertoCarro, LINES.segArea]);
+    expect(await cutOf(s.at(-1)!.key)).toBe(false);
   });
 
   it('o carro chega: o Carlos fala pelo npc.say e o segurança pede para entrar', async () => {
@@ -320,7 +364,7 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
       `story:${runId}:${r.step_seq - 1}:say`, // a fala é do p2_embarcado (o comboio vem encadeado)
     ])).rows;
     expect(say).toEqual([{ text: LINES.carlosAcaminho }]);
-    expect((await run())!.data['suit_on']).toBe(true);
+    expect((await run())!.data).toMatchObject({ suit_seq: 2, scene_done_seq: 2 });
   });
 
   it('reconectar retoma no CP1: corte para a chegada à posse, sem o carro (a ida é cancelada)', async () => {
@@ -336,6 +380,8 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(Math.hypot(tp.coords.x - posse.x, tp.coords.y - posse.y)).toBeCloseTo(18, 0);
     // na retomada o terno só é vestido (nem guarda de novo a roupa, nem grava outra vez)
     expect(opsOf(last.ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit' }]);
+    // a retomada corta o que estiver na tela
+    expect(await cutOf(last.key)).toBe(true);
     const tr = (await w.pool.query<{ to_step: string; trigger: string }>('SELECT to_step, trigger FROM story_transitions WHERE run_id = $1 ORDER BY step_seq DESC LIMIT 2', [runId])).rows;
     expect(tr).toEqual([
       { to_step: 'p4_legion', trigger: 'chain' },
@@ -375,6 +421,8 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(opsOf(last.ops, 'teleport')).toHaveLength(1);
     // tentativa nova pulada antes do estacionamento: a primeira troca dela ainda guarda e grava
     expect(opsOf(last.ops, 'outfit')).toEqual([{ op: 'outfit', preset: 'governor_suit', backup: true, persist: true }]);
+    // o pulo do admin corta a abertura que estiver rodando
+    expect(await cutOf(last.key)).toBe(true);
     // P4 pula para o CP2 (a escadaria) e a escadaria para o juramento
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: r.id, kind: 'skip' });
     expect(await run()).toMatchObject({ step: 'p5_escadaria', checkpoint: 'CP2' });
@@ -413,6 +461,11 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
   const pos = (coords: Xyz) => ingest('player.position', { citizenid: GOVERNOR, coords, heading: 0 }, b);
   const ageB = (seconds: number) => b.pool.query(`UPDATE story_runs SET step_entered_at = now() - make_interval(secs => $2) WHERE id = $1`, [runId, seconds]);
   const last = async () => (await scenes(runId, b)).at(-1)!;
+  /** A abertura do P1 rodou até o fim no cliente e o passo já durou o mínimo (B4 do PR 115). */
+  const openingDone = async (seq: number) => {
+    await sceneDone(runId, seq, b);
+    await ageB(OPENING_MIN_S + 1);
+  };
 
   beforeAll(async () => {
     b = await makeWorld('prologo_b');
@@ -428,6 +481,7 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
   it('do embarque ao comboio: a ida é até o meio-fio atrás da multidão; a Denise liga depois de uns segundos', async () => {
     await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, b);
     runId = (await run(GOVERNOR, b))!.id;
+    await openingDone(0);
     await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
     const r = (await run(GOVERNOR, b))!;
     const drive = (await b.pool.query<{ dest: Xyz }>(`SELECT params->'destination'->'coords' AS dest FROM tasks WHERE id = $1`, [r.data['drive_task_id']])).rows[0]!;
@@ -622,6 +676,7 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
   it('o carro fica pelo caminho: Roberto avisa uma vez e a chegada a pé à praça abre a P4', async () => {
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
     runId = (await run(GOVERNOR, b))!.id;
+    await openingDone(0);
     await pos(await placeXyz(PROLOGUE_PLACES.parking, b));
     const r = (await run(GOVERNOR, b))!;
     await b.pool.query(`UPDATE tasks SET status = 'completed', finished_at = now(), updated_at = now() WHERE id = $1`, [r.data['pickup_task_id']]);

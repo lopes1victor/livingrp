@@ -38,6 +38,12 @@ export interface StoryRun {
   qbox_citizenid: string;
 }
 
+/** O maior seq de cena que o cliente avisou ter rodado até o fim nesta tentativa (-1: nenhuma). */
+export function sceneDoneSeq(run: Pick<StoryRun, 'data'>): number {
+  const v = run.data['scene_done_seq'];
+  return typeof v === 'number' && Number.isInteger(v) ? v : -1;
+}
+
 /** Como se chegou ao passo: começo, avanço normal, retomada depois de reconectar ou pulo do admin. */
 export type EnterVia = 'start' | 'advance' | 'resume' | 'skip';
 

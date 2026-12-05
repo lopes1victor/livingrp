@@ -14,7 +14,7 @@ M.TYPE = 'story.scene'
 M.MAX_OPS = 100
 M.MAX_ACTORS = 80
 M.MAX_OPTIONS = 3
-M.SIGNAL_KINDS = { choice = true, skip = true, skip_all = true, restart = true }
+M.SIGNAL_KINDS = { choice = true, skip = true, skip_all = true, restart = true, scene_done = true }
 -- História que a convar lw_story_skip_prologue pula inteira.
 M.PROLOGUE = 'prologo'
 
@@ -222,6 +222,7 @@ function M.parse(p)
     if not uuid.is_valid(p.run_id) then return nil, 'run_id' end
     if not is_id(p.step) then return nil, 'step' end
     if not int_in(p.seq, 0, 2 ^ 31) then return nil, 'seq' end
+    if p.cut ~= nil and type(p.cut) ~= 'boolean' then return nil, 'cut' end
     if type(p.ops) ~= 'table' or #p.ops < 1 or #p.ops > M.MAX_OPS then return nil, 'ops' end
     local ops = {}
     for i, o in ipairs(p.ops) do
@@ -230,7 +231,7 @@ function M.parse(p)
         if not v then return nil, ('op_%d'):format(i) end
         ops[i] = v
     end
-    return { to_citizenid = p.to_citizenid, story = p.story, run_id = p.run_id:lower(), step = p.step, seq = math.floor(p.seq), ops = ops }
+    return { to_citizenid = p.to_citizenid, story = p.story, run_id = p.run_id:lower(), step = p.step, seq = math.floor(p.seq), cut = p.cut == true or nil, ops = ops }
 end
 
 ---Componentes de um preset de roupa, com a troca opcional por convar (JSON já decodificado).
@@ -283,7 +284,7 @@ function M.prepare(scene, plan_line, outfit_of)
             ops[#ops + 1] = o
         end
     end
-    return { story = scene.story, run_id = scene.run_id, step = scene.step, seq = scene.seq, ops = ops }
+    return { story = scene.story, run_id = scene.run_id, step = scene.step, seq = scene.seq, cut = scene.cut, ops = ops }
 end
 
 ---A convar de pular o prólogo vale para esta cena?
@@ -297,7 +298,7 @@ end
 ---@param citizenid string resolvido pelo servidor
 ---@param story string
 ---@param kind string
----@param opts? { run_id?: string, prompt_id?: string, option?: string }
+---@param opts? { run_id?: string, prompt_id?: string, option?: string, seq?: integer }
 function M.signal(citizenid, story, kind, opts)
     opts = opts or {}
     if type(citizenid) ~= 'string' or not citizenid:match('^%w+$') or #citizenid > 64 then return nil, 'citizenid' end
@@ -312,7 +313,42 @@ function M.signal(citizenid, story, kind, opts)
         if not p.run_id or not is_id(opts.prompt_id) or not is_id(opts.option) then return nil, 'choice' end
         p.prompt_id, p.option = opts.prompt_id, opts.option
     end
+    if kind == 'scene_done' then
+        if not p.run_id or not int_in(opts.seq, 0, 2 ^ 31) then return nil, 'scene_done' end
+        p.seq = math.floor(opts.seq)
+    end
     return p
+end
+
+---Cenas mandadas por jogador: o cliente só avisa o fim (scene_done) de uma cena que recebeu, uma vez.
+local Done = {}
+Done.__index = Done
+M.Done = Done
+
+function Done.new()
+    return setmetatable({ by_src = {} }, Done)
+end
+
+---@param src integer
+---@param scene table cena preparada (run_id, seq, story)
+function Done:sent(src, scene)
+    self.by_src[src] = self.by_src[src] or {}
+    self.by_src[src][scene.run_id .. ':' .. scene.seq] = scene.story
+end
+
+---Consome o aviso de fim; devolve a história (para o sinal) ou nil se a cena não foi mandada ao jogador.
+---@return string? story
+function Done:take(src, run_id, seq)
+    local mine = self.by_src[src]
+    if not mine or type(run_id) ~= 'string' or not int_in(seq, 0, 2 ^ 31) then return nil end
+    local key = run_id:lower() .. ':' .. math.floor(seq)
+    local story = mine[key]
+    mine[key] = nil
+    return story
+end
+
+function Done:forget(src)
+    self.by_src[src] = nil
 end
 
 ---Prompts em aberto por jogador: só uma opção oferecida, uma vez, vira story.signal choice.

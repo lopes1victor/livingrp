@@ -104,7 +104,7 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
   },
   // params pode trazer texto digitado no painel (parte 2: ementa de projeto): sempre mascarado.
   'gov.action': { show: ['citizenid', 'action'], hide: ['params'] },
-  'story.signal': { show: ['citizenid', 'story', 'run_id', 'kind', 'prompt_id', 'option'], hide: [] },
+  'story.signal': { show: ['citizenid', 'story', 'run_id', 'kind', 'prompt_id', 'option', 'seq'], hide: [] },
 };
 
 export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
@@ -145,7 +145,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
     hide: [],
   },
   // As operações levam falas e posições da cena: ficam no jogo.
-  'story.scene': { show: ['to_citizenid', 'story', 'run_id', 'step', 'seq'], hide: ['ops'] },
+  'story.scene': { show: ['to_citizenid', 'story', 'run_id', 'step', 'seq', 'cut'], hide: ['ops'] },
 };
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */

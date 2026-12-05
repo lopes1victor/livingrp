@@ -19,6 +19,7 @@ function M.start(deps)
     local timeout_ms = math.max(1000, GetConvarInt('lw_story_client_timeout_ms', 10000))
     local acks = Acks.new(uuid.v4)
     local prompts = Scene.Prompts.new()
+    local done = Scene.Done.new()
 
     local function outfit_of(preset)
         local override = {}
@@ -52,6 +53,7 @@ function M.start(deps)
         end
         local ready = Scene.prepare(scene, plan_line, outfit_of)
         prompts:offer(src, ready)
+        done:sent(src, ready)
         local token = acks:open(src, function(shown) complete('ok', nil, { shown = shown == true }) end)
         SetTimeout(timeout_ms, function()
             if acks:cancel(token) then complete('failed', 'client_timeout') end
@@ -72,6 +74,18 @@ function M.start(deps)
         local story = prompts:take(src, run_id, prompt_id, option)
         if not story then return end
         local p = Scene.signal(citizenid, story, 'choice', { run_id = run_id, prompt_id = prompt_id, option = option })
+        if p then deps.emit('story.signal', p) end
+    end)
+
+    -- Fim de uma cena no cliente (rodou até o fim, sem ser cortada): story.signal scene_done. Só de uma
+    -- cena que este jogador recebeu, uma vez; o motor espera por ele para avançar o passo pela posição.
+    RegisterNetEvent('lw_bridge:story:done', function(run_id, seq)
+        local src = source
+        local citizenid = deps.get_citizenid(src)
+        if not citizenid then return end
+        local story = done:take(src, run_id, seq)
+        if not story then return end
+        local p = Scene.signal(citizenid, story, 'scene_done', { run_id = run_id, seq = seq })
         if p then deps.emit('story.signal', p) end
     end)
 
@@ -109,6 +123,7 @@ function M.start(deps)
 
     AddEventHandler('playerDropped', function()
         prompts:forget(source)
+        done:forget(source)
     end)
 
     deps.log('info', ('cenas da história: ligadas (pular prólogo: %s)'):format(skip_prologue and 'sim' or 'não'))
