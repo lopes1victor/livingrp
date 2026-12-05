@@ -33,6 +33,11 @@ export interface PgAiBudgetOptions {
   /** LW_AI_PLAN_MONTHLY_BUDGET_USD em micro-USD e LW_AI_PLAN_MONTHLY_TOKENS (ADR 0007). */
   planMonthlyMicroUsd: number;
   planMonthlyTokens: number;
+  /**
+   * LW_AI_DIRECTOR_MONTHLY_BUDGET_USD em micro-USD (ADR 0015 §8.1), já limitado ao teto do plano.
+   * Sem ele (ou 0), a reserva do diretor é recusada (falha fechada).
+   */
+  directorMonthlyMicroUsd?: number;
   /** LW_VOICE_MONTHLY_BUDGET_USD e LW_VOICE_PLAYER_DAILY_USD em micro-USD (ADR 0005). */
   voiceMonthlyMicroUsd: number;
   voicePlayerDailyMicroUsd: number;
@@ -58,9 +63,10 @@ const VOICE = new Set(['stt', 'tts']);
  * - LLM (intent/reply/summary/plan): teto global em tokens, ou preços de entrada E saída > 0
  *   com teto global em dinheiro > 0 (com preço 0 o teto em USD nunca dispararia);
  * - plan: além disso, o subteto plan:global efetivo nos mesmos termos;
+ * - plan do diretor (scope 'director'): além do plan, preços > 0 e director:global > 0;
  * - voz (tts/stt): preço da unidade > 0 e teto mensal de voz > 0.
  */
-export function hasEffectiveCap(o: Omit<PgAiBudgetOptions, 'now' | 'logger'>, purpose: AiReservation['purpose']): boolean {
+export function hasEffectiveCap(o: Omit<PgAiBudgetOptions, 'now' | 'logger'>, purpose: AiReservation['purpose'], scope?: 'director'): boolean {
   const priced = o.prices.inputPerMTokUsd > 0 && o.prices.outputPerMTokUsd > 0;
   // Voz: o preço é conferido JÁ em µUSD (o mesmo valor que entra na conta); um preço tão pequeno
   // que arredonda para 0 µUSD deixaria o teto de voz inerte.
@@ -68,7 +74,9 @@ export function hasEffectiveCap(o: Omit<PgAiBudgetOptions, 'now' | 'logger'>, pu
   if (purpose === 'stt') return Math.round(o.voicePrices.sttPerMinUsd * 1_000_000) > 0 && o.voiceMonthlyMicroUsd > 0;
   const global = o.monthlyTokens > 0 || (priced && o.monthlyMicroUsd > 0);
   if (purpose !== 'plan') return global;
-  return global && (o.planMonthlyTokens > 0 || (priced && o.planMonthlyMicroUsd > 0));
+  const plan = global && (o.planMonthlyTokens > 0 || (priced && o.planMonthlyMicroUsd > 0));
+  if (scope !== 'director') return plan;
+  return plan && priced && (o.directorMonthlyMicroUsd ?? 0) > 0;
 }
 
 class BudgetExhausted extends Error {}
@@ -84,13 +92,17 @@ export class PgAiBudget implements AiBudget {
     this.now = opts.now ?? (() => new Date());
   }
 
-  /** Escopos e tetos da reserva, na ordem fixa global → plan/voice global → voice:player → npc. */
+  /** Escopos e tetos da reserva, na ordem fixa global → plan/voice global → director → voice:player → npc. */
   scopesFor(req: AiReservationRequest, at: Date): Array<{ scope: string; capTokens: number; capMicro: number }> {
     const day = at.toISOString().slice(0, 10);
     const month = day.slice(0, 7);
     const o = this.opts;
     const out = [{ scope: `global:${month}`, capTokens: o.monthlyTokens, capMicro: o.monthlyMicroUsd }];
     if (req.purpose === 'plan') out.push({ scope: `plan:global:${month}`, capTokens: o.planMonthlyTokens, capMicro: o.planMonthlyMicroUsd });
+    // ADR 0015 §8.1: o diretor reserva também no subteto próprio, sem mudar o global nem o plano.
+    if (req.purpose === 'plan' && req.scope === 'director') {
+      out.push({ scope: `director:global:${month}`, capTokens: 0, capMicro: o.directorMonthlyMicroUsd ?? 0 });
+    }
     if (VOICE.has(req.purpose)) {
       out.push({ scope: `voice:global:${month}`, capTokens: 0, capMicro: o.voiceMonthlyMicroUsd });
       if (req.playerCitizenid) {
@@ -124,10 +136,11 @@ export class PgAiBudget implements AiBudget {
   }
 
   async tryReserve(req: AiReservationRequest): Promise<AiReservation | null> {
-    if (!hasEffectiveCap(this.opts, req.purpose)) {
-      if (!this.warned.has(req.purpose)) {
-        this.warned.add(req.purpose);
-        this.opts.logger?.warn({ purpose: req.purpose }, 'orçamento de IA sem teto efetivo para este purpose: reserva recusada (falha fechada)');
+    if (!hasEffectiveCap(this.opts, req.purpose, req.scope)) {
+      const key = req.scope ? `${req.purpose}:${req.scope}` : req.purpose;
+      if (!this.warned.has(key)) {
+        this.warned.add(key);
+        this.opts.logger?.warn({ purpose: req.purpose, ...(req.scope ? { scope: req.scope } : {}) }, 'orçamento de IA sem teto efetivo para este purpose: reserva recusada (falha fechada)');
       }
       return null;
     }

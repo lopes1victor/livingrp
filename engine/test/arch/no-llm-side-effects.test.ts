@@ -15,9 +15,13 @@ const SDK = '@anthropic-ai/sdk';
 const AGENT = 'domain/agent/';
 
 const ALLOWED_EXTERNAL = new Set(['zod', 'node:crypto', 'node:path', 'node:url']);
-/** Arquivos que podem importar o SDK diretamente. */
+/** Arquivos que podem importar o SDK diretamente (DIR-03: o escolhedor do diretor e a factory dele). */
 const isLlmFile = (rel: string) =>
-  rel.startsWith(`${AGENT}parser/llm/`) || rel.startsWith(`${AGENT}reply/llm/`) || rel === `${AGENT}parser/factory.ts`;
+  rel.startsWith(`${AGENT}parser/llm/`) ||
+  rel.startsWith(`${AGENT}reply/llm/`) ||
+  rel.startsWith(`${AGENT}plan/llm/`) ||
+  rel === `${AGENT}parser/factory.ts` ||
+  rel === `${AGENT}plan/factory.ts`;
 
 const BANNED_SYNTAX: ReadonlyArray<readonly [string, RegExp]> = [
   ['import() não literal', /\bimport\s*\(\s*(?!['"][^'"]*['"]\s*\))/],
@@ -43,7 +47,7 @@ function walk(dir: string): string[] {
 }
 
 const IMPORT_RE =
-  /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)|\brequire\(\s*['"]([^'"]+)['"]\s*\)/g;
+  /\b(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)|\brequire\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 /**
  * Remove só comentários que COMEÇAM a linha (// ou bloco). Um "/*" dentro de string não esconde
@@ -108,15 +112,16 @@ const graph = new Map([...files].map(([rel, src]) => [rel, new Set(importsOf(rel
  * são "módulos que falam com o LLM" e ficam fora da lista de permitidos (checada abaixo).
  */
 const COMPOSITION_ROOTS = new Set(['runtime.ts', 'main.ts']);
-const FACTORY = `${AGENT}parser/factory.ts`;
+/** As factories que montam os adaptadores do LLM (ADR 0015 §7.3: a do parser e a do diretor). */
+const FACTORIES: ReadonlySet<string> = new Set([`${AGENT}parser/factory.ts`, `${AGENT}plan/factory.ts`]);
 
-/** Alcançáveis a partir de start; `skip` corta a travessia naquele arquivo. */
-function reach(start: string, skip?: string): Set<string> {
+/** Alcançáveis a partir de start; `skip` corta a travessia nesses arquivos. */
+function reach(start: string, skip?: ReadonlySet<string>): Set<string> {
   const seen = new Set<string>();
   const stack = [start];
   while (stack.length > 0) {
     for (const d of graph.get(stack.pop()!) ?? []) {
-      if (d === skip) continue;
+      if (skip?.has(d)) continue;
       if (!seen.has(d)) {
         seen.add(d);
         stack.push(d);
@@ -132,7 +137,14 @@ describe('ARC-01: lista de permitidos para o agente e para quem fala com o LLM',
 
   it('o teste não é vazio', () => {
     expect(llmFiles).toContain(`${AGENT}parser/llm/LlmIntentParser.ts`);
+    expect(llmFiles).toContain(`${AGENT}plan/llm/LlmDirectorChooser.ts`);
+    expect(llmFiles).toContain(`${AGENT}plan/factory.ts`);
     expect(subjects.length).toBeGreaterThan(10);
+  });
+
+  it('R8 da #134: o parser pega o import de efeito colateral seguido de outro import', () => {
+    const src = "import './efeito.js';\nimport { a } from './a.js';\nimport type { B } from '../b.js';\nexport * from './c.js';\nrequire('./d.js');";
+    expect([...src.matchAll(IMPORT_RE)].map((m) => m[1] ?? m[2] ?? m[3])).toEqual(['./efeito.js', './a.js', '../b.js', './c.js', './d.js']);
   });
 
   it('não há .js/.cjs/.mjs em domain/agent', () => {
@@ -147,13 +159,24 @@ describe('ARC-01: lista de permitidos para o agente e para quem fala com o LLM',
     expect(llmFiles.filter((f) => !f.startsWith(AGENT))).toEqual([]);
   });
 
-  it('as raízes de composição só alcançam o SDK pela factory (injetam o parser; não chamam o LLM)', () => {
+  it('as raízes de composição só alcançam o SDK pelas factories (injetam o parser e o escolhedor; não chamam o LLM)', () => {
     const outside = [...graph.keys()].filter((f) => !f.startsWith(AGENT) && reach(f).has(SDK)).sort();
     expect(outside.every((f) => COMPOSITION_ROOTS.has(f))).toBe(true);
-    for (const f of outside) expect(reach(f, FACTORY).has(SDK)).toBe(false);
-    // Só a raiz importa a factory diretamente (fora de domain/agent).
-    const importers = [...graph].filter(([f, deps]) => !f.startsWith(AGENT) && deps.has(FACTORY)).map(([f]) => f);
-    expect(importers).toEqual(['runtime.ts']);
+    for (const f of outside) expect(reach(f, FACTORIES).has(SDK)).toBe(false);
+    // Só a raiz importa cada factory diretamente (fora de domain/agent).
+    for (const factory of FACTORIES) {
+      const importers = [...graph].filter(([f, deps]) => !f.startsWith(AGENT) && deps.has(factory)).map(([f]) => f);
+      expect(importers, factory).toEqual(['runtime.ts']);
+    }
+  });
+
+  it('DIR-T23: domain/agent/plan/ fica sob a lista de permitidos e só plan/llm/ e plan/factory.ts alcançam o SDK', () => {
+    const plan = subjects.filter((f) => f.startsWith(`${AGENT}plan/`));
+    expect(plan).toContain(`${AGENT}plan/chooser.ts`);
+    expect(plan).toContain(`${AGENT}plan/DirectorTextGuard.ts`);
+    for (const f of plan) expect(checkFile(f, files.get(f)!), f).toEqual([]);
+    const sdk = plan.filter((f) => reach(f).has(SDK)).sort();
+    expect(sdk.every((f) => f.startsWith(`${AGENT}plan/llm/`) || f === `${AGENT}plan/factory.ts`)).toBe(true);
   });
 
   describe('evasões das revisões (cada uma é reprovada)', () => {

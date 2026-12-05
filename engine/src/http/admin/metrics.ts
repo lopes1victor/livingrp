@@ -277,7 +277,21 @@ export async function collectMetrics(
     q<{ kind: string; n: string }>(`SELECT kind, count(*) AS n FROM political_triggers WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
     q<{ result: string; n: string }>(`SELECT result, count(*) AS n FROM political_evaluations WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
     q<{ tier: string; n: string }>(`SELECT tier, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
-    q<{ chosen_by: string; n: string }>(`SELECT chosen_by, count(*) AS n FROM political_acts WHERE ${win} GROUP BY 1 ORDER BY 1`, [w]),
+    // dir_chooser_total{by}: uma contagem por avaliação, com um rótulo só (R7 da revisão da #134).
+    // Queda do LLM (llm_rejected, llm_timeout, budget, llm_error) vale sobre o ato que a regra fez
+    // no lugar; o LLM que escolheu conta como llm, com ato ou com NOOP; sem LLM, o ato conta como rules.
+    // O texto do LLM reprovado conta como llm_rejected (o ato do LLM fica, com o template).
+    q<{ chosen_by: string; n: string }>(
+      `SELECT chosen_by, count(*) AS n FROM (
+         SELECT CASE
+                  WHEN inputs->'chooser'->>'outcome' IN ('llm_rejected', 'llm_timeout', 'budget', 'llm_error') THEN inputs->'chooser'->>'outcome'
+                  WHEN inputs->'chooser'->>'by' = 'llm' THEN 'llm'
+                  WHEN result = 'act' THEN 'rules'
+                END AS chosen_by
+           FROM political_evaluations WHERE ${win}
+       ) e WHERE chosen_by IS NOT NULL GROUP BY 1 ORDER BY 1`,
+      [w],
+    ),
     q<{ p50: string | null; p95: string | null }>(
       `SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms) AS p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95
          FROM political_evaluations WHERE ${win}`,

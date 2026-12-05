@@ -111,8 +111,38 @@ export function leakFactOf(m: { predicate: string | null; content: string }): Le
   return 'misconduct';
 }
 
-/** O fato em terceira pessoa (o vazamento público), com o ator como objeto. */
-function factThird(f: LeakFact, actor: Pick<Holder, 'sex'>): string {
+/**
+ * Quem sofreu o fato (R4 da revisão do #130): o próprio ator quando a memória é da conversa dele com o
+ * governador (`conversation:`) ou o desfecho de um acordo em que ele era o credor
+ * (`commitment_outcome`). Fonte de terceiros (`told_by`, `witnessed` de outro fato): a vítima pode
+ * ser outra pessoa, e o texto não a inventa.
+ */
+export type FactVictim = 'actor' | 'third';
+
+export function factVictimOf(m: { predicate: string | null; source: string }): FactVictim {
+  if (m.predicate === 'commitment_outcome') return 'actor';
+  return m.source.split(':')[0] === 'conversation' ? 'actor' : 'third';
+}
+
+/** O fato sem vítima nomeada (fonte de terceiros): diz o que houve, nunca contra quem. */
+function factNoVictim(f: LeakFact): string {
+  switch (f) {
+    case 'broken_deal':
+      return 'não cumpriu um acordo que tinha feito';
+    case 'bribe':
+      return 'ofereceu dinheiro em troca de um favor do cargo';
+    case 'pressure_arrest':
+      return 'fez pressão para prender alguém sem base';
+    case 'threat':
+      return 'fez ameaças numa conversa';
+    case 'misconduct':
+      return 'teve uma conduta errada';
+  }
+}
+
+/** O fato em terceira pessoa (o vazamento público), com o ator como objeto (ou sem vítima, R4). */
+function factThird(f: LeakFact, actor: Pick<Holder, 'sex'>, victim: FactVictim = 'actor'): string {
+  if (victim === 'third') return factNoVictim(f);
   const him = female(actor) ? 'ela' : 'ele';
   switch (f) {
     case 'broken_deal':
@@ -128,8 +158,11 @@ function factThird(f: LeakFact, actor: Pick<Holder, 'sex'>): string {
   }
 }
 
-/** O fato dito ao próprio governador ("o senhor ..."), na ameaça de CPI. */
-function factToGovernor(f: LeakFact): string {
+/** O fato dito ao próprio governador ("o senhor ..."), na ameaça de CPI (sem vítima nomeada, R4). */
+function factToGovernor(f: LeakFact, victim: FactVictim = 'actor'): string {
+  if (victim === 'third') {
+    return f === 'pressure_arrest' ? 'pressionou para prender alguém sem base' : factNoVictim(f);
+  }
   switch (f) {
     case 'broken_deal':
       return 'não cumpriu o acordo que fez comigo';
@@ -157,8 +190,8 @@ export const LEAK_FACT_LABEL: Record<LeakFact, string> = {
 const governorRef = (honorific: string) => (honorific === 'Governadora' ? 'a governadora' : 'o governador');
 
 /** O vazamento (texto do ato, da memória pública dos titulares e do fato da imprensa). */
-export function leakText(actor: Holder, fact: LeakFact, honorific: string): string {
-  return `${cap(roleOf(actor))} ${actor.name} contou em público que ${governorRef(honorific)} ${factThird(fact, actor)}.`;
+export function leakText(actor: Holder, fact: LeakFact, honorific: string, victim: FactVictim = 'actor'): string {
+  return `${cap(roleOf(actor))} ${actor.name} contou em público que ${governorRef(honorific)} ${factThird(fact, actor, victim)}.`;
 }
 
 /** O contra-projeto apresentado (texto do ato). */
@@ -167,12 +200,16 @@ export function proposeText(actor: Holder, title: string, against: number): stri
 }
 
 /** SMS da ameaça ao governador: obstrução (o bloco de votos já fechado) ou CPI (o fato que ele sabe). */
-export function threatSms(actor: Holder, honorific: string, t: { variant: 'obstruct'; bill: BillRef } | { variant: 'cpi'; fact: LeakFact }): string {
+export function threatSms(
+  actor: Holder,
+  honorific: string,
+  t: { variant: 'obstruct'; bill: BillRef } | { variant: 'cpi'; fact: LeakFact; victim?: FactVictim },
+): string {
   const me = `${roleOf(actor)} ${actor.name}`;
   if (t.variant === 'obstruct') {
     return `${honorific}, aqui é ${me}. Já tenho votos fechados contra o ${pl(t.bill)}, os meus e os de outros deputados. Se o governo não recuar, o projeto cai na Assembleia.`;
   }
-  return `${honorific}, aqui é ${me}. Eu sei que ${sir(honorific)} ${factToGovernor(t.fact)}. Se o governo continuar contra a minha base, eu peço uma CPI na Assembleia.`;
+  return `${honorific}, aqui é ${me}. Eu sei que ${sir(honorific)} ${factToGovernor(t.fact, t.victim)}. Se o governo continuar contra a minha base, eu peço uma CPI na Assembleia.`;
 }
 
 /** A traição de um acordo de voto (texto do ato; o voto continua saindo da S na sessão). */

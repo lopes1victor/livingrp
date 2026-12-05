@@ -44,6 +44,7 @@ import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
 // Raiz de composição: única porta para o SDK fora de domain/agent (ARC-01).
 import { createIntentParser, createLlmClient, createOptionJudge, createPoliticalChooser, createReplyComposer, effectiveTurnTimeoutMs } from './domain/agent/parser/factory.js';
+import { createDirectorChooser } from './domain/agent/plan/factory.js';
 import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
@@ -462,8 +463,18 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     await ensureDirectorCitizen(pool);
     const phones = await ensureDirectorPhones(pool);
     registerDirectorTicks(tickRegistry, dirCfg, { lockMs: activityCfg.tickLockTimeoutMs, statementMs: activityCfg.tickStatementTimeoutMs });
-    activity.worker.setPolitics({ cfg: dirCfg, gov: govOpts, rel: relations });
-    logger.info({ phones_assigned: phones, workers: dirCfg.workers }, 'diretor: político ligado (DIR-01, só regras)');
+    // DIR-03 (§7): com LW_DIR_USE_LLM, o escolhedor LLM com o mesmo cliente, modelo e orçamento do
+    // parser (subescopo director:global); sem chave ou sem LLM, só a regra.
+    const llm = createDirectorChooser({
+      env: process.env,
+      useLlm: dirCfg.useLlm,
+      timeoutMs: dirCfg.llmTimeoutMs,
+      budget: aiBudget,
+      log: logger,
+      ...(llmClient ? { client: llmClient } : {}),
+    });
+    activity.worker.setPolitics({ cfg: dirCfg, gov: govOpts, rel: relations, metrics, ...(llm ? { llm } : {}) });
+    logger.info({ phones_assigned: phones, workers: dirCfg.workers, chooser: llm ? 'llm' : 'rules' }, 'diretor: político ligado');
   }
   // Provocação da agressão autônoma (insulto/ameaça confirmados): só com LW_AGR_ENABLED.
   const provocation = activityCfg.enabled ? provocationHook(activityCfg.agr, logger) : undefined;
