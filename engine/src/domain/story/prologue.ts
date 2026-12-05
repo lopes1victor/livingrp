@@ -8,7 +8,7 @@ import { GOVERNOR_OFFICE } from '../government/staff.js';
 import type { SpeechTone } from '../agent/reply/speech.js';
 import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, vanOf, type Deputy } from './legionSquare.js';
 import { SEED_IDS } from '../../seed/carlos.js';
-import { choiceOf, choose, flagOf, openDecision, promptOp, setFlag, type DecisionDef } from './decisions.js';
+import { choiceOf, choose, flagOf, openDecision, promptOp, setFlag, skipPendingEffects, type DecisionDef } from './decisions.js';
 import { basicTransitionReport } from './report.js';
 import { sceneDoneSeq, type Next, type StepDef, type StepEnv, type StoryDef, type Vec3 } from './types.js';
 
@@ -764,7 +764,7 @@ export const DECISION_PC: DecisionDef = {
     },
     {
       id: 'contas',
-      label: 'Vou colocar as contas em dia. (orçamento mais apertado)',
+      label: 'Vou colocar as contas em dia. (orçamento mais apertado; a Helena ganha força)',
       flags: { tom_discurso: 'contas' },
       effects: { orcamento: 'apertado', helena: 'forte', aprovacao: { los_santos: -1 } },
     },
@@ -955,11 +955,13 @@ export const PROLOGUE_DEF: StoryDef = {
     [p1Estacionamento, p1Carro, p2Porta, p2Embarcado, p3Comboio, p4Legion, p5Escadaria, p6Juramento, p6Jurado, p7Saida, p7Relatorio].map((s) => [s.id, s]),
   ),
   // Reiniciar (teste do admin): a tentativa nova começa sem as flags da anterior (story_flags é só
-  // acréscimo: o valor vigente passa a ser null).
+  // acréscimo: o valor vigente passa a ser null) e sem os efeitos pendentes dela (skipped, motivo restart).
   async reset(env) {
     for (const key of PROLOGUE_FLAGS) {
       if ((await flagOf(env.client, env.run.citizen_id, key)) != null) await setFlag(env, key, null);
     }
+    const skipped = await skipPendingEffects(env, 'restart');
+    if (skipped > 0) env.log.info({ run_id: env.run.id, skipped }, 'prólogo: reiniciar descartou os efeitos pendentes da tentativa anterior');
   },
   legacy: markDone,
   async finish(env, status, trigger) {

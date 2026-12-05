@@ -69,6 +69,23 @@ export async function choose(env: StepEnv, d: DecisionDef, optionId: string): Pr
   return opt;
 }
 
+/**
+ * Reiniciar (teste do admin, revisão do PR 117, B5): os efeitos ainda pendentes das tentativas anteriores
+ * desta história não valem mais. Viram `skipped` com o motivo em detail (o gatilho da 0050 deixa a linha
+ * mudar uma vez, de pending para skipped); as decisões e os efeitos já aplicados ficam como estão.
+ */
+export async function skipPendingEffects(env: StepEnv, reason: string): Promise<number> {
+  const r = await env.client.query(
+    `UPDATE story_decision_effects e
+        SET status = 'skipped', detail = jsonb_build_object('reason', $3::text, 'next_run_id', $4::text),
+            applied_virtual = $5, applied_caused_by = $6
+       FROM story_decisions d JOIN story_runs r ON r.id = d.run_id
+      WHERE e.decision_id = d.id AND e.status = 'pending' AND e.citizen_id = $1 AND r.story = $2 AND r.id <> $4`,
+    [env.run.citizen_id, env.run.story, reason, env.run.id, env.at, env.causedBy],
+  );
+  return r.rowCount ?? 0;
+}
+
 export async function setFlag(env: StepEnv, key: string, value: unknown, decisionId: string | null = null): Promise<void> {
   await env.client.query(
     `INSERT INTO story_flags (citizen_id, key, value, decision_id, caused_by, virtual_time) VALUES ($1, $2, $3::jsonb, $4, $5, $6)`,

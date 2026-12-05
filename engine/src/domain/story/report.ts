@@ -23,7 +23,7 @@ export const basicTransitionReport: TransitionReport = async (client) => {
   const balance = Number((await getBalance(client, { account_id: await treasuryAccountId(client) })).balance_cents);
   out.push(
     balance < 0
-      ? `O caixa está no vermelho: o estado deve ${usd(-balance)} e ainda tem conta para pagar.`
+      ? `O caixa está no vermelho: o Estado deve ${usd(-balance)} e ainda tem conta para pagar.`
       : `Temos ${usd(balance)} em caixa. Dá para começar, mas não dá para prometer tudo.`,
   );
   const poll = await readPoll(client);

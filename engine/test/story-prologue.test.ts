@@ -721,6 +721,7 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     // o cartão não promete número que ninguém aplica; "contas" diz orçamento mais apertado
     expect(prompt.options.some((o) => /[+-]\d/.test(o.label))).toBe(false);
     expect(prompt.options.find((o) => o.id === 'contas')!.label).toContain('orçamento mais apertado');
+    expect(prompt.options.find((o) => o.id === 'contas')!.label).toContain('a Helena ganha força');
     await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', run_id: runId, kind: 'choice', prompt_id: 'p_c', option: 'contas' }, b);
     expect((await run(GOVERNOR, b))!.step).toBe('p7_saida');
     expect(await flags(b, 'tom_discurso')).toEqual(['contas']);
@@ -782,6 +783,37 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     await ingest('player.loaded', { citizenid: GOVERNOR, name: 'Jogador', phone_number: '', coords: { x: 0, y: 0, z: 70 }, heading: 0 }, b);
     expect(await scenes(runId, b)).toHaveLength(all.length);
     expect((await run(GOVERNOR, b))!.attempt).toBe(1);
+  });
+
+  it('B5: reiniciar descarta os efeitos pendentes da tentativa anterior (skipped, motivo restart); a nova começa sem nenhum', async () => {
+    const old = runId;
+    const before = (
+      await b.pool.query<{ status: string }>(`SELECT e.status FROM story_decision_effects e JOIN story_decisions d ON d.id = e.decision_id WHERE d.run_id = $1`, [old])
+    ).rows;
+    expect(before.length).toBeGreaterThan(0);
+    expect(before.every((e) => e.status === 'pending')).toBe(true);
+    await ingest('story.signal', { citizenid: GOVERNOR, story: 'prologo', kind: 'restart' }, b);
+    const fresh = (await run(GOVERNOR, b))!;
+    expect(fresh.id).not.toBe(old);
+    const after = (
+      await b.pool.query<{ status: string; detail: Record<string, unknown>; applied_caused_by: string | null }>(
+        `SELECT e.status, e.detail, e.applied_caused_by FROM story_decision_effects e JOIN story_decisions d ON d.id = e.decision_id WHERE d.run_id = $1`,
+        [old],
+      )
+    ).rows;
+    expect(after).toHaveLength(before.length);
+    for (const e of after) {
+      expect(e.status).toBe('skipped');
+      expect(e.detail).toEqual({ reason: 'restart', next_run_id: fresh.id });
+      expect(e.applied_caused_by).not.toBeNull();
+    }
+    // nada pendente para o governador; a linha não muda de novo (o gatilho da 0050)
+    const pending = await b.pool.query(`SELECT 1 FROM story_decision_effects e JOIN citizens c ON c.id = e.citizen_id WHERE c.qbox_citizenid = $1 AND e.status = 'pending'`, [GOVERNOR]);
+    expect(pending.rows).toEqual([]);
+    await expect(
+      b.pool.query(`UPDATE story_decision_effects e SET status = 'applied' FROM story_decisions d WHERE d.id = e.decision_id AND d.run_id = $1`, [old]),
+    ).rejects.toThrow(/só a aplicação muda/);
+    runId = fresh.id;
   });
 
   it('reconectar na escadaria (CP2) remonta a praça no pé da escadaria, de terno; já respondida, segue ao juramento', async () => {
