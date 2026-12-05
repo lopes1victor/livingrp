@@ -6,6 +6,8 @@ import type { WeeklySchedule } from '../citizens/schemas.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { SEED_IDS } from '../../seed/carlos.js';
 import { governorContact } from './briefing.js';
+import { freezesSince } from './freeze.js';
+import { AREAS, type Area } from './options.js';
 import { isolated, lastProactiveAt, PROACTIVE_DEADLINE_S, recordProactive, sentSubjects } from './proactive.js';
 
 type Db = Pick<PoolClient, 'query'>;
@@ -18,7 +20,8 @@ type Db = Pick<PoolClient, 'query'>;
  *  - projeto aprovado pela Assembleia (bill_events 'passed'): vai sancionar ou vetar?
  *  - projeto que virou lei (bill_events 'enacted');
  *  - projeto vetado (bill_events 'vetoed');
- *  - decreto orçamentário (fiscal_params com caused_by `decree:<evento>`; a hora virtual é a do evento).
+ *  - decreto orçamentário (fiscal_params com caused_by `decree:<evento>`; a hora virtual é a do evento);
+ *  - decreto de contingenciamento (gov_budget_freezes): congelou ou liberou gasto de alguma área.
  * Só fatos das últimas PRESS_WINDOW_H horas virtuais, o mais antigo primeiro, um pedido por fato e no
  * máximo um pedido a cada intervalS segundos reais (canal 'gov_press' de npc_proactive_messages, que
  * também põe a pergunta no histórico da conversa), com o governador jogador online e com celular (o
@@ -162,8 +165,27 @@ export async function pressFacts(client: Db, since: Date, honorific: string): Pr
       body: `${cap(honorific)} assinou um decreto mudando a verba das áreas a partir da semana ${r.week}. Por que a mudança?`,
     });
   }
+  for (const f of await freezesSince(client, since)) {
+    const up = AREAS.filter((a) => f.frozen_bps[a] > f.previous[a]);
+    const down = AREAS.filter((a) => f.frozen_bps[a] < f.previous[a]);
+    if (up.length === 0 && down.length === 0) continue;
+    const pct = (bps: number) => `${(bps / 100).toLocaleString('pt-BR', { maximumFractionDigits: 2 })}%`;
+    // Todas as áreas são femininas: "o gasto da Saúde", "da Segurança".
+    const join = (xs: string[]) => (xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} e ${xs[xs.length - 1]}`);
+    const list = (as: Area[]) => join(as.map((a) => `da ${PRESS_AREA[a]} (${pct(f.frozen_bps[a])})`));
+    const freed = (as: Area[]) => join(as.map((a) => `da ${PRESS_AREA[a]} (de ${pct(f.previous[a])} para ${pct(f.frozen_bps[a])})`));
+    out.push({
+      key: `freeze:${f.event_id}`,
+      at: new Date(f.created_virtual),
+      body: up.length
+        ? `${cap(honorific)} contingenciou o gasto ${list(up)} a partir da semana ${f.valid_from_week}. Onde vai faltar dinheiro e por que cortar agora?`
+        : `${cap(honorific)} liberou o gasto contingenciado ${freed(down)} a partir da semana ${f.valid_from_week}. O caixa do estado melhorou?`,
+    });
+  }
   return out.sort((a, b) => a.at.getTime() - b.at.getTime() || a.key.localeCompare(b.key));
 }
+
+const PRESS_AREA: Record<Area, string> = { security: 'Segurança', health: 'Saúde', education: 'Educação', infrastructure: 'Infraestrutura' };
 
 function cap(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);

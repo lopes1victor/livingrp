@@ -168,6 +168,31 @@ describe('gov dash: modelo da tela', function()
         assert.are.equal('Camila Rocha', b.items[2].holder)
     end)
 
+    it('Orçamento: contingenciamento liga a ação budget.freeze e repassa congelado e efetivo por área', function()
+        local vm = View.build(P.fiscal)
+        local b = block(vm, 'budget')
+        assert.are.equal('budget.freeze', P.fiscal.options[b.freeze].action)
+        assert.are.equal(3000, b.freeze_max_bps)
+        assert.are.equal('2026-W51', b.freeze_target)
+        assert.is_false(b.freeze_used)
+        assert.is_false(b.freeze_opinion)
+        assert.are.equal(115500, b.frozen_total_cents)
+        assert.are.equal(1000, b.items[2].frozen_bps)
+        assert.are.equal(b.items[2].cents - b.items[2].frozen_cents, b.items[2].effective_cents)
+        assert.is_nil(b.items[1].frozen_bps)
+        -- A ação vira grupo próprio, com entradas em bps (sem a soma de 100% do decreto de fatias).
+        local fa
+        for _, a in ipairs(vm.actions) do if a.action == 'budget.freeze' then fa = a end end
+        assert.are.equal('freeze', fa.group)
+        assert.are.equal(b.freeze, fa.index)
+        assert.are.equal(4, #fa.inputs)
+        for _, inp in ipairs(fa.inputs) do
+            assert.are.equal('bps', inp.unit)
+            assert.are.equal(3000, inp.max)
+        end
+        assert.are.equal(1000, fa.inputs[2].default)
+    end)
+
     it('Projetos: autor com partido, previsão por partido e as ações de cada projeto por índice', function()
         local vm = View.build(P.bills)
         local bills = block(vm, 'bills')

@@ -4,6 +4,7 @@ import type { EnqueueInput } from '../../commands/outbox.js';
 import type { Pool, PoolClient } from '../../db.js';
 import { weekOf } from '../economy/weeks.js';
 import { getBalance } from '../ledger/index.js';
+import { freezeFor, frozenOf, frozenWeeks, latestFreezes } from './freeze.js';
 import { AREAS, type Area } from './options.js';
 import { readPoll } from './panel.js';
 import { treasuryAccountId } from './seed.js';
@@ -24,9 +25,11 @@ type Db = Pick<PoolClient, 'query'>;
  *  - pedido de deputado (autor de um projeto em votação pedindo apoio);
  *  - caixa do estado (saldo do tesouro e a última semana fechada);
  *  - pesquisa (saldo de aprovação ponderado pelas coortes e a pior região);
- *  - verba da semana de uma área (pelo secretário da área).
+ *  - verba da semana de uma área (pelo secretário da área), com o que está contingenciado;
+ *  - reação do secretário a um decreto de contingenciamento que mexe na área dele (vem primeiro:
+ *    é a resposta ao ato do governador, enquanto o decreto ainda não venceu).
  * Cada assunto tem uma versão do dado (`bill:<id>:voting`, `poll:<semana>`, `area:<semana>:<área>`,
- * `treasury:<semana>`...): o aviso sai uma vez por versão (npc_proactive_messages, migração 0048), o
+ * `treasury:<semana>`, `freeze:<decreto>:<área>`...): o aviso sai uma vez por versão (npc_proactive_messages, migração 0048), o
  * primeiro ainda não mandado, na ordem da lista. O texto trata o destinatário como governador ou
  * governadora, pelo cadastro. Nada de dado de outro jogador: só agregados do estado e nomes de NPCs
  * com cargo público.
@@ -56,6 +59,40 @@ export const ADVISOR_PHONES: Record<string, string> = {
 
 const AREA_NAME: Record<Area, string> = { security: 'Segurança', health: 'Saúde', education: 'Educação', infrastructure: 'Infraestrutura' };
 
+const pctOf = (bps: number) => `${(bps / 100).toFixed(2).replace('.', ',').replace(/,00$/, '')}%`;
+
+/** O que o secretário perde quando a área dele é contingenciada (o serviço que cai, no tom do cargo). */
+const FREEZE_LOSS: Record<Area, string> = {
+  security: 'Vou ter menos viatura na rua e a escolta encolhe. Se o crime subir, a conta vem para o governo.',
+  health: 'Vou ter que adiar compra de insumo e segurar plantão. Quem depende do hospital público sente primeiro.',
+  education: 'Material e reforma de escola ficam para depois, e os professores já estão perguntando.',
+  infrastructure: 'Obra para e manutenção de estrada fica para depois. Buraco não espera decreto.',
+};
+
+/**
+ * Reação dos secretários ao último decreto de contingenciamento, enquanto ele é atual (vale da semana
+ * corrente ou da seguinte): um aviso por área que o decreto mudou.
+ */
+async function freezeTopics(client: Db, week: string): Promise<BriefingTopic[]> {
+  const [last, prev] = await latestFreezes(client, 2);
+  if (!last || last.valid_from_week < week) return [];
+  const before = prev?.frozen_bps;
+  const out: BriefingTopic[] = [];
+  for (const a of AREAS) {
+    const now = last.frozen_bps[a];
+    const was = before?.[a] ?? 0;
+    if (now === was) continue;
+    const body =
+      now > was
+        ? `Vi o decreto: ${pctOf(now)} da verba da ${AREA_NAME[a]} fica congelada a partir de ${last.valid_from_week}. ${FREEZE_LOSS[a]} Dá para rever?`
+        : now > 0
+          ? `Recebi o decreto: a ${AREA_NAME[a]} passa a ter só ${pctOf(now)} congelado a partir de ${last.valid_from_week}. Já ajuda a retomar parte do que parou.`
+          : `Recebi o decreto: a verba da ${AREA_NAME[a]} volta inteira a partir de ${last.valid_from_week}. Vamos retomar o que ficou parado.`;
+    out.push({ key: `area_freeze:${a}`, subject: `freeze:${last.id}:${a}`, office: `state.secretary.${a}`, body });
+  }
+  return out;
+}
+
 export interface BriefingConfig {
   enabled: boolean;
   /** Segundos reais mínimos entre dois avisos ao mesmo governador. */
@@ -73,7 +110,7 @@ export interface Advisor {
 }
 
 export interface BriefingTopic {
-  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'dir_tip' | 'treasury' | 'approval' | `area_budget:${Area}`;
+  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'dir_tip' | 'treasury' | 'approval' | `area_budget:${Area}` | `area_freeze:${Area}`;
   /** Versão do dado: o aviso sai uma vez por assunto (o pedido do deputado e a votação do mesmo PL dividem um). */
   subject: string;
   /** Cargo de quem manda. */
@@ -177,6 +214,7 @@ export async function ensureAdvisorPhones(db: Pool | PoolClient): Promise<number
 export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopic[]> {
   const out: BriefingTopic[] = [];
   const vice = 'state.vice_governor';
+  out.push(...(await freezeTopics(client, weekOf(vt).period)));
 
   const voting = (
     await client.query<{ id: string; number: number; title: string; deadline: Date; author_ref: string }>(
@@ -275,12 +313,19 @@ export async function briefingTopics(client: Db, vt: Date): Promise<BriefingTopi
   const fiscal = await fiscalParamsFor(client, week);
   if (fiscal) {
     const spend = spendOf(fiscal);
+    const frozen = frozenOf(spend, await freezeFor(client, week));
     for (const a of AREAS) {
+      const share = `${(fiscal.shares_bps[a] / 100).toFixed(2).replace('.', ',')}% do gasto`;
+      const weeks = frozen[a] > 0 ? await frozenWeeks(client, week, a) : 0;
       out.push({
         key: `area_budget:${a}`,
         subject: `area:${week}:${a}`,
         office: `state.secretary.${a}`,
-        body: `A ${AREA_NAME[a]} tem ${usd(spend[a])} de verba nesta semana (${(fiscal.shares_bps[a] / 100).toFixed(2).replace('.', ',')}% do gasto). Precisa de alguma coisa da secretaria?`,
+        body:
+          frozen[a] > 0
+            ? `A ${AREA_NAME[a]} tem ${usd(spend[a])} de verba pela lei nesta semana (${share}), mas ${usd(frozen[a])} estão contingenciados ` +
+              `(${weeks === 1 ? '1ª semana' : `${weeks} semanas seguidas`}): sobram ${usd(spend[a] - frozen[a])}. Precisa de alguma coisa da secretaria?`
+            : `A ${AREA_NAME[a]} tem ${usd(spend[a])} de verba nesta semana (${share}). Precisa de alguma coisa da secretaria?`,
       });
     }
   }
