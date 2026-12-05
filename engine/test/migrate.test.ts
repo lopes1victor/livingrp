@@ -115,6 +115,7 @@ const EXPECTED_TABLES = [
   'political_triggers',
   'population_cohorts',
   'population_reconciliations',
+  'press_articles',
   'prison_visits',
   'promotion_requests',
   'regions',
@@ -438,6 +439,8 @@ describe('runner de migrações', () => {
       // A 0062 (atentado) recria CHECKs de conspiracy_events, da 0058, e o de activity_jobs.kind no mesmo
       // texto da 0056 e da 0059: sai junto.
       const no62 = '0062_diretor_atentado.sql';
+      // A 0063 (imprensa) usa lw_gov_append_only, da 0033.
+      const no63 = '0063_imprensa_noticias.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
@@ -446,9 +449,9 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60, no62]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60, no62, no63]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60, no62]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60, no62, no63]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');

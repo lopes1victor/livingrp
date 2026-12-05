@@ -8,6 +8,7 @@ import { REPLY_SYSTEM_PROMPT, REPLY_SYSTEM_PROMPT_PRESENCIAL } from '../src/doma
 import { DIRECTOR_SYSTEM_PROMPT } from '../src/domain/agent/plan/llm/prompt.js';
 import { allTemplateTexts, notifyText, selectReply, templateReply } from '../src/domain/agent/reply/templates.js';
 import type { Decision, NotifyTopic } from '../src/domain/agent/validate/types.js';
+import { allArticleTexts } from '../src/domain/press/templates.js';
 import { CARLOS_TRAITS, SEED_CITIZENS } from '../src/seed/carlos.js';
 import { noticeText } from '../src/tasks/notices.js';
 import { makeContext } from './agent/fixtures.js';
@@ -56,6 +57,8 @@ describe('IMM-01: nenhum texto do mundo com termo barrado', () => {
     'avisos a terceiros': TOPICS.flatMap((t) => [notifyText(t, { contact_label: 'Marta', npc_name: 'Carlos', requester_label: 'chefe' }), notifyText(t, { contact_label: 'Marta', npc_name: 'Carlos', requester_label: 'chefe', eta_minutes: 5 })]),
     'personas do seed': [...personaStrings(CARLOS_TRAITS), ...SEED_CITIZENS.flatMap((c) => personaStrings(c.traits))],
     'resumo da memória': ['Entre 01/12 e 02/12, 12 lembranças envolvendo essa pessoa.'],
+    // ADR 0016: toda matéria (tipo × veículo × área × crime), manchete e corpo.
+    'matérias da imprensa': allArticleTexts(),
   };
 
   for (const [name, texts] of Object.entries(surfaces)) {

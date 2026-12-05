@@ -257,6 +257,7 @@ export async function closeTreasuryWeek(client: PoolClient, now: Date, o: GovOpt
       spend: summary.spend,
       marker,
       rates: { now: fiscal, prev },
+      publicFacts: o.pressFeed,
       freeze,
       frozenCents: summary.freeze ? AREAS.reduce((t, a) => t + summary.freeze!.frozen_cents[a], 0) : 0,
       ...(summary.freeze ? { frozenByArea: summary.freeze.frozen_cents } : {}),

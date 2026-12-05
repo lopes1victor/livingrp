@@ -69,6 +69,13 @@ local function release()
     SendNUIMessage({ type = 'lw_gov:close' })
 end
 
+-- Uma tela por vez (modules/screens.lua): abrir o painel fecha as notícias, e vice-versa.
+LwScreens = LwScreens or require('modules.screens').new()
+LwScreens:register('gov', function() return screen.open end, function()
+    screen:close()
+    release()
+end)
+
 local function notify(text, kind)
     lib.notify({ title = 'Governo', description = text, type = kind or 'inform' })
 end
@@ -93,6 +100,7 @@ local function show_nui(panel)
         end
         return false
     end
+    if what == 'open' then LwScreens:opening('gov') end
     SendNUIMessage({ type = 'lw_gov:open', vm = vm })
     if what == 'open' then
         if nui_ready then
