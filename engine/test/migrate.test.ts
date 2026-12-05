@@ -42,6 +42,7 @@ const EXPECTED_TABLES = [
   'custody_slots',
   'demographic_events',
   'demographic_moves',
+  'dir_rules_versions',
   'economy_checks',
   'economy_endowments',
   'economy_household_weeks',
@@ -104,6 +105,11 @@ const EXPECTED_TABLES = [
   'police_patrol_transitions',
   'police_patrol_units',
   'police_stops',
+  'political_acts',
+  'political_campaigns',
+  'political_evaluations',
+  'political_selections',
+  'political_triggers',
   'population_cohorts',
   'population_reconciliations',
   'prison_visits',
@@ -373,6 +379,10 @@ describe('runner de migrações', () => {
       const no53 = '0053_interesses_politicos.sql';
       // A 0055 (residência) recria o CHECK do papel em gov_staff, da 0040.
       const no55 = '0055_governo_residencia.sql';
+      // A 0056 (diretor político) usa lw_gov_append_only, da 0033, e bills, da 0036; reescreve o CHECK
+      // de activity_jobs.kind com a lista UNIDA, igual à da 0059. Aqui ela chega DEPOIS da 0059 (que
+      // fica no primeiro lote), e o CHECK tem de sair igual ao da ordem normal.
+      const no56 = '0056_diretor_politico.sql';
       // A 0060 (briga pela ponte) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
       const no60 = '0060_agressao_ponte.sql';
       // Ordem normal: 0033, 0034, 0035.
@@ -383,9 +393,9 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no60]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no60]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no60]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no60]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
@@ -394,9 +404,11 @@ describe('runner de migrações', () => {
       const last = await runMigrations(mid.pool, { dir: full });
       expect(last.applied).toEqual([no34, no44, no49, no50, no60]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
-      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'/);
-      // A 0059 (AGR-04) parte da lista unida e acrescenta agr_restitution.
-      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'pol_eval'.*'agr_restitution'/);
+      // A 0056 (diretor) e a 0059 (AGR-04) escrevem o mesmo texto: a lista unida, terminando em
+      // agr_restitution, na mesma ordem (o pg_get_constraintdef guarda a ordem escrita).
+      expect(await shape(normal.pool)).toMatch(
+        /activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'.*'pol_select'.*'pol_eval'.*'pol_strike'.*'dir_contract_pay'.*'agr_restitution'/,
+      );
     } finally {
       for (const d of dirs) await rm(d, { recursive: true, force: true });
       for (const d of dbs) await d.drop();
