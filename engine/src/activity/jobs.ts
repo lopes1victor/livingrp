@@ -2,6 +2,7 @@ import type { Logger } from 'pino';
 import type { PoolClient } from '../db.js';
 import { runAgrClose, runAgrEval, type AgrDeps, type AgrTaskPort } from '../domain/aggression/jobs.js';
 import type { ConfrontEmitter } from '../domain/aggression/confront.js';
+import type { JusticeRules } from '../domain/justice/index.js';
 import { getCitizen } from '../domain/citizens/repository.js';
 import { minutesOf, type WeeklySchedule } from '../domain/citizens/schemas.js';
 import { readPresence, recordUnknownPresence, type PresenceRow } from '../domain/routine/guards.js';
@@ -21,7 +22,7 @@ export interface JobRow {
   id: string;
   dedupe_key: string;
   citizen_id: string;
-  kind: 'layer_a' | 'layer_b_plan' | 'layer_c_step' | 'relevance' | 'agr_eval' | 'agr_close' | 'pol_select' | 'pol_eval';
+  kind: 'layer_a' | 'layer_b_plan' | 'layer_c_step' | 'relevance' | 'agr_eval' | 'agr_close' | 'agr_restitution' | 'pol_select' | 'pol_eval';
   virtual_time: Date;
   caused_by: string;
   attempts: number;
@@ -42,12 +43,16 @@ export interface JobContext {
   pass?: PassCache;
   /** Ligações da agressão (ADR 0013): motor de tarefas e, com a AGR-03, o emissor do comando. */
   agr?: AgrRuntime;
+  /** `agr_close`: cidadãos já travados pelo worker no passo 2 (NPC, alvo e testemunhas). */
+  agrLocked?: readonly string[];
 }
 
 /** O que o runtime injeta para os jobs `agr_eval` e `agr_close`. */
 export interface AgrRuntime {
   tasks: AgrTaskPort;
   emitter?: ConfrontEmitter;
+  /** Regras da justiça (percepções e flagrante do fechamento, AGR-04); padrão: as do ADR 0009. */
+  justice?: JusticeRules;
 }
 
 function agrDeps(ctx: JobContext): AgrDeps | null {
@@ -56,7 +61,13 @@ function agrDeps(ctx: JobContext): AgrDeps | null {
     if (ctx.cfg.agr.enabled || ctx.job.kind === 'agr_close') throw new Error(`job ${ctx.job.kind}: ligações da agressão ausentes (AgrRuntime)`);
     return null;
   }
-  return { cfg: ctx.cfg.agr, tasks: ctx.agr.tasks, ...(ctx.agr.emitter ? { emitter: ctx.agr.emitter } : {}), presenceTimeoutMs: ctx.cfg.presence.timeoutMs };
+  return {
+    cfg: ctx.cfg.agr,
+    tasks: ctx.agr.tasks,
+    ...(ctx.agr.emitter ? { emitter: ctx.agr.emitter } : {}),
+    ...(ctx.agr.justice ? { justice: ctx.agr.justice } : {}),
+    presenceTimeoutMs: ctx.cfg.presence.timeoutMs,
+  };
 }
 
 /** agr_eval: avalia o gatilho do NPC com a regra pura e abre, sobe ou encerra a cena (ADR 0013 §4). Sem LLM. */
@@ -70,7 +81,15 @@ export async function runAgrEvalJob(ctx: JobContext): Promise<void> {
 export async function runAgrCloseJob(ctx: JobContext): Promise<void> {
   const deps = agrDeps(ctx);
   if (!deps) return;
-  await runAgrClose({ client: ctx.client, citizenId: ctx.job.citizen_id, now: ctx.now, deps, log: ctx.log });
+  await runAgrClose({
+    client: ctx.client,
+    citizenId: ctx.job.citizen_id,
+    now: ctx.now,
+    deps,
+    log: ctx.log,
+    jobId: ctx.job.id,
+    ...(ctx.agrLocked ? { locked: ctx.agrLocked } : {}),
+  });
 }
 
 const DAY_MS = 86_400_000;

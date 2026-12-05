@@ -202,6 +202,8 @@ local PARSE = {
         end
         return out
     end,
+    -- Entra no gabinete do palácio (locais do governo, client/places.lua); sem parâmetros.
+    enter_palace = function() return { op = 'enter_palace' } end,
     -- Densidade do ambiente (0..1) até a próxima ambient; clear apaga pedestres e carros comuns num raio.
     ambient = function(o)
         local function mult(v) return finite(v) and v >= 0 and v <= 1 end

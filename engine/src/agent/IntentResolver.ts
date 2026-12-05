@@ -6,10 +6,113 @@ import {
   type ContactMention,
   type Intent,
   type PlaceMention,
+  type ResolvedBill,
   type ResolvedContact,
   type ResolvedIntent,
   type ResolvedLocation,
 } from '../domain/agent/index.js';
+import { latestFiscal, type BillEffect, type FiscalState } from '../domain/government/vote.js';
+
+/** Palavras do tema que não ajudam a achar o projeto. */
+const THEME_STOPWORDS = new Set(['projeto', 'projetos', 'lei', 'leis', 'sobre', 'para', 'contra', 'esse', 'esses', 'aquele', 'governo']);
+
+/** Raiz curta da palavra (5 letras): "impostos" e "imposto" casam; "reducao" e "reduzir" também. */
+const stem = (w: string) => w.slice(0, 5);
+
+/** Ações que só fazem sentido com o projeto em votação (obstruir, segurar, apoiar). */
+const VOTING_ONLY = new Set(['obstruct', 'delay', 'support']);
+
+/** Pedido no plural: no máximo tantos projetos (cada um é lido e pode virar compromisso). */
+export const PLURAL_MAX = 5;
+
+/** Direção pedida no tema ("redução", "aumento") e as palavras que a dizem (fora da comparação com o título). */
+const DOWN_RE = /^(?:reduc|reduz|corte|cortar|alivi|alivio|diminu|baixa|baixo|menor|isenc|isent)/;
+const UP_RE = /^(?:aumen|eleva|subir|sobe|maior|majora)/;
+/** Assunto fiscal do tema: imposto (alíquota) ou gasto (despesa total). */
+const TAX_RE = /^(?:impos|tribu|aliqu|icms|ipva|taxa|taxas|renda|consu)/;
+const SPEND_RE = /^(?:gasto|gasta|despe|orcam|verba|inves)/;
+
+export interface ThemeBill extends ResolvedBill {
+  effects?: readonly BillEffect[] | null;
+}
+
+/**
+ * Casamento do tema com os projetos (puro). Com direção e assunto fiscal no tema ("redução de
+ * imposto", "aumento de gasto"), só entram os projetos cujo EFEITO vai nessa direção, comparado com o
+ * estado fiscal de hoje: "redução de imposto" pega quem baixa alíquota, nunca quem aumenta (mesmo com
+ * "imposto" no título). Sem direção fiscal, o título decide: no plural, TODAS as palavras do tema têm
+ * de bater (uma palavra em comum não basta para puxar um projeto); no singular, o de mais palavras em
+ * comum, e empate no mesmo grau = não achado.
+ */
+export function matchBillsByTheme(
+  theme: string,
+  rows: readonly ThemeBill[],
+  base: FiscalState | null,
+  plural: boolean,
+): { bill: ResolvedBill | null; bills?: ResolvedBill[] } {
+  const all = normalizeText(theme)
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !THEME_STOPWORDS.has(w));
+  const dir = all.some((w) => DOWN_RE.test(w)) ? -1 : all.some((w) => UP_RE.test(w)) ? 1 : 0;
+  const topic = all.some((w) => TAX_RE.test(w)) ? 'tax' : all.some((w) => SPEND_RE.test(w)) ? 'spend' : null;
+  const fiscal = dir !== 0 && topic !== null && base !== null;
+  // Com direção fiscal, as palavras da direção ("redução") já foram ditas pelo efeito: o título só desempata.
+  const words = new Set((fiscal ? all.filter((w) => !DOWN_RE.test(w) && !UP_RE.test(w)) : all).map(stem));
+  if (words.size === 0 && !fiscal) return { bill: null };
+  const sign = (v: number) => (v > 0 ? 1 : v < 0 ? -1 : 0);
+  const goes = (b: ThemeBill) =>
+    (b.effects ?? []).some((e) =>
+      topic === 'tax' && e.kind === 'set_tax_rate'
+        ? sign(e.rate_bps - (e.tax === 'income' ? base!.income_tax_bps : base!.consumption_tax_bps)) === dir
+        : topic === 'spend' && e.kind === 'set_spending_total'
+          ? sign(e.weekly_cents - base!.spending_weekly_cents) === dir
+          : false,
+    );
+  const scored = rows
+    .filter((b) => !fiscal || goes(b))
+    .map((b) => {
+      const title = new Set(normalizeText(b.title).split(/[^a-z0-9]+/).filter((w) => w.length >= 4).map(stem));
+      const hits = [...words].filter((w) => title.has(w)).length;
+      return { b: { number: b.number, title: b.title, status: b.status }, hits, score: hits + (fiscal ? 1 : 0) + (b.status === 'voting' ? 0.5 : 0) };
+    })
+    .filter((x) => (fiscal ? true : plural ? x.hits === words.size : x.hits > 0))
+    .sort((x, y) => y.score - x.score || x.b.number - y.b.number);
+  if (scored.length === 0) return { bill: null };
+  if (plural) return { bill: scored[0]!.b, ...(scored.length > 1 ? { bills: scored.slice(0, PLURAL_MAX).map((x) => x.b) } : {}) };
+  if (scored.length > 1 && scored[1]!.score === scored[0]!.score) return { bill: null };
+  return { bill: scored[0]!.b };
+}
+
+/**
+ * Projeto(s) citado(s) num pedido político (fato público da Assembleia). Pelo número: aquele projeto,
+ * em qualquer situação (a regra recusa o que saiu de votação). Pelo tema (matchBillsByTheme): para
+ * obstruir, segurar ou apoiar, só os projetos em votação; para o resto, os em votação primeiro.
+ */
+export async function resolveBills(
+  client: Pick<PoolClient, 'query'>,
+  ref: { number?: number | undefined; theme?: string | undefined; plural?: boolean | undefined },
+  action?: string,
+): Promise<{ bill: ResolvedBill | null; bills?: ResolvedBill[] }> {
+  if (ref.number !== undefined) {
+    const { rows } = await client.query<ResolvedBill>('SELECT number, title, status FROM bills WHERE number = $1', [ref.number]);
+    return { bill: rows[0] ?? null };
+  }
+  if (!ref.theme?.trim()) return { bill: null };
+  const votingOnly = action !== undefined && VOTING_ONLY.has(action);
+  const { rows } = await client.query<ThemeBill>(
+    `SELECT number, title, status, effects FROM bills WHERE ($1::boolean IS FALSE OR status = 'voting')
+      ORDER BY (status = 'voting') DESC, number DESC LIMIT 50`,
+    [votingOnly],
+  );
+  if (rows.length === 0) return { bill: null };
+  const base = (await client.query<{ n: number }>('SELECT count(*)::int AS n FROM fiscal_params')).rows[0]!.n > 0 ? await latestFiscal(client) : null;
+  return matchBillsByTheme(ref.theme, rows, base, ref.plural === true);
+}
+
+/** O projeto citado (singular), sem filtro de ação: atalho de resolveBills. */
+export async function resolveBill(client: Pick<PoolClient, 'query'>, ref: { number?: number | undefined; theme?: string | undefined }): Promise<ResolvedBill | null> {
+  return (await resolveBills(client, ref)).bill;
+}
 
 export interface ResolverConfig {
   /** LW_POSITION_MAX_AGE_S: idade máxima do último player.position (s reais). */
@@ -59,6 +162,9 @@ export class IntentResolver {
           break;
         case 'NOTIFY_CONTACT':
           out.push({ intent, contact: await this.contact(client, intent.contact) });
+          break;
+        case 'POLITICAL_REQUEST':
+          out.push({ intent, ...(intent.bill ? await resolveBills(client, intent.bill, intent.action) : {}) });
           break;
         default:
           out.push({ intent });

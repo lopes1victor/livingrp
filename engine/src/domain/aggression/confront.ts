@@ -1,7 +1,8 @@
 // Tarefa CONFRONT, falas da cena (`agr_bark`) e a porta do comando para a ponte (ADR 0013 §4.5,
-// §4.6, §7.1). O comando `npc.confront` e o contrato v0.7 são da AGR-03: aqui a regra só chama
-// uma porta (`ConfrontEmitter`) que a AGR-03 implementa. Sem porta, ou com a ponte abaixo da v0.7,
-// a cena nem nasce (`bridge_unsupported`, AGR-T17).
+// §4.6, §7.1). O comando `npc.confront` é da capacidade `confront` da ponte (AGR-03): a regra chama
+// a porta `ConfrontEmitter` (a implementação real é `bridgeConfrontEmitter`, em bridge.ts). Sem porta,
+// ou sem a capacidade na ponte, a cena nem nasce (`bridge_unsupported`, AGR-T17).
+import { AGR_SPEECH_CODES } from '../../bridge/contract.js';
 import type { PoolClient } from '../../db.js';
 import { hash32 } from '../population/random.js';
 import type { Xyz } from '../routine/plan.js';
@@ -9,8 +10,8 @@ import { stepName, type StepName } from './rules.js';
 
 type Q = Pick<PoolClient, 'query'>;
 
-/** Falas ambientes permitidas (lista fechada; a ponte confere de novo com a convar `lw_agr_speech_codes`). */
-export const AGR_SPEECH_CODES = ['GENERIC_INSULT_MED', 'GENERIC_INSULT_HIGH'] as const;
+/** Falas ambientes permitidas: a lista fechada é do contrato (a ponte confere de novo pela convar `lw_agr_speech_codes`). */
+export { AGR_SPEECH_CODES };
 
 /**
  * Templates do mundo por degrau (§4.6), sem vocabulário de jogo nem de sistema (ImmersionGuard).

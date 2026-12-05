@@ -27,6 +27,8 @@ import {
   seedPopulationMvp,
   worldVirtualTime,
 } from '../src/domain/population/index.js';
+import { stableUuid } from '../src/domain/population/random.js';
+import { deriveTemperament } from '../src/domain/relations/temperament.js';
 import { runRoutineTick } from '../src/domain/routine/index.js';
 import { configFields } from '../src/config.js';
 import { buildApp } from '../src/http/app.js';
@@ -234,6 +236,81 @@ describe('promoção por importância (PRO)', () => {
       { status: 'promoted', citizen_id: ana },
     ]);
     expect(await processPromotion(db.pool, subject)).toMatchObject({ outcome: 'nothing' });
+    await ok(db.pool);
+  });
+
+  it('PRO-09: o promovido segue a LW_POP_SEED: mesmo id, nome e temperamento em dois bancos; outra semente, outra pessoa', async () => {
+    // Pedido com causa estável (como os do seed do governo): a chave do pedido é a mesma nos dois bancos.
+    const subject = 'office:state.secretary.infrastructure';
+    const req = { subject_key: subject, trigger_kind: 'office' as const, region: 'los_santos', caused_by: 'seed:governo', virtual_time: VT };
+    async function promoteIn(name: string, seed: string) {
+      const db = await world(name);
+      await requestPromotion(db.pool, req);
+      const out = await processPromotion(db.pool, subject, { seed });
+      expect(out.outcome).toBe('promoted');
+      const id = (out as { citizen_id: string }).citizen_id;
+      const row = (await db.pool.query<{ first_name: string; last_name: string; birth_date: string }>('SELECT first_name, last_name, birth_date::text FROM citizens WHERE id = $1', [id])).rows[0]!;
+      await ok(db.pool);
+      return { id, ...row };
+    }
+    const a = await promoteIn('pro09a', 'mvp');
+    const b = await promoteIn('pro09b', 'mvp');
+    const c = await promoteIn('pro09c', 'outra');
+    expect(b).toEqual(a);
+    expect(a.id).toBe(stableUuid(`promote|mvp|${subject}|req:seed:governo:${subject}|citizen`));
+    expect(deriveTemperament(b.id, 1)).toEqual(deriveTemperament(a.id, 1));
+    expect(c.id).not.toBe(a.id);
+  });
+
+  it('PRO-10: chave sem colisão: cargos diferentes com a mesma causa dão pessoas diferentes; a re-promoção mantém o id', async () => {
+    const db = await world('pro10');
+    const ids: string[] = [];
+    for (const office of ['state.secretary.health', 'state.secretary.education']) {
+      const subject = `office:${office}`;
+      await requestPromotion(db.pool, { subject_key: subject, trigger_kind: 'office', region: 'los_santos', caused_by: 'seed:governo', virtual_time: VT });
+      const out = await processPromotion(db.pool, subject);
+      expect(out.outcome).toBe('promoted');
+      ids.push((out as { citizen_id: string }).citizen_id);
+    }
+    expect(new Set(ids).size).toBe(2);
+    // A mesma pessoa promovida duas vezes (rebaixada e promovida de novo) continua com o mesmo id.
+    await advanceDays(db.pool, 31);
+    const d = await demote(db.pool, { citizenId: ids[0]!, source: `admin:${randomUUID()}`, causedBy: 'admin:auditor', reason: 'teste', virtualTime: await worldVirtualTime(db.pool) });
+    expect(d.outcome).toBe('demoted');
+    await requestPromotion(db.pool, {
+      subject_key: 'office:state.secretary.health',
+      trigger_kind: 'office',
+      region: 'los_santos',
+      caused_by: 'seed:governo-2',
+      virtual_time: await worldVirtualTime(db.pool),
+    });
+    expect(await processPromotion(db.pool, 'office:state.secretary.health')).toMatchObject({ outcome: 'repromoted', citizen_id: ids[0] });
+    await ok(db.pool);
+  });
+
+  it('PRO-11: banco antigo com o id estável já tomado: a promoção não quebra; o promovido nasce com id aleatório', async () => {
+    const db = await world('pro11');
+    const subject = 'office:state.secretary.security';
+    const taken = stableUuid(`promote|mvp|${subject}|req:seed:governo:${subject}|citizen`);
+    // Um cidadão com esse id já existe (aqui, um individual criado por ajuste, com o evento que R3 exige).
+    await withTransaction(db.pool, async (c) => {
+      const ev = await openEvent(c, { idempotency_key: `adjust:${randomUUID()}`, type: 'adjustment', caused_by: 'admin:auditor', reason: 'cidadão de banco antigo', virtual_time: VT });
+      await c.query(
+        `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, sex, region, population_tier, traits)
+         VALUES ($1, 'npc', 'Já', 'Existia', '1990-01-01', 'f', 'los_santos', 'individual', '{}'::jsonb)`,
+        [taken],
+      );
+      const cell = await ensureCell(c, { region_code: 'los_santos', age_band: '35_44', sex: 'f', income_band: 'mid', work_status: 'employed' } as never);
+      await moveCell(c, ev!, cell, -1);
+      await moveCitizen(c, ev!, taken, 'los_santos', 1);
+    });
+    await requestPromotion(db.pool, { subject_key: subject, trigger_kind: 'office', region: 'los_santos', caused_by: 'seed:governo', virtual_time: VT });
+    const out = await processPromotion(db.pool, subject);
+    expect(out.outcome).toBe('promoted');
+    const id = (out as { citizen_id: string }).citizen_id;
+    expect(id).not.toBe(taken);
+    expect(await citizen(db.pool, id)).toMatchObject({ population_tier: 'individual', status: 'alive' });
+    expect(await citizen(db.pool, taken)).toMatchObject({ population_tier: 'individual' });
     await ok(db.pool);
   });
 
