@@ -299,6 +299,12 @@ require('server.story').start({
     get_source = active_source,
 })
 
+-- Locais do governo (residência oficial e palácio; lw_places_enabled): o motor diz quem é o governador.
+require('server.places').start({
+    http = http, log = log,
+    get_citizenid = function(src) return online[tonumber(src)] end,
+})
+
 -- Reconhecimento do governador na rua (capacidade recognition): o motor decide, a ponte executa.
 require('server.recognition').start({
     http = http, log = log,

@@ -537,6 +537,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     physical: { density: taskEngine.density, watch: taskEngine.densityWatch },
     ...(recognition ? { recognition } : {}),
     ...(ambient ? { ambient } : {}),
+    // Residência oficial do governador (GET /v1/bridge/residence): só com o governo ligado.
+    ...(config.LW_GOV_ENABLED && config.LW_GOV_RESIDENCE_ENABLED ? { residence: { prologueEnabled: config.LW_STORY_PROLOGUE_ENABLED && config.LW_BRIDGE_CAPABILITIES.includes('story') } } : {}),
   });
   app.addHook('preClose', () => notifier.close());
   if (opts.listen !== false) await app.listen({ host: config.LW_HOST, port: config.LW_PORT });

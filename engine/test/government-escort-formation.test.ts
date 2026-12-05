@@ -358,7 +358,7 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
     await outbox.report(rider3.id, { status: 'ok', data: { ped_net_id: 26, seat: 0 } });
 
     const follows = (await escortCommands(id)) as [Cmd, Cmd, Cmd, Cmd];
-    expect(follows.map((c) => c.type)).toEqual(['npc.escort_follow', 'npc.escort_follow', 'npc.escort_follow', 'npc.materialize']);
+    expect(follows.map((c) => c.type)).toEqual(['npc.escort_follow', 'npc.escort_follow', 'npc.escort_follow', 'npc.escort_follow']);
     // viatura: à frente a 24 m, giroflex ligado; não desce para a porta (é da PM)
     expect(follows[0].payload).toMatchObject({
       citizen_id: STAFF_IDS.pm1, leader_citizen_id: CARLOS, follow_citizen_id: CARLOS, position: 'ahead', distance_m: POLICE_GAP_M, lights: true,
@@ -373,8 +373,15 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
     expect(follows[2].payload).toMatchObject({
       citizen_id: STAFF_IDS.guard2, follow_citizen_id: CARLOS, position: 'behind', distance_m: RULES.followDistanceM, protect_citizenid: GOVERNOR,
     });
+    // fase C: o segurança do banco do passageiro vai `aboard` no carro oficial, sem distância, e faz o
+    // ritual da porta (protect) no embarque e no destino
+    expect(follows[3].payload).toMatchObject({
+      citizen_id: STAFF_IDS.guard3, leader_citizen_id: CARLOS, follow_citizen_id: CARLOS, position: 'aboard', protect_citizenid: GOVERNOR,
+    });
+    expect(follows[3].payload.distance_m).toBeUndefined();
+    expect(follows[3].payload.lights).toBeUndefined();
     mem = await members(id);
-    expect(mem.map((x) => x.status)).toEqual(['follow_sent', 'follow_sent', 'follow_sent', 'materialized']);
+    expect(mem.map((x) => x.status)).toEqual(['follow_sent', 'follow_sent', 'follow_sent', 'follow_sent']);
     expect((await motorcade(id)).state).toBe('following');
     await tick();
     expect((await escortCommands(id)).map((c) => c.id)).toEqual(follows.map((c) => c.id));
@@ -401,9 +408,10 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
     });
     for (const c of mats) await outbox.report(c.id, { status: 'ok', data: { ped_net_id: 30 } });
     const f = (await escortCommands(id)) as [Cmd, Cmd, Cmd];
-    expect(f.map((c) => c.type)).toEqual(['npc.escort_follow', 'npc.escort_follow', 'npc.materialize']);
+    expect(f.map((c) => c.type)).toEqual(['npc.escort_follow', 'npc.escort_follow', 'npc.escort_follow']);
     expect(f[0].payload).toMatchObject({ position: 'ahead', distance_m: POLICE_GAP_M, lights: true });
     expect(f[1].payload).toMatchObject({ position: 'behind', follow_citizen_id: CARLOS, protect_citizenid: GOVERNOR });
+    expect(f[2].payload).toMatchObject({ citizen_id: STAFF_IDS.guard3, position: 'aboard', follow_citizen_id: CARLOS, protect_citizenid: GOVERNOR });
     expect((await motorcade(id)).state).toBe('following');
     await dissolve(id, 3);
   });
@@ -419,13 +427,35 @@ describe('comboio em formação: viatura, SUV da frente, carro oficial, SUV de t
       ['police', STAFF_IDS.pm1],
       ['rider', STAFF_IDS.guard3],
     ]);
-    // o segurança do carro oficial é quem abre a porta: só a viatura recebe follow
+    // o segurança do carro oficial é quem abre a porta (fase C): follow `aboard` com protect
     await outbox.report(mats[1].id, { status: 'ok', data: { ped_net_id: 40, seat: 0 } });
     expect((await motorcade(id)).state).toBe('following');
     await outbox.report(mats[0].id, { status: 'ok', data: { ped_net_id: 41, vehicle_net_id: 42 } });
     const f = (await escortCommands(id)) as [Cmd, Cmd];
     expect(f[0]).toMatchObject({ type: 'npc.escort_follow', payload: { position: 'ahead', lights: true } });
-    expect(f[1].type).toBe('npc.materialize');
+    expect(f[1]).toMatchObject({ type: 'npc.escort_follow', payload: { position: 'aboard', protect_citizenid: GOVERNOR } });
+
+    // o carro oficial sai do mundo (viagem abstrata): o follow aboard acaba (leader_gone), o segurança sai
+    // fora da vista com ele e volta sentado quando o carro voltar, depois da espera da volta
+    const chain = (await motorcade(id)).chain_task_ids as string[];
+    const leaderIn = (on: boolean) =>
+      pool.query(`UPDATE tasks SET params = params || jsonb_build_object('physical', $2::text) WHERE id = ANY($1::uuid[])`, [
+        chain,
+        on ? 'materialized' : 'dematerialized',
+      ]);
+    await leaderIn(false);
+    await outbox.report(f[1].id, { status: 'ok', detail: 'leader_gone' });
+    const [, out] = (await escortCommands(id)) as [Cmd, Cmd];
+    expect(out).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard3, mode: 'when_hidden' } });
+    await outbox.report(out.id, { status: 'ok', data: { hidden: true } });
+    expect((await members(id))[1]).toMatchObject({ kind: 'rider', status: 'pending' });
+    await leaderIn(true);
+    await pool.query(`UPDATE motorcade_members SET retry_at = now() - interval '1 second' WHERE motorcade_id = $1`, [id]);
+    await tick();
+    const [, back] = (await escortCommands(id)) as [Cmd, Cmd];
+    expect(back).toMatchObject({ type: 'npc.materialize', payload: { citizen_id: STAFF_IDS.guard3, board_citizen_id: CARLOS, board_seat: 0 } });
+    await outbox.report(back.id, { status: 'ok', data: { ped_net_id: 43, seat: 0 } });
+    expect((await escortCommands(id))[1]).toMatchObject({ type: 'npc.escort_follow', payload: { position: 'aboard' } });
     await dissolve(id, 2);
   });
 });

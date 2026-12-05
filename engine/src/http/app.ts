@@ -22,6 +22,7 @@ import { bridgeNpcNumbersRoutes } from './routes/bridge-npc-numbers.js';
 import { bridgeRecognitionRoutes } from './routes/bridge-recognition.js';
 import { bridgeAmbientRoutes } from './routes/bridge-ambient.js';
 import type { AmbientDeps } from '../domain/ambient/talk.js';
+import { bridgeResidenceRoutes } from './routes/bridge-residence.js';
 import { bridgeRoutes } from './routes/bridge.js';
 import { healthRoutes } from './routes/health.js';
 
@@ -50,6 +51,8 @@ export interface AppDeps {
   recognition?: RecognitionDeps;
   /** Fala de pedestre ambiente (capacidade `ambient_talk`): sem isto, a rota não existe (404). */
   ambient?: AmbientDeps;
+  /** Residência oficial do governador (LW_GOV_RESIDENCE_ENABLED): sem isto, a rota não existe (404). */
+  residence?: { prologueEnabled: boolean };
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
@@ -108,6 +111,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(bridgeCommandsRoutes, { prefix: '/v1/bridge', token, outbox });
   if (deps.recognition) await app.register(bridgeRecognitionRoutes, { prefix: '/v1/bridge', token, deps: deps.recognition });
   if (deps.ambient) await app.register(bridgeAmbientRoutes, { prefix: '/v1/bridge', token, deps: deps.ambient });
+  if (deps.residence) await app.register(bridgeResidenceRoutes, { prefix: '/v1/bridge', token, pool: deps.pool, prologueEnabled: deps.residence.prologueEnabled });
   if (deps.config.LW_ADMIN_TOKEN) {
     await app.register(adminRoutes, {
       token: deps.config.LW_ADMIN_TOKEN,

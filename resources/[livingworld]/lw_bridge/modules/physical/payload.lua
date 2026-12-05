@@ -201,9 +201,10 @@ function M.escort_follow(p)
         out.protect_citizenid = p.protect_citizenid
     end
     -- formação (fase B): 'ahead' = à frente do líder (viatura da PM, SUV da frente); padrão atrás
+    -- 'aboard' (fase C) = o segurança no banco do passageiro do carro do líder (sem carro próprio)
     local pos = p.position or 'behind'
-    if pos ~= 'behind' and pos ~= 'ahead' then return nil, 'invalid_position' end
-    if pos == 'ahead' and out.follow_citizen_id ~= out.leader_citizen_id then return nil, 'invalid_position' end
+    if pos ~= 'behind' and pos ~= 'ahead' and pos ~= 'aboard' then return nil, 'invalid_position' end
+    if pos ~= 'behind' and out.follow_citizen_id ~= out.leader_citizen_id then return nil, 'invalid_position' end
     out.position = pos
     if p.lights ~= nil and type(p.lights) ~= 'boolean' then return nil, 'invalid_lights' end
     out.lights = p.lights == true

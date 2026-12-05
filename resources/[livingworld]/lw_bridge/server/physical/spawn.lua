@@ -312,7 +312,8 @@ end
 function M.set_drive(ped, veh, intent, rev)
     if not exists(ped) then return end
     intent.rev = rev
-    intent.veh = exists(veh) and NetworkGetNetworkIdFromEntity(veh) or nil
+    -- intent.veh já dado (net id): o carro de outro NPC (o segurança do banco do passageiro do oficial)
+    if intent.veh == nil then intent.veh = exists(veh) and NetworkGetNetworkIdFromEntity(veh) or nil end
     Entity(ped).state:set('lw:drive', intent, true)
 end
 

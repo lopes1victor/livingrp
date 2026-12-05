@@ -211,10 +211,14 @@ describe('banco de diálogos (semente)', () => {
       for (const l of d.lines) {
         const t = fill(l.text, c, d);
         expect(Buffer.byteLength(t), d.key).toBeLessThan(300);
+        expect(Buffer.byteLength(fill(l.text, ctx({ voting: '😀'.repeat(200), enacted: '😀'.repeat(200) }), d)), d.key).toBeLessThanOrEqual(220); // 4 bytes por caractere: corte por bytes, com folga
         if (d.topic === 'voting') expect(t).not.toMatch(/x{61}/);
       }
     }
-    expect(fill('{projeto}', ctx({ voting: 'Reforma 🚗'.repeat(30) }), { topic: 'voting' }).endsWith('...')).toBe(true);
+    const cut = fill('{projeto}', ctx({ voting: 'Reforma 🚗'.repeat(30) }), { topic: 'voting' });
+    expect(cut.endsWith('...')).toBe(true);
+    expect(Buffer.byteLength(cut)).toBeLessThanOrEqual(60);
+    expect(cut).not.toContain('�');
   });
 
   it('textos renderizados são limpos em qualquer hora, dia e região (sem "em aqui", maiúscula no meio, ".." etc.)', () => {
