@@ -1,7 +1,8 @@
 import type { PoolClient } from '../../db.js';
+import { POLICY_EFFECTS, POLICY_MIN_IMPACT } from '../relations/consumer.js';
 import type { PolicyEffect, PolicyMeasure, PolicyReaction, PolicyReactionsPort } from '../relations/politics.js';
 import { ensureNpcInterests, interestTermStates, type Interest } from './interests.js';
-import { freezeOf, type FreezeBps } from './freeze.js';
+import { freezeOf, NO_FREEZE, type FreezeBps } from './freeze.js';
 import { AREAS, type GovOptions } from './options.js';
 import { applyEffects, billEffectsSchema, type FiscalState } from './vote.js';
 
@@ -16,9 +17,12 @@ import { applyEffects, billEffectsSchema, type FiscalState } from './vote.js';
  *   (`decree:...`) ou outra mudança fiscal. O antes é a linha anterior (maior id menor); o impacto
  *   é o I da pessoa entre as duas.
  * - `freeze:<id>`: um decreto de contingenciamento (gov_budget_freezes, 0052; measure `decree`), no
- *   instante em que passa a valer. Antes e depois são a linha fiscal vigente nessa semana, com o
- *   congelamento anterior e com o novo: o gasto de cada área cai nos bps congelados (o dinheiro
- *   fica no tesouro). Descongelar é outra linha, e quem perdeu a verba sente a volta.
+ *   instante em que passa a valer. A mudança de cada área é medida contra o gasto da lei sem
+ *   congelamento (a linha fiscal vigente na semana): congelar 30% e descongelar os mesmos 30% são
+ *   ±30%, simétricos. Descongelar só COMPENSA (revisão do PR 120): o impacto positivo de um
+ *   contingenciamento não passa do dano que os contingenciamentos já causaram à pessoa e ainda não
+ *   foram compensados, em confiança (`freezeCompensationCap`). Congelar e descongelar fecha com a
+ *   confiança em 0 ou abaixo, e a raiva do corte fica.
  * - `bill:<id>:vetoed`: o veto, no instante do evento. O impacto é o I do projeto contra a linha
  *   fiscal vigente no veto, com o sinal trocado (quem ganharia com a lei perde com o veto).
  *
@@ -69,6 +73,8 @@ export class GovPolicyReactions implements PolicyReactionsPort {
     const subjects = await politicalSubjects(client);
     if (subjects.size === 0) return { causes: 0, reactions: [] };
     const reactions: PolicyReaction[] = [];
+    // Dano e compensação de contingenciamentos por pessoa (o que já foi gravado, mais o deste lote).
+    const ledger = rows.some((r) => r.freeze_id) ? await freezeLedger(client) : new Map<string, FreezeLedger>();
     for (const r of rows) {
       const when = new Date(r.at);
       const object = await governorAt(client, when);
@@ -86,7 +92,17 @@ export class GovPolicyReactions implements PolicyReactionsPort {
             : 'fiscal';
       for (const [subject, interests] of subjects) {
         if (subject === object) continue;
-        const impact = states ? interestTermStates(states.before, states.after, interests) * (r.bill_id ? -1 : 1) : 0;
+        let impact = states ? interestTermStates(states.before, states.after, interests) * (r.bill_id ? -1 : 1) : 0;
+        if (r.freeze_id) {
+          const l = ledger.get(subject) ?? { harm: 0, compensated: 0 };
+          ledger.set(subject, l);
+          if (impact > 0) impact = Math.min(impact, freezeCompensationCap(l));
+          // O consumidor grava harm/benefit com objeto e |I| no mínimo (a idade não entra aqui).
+          if (object && Math.abs(impact) >= POLICY_MIN_IMPACT) {
+            if (impact < 0) l.harm += -impact;
+            else l.compensated += impact;
+          }
+        }
         reactions.push({ cause: r.cause, measure, subject, object, impact: impact + 0, at: when });
       }
     }
@@ -159,17 +175,46 @@ async function fiscalChange(client: Pick<PoolClient, 'query'>, id: number): Prom
 }
 
 /**
- * O estado fiscal com um congelamento aplicado: a fatia de cada área vezes (10000 − bps). As fatias
- * deixam de somar 10000, mas o I só usa a razão entre antes e depois (relativeBps), então o gasto de
- * cada área fica proporcional ao que sobra depois do congelamento. Os impostos não mudam.
+ * O estado fiscal com uma mudança de congelamento aplicada (`delta` em bps por área: + congela mais,
+ * − descongela): a fatia de cada área vezes (10000 − delta). As fatias deixam de somar 10000, mas o
+ * I só usa a razão entre antes (o estado da lei) e depois, então a mudança de cada área é −delta
+ * sobre o gasto da lei, nos dois sentidos. Os impostos não mudam.
  */
-export function withFreeze(state: FiscalState, freeze: FreezeBps): FiscalState {
+export function withFreeze(state: FiscalState, delta: FreezeBps): FiscalState {
   const shares = { ...state.shares_bps };
-  for (const a of AREAS) shares[a] = state.shares_bps[a] * (10_000 - freeze[a]);
+  for (const a of AREAS) shares[a] = state.shares_bps[a] * (10_000 - delta[a]);
   return { ...state, shares_bps: shares };
 }
 
-/** O decreto de contingenciamento `id`: a linha fiscal vigente na semana dele, com o congelamento anterior e com o novo. */
+/** Dano (|I| dos `harm`) e compensação (I dos `benefit`) de contingenciamentos de uma pessoa. */
+export interface FreezeLedger {
+  harm: number;
+  compensated: number;
+}
+
+/**
+ * Quanto um contingenciamento ainda pode dar de impacto positivo à pessoa: o dano em confiança
+ * (|trust| de policy_harm × dano) menos o que já voltou (trust de policy_benefit × compensado),
+ * convertido em impacto de benefit, para baixo. Assim a confiança ganha nunca passa da perdida,
+ * mesmo congelando em passos e descongelando de uma vez, ou congelando abaixo do mínimo.
+ */
+export function freezeCompensationCap(l: FreezeLedger): number {
+  const lost = -POLICY_EFFECTS.policy_harm.trust * l.harm;
+  const back = POLICY_EFFECTS.policy_benefit.trust * l.compensated;
+  return Math.max(0, Math.floor((lost - back) / POLICY_EFFECTS.policy_benefit.trust));
+}
+
+async function freezeLedger(client: Pick<PoolClient, 'query'>): Promise<Map<string, FreezeLedger>> {
+  const { rows } = await client.query<{ subject_id: string; harm: string; compensated: string }>(
+    `SELECT subject_id,
+            coalesce(sum(-impact) FILTER (WHERE effect = 'harm'), 0) AS harm,
+            coalesce(sum(impact) FILTER (WHERE effect = 'benefit'), 0) AS compensated
+       FROM gov_policy_reactions WHERE cause LIKE 'freeze:%' GROUP BY subject_id`,
+  );
+  return new Map(rows.map((r) => [r.subject_id, { harm: Number(r.harm), compensated: Number(r.compensated) }]));
+}
+
+/** O decreto de contingenciamento `id`: a lei vigente na semana dele, antes e depois da mudança de congelamento. */
 async function freezeChange(client: Pick<PoolClient, 'query'>, id: number): Promise<{ before: FiscalState; after: FiscalState } | null> {
   const { rows } = await client.query<FiscalRow & { frozen: Record<string, unknown>; previous: Record<string, unknown> | null }>(
     `SELECT f.id, f.income_tax_bps, f.consumption_tax_bps, f.spending_weekly_cents, f.shares_bps, z.frozen_bps AS frozen,
@@ -182,7 +227,11 @@ async function freezeChange(client: Pick<PoolClient, 'query'>, id: number): Prom
   const r = rows[0];
   if (!r) return null;
   const base = stateOf(r);
-  return { before: withFreeze(base, freezeOf(r.previous)), after: withFreeze(base, freezeOf(r.frozen)) };
+  const prev = freezeOf(r.previous);
+  const next = freezeOf(r.frozen);
+  const delta = Object.fromEntries(AREAS.map((a) => [a, next[a] - prev[a]])) as FreezeBps;
+  // As duas pontas na mesma escala (fatia × 10000): o antes é a lei, sem mudança.
+  return { before: withFreeze(base, NO_FREEZE), after: withFreeze(base, delta) };
 }
 
 /** O projeto vetado contra a linha fiscal vigente no veto (a de maior id gravada até ele). */
