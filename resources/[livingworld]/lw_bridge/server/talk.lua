@@ -5,7 +5,7 @@
 -- comando npc.say: legenda nativa (client/talk.lua) com a boca e os gestos do ped pelo mesmo tempo da legenda,
 -- fala a fala, na fila do cliente; rosto, olhar e virada pelo tom (server/expression.lua -> state bag ->
 -- client/expression.lua). A fala ambiente em inglês é só uma dica opcional (convar lw_talk_ambient_speech,
--- padrão 0). Sem áudio (TTS: backlog).
+-- padrão 0). Com a voz no jogo ligada (server/voice.lua, capacidade voice), a fala vai com o áudio do NPC.
 -- Ritmo: o relógio é o da fila do cliente. Um diálogo de várias linhas é enviado de uma vez, em ordem (um
 -- talk:say por linha, sem SetTimeout no servidor); o cliente toca uma por vez com pausa entre elas.
 -- A lógica fica em modules/talk/*.lua; aqui só natives e net events.
@@ -23,7 +23,8 @@ local M = {}
 local SESSION_TTL_MS = 60000
 local MIN_RATE_MS = 500
 
----@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), directory: table, get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, npcs: fun(): table[], ped_net_of: fun(citizen_id: string): integer? }
+---@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), directory: table, get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, npcs: fun(): table[], ped_net_of: fun(citizen_id: string): integer?, deliver?: fun(src: integer, data: table, speaker: table, text: string) }
+---@return { speak: fun(src: integer, text: string, cam: table?): boolean }
 function M.start(deps)
     local enabled = GetConvarInt('lw_talk_enabled', 0) == 1
     local range_m = tonumber(GetConvar('lw_talk_range_m', tostring(Talk.DEFAULT_RANGE_M))) or Talk.DEFAULT_RANGE_M
@@ -52,14 +53,20 @@ function M.start(deps)
             talking = true,
             captioned = 'target',
         }) or false
-        TriggerClientEvent('lw_bridge:talk:say', src, {
+        local data = {
             ped_net_id = ped_net,
             name = name,
             parts = plan.parts,
             speech = plan.speech,
             tone = say.tone,
             expressed = expressed,
-        })
+        }
+        -- Voz no jogo: a entrega pede o áudio ao motor antes (sem bloquear o comando); sem ela, só legenda.
+        if deps.deliver then
+            deps.deliver(src, data, { citizen_id = say.npc_citizen_id, name = name }, say.text)
+        else
+            TriggerClientEvent('lw_bridge:talk:say', src, data)
+        end
         return 'ok', nil, { shown = true, spoke = ped_net ~= nil }
     end)
 
@@ -116,6 +123,19 @@ function M.start(deps)
         TriggerClientEvent('lw_bridge:talk:prompt', src, token, target.entry and target.entry.display_name or nil)
     end)
 
+    ---Envia o que o jogador disse ao NPC (no mesmo pipeline do SMS).
+    local function send_to(src, target, text)
+        local okp, player = pcall(function() return exports.qbx_core:GetPlayer(src) end)
+        local id = okp and Qbox.identity(player) or nil
+        local payload, reason = Talk.message_event(id, target, text)
+        if not payload then
+            deps.log('warn', 'conversa presencial descartada: ' .. tostring(reason))
+            return false
+        end
+        deps.emit('phone.message.inbound', payload)
+        return true
+    end
+
     -- Passo 2: o texto digitado. Reconfere o token e o alcance.
     RegisterNetEvent('lw_bridge:talk:say', function(token, text)
         local src = source
@@ -136,14 +156,7 @@ function M.start(deps)
             notify(src, 'Você se afastou, a conversa não foi enviada.')
             return
         end
-        local okp, player = pcall(function() return exports.qbx_core:GetPlayer(src) end)
-        local id = okp and Qbox.identity(player) or nil
-        local payload, reason = Talk.message_event(id, target, text)
-        if not payload then
-            deps.log('warn', 'conversa presencial descartada: ' .. tostring(reason))
-            return
-        end
-        deps.emit('phone.message.inbound', payload)
+        send_to(src, target, text)
     end)
 
     AddEventHandler('playerDropped', function()
@@ -154,6 +167,20 @@ function M.start(deps)
     end)
 
     deps.log('info', ('conversa presencial: %s (alcance %.1f m, intervalo %d ms)'):format(enabled and 'ligada' or 'desligada', range_m, rate_ms))
+
+    return {
+        ---Fala do jogador pelo microfone (server/voice.lua): o servidor escolhe o NPC como no /falar
+        ---(alcance, câmera para desempatar) e manda o texto no mesmo pipeline. false = ninguém ouviu.
+        speak = function(src, text, cam)
+            if not enabled or not deps.get_citizenid(src) then return false end
+            local target = target_for(src, range_m, cam)
+            if not target then
+                notify(src, 'Não tem ninguém por perto para ouvir.')
+                return false
+            end
+            return send_to(src, target, text)
+        end,
+    }
 end
 
 return M

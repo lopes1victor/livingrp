@@ -6,10 +6,14 @@
 --    client/expression.lua). A fala ambiente em inglês (PlayPedAmbientSpeechNative, escolhida pelo tom) é só
 --    uma dica vocal no início, e só com a convar lw_talk_ambient_speech 1 (padrão 0). Rosto, olhar e virada
 --    vêm do state bag (client/expression.lua).
+-- Voz no jogo (capacidade voice): a fala pode vir com o áudio do NPC (data.audio); a legenda e a boca
+-- passam a durar o áudio, que toca posicionado no ped (client/voice.lua -> recurso lw_voice).
 -- O cliente nunca diz quem é o NPC nem quem fala: o servidor resolve. Ele só manda para onde a câmera
 -- aponta (x, y), que o servidor usa para desempatar entre os NPCs que ele mesmo achou no alcance.
 
 local Expression = require 'modules.talk.expression'
+local Voice = require 'modules.voice.voice'
+local Scene = require 'modules.voice.scene'
 
 -- Igual ao alcance do state bag (client/expression.lua): o ped que recebe o rosto também recebe a boca.
 local SPEECH_RANGE_M = 60.0
@@ -59,9 +63,17 @@ local function play(data)
             ped = nil
         end
     end
+    -- Fala de um NPC da cena sem ped em rede (ex.: a confirmação de uma escolha por voz).
+    if not ped then
+        local local_ped = Scene.ped_for(data.name)
+        if local_ped and DoesEntityExist(local_ped) then ped = local_ped end
+    end
+    -- O áudio começa junto com a primeira parte da legenda.
+    if type(data.audio) == 'table' then TriggerEvent('lw_bridge:voice:play', data.audio, ped) end
     -- Começa junto com a primeira parte da legenda e dura a soma das partes.
+    -- Com áudio, sem a dica ambiente em inglês por cima da voz.
     if ped then TriggerEvent('lw_bridge:expr:speak', ped, Expression.parts_ms(data.parts), {
-            speech = data.speech, tone = data.tone, mood = data.mood, context = data.context,
+            speech = type(data.audio) ~= 'table' and data.speech or nil, tone = data.tone, mood = data.mood, context = data.context,
         }) end
     for _, part in ipairs(data.parts) do
         if type(part) == 'table' and type(part.text) == 'string' then
@@ -89,6 +101,10 @@ end
 RegisterNetEvent('lw_bridge:talk:say', function(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end
     -- O nome de quem fala já vem prefixado em cada parte pelo servidor ("Carlos: ...").
+    -- Com áudio, as partes duram o áudio (a boca e a legenda terminam junto com a voz).
+    if type(data.audio) == 'table' and math.tointeger(data.audio.ms) then
+        data.parts = Voice.scale_parts(data.parts, data.audio.ms)
+    end
     if not queue:push(data, GetGameTimer(), Expression.parts_ms(data.parts) + Expression.LINE_GAP_MS) then return end -- fila cheia: a fala nova cai
     pump()
 end)

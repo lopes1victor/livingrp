@@ -35,6 +35,8 @@ client_scripts {
     'client/talk.lua',
     -- Relógio do jogo = hora virtual do motor (opt-in: lw_sync_game_clock 1).
     'client/clock.lua',
+    -- Voz no jogo (capacidade voice): áudio posicional da fala do NPC e microfone (NUI no recurso lw_voice).
+    'client/voice.lua',
 }
 
 -- Tela do painel do governador: HTML/CSS/JS puros, sem CDN nem build.
@@ -52,4 +54,6 @@ files {
     'html/index.html',
     'html/style.css',
     'html/app.js',
+    'modules/voice/voice.lua', -- voz no jogo (client/talk.lua, client/voice.lua)
+    'modules/voice/scene.lua', -- escolha aberta e NPC que confirma por voz (client/voice.lua, client/talk.lua)
 }
