@@ -212,7 +212,15 @@ local function watch_points(entry, snap)
         ped_c = { x = c.x, y = c.y, z = c.z }
         in_main = Spawn.exists(entry.veh) and GetVehiclePedIsIn(entry.ped, false) == entry.veh
     end
-    return Vanish.points(snap and snap.coords or nil, ped_c, in_main)
+    local points = Vanish.points(snap and snap.coords or nil, ped_c, in_main)
+    -- ocupantes fora do carro (desceram) também precisam estar fora da vista
+    for _, c in ipairs(entry.crew or {}) do
+        if Spawn.exists(c.ped) and GetVehiclePedIsIn(c.ped, false) ~= entry.veh then
+            local cc = GetEntityCoords(c.ped)
+            points[#points + 1] = { x = cc.x, y = cc.y, z = cc.z }
+        end
+    end
+    return points
 end
 
 local function owners_of(entry)
@@ -225,6 +233,17 @@ end
 ---------------------------------------------------------------------------
 -- npc.materialize
 ---------------------------------------------------------------------------
+local visible_to_someone, nobody_near -- definidos adiante (npc.dematerialize)
+
+local function crew_nets(crew)
+    if not crew or #crew == 0 then return nil end
+    local out = {}
+    for _, c in ipairs(crew) do
+        if Spawn.exists(c.ped) then out[#out + 1] = NetworkGetNetworkIdFromEntity(c.ped) end
+    end
+    return out
+end
+
 local function run_materialize(entry, job, p)
     local function abort(status, detail, data)
         if stale(job) then return end
@@ -257,6 +276,55 @@ local function run_materialize(entry, job, p)
     local bucket = GetPlayerRoutingBucket(src)
     local me = player_coords(src)
     if not me then return abort('failed', 'player_unreachable') end
+
+    -- Segurança que nasce sentado no carro de outro NPC (board_citizen_id: o banco do passageiro do
+    -- carro oficial). Sem ponto de spawn: nasce dentro do carro, só com o carro fora da vista de todos.
+    if p.board_citizen_id then
+        local host = entries[p.board_citizen_id]
+        if not (host and host.has_vehicle and Spawn.exists(host.veh) and Fsm.has_entity(host.state)) then
+            return abort('rejected', 'board_not_materialized')
+        end
+        local t0 = GetGameTimer()
+        while true do
+            if stale(job) then return release_if_orphan() end
+            if not Spawn.exists(host.veh) then return abort('rejected', 'board_not_materialized') end
+            if not IsVehicleSeatFree(host.veh, p.board_seat) then return abort('failed', 'board_seat_taken') end
+            local hc = GetEntityCoords(host.veh)
+            local at = { x = hc.x, y = hc.y, z = hc.z }
+            if nobody_near({ bucket = bucket }, at) and not visible_to_someone({ bucket = bucket }, at) then break end
+            if GetGameTimer() - t0 >= 15000 then return abort('failed', 'board_visible') end
+            Wait(500)
+        end
+        local hc = GetEntityCoords(host.veh)
+        local ents, err = Spawn.create({
+            citizen_id = entry.citizen_id, task_id = entry.task_id, command_id = job.cmd_id,
+            ped_model = p.ped_model, board = { veh = host.veh, seat = p.board_seat },
+            coords = { x = hc.x, y = hc.y, z = hc.z }, heading = GetEntityHeading(host.veh), bucket = bucket,
+            alive = function() return not stale(job) and not deadline_passed(job) end,
+        })
+        if stale(job) then
+            if ents then Spawn.delete(ents.ped) end
+            return release_if_orphan()
+        end
+        if not ents then
+            return abort('failed', (err == 'cancelled' and deadline_passed(job)) and 'deadline' or (err or 'spawn_error'))
+        end
+        entry.ped, entry.veh, entry.has_vehicle, entry.bucket = ents.ped, nil, false, bucket
+        entry.board_of = p.board_citizen_id
+        set_drive(entry, { op = 'hold' }) -- perfil do NPC da ponte, sentado no carro do outro
+        entry.last_coords, entry.last_heading = { x = hc.x, y = hc.y, z = hc.z }, GetEntityHeading(host.veh)
+        entry.health = Health.new({ orphan_grace_ms = cfg.orphan_grace_ms, idle_ttl_ms = cfg.idle_ttl_ms }, GetGameTimer())
+        registry:put(entry.citizen_id, {
+            task_id = entry.task_id, command_id = job.cmd_id, coords = entry.last_coords, heading = entry.last_heading,
+            ped_net = NetworkGetNetworkIdFromEntity(ents.ped),
+        })
+        apply_event(entry, 'spawned')
+        return finish(entry, job, 'ok', nil, {
+            ped_net_id = NetworkGetNetworkIdFromEntity(ents.ped),
+            coords = { x = geo.round(hc.x), y = geo.round(hc.y), z = geo.round(hc.z) },
+            heading = geo.round(entry.last_heading, 1), seat = p.board_seat,
+        })
+    end
     -- Âncora fora da faixa de spawn (bug 16): colada no jogador ou longe demais -> empurra para
     -- dentro da faixa, ao longo da reta jogador -> âncora (o motor também faz isto).
     local anchor = SpawnPick.push_anchor(p.anchor, me, cfg.min_spawn_m + 30.0, cfg.max_spawn_m - 30.0)
@@ -301,12 +369,12 @@ local function run_materialize(entry, job, p)
 
     local ents, err = Spawn.create({
         citizen_id = entry.citizen_id, task_id = entry.task_id, command_id = job.cmd_id,
-        ped_model = p.ped_model, vehicle = p.vehicle, vehicle_type = vehicle_type,
+        ped_model = p.ped_model, vehicle = p.vehicle, vehicle_type = vehicle_type, crew = p.crew,
         coords = chosen.coords, heading = chosen.heading, bucket = bucket,
         alive = function() return not stale(job) and not deadline_passed(job) end,
     })
     if stale(job) then
-        if ents then Spawn.delete(ents.ped, ents.veh) end
+        if ents then Spawn.delete(ents.ped, ents.veh, ents.crew) end
         return release_if_orphan()
     end
     if not ents then
@@ -314,6 +382,7 @@ local function run_materialize(entry, job, p)
     end
 
     entry.ped, entry.veh, entry.has_vehicle, entry.bucket = ents.ped, ents.veh, ents.veh ~= nil, bucket
+    entry.crew = ents.crew
     entry.last_coords, entry.last_heading = chosen.coords, chosen.heading
     entry.health = Health.new({ orphan_grace_ms = cfg.orphan_grace_ms, idle_ttl_ms = cfg.idle_ttl_ms }, GetGameTimer())
     local st = Style.resolve('normal')
@@ -324,6 +393,7 @@ local function run_materialize(entry, job, p)
         -- net ids: no start só são apagadas entidades marcadas cujo net id esteja aqui
         ped_net = NetworkGetNetworkIdFromEntity(ents.ped),
         veh_net = ents.veh and NetworkGetNetworkIdFromEntity(ents.veh) or nil,
+        crew_nets = crew_nets(ents.crew),
     })
     apply_event(entry, 'spawned')
     finish(entry, job, 'ok', nil, {
@@ -333,6 +403,7 @@ local function run_materialize(entry, job, p)
         heading = geo.round(chosen.heading, 1),
         snapped_m = chosen.snapped_m,
         spawn_attempts = tries,
+        crew = (ents.crew and #ents.crew > 0) and #ents.crew or nil,
     })
     log('info', ('%s materializado a %.0fm do jogador (desvio da âncora %.0fm)')
         :format(entry.citizen_id, chosen.dist_player_m, chosen.snapped_m))
@@ -364,7 +435,7 @@ local function run_stop(entry, job, p) return Police.run_stop(C, entry, job, p) 
 ---------------------------------------------------------------------------
 -- npc.dematerialize (when_hidden | now) e despawn interno (safety_ttl)
 ---------------------------------------------------------------------------
-local function visible_to_someone(entry, coords)
+function visible_to_someone(entry, coords)
     local bucket = entry.bucket or 0
     for _, pl in ipairs(players_in_bucket(bucket)) do
         if geo.dist(pl.coords, coords) <= SCOPE_M then
@@ -375,7 +446,7 @@ local function visible_to_someone(entry, coords)
     return false
 end
 
-local function nobody_near(entry, coords)
+function nobody_near(entry, coords)
     for _, pl in ipairs(players_in_bucket(entry.bucket or 0)) do
         if geo.dist(pl.coords, coords) < cfg.min_spawn_m then return false end
     end
@@ -432,7 +503,7 @@ local function run_dematerialize(entry, job, p)
         if delete then
             if snap then entry.last_coords, entry.last_heading = snap.coords, snap.heading end
             entry.deleting = true
-            Spawn.delete(entry.ped, entry.veh)
+            Spawn.delete(entry.ped, entry.veh, entry.crew)
             apply_event(entry, 'deleted', detail)
             drop_entry(entry)
             local c = entry.last_coords or { x = 0.0, y = 0.0, z = 0.0 }
@@ -570,7 +641,7 @@ local function make_handler(cmd_type)
             if not ok then
                 log('error', ('%s %s falhou: %s'):format(cmd_type, cmd.id, tostring(e)))
                 -- SPAWNING sem zumbi nem entidade largada; failed bridge_internal_error com data.error
-                RunError.handle(entry, job, e, { delete = Spawn.delete, drop_entry = drop_entry, finish = finish })
+                RunError.handle(entry, job, e, { delete = function(ped, veh) Spawn.delete(ped, veh, entry.crew) end, drop_entry = drop_entry, finish = finish })
             end
         end)
         return nil -- resultado vem por complete()
@@ -726,6 +797,16 @@ C = {
     client_call = client_call, nobody_near = nobody_near, visible_to_someone = visible_to_someone,
     get_source = function(cid) return deps.get_source(cid) end,
     entry_of = function(cid) return entries[cid] end,
+    -- comboio do governador: carros de escolta em escorting presos a este líder (com carro no mundo)
+    convoy_of = function(leader_cid)
+        local out = {}
+        for _, e in pairs(entries) do
+            if e.convoy and e.convoy.leader == leader_cid and e.state == Fsm.S.ESCORTING and e.has_vehicle and Spawn.exists(e.veh) then
+                out[#out + 1] = e
+            end
+        end
+        return out
+    end,
     -- nome do NPC no diretório (legenda do segurança, Task E); nil sem diretório
     name_of = function(cid) return deps.name_of and deps.name_of(cid) or nil end,
     log = function(level, msg) log(level, msg) end,
@@ -817,7 +898,7 @@ function M.start(d)
     -- avisar o motor (bridge_restart).
     AddEventHandler('onResourceStop', function(res)
         if res ~= GetCurrentResourceName() then return end
-        for _, entry in pairs(entries) do Spawn.delete(entry.ped, entry.veh) end
+        for _, entry in pairs(entries) do Spawn.delete(entry.ped, entry.veh, entry.crew) end
     end)
 end
 

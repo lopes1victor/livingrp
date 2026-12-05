@@ -240,7 +240,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   let escort: GovEscort | undefined;
   if (escortOn) {
     const guardsOn = config.LW_GOV_GUARDS_ENABLED;
-    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density, guards: guardsOn });
+    escort = new GovEscort({ clock, logger, capabilities: config.LW_BRIDGE_CAPABILITIES, density: taskEngine.density, guards: guardsOn, formation: config.LW_GOV_CONVOY_FORMATION_ENABLED });
     escort.register({ ticks: tickRegistry, outbox, tasks: taskEngine });
     if (!(await ensureEscortSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID()))) {
       logger.warn({ alert: 'gov.escort_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'escolta: ponte sem a capacidade escort, comitiva sem carros');

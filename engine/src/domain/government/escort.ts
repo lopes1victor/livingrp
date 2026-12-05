@@ -8,7 +8,8 @@ import type { AdmitRequest, AdmitResult, AmbientOccupant, PhysicalAmbient, Physi
 import type { Xyz } from '../citizens/index.js';
 import { stableUuid } from '../population/random.js';
 import { securityBudget } from './security-budget.js';
-import { GOVERNOR_OFFICE, GUARD_PED_MODEL } from './staff.js';
+import { ESCORT_POLICE_PED_MODEL, GOVERNOR_OFFICE, GUARD_PED_MODEL } from './staff.js';
+import { CREW_SEATS, formationAnchor, formationSlots, kindOfSlot, positionOf, RIDER_SEAT, SPAWN_OFFSET_M, type MemberKind } from './formation.js';
 import { isGuardTemperament, principalLabelFor, type ReplyVoice } from '../agent/reply/voice.js';
 
 type Db = Pool | PoolClient;
@@ -54,6 +55,15 @@ type Db = Pool | PoolClient;
  * Um pedido novo durante o dissolving abre outra comitiva (o índice de "uma por líder" só olha
  * planned/forming/following).
  *
+ * Comboio em formação (fase B, LW_GOV_CONVOY_FORMATION_ENABLED; regras em ./formation.ts): a
+ * comitiva ganha a viatura da PM à frente (giroflex ligado, sirene muda) e o segurança no banco do
+ * passageiro do carro oficial, que vão mesmo sem verba para SUVs; com 2 SUVs, uma vai à frente do
+ * carro oficial e a outra atrás; com 1, atrás. Cada carro nasce com os ocupantes sentados
+ * (motorcade_crew → npc.materialize `crew`) em fila com o carro oficial; quem vai à frente recebe o
+ * npc.escort_follow `ahead` (vai para onde o líder vai, mantendo o vão) e o de trás segue o líder.
+ * O segurança do carro oficial nasce dentro dele (`board_citizen_id`) e não tem follow: sai do
+ * mundo quando o carro oficial sai (reagrupa) e na dissolução, como os outros.
+ *
  * Os comandos dos carros usam o id do membro como task_id e NÃO preenchem bridge_commands.task_id:
  * o motor de tarefas não os vê (e o npc.entity.state deles não vira task.signal_ignored, por
  * registerSignalOwner). O resultado é casado pela chave do comando (motorcade_members.cmd_key);
@@ -68,6 +78,8 @@ type Db = Pool | PoolClient;
 export const ESCORT_CAPABILITY = 'escort';
 /** Task E: seguranças a pé ao lado do governador (protect_citizenid no npc.escort_follow). */
 export const GUARDS_CAPABILITY = 'guards';
+/** Capacidade da ponte do comboio em formação (position/lights no follow, crew/board no materialize). */
+export const CONVOY_CAPABILITY = 'convoy';
 /** Comitivas que acompanham uma cadeia (uma por líder). */
 export const ESCORT_ACTIVE = ['planned', 'forming', 'following'] as const;
 /** Comitivas que o tick ainda avança (as ativas e a que está sumindo). */
@@ -109,6 +121,8 @@ export const ESCORT_REJOIN_MAX = 8;
 const REJOIN_DETAILS = new Set(['leader_gone', 'leader_not_materialized', 'escort_lost']);
 /** Fins de líder sumido: com o motorista ainda no jogo, o follow é reenviado antes de reagrupar. */
 const LEADER_MISSING = new Set(['leader_gone', 'leader_not_materialized']);
+/** Segurança do carro oficial que não pôde nascer dentro dele agora (carro à vista, ainda não no mundo): tenta de novo. */
+const BOARD_RETRY = new Set(['board_visible', 'board_not_materialized', 'board_seat_taken']);
 const CITIZENID_RE = /^[A-Za-z0-9]{1,32}$/;
 /** Como a equipe chama o principal (rótulo da resposta e das tarefas do motorista). */
 const PRINCIPAL_LABEL: Record<string, string> = { [GOVERNOR_OFFICE]: 'governador' };
@@ -156,8 +170,9 @@ interface MemberRow {
   id: string;
   motorcade_id: string;
   slot: number;
+  kind: MemberKind;
   citizen_id: string;
-  vehicle_id: string;
+  vehicle_id: string | null;
   status: string;
   cmd_key: string | null;
   step: number;
@@ -169,7 +184,7 @@ interface MemberRow {
 }
 
 const MOTORCADE_COLS = 'id, principal_office, leader_citizen_id, requester_citizen_id, chain_task_ids, rules_id, cars, state';
-const MEMBER_COLS = `id, motorcade_id, slot, citizen_id, vehicle_id, status, cmd_key, step, last_detail,
+const MEMBER_COLS = `id, motorcade_id, slot, kind, citizen_id, vehicle_id, status, cmd_key, step, last_detail,
                      coalesce(retry_at > now(), false) AS waiting, released_at IS NOT NULL AS released`;
 
 export interface GovEscortDeps {
@@ -184,16 +199,21 @@ export interface GovEscortDeps {
   guards?: boolean;
   /** Teto físico por região do motor (TaskEngine.density). Sem ele, materializa direto (testes). */
   density?: { admit(client: PoolClient, req: AdmitRequest, causedBy: string): Promise<AdmitResult> };
+  /** LW_GOV_CONVOY_FORMATION_ENABLED (fase B): viatura, SUVs à frente e atrás, ocupantes, segurança no oficial. */
+  formation?: boolean;
 }
 
 export class GovEscort implements TurnDelegation {
   private readonly supported: boolean;
   /** Seguranças a pé: flag ligada e a ponte com `guards`. */
   private readonly onFoot: boolean;
+  /** Comboio em formação (fase B). */
+  private readonly formation: boolean;
 
   constructor(private readonly deps: GovEscortDeps) {
     this.supported = deps.capabilities.includes(ESCORT_CAPABILITY);
     this.onFoot = deps.guards === true && deps.capabilities.includes(GUARDS_CAPABILITY);
+    this.formation = deps.formation === true && this.supported && deps.capabilities.includes(CONVOY_CAPABILITY);
   }
 
   // -------------------------------------------------------------------------
@@ -324,7 +344,9 @@ export class GovEscort implements TurnDelegation {
         if (cars === 0) reason = 'no_guards';
       }
     }
-    const state = cars > 0 ? 'planned' : 'cancelled';
+    // Formação: a viatura e o segurança do carro oficial vão mesmo sem verba para SUVs.
+    const extras = this.formation && this.supported ? await this.formationExtras(client, office) : 0;
+    const state = cars + extras > 0 ? 'planned' : 'cancelled';
     // Task E: pedido feito a um segurança: a comitiva fica no nome do chefe do cargo.
     const chiefId =
       staff.role === 'chefe_seguranca'
@@ -340,10 +362,10 @@ export class GovEscort implements TurnDelegation {
                                week, rules_id, budget_cents, cars, state, end_reason, caused_by, created_virtual, ended_virtual)
        VALUES ($1, $2, $3, $4, $5, $6, $7::uuid[], $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
       [id, office, plan.executorId, plan.requesterId, chiefId, plan.decisionId, moves, budget.week, rule.id, budget.weekly_cents,
-        cars, state, reason, plan.causedBy, plan.at, state === 'cancelled' ? plan.at : null],
+        cars, state, state === 'cancelled' ? reason : null, plan.causedBy, plan.at, state === 'cancelled' ? plan.at : null],
     );
     await this.transition(client, id, null, null, state, reason ?? `cars:${cars}`, plan.causedBy, plan.at);
-    if (cars === 0) {
+    if (cars + extras === 0) {
       this.deps.logger.info({ motorcade_id: id, reason, budget }, 'escolta: comitiva sem carros');
       return;
     }
@@ -412,7 +434,7 @@ export class GovEscort implements TurnDelegation {
     let state = m.state;
 
     // Segurança que estava saindo de outra comitiva (ou ficou livre depois) entra agora.
-    if (sessionAlive && members.length < m.cars && (ESCORT_ACTIVE as readonly string[]).includes(state)) {
+    if (sessionAlive && this.missingSlots(m, members).length > 0 && (ESCORT_ACTIVE as readonly string[]).includes(state)) {
       await this.allocate(client, m, members, causedBy, vt);
     }
 
@@ -450,6 +472,31 @@ export class GovEscort implements TurnDelegation {
             if (mem.waiting || !leaderUp) continue;
             spawn = spawn === undefined ? await this.spawnContext(client, m, leader) : spawn;
             if (spawn) await this.materialize(client, m.id, mem, spawn, enqueue, causedBy, vt);
+          } else if (mem.status === 'materialized' && mem.kind === 'rider') {
+            // Segurança no banco do passageiro do carro oficial: sem follow, vai com o carro. O carro
+            // oficial saiu do mundo (viagem abstrata): sai também e volta quando o carro voltar.
+            if (!leaderUp) await this.dematerialize(client, m.id, mem, enqueue, causedBy, vt, REGROUP);
+            else if (state === 'forming') state = await this.setState(client, m.id, state, 'following', null, causedBy, vt);
+          } else if (mem.status === 'materialized' && this.formation) {
+            // Formação: quem vai à frente (viatura, SUV da frente) recebe o follow `ahead`; a SUV de trás
+            // segue o líder. Todos presos ao líder (o carro oficial), sem esperar uns pelos outros.
+            const pos = positionOf(mem.slot);
+            const payload: CommandPayload<'npc.escort_follow'> = {
+              citizen_id: mem.citizen_id,
+              task_id: mem.id,
+              leader_citizen_id: m.leader_citizen_id,
+              follow_citizen_id: m.leader_citizen_id,
+              distance_m: pos.gap ?? rule.follow_distance_m,
+              timeout_s: ESCORT_FOLLOW_TIMEOUT_S,
+              position: pos.position,
+            };
+            if (mem.kind === 'police') payload.lights = true;
+            if (this.onFoot && mem.kind === 'suv') {
+              const protect = await this.protectCitizenid(client, m);
+              if (protect) payload.protect_citizenid = protect;
+            }
+            await this.send(client, m.id, mem, 'follow_sent', { type: 'npc.escort_follow', payload, causedBy: `motorcade:${m.id}` }, enqueue, causedBy, vt);
+            if (state === 'forming') state = await this.setState(client, m.id, state, 'following', null, causedBy, vt);
           } else if (mem.status === 'materialized') {
             // Comboio: o 1º segue o líder; o 2º segue o 1º enquanto ele existe. Com o 1º ainda nascendo,
             // o 2º espera o resultado dele (que avança a comitiva na hora) para não furar a fila.
@@ -561,7 +608,7 @@ export class GovEscort implements TurnDelegation {
     switch (ctx.command.type) {
       case 'npc.materialize':
         if (mem.status !== 'materialize_sent') return;
-        if (status === 'rejected' && detail === 'capacity') {
+        if ((status === 'rejected' && detail === 'capacity') || BOARD_RETRY.has(detail ?? '')) {
           // Teto global da ponte (rede de segurança): o carro espera e tenta de novo, sem sair da comitiva.
           await this.setMember(ctx.client, m.id, mem, 'pending', null, 'bridge_capacity', cause, vt);
           await ctx.client.query(`UPDATE motorcade_members SET retry_at = now() + make_interval(secs => $2) WHERE id = $1`, [mem.id, ESCORT_CAPACITY_RETRY_S]);
@@ -688,6 +735,7 @@ export class GovEscort implements TurnDelegation {
     causedBy: string,
     vt: Date,
   ): Promise<void> {
+    if (this.formation) return this.allocateFormation(client, m, members, causedBy, vt);
     const want = m.cars - members.length;
     if (want <= 0) return;
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:escort:guards'))`);
@@ -711,6 +759,7 @@ export class GovEscort implements TurnDelegation {
         id: stableUuid(`motorcade:${m.id}:slot:${slot}`),
         motorcade_id: m.id,
         slot,
+        kind: 'suv',
         citizen_id: g.citizen_id,
         vehicle_id: g.vehicle_id,
         status: 'pending',
@@ -727,6 +776,101 @@ export class GovEscort implements TurnDelegation {
       await this.transition(client, m.id, row.id, null, 'pending', i === 0 && members.length > 0 ? 'joined_late' : null, causedBy, vt);
       members.push(row);
     }
+  }
+
+  /** Slots da formação que ainda não têm membro (sem formação: carros que faltam). */
+  private missingSlots(m: Pick<MotorcadeRow, 'cars'>, members: MemberRow[]): number[] {
+    if (!this.formation) return members.length < m.cars ? [members.length + 1] : [];
+    const have = new Set(members.map((x) => x.slot));
+    return formationSlots(m.cars).filter((s) => !have.has(s));
+  }
+
+  /** Quantos dos extras da formação (viatura, segurança no oficial) têm gente cadastrada. */
+  private async formationExtras(client: PoolClient, office: string): Promise<number> {
+    const r = await client.query<{ pm: boolean; rider: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM gov_staff s JOIN citizens c ON c.id = s.citizen_id AND c.status = 'alive'
+                       JOIN vehicles v ON v.owner_citizen_id = s.citizen_id AND v.state IN ('ok', 'damaged')
+                      WHERE s.principal_office = $1 AND s.role = 'policial_escolta' AND s.valid_to IS NULL) AS pm,
+              EXISTS (SELECT 1 FROM gov_staff s JOIN citizens c ON c.id = s.citizen_id AND c.status = 'alive'
+                      WHERE s.principal_office = $1 AND s.role = 'seguranca' AND s.valid_to IS NULL
+                        AND NOT EXISTS (SELECT 1 FROM vehicles v WHERE v.owner_citizen_id = s.citizen_id)) AS rider`,
+      [office],
+    );
+    const row = r.rows[0]!;
+    return (row.pm ? 1 : 0) + (row.rider ? 1 : 0);
+  }
+
+  /**
+   * Alocação da formação (sob a trava de alocação): para cada slot que falta, o motorista (com carro)
+   * e os ocupantes livres. Segurança ou PM em comitiva viva (como membro ou ocupante) não entra. Slot
+   * sem motorista livre fica para o próximo passo (entra quando alguém ficar livre).
+   */
+  private async allocateFormation(
+    client: PoolClient,
+    m: Pick<MotorcadeRow, 'id' | 'principal_office' | 'cars'>,
+    members: MemberRow[],
+    causedBy: string,
+    vt: Date,
+  ): Promise<void> {
+    const missing = this.missingSlots(m, members);
+    if (missing.length === 0) return;
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:escort:guards'))`);
+    const { rows } = await client.query<{ citizen_id: string; role: string; vehicle_id: string | null }>(
+      `SELECT s.citizen_id, s.role,
+              (SELECT v.id FROM vehicles v WHERE v.owner_citizen_id = s.citizen_id AND v.state IN ('ok', 'damaged')
+                ORDER BY v.created_at, v.id LIMIT 1) AS vehicle_id
+         FROM gov_staff s
+         JOIN citizens c ON c.id = s.citizen_id AND c.status = 'alive'
+        WHERE s.principal_office = $1 AND s.role IN ('seguranca', 'policial_escolta') AND s.valid_to IS NULL
+          AND NOT EXISTS (SELECT 1 FROM motorcade_members mm WHERE mm.citizen_id = s.citizen_id
+                            AND (mm.motorcade_id = $2 OR mm.status NOT IN ('gone', 'skipped', 'lost')))
+          AND NOT EXISTS (SELECT 1 FROM motorcade_crew cr JOIN motorcade_members mm ON mm.id = cr.member_id
+                           WHERE cr.citizen_id = s.citizen_id AND (mm.motorcade_id = $2 OR mm.status NOT IN ('gone', 'skipped', 'lost')))
+        ORDER BY s.slot, s.citizen_id`,
+      [m.principal_office, m.id],
+    );
+    // Quem tem carro dirige; quem não tem vai sentado (os PMs só na viatura).
+    const pool = {
+      guardDrivers: rows.filter((r) => r.role === 'seguranca' && r.vehicle_id),
+      guardSeats: rows.filter((r) => r.role === 'seguranca' && !r.vehicle_id),
+      pmDrivers: rows.filter((r) => r.role === 'policial_escolta' && r.vehicle_id),
+      pmSeats: rows.filter((r) => r.role === 'policial_escolta' && !r.vehicle_id),
+    };
+    for (const slot of missing) {
+      const kind = kindOfSlot(slot);
+      const driver = kind === 'police' ? pool.pmDrivers.shift() : kind === 'suv' ? pool.guardDrivers.shift() : pool.guardSeats.shift();
+      if (!driver) continue;
+      const seats = CREW_SEATS[kind];
+      const crew: Array<{ citizen_id: string; seat: number }> = [];
+      for (const seat of seats) {
+        const c = kind === 'police' ? pool.pmSeats.shift() : pool.guardSeats.shift();
+        if (c) crew.push({ citizen_id: c.citizen_id, seat });
+      }
+      const row: MemberRow = {
+        id: stableUuid(`motorcade:${m.id}:slot:${slot}`),
+        motorcade_id: m.id,
+        slot,
+        kind,
+        citizen_id: driver.citizen_id,
+        vehicle_id: kind === 'rider' ? null : driver.vehicle_id,
+        status: 'pending',
+        cmd_key: null,
+        step: 0,
+        last_detail: null,
+        waiting: false,
+        released: false,
+      };
+      await client.query(
+        `INSERT INTO motorcade_members (id, motorcade_id, slot, kind, citizen_id, vehicle_id, status) VALUES ($1, $2, $3, $4, $5, $6, 'pending')`,
+        [row.id, m.id, slot, kind, row.citizen_id, row.vehicle_id],
+      );
+      for (const c of crew) {
+        await client.query(`INSERT INTO motorcade_crew (member_id, citizen_id, seat) VALUES ($1, $2, $3)`, [row.id, c.citizen_id, c.seat]);
+      }
+      await this.transition(client, m.id, row.id, null, 'pending', `${kind}:crew:${crew.length}`, causedBy, vt);
+      members.push(row);
+    }
+    members.sort((a, b) => a.slot - b.slot);
   }
 
   /** citizenid do Qbox do solicitante: 'ok', ou o motivo para cancelar. */
@@ -765,7 +909,9 @@ export class GovEscort implements TurnDelegation {
   ): Promise<void> {
     // Atrás do líder, na fila: o 1º carro mais perto, o 2º atrás dele (a ponte procura o ponto
     // escondido mais perto desta âncora, fora da vista do jogador).
-    const anchor = escortSpawnAnchor(spawn.leader, spawn.heading, mem.slot);
+    const anchor = this.formation
+      ? formationAnchor(spawn.leader, spawn.heading, SPAWN_OFFSET_M[mem.slot] ?? 0)
+      : escortSpawnAnchor(spawn.leader, spawn.heading, mem.slot);
     if (this.deps.density) {
       const gate = await this.deps.density.admit(
         client,
@@ -783,20 +929,31 @@ export class GovEscort implements TurnDelegation {
         return;
       }
     }
-    const v = (await client.query<{ model: string; plate: string }>('SELECT model, plate FROM vehicles WHERE id = $1', [mem.vehicle_id])).rows[0];
-    if (!v) {
-      await this.setMember(client, motorcadeId, mem, 'skipped', null, 'vehicle_missing', causedBy, vt);
-      return;
-    }
+    const pedModel = mem.kind === 'police' ? ESCORT_POLICE_PED_MODEL : GUARD_PED_MODEL;
     const payload: CommandPayload<'npc.materialize'> = {
       citizen_id: mem.citizen_id,
       task_id: mem.id,
-      ped_model: GUARD_PED_MODEL,
+      ped_model: pedModel,
       relevant_citizenid: spawn.citizenid,
       coords: anchor,
       heading: spawn.heading ?? 0,
-      vehicle: { model: v.model, plate: v.plate },
     };
+    if (mem.kind === 'rider') {
+      // nasce sentado no carro oficial (a ponte só cria com ele fora da vista)
+      payload.board_citizen_id = (await client.query<{ l: string }>('SELECT leader_citizen_id AS l FROM motorcades WHERE id = $1', [motorcadeId])).rows[0]!.l;
+      payload.board_seat = RIDER_SEAT;
+    } else {
+      const v = (await client.query<{ model: string; plate: string }>('SELECT model, plate FROM vehicles WHERE id = $1', [mem.vehicle_id])).rows[0];
+      if (!v) {
+        await this.setMember(client, motorcadeId, mem, 'skipped', null, 'vehicle_missing', causedBy, vt);
+        return;
+      }
+      payload.vehicle = { model: v.model, plate: v.plate };
+      const crew = (
+        await client.query<{ citizen_id: string; seat: number }>('SELECT citizen_id, seat FROM motorcade_crew WHERE member_id = $1 ORDER BY seat', [mem.id])
+      ).rows;
+      if (crew.length > 0) payload.crew = crew.map((c) => ({ citizen_id: c.citizen_id, ped_model: pedModel, seat: c.seat }));
+    }
     await client.query('UPDATE motorcade_members SET anchor = $2::jsonb, retry_at = NULL WHERE id = $1', [mem.id, JSON.stringify(anchor)]);
     await this.send(client, motorcadeId, mem, 'materialize_sent', { type: 'npc.materialize', payload, causedBy: `motorcade:${motorcadeId}` }, enqueue, causedBy, vt);
   }

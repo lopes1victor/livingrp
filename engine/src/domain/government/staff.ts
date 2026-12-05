@@ -9,6 +9,9 @@ import type { GuardTemperament } from '../agent/reply/voice.js';
  * Equipe pessoal do governador (BACKLOG, Fase 5, Onda 1; F5-18 etapa 2): o chefe da segurança, que
  * atende o telefone e monta a comitiva, dois seguranças, que dirigem os carros de escolta, e o
  * motorista, que é o Carlos do slice (o fluxo de corrida dele não muda: o chefe só delega).
+ * Comboio em formação (fase B): mais cinco seguranças sem carro (slots 3 a 7: dois em cada SUV e
+ * um no banco do passageiro do carro oficial) e dois PMs fixos da escolta (`policial_escolta`: o
+ * sargento dirige a viatura, a cabo vai ao lado). O chefe continua no telefone, fora dos carros.
  *
  * Idempotente como o seed do Carlos: UUIDs fixos e ON CONFLICT DO NOTHING; rodar de novo não
  * duplica nem sobrescreve o que o mundo mudou. A regra da escolta (gov_escort_rules) ganha linha
@@ -27,7 +30,27 @@ export const STAFF_IDS = {
   chiefOccupation: '50000000-0000-4000-8000-000000000010',
   guard1Occupation: '50000000-0000-4000-8000-000000000011',
   guard2Occupation: '50000000-0000-4000-8000-000000000012',
+  // fase B: seguranças sem carro (ocupantes das SUVs e o do carro oficial) e os PMs da viatura
+  guard3: '10000000-0000-4000-8000-000000000013',
+  guard4: '10000000-0000-4000-8000-000000000014',
+  guard5: '10000000-0000-4000-8000-000000000015',
+  guard6: '10000000-0000-4000-8000-000000000016',
+  guard7: '10000000-0000-4000-8000-000000000017',
+  pm1: '10000000-0000-4000-8000-000000000018',
+  pm2: '10000000-0000-4000-8000-000000000019',
+  pm1Vehicle: '40000000-0000-4000-8000-000000000018',
+  guard3Occupation: '50000000-0000-4000-8000-000000000013',
+  guard4Occupation: '50000000-0000-4000-8000-000000000014',
+  guard5Occupation: '50000000-0000-4000-8000-000000000015',
+  guard6Occupation: '50000000-0000-4000-8000-000000000016',
+  guard7Occupation: '50000000-0000-4000-8000-000000000017',
+  pm1Occupation: '50000000-0000-4000-8000-000000000018',
+  pm2Occupation: '50000000-0000-4000-8000-000000000019',
 } as const;
+
+/** Viatura da PM no comboio: o mesmo modelo e o mesmo ped da patrulha (lista da ponte e do qbx). */
+export const ESCORT_POLICE_VEHICLE_MODEL = 'police';
+export const ESCORT_POLICE_PED_MODEL = 'csb_cop';
 
 /** Número npwd do chefe da segurança (faixa dos NPCs, CONTRACT §4). */
 export const CHIEF_PHONE = '5550100010';
@@ -81,10 +104,22 @@ interface StaffSeed {
   phone_number: string | null;
   occupation_id: string;
   title: string;
-  role: 'chefe_seguranca' | 'seguranca';
+  role: 'chefe_seguranca' | 'seguranca' | 'policial_escolta';
   slot: number;
-  vehicle?: { id: string; plate: string };
+  vehicle?: { id: string; plate: string; model?: string; color?: string };
 }
+
+const GUARD_CREW_TRAITS = (values: string[]): Traits => ({ tags: ['segurança', 'escolta do governador'], values });
+const PM_SCHEDULE = GUARD_SCHEDULE;
+
+/** Seguranças sem carro (fase B): slots 3 a 7. Nomes fora do elenco e da patrulha. */
+const CREW_SEED: Array<Pick<StaffSeed, 'id' | 'first_name' | 'last_name' | 'birth_date' | 'sex' | 'occupation_id'> & { values: string[] }> = [
+  { id: STAFF_IDS.guard3, first_name: 'Wagner', last_name: 'Brito', birth_date: '1985-02-14', sex: 'm', occupation_id: STAFF_IDS.guard3Occupation, values: ['lealdade'] },
+  { id: STAFF_IDS.guard4, first_name: 'Cíntia', last_name: 'Fontes', birth_date: '1993-07-08', sex: 'f', occupation_id: STAFF_IDS.guard4Occupation, values: ['atenção'] },
+  { id: STAFF_IDS.guard5, first_name: 'Fábio', last_name: 'Arruda', birth_date: '1989-10-21', sex: 'm', occupation_id: STAFF_IDS.guard5Occupation, values: ['disciplina'] },
+  { id: STAFF_IDS.guard6, first_name: 'Jéssica', last_name: 'Lacerda', birth_date: '1995-04-03', sex: 'f', occupation_id: STAFF_IDS.guard6Occupation, values: ['coragem'] },
+  { id: STAFF_IDS.guard7, first_name: 'Rogério', last_name: 'Dantas', birth_date: '1982-12-30', sex: 'm', occupation_id: STAFF_IDS.guard7Occupation, values: ['sigilo'] },
+];
 
 export const STAFF_SEED: StaffSeed[] = [
   {
@@ -136,6 +171,49 @@ export const STAFF_SEED: StaffSeed[] = [
     role: 'seguranca',
     slot: 2,
     vehicle: { id: STAFF_IDS.guard2Vehicle, plate: 'SEG 0002' },
+  },
+  ...CREW_SEED.map((g, i): StaffSeed => ({
+    id: g.id,
+    first_name: g.first_name,
+    last_name: g.last_name,
+    birth_date: g.birth_date,
+    sex: g.sex,
+    traits: GUARD_CREW_TRAITS(g.values),
+    schedule: GUARD_SCHEDULE,
+    phone_number: null,
+    occupation_id: g.occupation_id,
+    title: 'Segurança do governador',
+    role: 'seguranca',
+    slot: 3 + i,
+  })),
+  {
+    id: STAFF_IDS.pm1,
+    first_name: 'Edson',
+    last_name: 'Quintela',
+    birth_date: '1980-09-17',
+    sex: 'm',
+    traits: { tags: ['policial militar', 'sargento', 'escolta do governador'], values: ['ordem', 'disciplina'] },
+    schedule: PM_SCHEDULE,
+    phone_number: null,
+    occupation_id: STAFF_IDS.pm1Occupation,
+    title: 'Sargento da PM',
+    role: 'policial_escolta',
+    slot: 1,
+    vehicle: { id: STAFF_IDS.pm1Vehicle, plate: 'PM 0018', model: ESCORT_POLICE_VEHICLE_MODEL, color: 'branco' },
+  },
+  {
+    id: STAFF_IDS.pm2,
+    first_name: 'Tânia',
+    last_name: 'Mourão',
+    birth_date: '1991-01-25',
+    sex: 'f',
+    traits: { tags: ['policial militar', 'cabo', 'escolta do governador'], values: ['atenção'] },
+    schedule: PM_SCHEDULE,
+    phone_number: null,
+    occupation_id: STAFF_IDS.pm2Occupation,
+    title: 'Cabo da PM',
+    role: 'policial_escolta',
+    slot: 2,
   },
 ];
 
@@ -286,9 +364,9 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
       if (s.vehicle) {
         const v = await client.query(
           `INSERT INTO vehicles (id, owner_citizen_id, model, plate, color, state, logical_position, position_caused_by, position_updated_at)
-           VALUES ($1, $2, $3, $4, 'preto', 'ok', $5::jsonb, $6, clock_timestamp())
+           VALUES ($1, $2, $3, $4, $5, 'ok', $6::jsonb, $7, clock_timestamp())
            ON CONFLICT (id) DO NOTHING`,
-          [s.vehicle.id, s.id, GUARD_VEHICLE_MODEL, s.vehicle.plate, atCityHall, STAFF_CAUSE],
+          [s.vehicle.id, s.id, s.vehicle.model ?? GUARD_VEHICLE_MODEL, s.vehicle.plate, s.vehicle.color ?? 'preto', atCityHall, STAFF_CAUSE],
         );
         report.inserted.vehicles += v.rowCount ?? 0;
       }
