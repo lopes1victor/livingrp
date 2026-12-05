@@ -143,6 +143,13 @@ locais e não passam pelo orquestrador físico).
   `qbx_core:SetMetadata`. Depois disso o `qbx_spawn` volta a valer.
 - `/residencia` marca a casa no mapa; `/lwpos` copia `vec4(x, y, z, h)` da sua posição.
 
+## Atenção: prólogo "A Posse"
+
+O prólogo da história (`LW_STORY_PROLOGUE_ENABLED`, `client/story.lua`) também teleporta o personagem que vira governador
+no primeiro login. As duas coisas não se coordenam ainda: no primeiro login do governador, o que rodar por último
+vence a posição. Para testar a residência sem o prólogo, use `setr lw_story_skip_prologue 1`. Fazer o fim do prólogo
+terminar na porta da residência é uma etapa seguinte (não está nesta entrega).
+
 ## Calibrar as coordenadas `est`
 
 1. `setr lw_places_enabled 1`, reinicie a `lw_bridge` e entre como governador (ou `lw_places_force_governors`).
