@@ -519,6 +519,43 @@ describe('entrega, teto de execução e reconciliação (deadline = prazo para c
   });
 });
 
+describe('ctx.enqueueCommand nos handlers de resultado', () => {
+  it('grava no fim da transação, depois de todos os handlers; o de um handler que falhou cai', async () => {
+    const o = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });
+    const citizen = randomUUID();
+    const seen: number[] = [];
+    const visible = async (ctx: CommandResultContext) =>
+      Number(
+        (await ctx.client.query(`SELECT count(*)::int AS n FROM bridge_commands WHERE payload->>'citizen_id' = $1`, [citizen])).rows[0]
+          .n,
+      );
+    o.onResult('npc.dematerialize', 'primeiro', async (ctx) => {
+      ctx.enqueueCommand({ type: 'npc.dematerialize', payload: { citizen_id: citizen, task_id: randomUUID() }, causedBy: 'test:primeiro' });
+      seen.push(await visible(ctx));
+    });
+    o.onResult('npc.dematerialize', 'quebrado', async (ctx) => {
+      ctx.enqueueCommand({ type: 'npc.dematerialize', payload: { citizen_id: citizen, task_id: randomUUID() }, causedBy: 'test:quebrado' });
+      throw new Error('bug de domínio');
+    });
+    o.onResult('npc.dematerialize', 'segundo', async (ctx) => {
+      // a trava de seq ainda não foi pega: o comando do primeiro não existe no meio dos handlers
+      seen.push(await visible(ctx));
+    });
+    // payload inválido é recusado já no handler (o handler falha, nada é gravado por ele)
+    o.onResult('npc.dematerialize', 'invalido', async (ctx) => {
+      ctx.enqueueCommand({ type: 'npc.drive_to', payload: { citizen_id: citizen } as never, causedBy: 'test:invalido' });
+    });
+    const cmd = await o.enqueue(dematerialize());
+    const out = await o.report(cmd.id, { status: 'ok', data: {} });
+    expect(out).toMatchObject({ outcome: 'recorded', handlerError: expect.stringMatching(/quebrado: bug de domínio | invalido: /) });
+    expect(seen).toEqual([0, 0]);
+    const rows = (
+      await db.pool.query(`SELECT caused_by FROM bridge_commands WHERE payload->>'citizen_id' = $1 ORDER BY seq`, [citizen])
+    ).rows.map((r) => r.caused_by);
+    expect(rows).toEqual(['test:primeiro']);
+  });
+});
+
 describe('falha de handler de resultado não trava nada', () => {
   it('POST /result com handler que lança: grava o resultado, marca handler_error e responde 200 com aviso', async () => {
     const o = new CommandOutbox({ pool: db.pool, notifier, logger, graceMs: 0 });

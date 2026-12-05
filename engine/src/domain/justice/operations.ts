@@ -61,6 +61,22 @@ export interface JusticeOptions {
   /** Semente do mundo (LW_POP_SEED): entra na semente de cada tentativa. */
   worldSeed?: string;
   travel?: TravelParams;
+  /** Ganchos de outros domínios, na mesma transação (a agressão, ADR 0013 §5.4 e §6.4). */
+  hooks?: JusticeHooks;
+}
+
+/**
+ * Ganchos chamados dentro da transação da justiça, depois do efeito principal. Não decidem nada da
+ * justiça: só deixam outro domínio reagir ao fato (a prisão, a condenação).
+ */
+export interface JusticeHooks {
+  /** Depois da prisão gravada (o alvo já está travado FOR UPDATE). */
+  onArrest?: (client: PoolClient, e: { operation_id: string; target_citizen_id: string; at: Date; caused_by: string }) => Promise<void>;
+  /** Depois da condenação (`serving`), com a custódia travada. */
+  onSentence?: (
+    client: PoolClient,
+    e: { custody_id: string; citizen_id: string; legal_case_id: string | null; at: Date; caused_by: string },
+  ) => Promise<void>;
 }
 
 function rulesOf(o: JusticeOptions): JusticeRules {
@@ -675,6 +691,7 @@ export async function recordArrest(client: PoolClient, input: ArrestInput, opts:
     caused_by: input.caused_by,
     virtual_time: input.at.toISOString(),
   });
+  if (opts.hooks?.onArrest) await opts.hooks.onArrest(client, { operation_id: input.operation_id, target_citizen_id: target, at: input.at, caused_by: input.caused_by });
   await emitJusticeEvent(
     client,
     `arrested:${input.operation_id}`,
@@ -983,6 +1000,9 @@ export async function sentenceCustody(
     [c.id, days, end, cellId, facility, input.at, JSON.stringify({ sentence: { crime, score, priors_served: priors, sentence_days: days } }), version, input.caused_by],
   );
   await emitJusticeEvent(client, `custody_sentenced:${c.id}`, 'justice.custody_sentenced', { custody_id: c.id, sentence_days: days }, input.at, input.caused_by);
+  if (opts.hooks?.onSentence) {
+    await opts.hooks.onSentence(client, { custody_id: c.id, citizen_id: c.citizen_id, legal_case_id: c.legal_case_id, at: input.at, caused_by: input.caused_by });
+  }
   await settleCustody(client, c.id, input.at, input.caused_by, opts);
   return { status: 'serving', sentence_days: days, sentence_end_virtual: end };
 }

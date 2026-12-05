@@ -12,10 +12,11 @@
 --   resultado, versão da regra); só acréscimo;
 -- - political_acts: o ato escolhido e executado (as dez intenções do §6.1); todo efeito dele grava
 --   caused_by = 'dir:<id>'; só acréscimo;
--- - CHECK de activity_jobs.kind reescrito com a lista inteira (regra 3 do MIGRATIONS.md): a da 0035
---   (`layer_a`, `layer_b_plan`, `layer_c_step`, `relevance`, `agr_eval`, `agr_close`) e as quatro do
+-- - CHECK de activity_jobs.kind reescrito com a lista UNIDA (regra 3 do MIGRATIONS.md): a da 0035
+--   (`layer_a`, `layer_b_plan`, `layer_c_step`, `relevance`, `agr_eval`, `agr_close`), as quatro do
 --   diretor (`pol_select`, `pol_eval`, `pol_strike`, `dir_contract_pay`; as duas últimas são da
---   DIR-05, já aceitas para a lista não mudar de novo);
+--   DIR-05, já aceitas para a lista não mudar de novo) e o `agr_restitution` da 0059 (AGR-04). O
+--   texto é idêntico ao da 0059, então a 0056 e a 0059 dão o mesmo CHECK em qualquer ordem;
 -- - CHECK de ai_budget_counters.scope reescrito com o escopo `director:global:<YYYY-MM>` (§8.1; o
 --   escolhedor com LLM é da DIR-03).
 --
@@ -23,13 +24,13 @@
 -- lw_caused_by_ok. Não insere NPC (o cidadão técnico do diretor nasce no boot, no motor).
 
 -- ---------------------------------------------------------------------------
--- Jobs: lista inteira do CHECK de kind.
+-- Jobs: lista UNIDA do CHECK de kind (0035 + diretor + agr_restitution da 0059).
 -- ---------------------------------------------------------------------------
 ALTER TABLE activity_jobs DROP CONSTRAINT IF EXISTS activity_jobs_kind_check;
 ALTER TABLE activity_jobs
   ADD CONSTRAINT activity_jobs_kind_check
   CHECK (kind IN ('layer_a', 'layer_b_plan', 'layer_c_step', 'relevance', 'agr_eval', 'agr_close',
-                  'pol_select', 'pol_eval', 'pol_strike', 'dir_contract_pay'));
+                  'pol_select', 'pol_eval', 'pol_strike', 'dir_contract_pay', 'agr_restitution'));
 
 -- ---------------------------------------------------------------------------
 -- Orçamento de IA: escopo do diretor (dentro do plan:global).

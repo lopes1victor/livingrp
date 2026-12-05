@@ -147,7 +147,8 @@ async function staffRows() {
   return (
     await pool.query<{ id: string; phone: string | null; traits: unknown; temperament: string | null }>(
       `SELECT c.id, c.phone_number AS phone, c.traits, s.temperament FROM gov_staff s JOIN citizens c ON c.id = s.citizen_id
-        WHERE s.role <> 'motorista' ORDER BY s.role, s.slot`,
+        WHERE s.citizen_id = ANY($1::uuid[]) ORDER BY s.role, s.slot`,
+      [[STAFF_IDS.chief, STAFF_IDS.guard1, STAFF_IDS.guard2]],
     )
   ).rows;
 }
@@ -191,7 +192,7 @@ describe('seed: número, jeito e temperamento (só com a flag)', () => {
     expect(rows.map((x) => x.temperament)).toEqual([null, null, null]);
     const guards = rows.filter((x) => x.id !== STAFF_IDS.chief);
     expect(guards.map((x) => x.phone)).toEqual([null, null]);
-    expect(guards.map((x) => x.traits)).toEqual(STAFF_SEED.filter((s) => s.role === 'seguranca').map((s) => s.traits));
+    expect(guards.map((x) => x.traits)).toEqual(STAFF_SEED.filter((s) => s.id === STAFF_IDS.guard1 || s.id === STAFF_IDS.guard2).map((s) => s.traits));
   });
 
   it('com a flag: números na faixa dos NPCs, jeito novo e temperamento; de novo não muda nada', async () => {
