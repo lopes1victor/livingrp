@@ -286,7 +286,7 @@ gov_service = require('server.gov').start({
 -- Conversa presencial (/falar) e comando npc.say (capacidade talk). O diretório de números vem da telefonia
 -- e os NPCs materializados do orquestrador físico.
 require('server.talk').start({
-    emit = emit, dispatcher = dispatcher, log = log, directory = phone.directory,
+    http = http, emit = emit, dispatcher = dispatcher, log = log, directory = phone.directory,
     get_citizenid = function(src) return online[tonumber(src)] end,
     get_source = active_source,
     npcs = physical.npcs, ped_net_of = physical.ped_net_of,
