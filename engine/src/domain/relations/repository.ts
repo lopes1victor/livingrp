@@ -124,7 +124,7 @@ async function lockPair(client: PoolClient, s: string, o: string, cfg: RelConfig
 // Escrita
 // ---------------------------------------------------------------------------------------------
 
-export type EntrySource = 'speech' | 'economy' | 'task' | 'commitment';
+export type EntrySource = 'speech' | 'economy' | 'task' | 'commitment' | 'politics';
 
 export interface WriteEntryInput {
   subject: string;

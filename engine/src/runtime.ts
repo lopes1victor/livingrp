@@ -12,7 +12,7 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
+import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
 import { configurePopulation } from './domain/population/config.js';
 import { PromotionWorker } from './domain/population/promotion.js';
 import { resolveMigrationRates } from './domain/population/migration-rates.js';
@@ -475,7 +475,14 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   govLegislature?.start();
   const promotions = new PromotionWorker(pool, logger);
   promotions.start();
-  const relationsConsumer = new RelationshipEventConsumer({ pool, cfg: relations, now: (c) => clock.peek(c), logger });
+  // Medidas do governo nas relações (fonte politics, emenda 3 do ADR 0011): só com LW_GOV_ENABLED.
+  const relationsConsumer = new RelationshipEventConsumer({
+    pool,
+    cfg: relations,
+    now: (c) => clock.peek(c),
+    logger,
+    ...(config.LW_GOV_ENABLED ? { policy: new GovPolicyReactions(govOpts) } : {}),
+  });
   relationsConsumer.start();
 
   const app = await buildApp({

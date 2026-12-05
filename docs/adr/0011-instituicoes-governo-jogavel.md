@@ -623,3 +623,50 @@ Projetos de lei, votação, lobby, nomeações e sucessão do estado. O painel, 
 9. **Cargo citado na fala.** O fato `office(text)` só reconhece as secretarias do estado, pela área citada (`saúde`, `educação`, `segurança`, `infraestrutura`/`obras`) ou pelo código.
 
 **Fica para depois (não entra na parte 2):** o painel e o contrato v0.5; a explicação do voto pela IA com faixas (a função existe, sem chamada na resposta); o prefeito interino; o governador NPC preencher secretaria vaga; ligar a sucessão à sentença, ao impeachment e à morte; a retenção dos impostos no domicílio; a opinião semanal; as eleições.
+
+## Emenda 3 (05/12/2026): interesses dos personagens no voto e medidas do governo nas relações (etapa 3 da frente de IA, migração 0053)
+
+Até aqui o deputado votava pelo partido (`P`), pela relação com o governador (`R × g`), pela base eleitoral (`O`) e pelos acordos (`A`). Nada era dele. Esta emenda dá a cada personagem político um conjunto de interesses próprios, que entra no voto como o termo `I` e faz as medidas do governo mexerem nas relações (fonte `politics` do ADR 0010 §4.4). É a base do diretor político (etapa 5), que lê os mesmos interesses para decidir o que cada um faz.
+
+**1. Interesses (`npc_interests`).** Uma linha por pessoa e setor: `sector` (as 4 áreas do orçamento ou `taxes`), `stance` (+1 quer mais, −1 quer menos), `weight` (milésimos, 1..1000), `ambition` (0..1000, até onde a pessoa vai pela pauta; não entra no voto, é do diretor político) e `region_code` (a base de deputados e prefeitos). Têm interesses os deputados, secretários, vice e prefeitos NPC; o governador não (é quem as medidas atingem). O motor semeia uma vez por pessoa (`ensureNpcInterests`, no seed do governo e na primeira conta de quem assumiu depois), sem reescrever quem já tem linhas. Derivação (padrão do guardião, revisável; num setor citado por duas fontes vale o maior peso):
+
+| Fonte | Setor | Sentido | Peso |
+|---|---|---|---|
+| Secretário | a área da pasta | +1 | 900 |
+| Partido | cada área de `preferred_areas` | +1 | 600 |
+| Partido, `tax_pref ≠ 0` | `taxes` | `tax_pref` | 500 |
+| Deputado e prefeito | a necessidade da região: Los Santos `security`, Sandy Shores `infrastructure`, Paleto Bay `health` | +1 | 400 |
+| Partido, `spend_pref ≠ 0` | as áreas que sobraram | `spend_pref` | 200 |
+
+A ambição-base é determinística, `300 + (md5(semente:ambition:cidadão) mod 501)`; a pauta da pasta e a da região ganham +100 (até 1000).
+
+**2. O termo I (muda o §4.3).** Para o deputado `d` e o projeto `b`, contra a linha de referência de `fiscal_params` (a mesma de `P` e `O`, Emenda 2 item 5):
+
+```
+I(d, b) = trunc( Σ peso_i × sentido_i × direção_i × 1000 / Σ peso_i )     ∈ [−1000, 1000]; sem interesses, 0
+direção_i = sinal(depois − antes), com "depois" = os efeitos do projeto aplicados na ordem do array:
+  área:  gasto_total × fatia_da_área (bps), sem arredondamento
+  taxes: alíquota de renda + alíquota de consumo
+
+B (base) = (w_party × P) / 1000 + (w_gov × R × g) / 1000 + (w_base × O) / 1000 + (w_interest × I) / 1000
+```
+
+- Peso novo `w_interest` = **250** (milésimos; em `LW_GOV_VOTE_WEIGHTS` e versionado em `gov_rules_versions` com os outros). Com o peso 0, a conta é a do §4.3 original.
+- A mesma conta em SQL: `lw_gov_interest_term(efeitos, renda, consumo, gasto, fatias, interesses)` e a `lw_gov_vote_score` de 8 argumentos (com `p_interest`; a de 7 argumentos da 0036 continua igual). A sessão confere `I` e `S` dos dois lados a cada voto (GOV-07), e `bill_votes.inputs` grava `I`.
+- O aceite do lobby usa a mesma `S`: um deputado cuja pauta o projeto atende aceita mais fácil, e o que perde com ele pede mais.
+- A explicação por faixas (§4.3) ganha `interesse: a favor | contra | neutro`.
+- O governador NPC (§4.2) segue sem `I`.
+
+**3. Medidas do governo nas relações (fonte `politics`, ADR 0010 §4.4).** Depois do COMMIT, o `RelationshipEventConsumer` (com a porta do governo, só com `LW_GOV_ENABLED`) lê as medidas que ainda não têm linha em `gov_policy_reactions` e, para cada personagem político com interesses (NPC individualizado e vivo), calcula o impacto `I` entre o antes e o depois:
+
+| Medida | Causa | Instante | Antes → depois | Impacto |
+|---|---|---|---|---|
+| Lei em vigor, decreto ou outra mudança fiscal (contingenciamento) | `fiscal:<id>` (linha de `fiscal_params` que não é do seed; `measure` = `law`, `decree` ou `fiscal` pela causa da linha) | segunda-feira 00:00 da `valid_from_week`: a pessoa sente quando a medida passa a valer | a linha anterior → a linha nova | `I` |
+| Veto | `bill:<id>:vetoed` | o evento do veto | a linha vigente no veto → o projeto aplicado | `−I` (quem ganharia perde) |
+
+- Votação e rejeição na Assembleia não entram: ali quem decide são os próprios deputados.
+- O objeto é o governador em exercício. `|I| ≥ 100`: `policy_benefit` (`trust` +6, `affection` +4) ou `policy_harm` (`trust` −5, `anger` +10, com o rancor saindo da raiva pelo temperamento), em pontos para `|I| = 1000` e proporcionais abaixo disso. `|I| < 100`, sem governador, ou medida mais velha que 7 dias virtuais (ADR 0010 §4.5): nada no par.
+- `gov_policy_reactions` (só acréscimo) guarda o que cada um sentiu, inclusive nada (`effect` = `benefit`, `harm`, `none`, `no_object` ou `stale`), com o impacto e a causa: é a fila reconstruível do consumidor e o rastro que o diretor político lê. A entrada do par usa a causa da medida e a chave `<causa>:eff:<sujeito>:<objeto>`, então reprocessar não grava de novo.
+- `relationship_entries.source` ganha `politics` (CHECK reescrito com a lista inteira).
+
+**Fica para depois:** interesses de vereadores e de NPCs fora de cargo (empresários, sindicatos); interesses regionais em medidas regionais (hoje toda medida fiscal é do estado inteiro, e a região só registra a base); o contingenciamento como ação própria do painel (hoje qualquer linha fiscal nova que não seja lei nem decreto conta como `fiscal`); e o diretor político (etapa 5), que usa `ambition` e `gov_policy_reactions`.

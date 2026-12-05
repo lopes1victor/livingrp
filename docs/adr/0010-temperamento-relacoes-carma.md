@@ -155,6 +155,7 @@ Os eventos econômicos e de tarefa abaixo **não** gravam o par dentro da transa
 | Dívida paga ou calote (ADR 0008 §6) | credor → devedor | `trust` ±8, `affection` +3 / `anger` +10 | `debt:<id>:<paid\|defaulted>` (com o lançamento do ledger em `params.ledger_cause`) |
 | Compromisso cumprido ou quebrado (§6) | credor → devedor | §6.4 | `commitment:<id>:<kept\|broken>` |
 | Tarefa do NPC: jogador não apareceu (no-show) | NPC → jogador | `trust` −6, `anger` +4 | `task:<id>:failed` |
+| Medida do governo que atinge os interesses do personagem político (lei em vigor, decreto, contingenciamento, veto; ADR 0011 Emenda 3) | personagem político → governador em exercício | `policy_benefit` `trust` +6, `affection` +4 / `policy_harm` `trust` −5, `anger` +10, proporcionais a |I|/1000 (nada abaixo de 100) | `fiscal:<id>` ou `bill:<id>:vetoed` (fonte `politics`) |
 
 Fontes futuras (agressão física, presentes, testemunhas) entram como linhas novas desta tabela, sempre com a mesma assinatura.
 

@@ -2,6 +2,7 @@ import type { PoolClient } from '../../db.js';
 import { nextWeek, weekOf } from '../economy/weeks.js';
 import type { RelConfig } from '../relations/config.js';
 import { MUNICIPALITIES, type GovOptions } from './options.js';
+import { interestsOf, sqlInterestTerm } from './interests.js';
 import { ensureGovRulesVersion } from './seed.js';
 import {
   applyEffects,
@@ -237,7 +238,8 @@ export async function closeBillSession(client: PoolClient, relCfg: RelConfig, o:
     const inputs = await voteTerms(client, relCfg, o, d, bill, t);
     const sql = await sqlVote(client, inputs, o, d.office_code, bill.number);
     const sqlP = await sqlPartyTerm(client, bill.effects, ref, await partyPrefs(client, d.party_code));
-    if (sql.S !== inputs.S || sql.vote !== inputs.vote || sql.eps !== inputs.eps || sqlP !== inputs.P) {
+    const sqlI = await sqlInterestTerm(client, bill.effects, ref, await interestsOf(client, d.citizen_id));
+    if (sql.S !== inputs.S || sql.vote !== inputs.vote || sql.eps !== inputs.eps || sqlP !== inputs.P || sqlI !== inputs.I) {
       throw new Error(`governo: a conta do voto diverge entre SQL e TypeScript (${d.office_code}, projeto ${bill.number})`);
     }
     tally[inputs.vote]++;

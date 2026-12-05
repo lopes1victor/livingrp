@@ -10,6 +10,11 @@
 // Lote: trava primeiro todos os cidadãos sujeitos por id, depois os pares em ordem de
 // (subject_id, object_id) (a escrita de cada um, já ordenada). Nunca um par antes de um cidadão.
 //
+// Medidas do governo (fonte `politics`, emenda 3 do ADR 0011): com a porta do governo ligada, cada
+// lei que entra em vigor, decreto, mudança fiscal (contingenciamento) ou veto vira, para cada
+// personagem político com interesses, gratidão ou rancor pelo governador, proporcional ao impacto.
+// A fila é a das medidas sem linha em gov_policy_reactions; a linha grava inclusive "nada sentiu".
+//
 // Também roda, fora do tick: a poda normal (§4.6) e a conferência de drift (§4.3).
 import type { Logger } from 'pino';
 import { withTransaction, type Pool, type PoolClient } from '../../db.js';
@@ -17,6 +22,7 @@ import { errorFingerprint } from '../../observability/error-fingerprint.js';
 import { overdueCommitments, pendingAppointments, pendingPayments, pendingTaskOutcomes, pendingVoteOutcomes, resolveCommitment } from './commitments.js';
 import type { RelConfig } from './config.js';
 import { eventDelta, type Axes } from './math.js';
+import type { PolicyEffect, PolicyReaction, PolicyReactionsPort } from './politics.js';
 import { checkDrift, lockCitizens, pruneSubject, writeEntry } from './repository.js';
 
 const DAY_MS = 86_400_000;
@@ -27,7 +33,7 @@ export interface PairEvent {
   subject: string;
   object: string;
   kind: string;
-  source: 'economy' | 'task';
+  source: 'economy' | 'task' | 'politics';
   causedBy: string;
   points: Partial<Axes>;
 }
@@ -39,9 +45,50 @@ export const SOURCE_EFFECTS = {
   task_no_show: { trust: -6, anger: 4 },
 } as const satisfies Record<string, Partial<Axes>>;
 
+/**
+ * Medida do governo no par (pontos com |impacto| = 1000; proporcionais abaixo disso): quem ganha
+ * confia mais e se aproxima; quem perde se irrita (o rancor sai da raiva, pelo temperamento) e
+ * confia menos. Impacto abaixo de POLICY_MIN_IMPACT não grava nada.
+ */
+export const POLICY_EFFECTS = {
+  policy_benefit: { trust: 6, affection: 4 },
+  policy_harm: { trust: -5, anger: 10 },
+} as const satisfies Record<string, Partial<Axes>>;
+export const POLICY_MIN_IMPACT = 100;
+
+const scaled = (p: Partial<Axes>, f: number): Partial<Axes> =>
+  Object.fromEntries(Object.entries(p).map(([k, v]) => [k, (v * f) / 1000])) as Partial<Axes>;
+
+/**
+ * Pura: o efeito de cada reação e os fatos do par (só benefit e harm gravam). Medida mais velha que
+ * SOURCE_MAX_AGE_D dias virtuais em `at`: `stale`, sem efeito (§4.5).
+ */
+export function policyPairEvents(
+  reactions: readonly PolicyReaction[],
+  at: Date,
+): { events: PairEvent[]; marks: Array<PolicyReaction & { effect: PolicyEffect }> } {
+  const since = at.getTime() - SOURCE_MAX_AGE_D * DAY_MS;
+  const events: PairEvent[] = [];
+  const marks: Array<PolicyReaction & { effect: PolicyEffect }> = [];
+  for (const r of reactions) {
+    let effect: PolicyEffect;
+    if (r.at.getTime() < since) effect = 'stale';
+    else if (!r.object || r.object === r.subject) effect = 'no_object';
+    else if (Math.abs(r.impact) < POLICY_MIN_IMPACT) effect = 'none';
+    else effect = r.impact > 0 ? 'benefit' : 'harm';
+    marks.push({ ...r, effect });
+    if (effect !== 'benefit' && effect !== 'harm') continue;
+    const kind = effect === 'benefit' ? 'policy_benefit' : 'policy_harm';
+    events.push({ subject: r.subject, object: r.object!, kind, source: 'politics', causedBy: r.cause, points: scaled(POLICY_EFFECTS[kind], Math.abs(r.impact)) });
+  }
+  return { events, marks };
+}
+
 export interface ConsumerDeps {
   pool: Pool;
   cfg: RelConfig;
+  /** Medidas do governo (só com LW_GOV_ENABLED): sem a porta, a fonte politics não roda. */
+  policy?: PolicyReactionsPort;
   /** Instante virtual atual (ctx.virtualTime do consumidor). */
   now: (client: PoolClient) => Promise<Date>;
   logger: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
@@ -146,12 +193,33 @@ export class RelationshipEventConsumer {
       applied += n.wrote;
       if (n.got < batch || n.wrote === 0) break;
     }
+    applied += await this.policies(batch);
     const commitments = await this.commitments();
     let pruned = 0;
     if (opts.prune !== false) pruned = await this.prune();
     let drift = 0;
     if (opts.drift) drift = await this.drift();
     return { applied, commitments, pruned, drift };
+  }
+
+  /** Medidas do governo (fonte politics): até `batch` medidas por transação, enquanto houver. */
+  async policies(batch = 50): Promise<number> {
+    const port = this.deps.policy;
+    if (!port) return 0;
+    let applied = 0;
+    for (let round = 0; round < 100; round++) {
+      const n = await withTransaction(this.deps.pool, async (client) => {
+        const at = await this.deps.now(client);
+        const { causes, reactions } = await port.pending(client, at, batch);
+        const { events, marks } = policyPairEvents(reactions, at);
+        const wrote = await applyPairEvents(client, this.deps.cfg, events, at);
+        await port.record(client, marks);
+        return { causes, wrote };
+      });
+      applied += n.wrote;
+      if (n.causes < batch) break;
+    }
+    return applied;
   }
 
   /**
