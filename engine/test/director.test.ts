@@ -298,13 +298,13 @@ describe('regra (pura)', () => {
   }
 
   it('DIR-T04: Nh = 900 a cada hora por 3 dias: nunca pula de nível, 24 h ou mais em cada; o sorteio do N3 é feito uma vez e reusado', () => {
-    // Teto da DIR-01: N2.
-    const capped = ladder(900, 72, () => 0);
+    // Com o teto da DIR-01 (N2): para no N2.
+    const capped = ladder(900, 72, () => 0, 2);
     expect(capped.levels.map((l) => l.level)).toEqual([1, 2]);
     expect(capped.levels[1]!.at.getTime() - capped.levels[0]!.at.getTime()).toBeGreaterThanOrEqual(24 * HOUR);
     expect(capped.state.level).toBe(2);
-    // A escada inteira (o teto sobe nas fatias seguintes): N1 → N2 → N3, um de cada vez.
-    const full = ladder(900, 72, () => 0, 3);
+    // O teto da DIR-02 (o padrão): N1 → N2 → N3, um de cada vez.
+    const full = ladder(900, 72, () => 0);
     expect(full.levels.map((l) => l.level)).toEqual([1, 2, 3]);
     for (let i = 1; i < full.levels.length; i++) expect(full.levels[i]!.at.getTime() - full.levels[i - 1]!.at.getTime()).toBeGreaterThanOrEqual(24 * HOUR);
     // Sorteio do N3 que falha (999 ≥ chance de 600): pedido uma vez só e guardado; as outras 24 avaliações reusam.

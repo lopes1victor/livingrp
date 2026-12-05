@@ -133,19 +133,68 @@ export async function proposeBill(
 ): Promise<GovResult<{ bill_id: string; number: number }>> {
   const gov = await governorIs(client, input.citizenId);
   if (!gov) return reject('not_governor');
+  return proposeAs(client, o, `mandate:${gov.mandate_id}`, input, 1);
+}
+
+/** Projetos do autor (`mandate:<id>`) ainda em votação: o limite `openBillsMax` do §5.3. */
+export async function openBillsOf(client: Pick<PoolClient, 'query'>, authorRef: string): Promise<number> {
+  const { rows } = await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM bills WHERE author_ref = $1 AND status = 'voting'`, [authorRef]);
+  return rows[0]!.n;
+}
+
+/** Mesmas recusas do `proposeBill` (efeitos da lista fechada, título, alíquota na faixa, limite do autor). */
+async function proposeAs(
+  client: PoolClient,
+  o: GovOptions,
+  author: string,
+  input: { title: string; effects: unknown; at: Date; causedBy: string },
+  governorPosition?: number,
+): Promise<GovResult<{ bill_id: string; number: number }>> {
   const parsed = billEffectsSchema.safeParse(input.effects);
   const title = String(input.title ?? '').trim();
   if (!parsed.success || title.length === 0 || title.length > 120) return reject('out_of_range');
   for (const e of parsed.data) {
     if (e.kind === 'set_tax_rate' && (e.rate_bps < o.taxMinBps || e.rate_bps > o.taxMaxBps)) return reject('out_of_range');
   }
-  const author = `mandate:${gov.mandate_id}`;
   // O limite é contado depois da trava do número: duas propostas simultâneas não passam dele juntas.
   await client.query(`SELECT pg_advisory_xact_lock(hashtext('gov:bill_number'))`);
-  const open = await client.query<{ n: number }>(`SELECT count(*)::int AS n FROM bills WHERE author_ref = $1 AND status = 'voting'`, [author]);
-  if (open.rows[0]!.n >= o.openBillsMax) return reject('too_many_bills');
-  const b = await openBill(client, o, { authorRef: author, title, effects: parsed.data, at: input.at, causedBy: input.causedBy, governorPosition: 1 });
+  if ((await openBillsOf(client, author)) >= o.openBillsMax) return reject('too_many_bills');
+  const b = await openBill(client, o, {
+    authorRef: author,
+    title,
+    effects: parsed.data,
+    at: input.at,
+    causedBy: input.causedBy,
+    ...(governorPosition !== undefined ? { governorPosition } : {}),
+  });
   return { ok: true, bill_id: b.id, number: b.number };
+}
+
+/** O mandato `active` de deputado do cidadão (null se ele não é deputado em exercício). */
+export async function deputyMandateOf(client: Pick<PoolClient, 'query'>, citizenId: string): Promise<string | null> {
+  const { rows } = await client.query<{ id: string }>(
+    `SELECT m.id FROM mandates m JOIN offices o ON o.code = m.office_code
+      WHERE m.holder_citizen_id = $1 AND m.status = 'active' AND o.kind = 'deputy'
+      ORDER BY m.office_code LIMIT 1`,
+    [citizenId],
+  );
+  return rows[0]?.id ?? null;
+}
+
+/**
+ * Projeto de deputado (ADR 0015 §6.2, a irmã do `proposeBill`): confere mandato `active` de
+ * deputado em vez de `governorIs`; o resto é igual (lista fechada, faixa da alíquota, `openBillsMax`
+ * do autor). Sem posição do governador: ele declara depois, se quiser. Hoje só o diretor político
+ * chama (`POL_PROPOSE_BILL`, `caused_by = dir:<ato>`).
+ */
+export async function proposeBillAsDeputy(
+  client: PoolClient,
+  o: GovOptions,
+  input: { citizenId: string; title: string; effects: unknown; at: Date; causedBy: string },
+): Promise<GovResult<{ bill_id: string; number: number }> | { ok: false; reason: 'not_deputy' }> {
+  const mandate = await deputyMandateOf(client, input.citizenId);
+  if (!mandate) return { ok: false, reason: 'not_deputy' };
+  return proposeAs(client, o, `mandate:${mandate}`, input);
 }
 
 /** `bill.position` (§5.3): grava g(b) a partir de agora. */

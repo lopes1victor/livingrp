@@ -179,3 +179,30 @@ export async function lastDirectorSmsAt(client: Q, governorId: string): Promise<
   );
   return rows[0]?.at ?? null;
 }
+
+export interface WarningSignal {
+  act_id: string;
+  kind: 'POL_THREATEN' | 'POL_TIP';
+  actor_citizen_id: string;
+  virtual_time: Date;
+  /** Hora real em que o SMS da ameaça saiu para a outbox (null no aviso de aliado, que vai pela assessoria). */
+  sent_at: Date | null;
+}
+
+/**
+ * Sinais de aviso ao governador já dados (§6.3 item 4, §6.4): a ameaça do próprio ator
+ * (`POL_THREATEN`, SMS `pol_threat`) e o aviso de aliado (`POL_TIP`). A DIR-04 confere a entrega
+ * (resultado `ok` do phone.send_message) e o tempo mínimo antes de oferecer o N5.
+ */
+export async function warningSignals(client: Q, governorId: string): Promise<WarningSignal[]> {
+  const { rows } = await client.query<WarningSignal>(
+    `SELECT a.id AS act_id, a.kind, a.actor_citizen_id, a.virtual_time, m.sent_at
+       FROM political_acts a
+       LEFT JOIN npc_proactive_messages m ON m.channel = 'pol_threat' AND m.caused_by = 'dir:' || a.id
+      WHERE a.kind IN ('POL_THREATEN', 'POL_TIP') AND a.target_ref = 'citizen:' || $1
+        AND (a.kind = 'POL_TIP' OR m.id IS NOT NULL)
+      ORDER BY a.virtual_time, a.id`,
+    [governorId],
+  );
+  return rows;
+}

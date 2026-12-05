@@ -5,7 +5,7 @@ import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
 import { governorContact } from '../domain/government/briefing.js';
 import { governorNow } from '../domain/government/vote.js';
 import { stableUuid } from '../domain/population/random.js';
-import { actText, applyAct } from '../domain/politics/apply.js';
+import { actText, applyAct, lockActCitizens } from '../domain/politics/apply.js';
 import { buildOptions, type DirOption } from '../domain/politics/options.js';
 import { chooseByRules, motive, rollMilli, sideOf, stepCampaign, supportLevel } from '../domain/politics/rules.js';
 import {
@@ -18,14 +18,14 @@ import {
   type TriggerRow,
 } from '../domain/politics/select.js';
 import { countActs, DIR_WORLD_LOCK, ensureDirRulesVersion, lastDirectorSmsAt, openCampaign, saveCampaign } from '../domain/politics/store.js';
-import { currentTemperament, lockCitizens, readTone } from '../domain/relations/repository.js';
+import { currentTemperament, readTone } from '../domain/relations/repository.js';
 import type { JobRow } from './jobs.js';
 import { uuidv5, validatePlan, type ProposedIntent } from './plan.js';
 import { getActivity } from './store.js';
 import type { LeaseLost as LeaseLostT } from './worker.js';
 
 /**
- * Jobs do diretor político (ADR 0015 §3, §7). Na DIR-01 não há LLM: cada job é uma transação só.
+ * Jobs do diretor político (ADR 0015 §3, §7). Sem LLM (DIR-01 e DIR-02): cada job é uma transação só.
  *
  * pol_select (cidadão técnico do diretor): lê os gatilhos sem seleção (até LW_DIR_TRIGGER_BATCH),
  *   calcula a participação de cada titular, grava political_selections e enfileira um pol_eval por
@@ -147,9 +147,12 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const started = Date.now();
       const { cfg, gov, rel } = deps.politics;
       const citizen = job.citizen_id;
-      // Ordem das travas (§10): advisory do mundo antes de qualquer cidadão.
+      // Ordem das travas (§10): advisory do mundo antes de qualquer cidadão. Os cidadãos (o ator e
+      // os que o ato toca) são travados num passo só, logo depois da escolha (lockActCitizens) e
+      // ANTES de gravar a campanha e a avaliação: as FKs delas pegam FOR KEY SHARE na linha do ator,
+      // e essa trava não pode vir antes do FOR UPDATE do passo 2 (R13 da revisão do #130). Até lá a
+      // avaliação só lê, e todo o diretor está serializado pela advisory.
       await client.query(DIR_WORLD_LOCK);
-      await lockCitizens(client, [citizen]);
       const at = deps.clock.now();
       const now = (deps.realNow ?? (() => new Date()))();
 
@@ -239,16 +242,22 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const side = sideOf(m);
 
       // Escada da campanha contra o governador jogador (§5.3): um passo por avaliação.
+      // O passo é só conta aqui; a campanha é gravada depois das travas (persistCampaign).
       let campaignId: string | null = null;
       let hostileLevel = 0;
       let step: ReturnType<typeof stepCampaign> | null = null;
+      let persistCampaign = async (): Promise<void> => {};
       if (govIsPlayer) {
         const targetRef = `citizen:${governor!.citizen_id}`;
         const cur = await openCampaign(client, citizen, targetRef);
         const id = cur?.id ?? stableUuid(`dir:campaign:${citizen}:${trigger.source_key}`);
-        step = stepCampaign(cur, m.Nh, at, cfg, (k) => rollMilli(gov.worldSeed, id, k));
-        campaignId = await saveCampaign(client, { current: cur, next: step.state, citizenId: citizen, targetRef, sourceKey: trigger.source_key, causedBy, at, rulesVersion: version });
-        hostileLevel = step.state?.level ?? 0;
+        const s = stepCampaign(cur, m.Nh, at, cfg, (k) => rollMilli(gov.worldSeed, id, k));
+        step = s;
+        campaignId = cur || s.state ? id : null;
+        hostileLevel = s.state?.level ?? 0;
+        persistCampaign = async () => {
+          await saveCampaign(client, { current: cur, next: s.state, citizenId: citizen, targetRef, sourceKey: trigger.source_key, causedBy, at, rulesVersion: version });
+        };
       }
       const supLevel = supportLevel(m.Y);
       const lastSms = contact ? await lastDirectorSmsAt(client, contact.citizen_id) : null;
@@ -291,6 +300,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         if (options.length === 0 && offered.length > 0) blocked = 'hostile_per_day';
       }
       if (blocked && offered.length > 0) {
+        await persistCampaign();
         await record({ ...base, result: 'blocked_limit', reason: blocked });
         return close('blocked_limit', { reason: blocked });
       }
@@ -298,6 +308,10 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const chosen = (deps.politics.choose ?? chooseByRules)(options);
       const intent: ProposedIntent = chosen ? { kind: chosen.kind, option_id: chosen.id } : { kind: 'NOOP' };
       const decision = validatePlan([intent], options);
+      const acting = chosen !== null && decision.outcome === 'accept';
+      // Passo 2 do §10 antes de qualquer escrita com FK no ator (campanha, avaliação, decisão, ato).
+      if (acting) await lockActCitizens(client, chosen, citizen);
+      await persistCampaign();
       const seq = await record({ ...base, result: chosen && decision.outcome === 'accept' ? 'act' : 'noop', ...(decision.outcome === 'decline' ? { reason: decision.reasons.join(',') } : {}) });
       await client.query(
         `INSERT INTO agent_decisions (inbound_event_id, citizen_id, requester_citizen_id, parser, fallback_reason, intents, outcome, reasons, virtual_time, channel)
@@ -305,7 +319,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
          ON CONFLICT (inbound_event_id) DO NOTHING`,
         [eventId, citizen, JSON.stringify(decision.outcome === 'decline' ? [intent] : decision.intents), decision.outcome, decision.reasons, at],
       );
-      if (!chosen || decision.outcome !== 'accept') return close('noop', { options: offered.length });
+      if (!acting) return close('noop', { options: offered.length });
 
       const actId = stableUuid(`dir:act:${evalKey}`);
       const ctx = { client, deps: deps.politics, option: chosen, actor, facts, contact, at };
@@ -318,7 +332,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const effects = await applyAct({ ...ctx, actId, eventId, now }, text);
       // A outbox por último: o INSERT segura a advisory da ordem até o COMMIT.
       if (effects.sms) await enqueueCommand(client, effects.sms);
-      return close('act', { act_id: actId, kind: chosen.kind, stance: chosen.stance, tier: chosen.tier, memories: effects.memories, lobby: effects.lobby, sms: effects.sms !== null });
+      return close('act', { act_id: actId, kind: chosen.kind, stance: chosen.stance, tier: chosen.tier, memories: effects.memories, lobby: effects.lobby, sms: effects.sms !== null, bill: effects.bill?.number ?? null, broken: effects.broken ?? null });
     }),
   );
 }

@@ -182,6 +182,19 @@ export async function pressFacts(client: Db, since: Date, honorific: string): Pr
         : `${cap(honorific)} liberou o gasto contingenciado ${freed(down)} a partir da semana ${f.valid_from_week}. O caixa do estado melhorou?`,
     });
   }
+  // Vazamento do diretor político (ADR 0015 §6.1, fato `dir_leak`): o POL_LEAK e o segredo contado
+  // pelo POL_BETRAY. O texto do ato é o próprio fato (verdade, nunca invenção: a regra só publica
+  // uma memória que já existe). A tabela só existe com a 0056.
+  const leaks = await client.query<{ id: string; at: Date; text: string }>(
+    `SELECT a.id, a.virtual_time AS at, a.text FROM political_acts a
+      WHERE (a.kind = 'POL_LEAK' OR (a.kind = 'POL_BETRAY' AND a.option->'params'->>'variant' = 'secret'))
+        AND a.text IS NOT NULL AND a.virtual_time >= $1
+      ORDER BY a.virtual_time, a.id`,
+    [since],
+  );
+  for (const r of leaks.rows) {
+    out.push({ key: `dir_leak:${r.id}`, at: new Date(r.at), body: `${r.text} O que ${honorific} tem a dizer sobre isso?` });
+  }
   return out.sort((a, b) => a.at.getTime() - b.at.getTime() || a.key.localeCompare(b.key));
 }
 
