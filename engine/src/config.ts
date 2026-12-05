@@ -330,6 +330,15 @@ export const configFields = z
       .transform((v) => v === 'true' || v === '1'),
     // Teto do ETA prometido na busca do governador, em segundos reais (o teto duro é 120 s).
     LW_GOV_DRIVER_MAX_ETA_S: z.coerce.number().int().min(10).max(120).default(60),
+    // Estado quebrado (roteiro v1, §2 e §10.1 itens 1 a 3). DESLIGADO por padrão; exige LW_GOV_ENABLED.
+    // No boot, semeia uma vez o estado inicial (caixa negativo, dívida, atrasados, nota B- negativa) e,
+    // a partir da semana seguinte, o tesouro fecha com juros, contas a pagar, atrasos e revisão da nota.
+    // O painel ganha "Contas do estado", "Dívida e nota" e a emissão de títulos (debt.issue). Mão única:
+    // com a crise semeada, false não a desliga (alerta gov.fiscal_crisis_sticky no boot).
+    LW_GOV_FISCAL_CRISIS: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Prólogo jogável "A Posse" (roteiro v1 §4; capacidade `story` da ponte). DESLIGADO por padrão. Com ele,
     // o personagem que vira governador no primeiro player.loaded entra na cena do estacionamento do
     // tribunal, de terno, com a segurança, e o carro oficial o leva à posse. Quem já era governador quando a

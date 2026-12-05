@@ -389,6 +389,14 @@ export const govPanelBlockSchema = z.discriminatedUnion('kind', [
           min_bps: dInt.optional(),
           max_bps: dInt.optional(),
           trend: dTrend.optional(),
+          /**
+           * Modo crise: a base responde à alíquota. Estimativa = trunc(applyBps(base_cents, fator) ×
+           * alíquota / 10000), fator = max(floor_bps, 10000 − floor(curve × d² / 10000)), d = max(0,
+           * alíquota − ref_bps); applyBps desce a múltiplo de 100 (html/tax_estimate.js).
+           */
+          laffer: z
+            .object({ ref_bps: dInt, base_cents: dInt, curve: z.number().int().min(0).max(1_000), floor_bps: z.number().int().min(0).max(10_000) })
+            .optional(),
         }),
       )
       .max(8),

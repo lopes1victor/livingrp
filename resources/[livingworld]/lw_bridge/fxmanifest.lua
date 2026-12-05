@@ -53,6 +53,7 @@ files {
     'modules/physical/door.lua', -- segurança abre a porta do carro oficial (client/physical/main.lua)
     'html/index.html',
     'html/style.css',
+    'html/tax_estimate.js',
     'html/app.js',
     'modules/story/actors.lua', -- peds de cena: animações e regras de nascer/sumir (client/story.lua)
 }

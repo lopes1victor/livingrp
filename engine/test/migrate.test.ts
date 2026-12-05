@@ -50,8 +50,13 @@ const EXPECTED_TABLES = [
   'fiscal_params',
   'flagrante_records',
   'gov_actions',
+  'gov_bonds',
   'gov_cohort_tax_bases',
+  'gov_credit_ratings',
+  'gov_crisis_weeks',
   'gov_escort_rules',
+  'gov_fiscal_crisis',
+  'gov_payables',
   'gov_rules_versions',
   'gov_staff',
   'gov_treasury_checks',
@@ -325,6 +330,8 @@ describe('runner de migrações', () => {
       const no44 = '0044_policia_patrulha.sql';
       // A 0045 (seguranças) acrescenta uma coluna em gov_staff, da 0040.
       const no45 = '0045_governo_segurancas.sql';
+      // A 0047 (estado quebrado) usa lw_gov_append_only, da 0033, e recria a lista de emissão da 0033.
+      const no47 = '0047_governo_crise_fiscal.sql';
       // A 0049 (história) regrava o CHECK bridge_commands_known_type da 0044: entra depois dela.
       const no49 = '0049_historia_cenas.sql';
       // Ordem normal: 0033, 0034, 0035.
@@ -335,9 +342,9 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no49]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no49]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');

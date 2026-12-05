@@ -128,7 +128,7 @@ export async function treasuryAccountId(client: PoolClient | Pool): Promise<stri
   return (await ensureOwnerAccount(client, { owner_kind: 'government', owner_id: owner })).id;
 }
 
-async function currentCells(client: Pick<PoolClient, 'query'>, region: string): Promise<CohortCellSize[]> {
+export async function currentCells(client: Pick<PoolClient, 'query'>, region: string): Promise<CohortCellSize[]> {
   const { rows } = await client.query<{ age_band: string; income_band: string; work_status: string; size: number }>(
     `SELECT age_band, income_band, work_status, sum(size)::int AS size FROM population_cohorts
       WHERE region_code = $1 AND size > 0 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`,
