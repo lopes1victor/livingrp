@@ -21,6 +21,7 @@ M.VIEWS = {
     { key = 'bills', title = 'Projetos', tab = 'Projetos de lei' },
     { key = 'poll', title = 'Opinião', alt = 'Pesquisa', tab = 'Opinião' },
     { key = 'people', title = 'Pessoas', tab = 'Pessoas' },
+    { key = 'agenda', title = 'Agenda', tab = 'Agenda' },
 }
 
 local function trim(s) return (s:gsub('^%s+', ''):gsub('%s+$', '')) end

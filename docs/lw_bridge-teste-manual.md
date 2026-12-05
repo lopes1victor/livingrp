@@ -410,6 +410,19 @@ Mesma configuração do 3.t. Continua do embarque (CP1).
 7. **Desempenho:** a praça põe até 100 peds locais (60 + até 30 deputados + 10 do elenco) e baixa a densidade do ambiente (pedestres 15%, carros 25%) até o fim do prólogo. Confira o FPS ao chegar e que, depois do "Juro.", a cidade volta ao normal. Com o `qbx_density` rodando, a ponte baixa a densidade pelo export dele (sem laço próprio); depois do "Juro." ou com `stop lw_bridge` no meio da praça, a densidade volta à base (0,8).
 8. **Banco:** `story_transitions` com `p3_comboio`, `p4_legion`, `p5_escadaria` (CP2), `p6_juramento`, `p6_jurado` (CP3), `p7_saida`, `p7_relatorio` e `completed`; `story_decisions` (`p_b`, `p_c`, três opções e a escolha); `story_flags` (`porto_promessa`, `prologo_concluido`, `tom_discurso`, `capitulo`); `story_decision_effects` (uma linha por decisão escolhida, `pending`).
 
+### 3.v Agenda do governador: reunião no gabinete (gov_agenda)
+
+No motor: `LW_GOV_ENABLED=true`, `LW_GOV_AGENDA_ENABLED=true` e `gov_agenda` em `LW_BRIDGE_CAPABILITIES` (sem a capacidade, o boot avisa `gov.agenda_unsupported` e a falta não custa). Na ponte: `setr lw_gov_agenda_enabled 1` e `setr lw_places_enabled 1`. Precisa do governador jogador (seed `--gov` e vínculo) e da assessoria com número (3.p).
+
+1. **Pedido por SMS:** mande ao vice (5550100200) `Vamos marcar uma reunião amanhã às 15h?`. A resposta chega na hora, sem IA: `Combinado, governador. Estarei no gabinete do palácio amanhã às 15h.` Pedir de novo devolve o horário já marcado.
+2. **Proposta e resposta:** a um secretário, `podemos ter uma reunião?` (sem hora): ele propõe um horário; responda `pode ser` (confirma) ou `não, deixa` (desiste). Hora fora do expediente (`às 22h`) ou em cima de outra reunião: ele propõe a seguinte livre. `desmarca a reunião` cancela.
+3. **Recusa:** com a relação ruim (insulte o secretário antes), ele responde `Agora não vejo como, governador. Fica para outra ocasião.` e nada entra na agenda.
+4. **Painel:** `/governo` mostra a aba **Agenda** com as próximas reuniões e as últimas encerradas (só para o governador).
+5. **Lembrete:** 30 minutos virtuais antes, um SMS do próprio NPC: `Governador, lembrando: nossa reunião é hoje às 15h, no gabinete do palácio.`; uma vez só.
+6. **No gabinete:** na hora, um aviso `<nome>, <cargo>, está esperando no gabinete.`; entre no gabinete (pela fachada): o NPC aparece de pé diante da mesa, sem surgir à vista. Chegue a 3 m dele, ou fale com ele pelo `/falar`: a reunião conta como realizada, e a conversa presencial segue normal. Depois de 30 minutos virtuais ele anda até a porta e some.
+7. **Falta:** não vá. Depois de 20 minutos virtuais da hora, um SMS `Esperei no gabinete do palácio, governador, e o senhor não apareceu.`; a relação piora (confiança cai, raiva sobe) e ele guarda a memória da falta.
+8. **Banco:** `gov_meetings` (estado, horário, a conta da decisão em `decision`), `world_events` `gov.meeting.*` e `agent.inbound_ignored` com `reason = pre_turn`; na falta, `relationship_entries` `meeting_no_show` e `memories` com `source = witnessed:meeting:<id>`.
+
 ## 4. Limpeza
 
 As chaves de idempotência ficam no KVP do recurso (`money:<idempotency_key>`), no banco de KVP do

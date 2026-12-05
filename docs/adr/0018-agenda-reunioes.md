@@ -27,7 +27,7 @@ Esta fatia cria a agenda:
   - dia: "hoje", "amanhã", "depois de amanhã" ou um dia da semana;
   - hora: "às 15h", "15h30", "15:30", "às 3 da tarde" ou "meio-dia";
   - só o período: "de manhã" é 10h, "à tarde" é 15h, "à noite" fica fora do expediente.
-- **Onde entra:** o pedido não passa pelo parser nem pelo compositor de resposta. Um gancho no `AgentService`, antes do turno, decide e responde por template. O evento ganha o marcador `agent.inbound_handled` e sai da fila como os outros marcadores.
+- **Onde entra:** o pedido não passa pelo parser nem pelo compositor de resposta. Um gancho no `AgentService`, antes do turno, decide e responde por template. O evento ganha o marcador `agent.inbound_ignored` com `reason: "pre_turn"` e `by` (o que o gancho fez, como `meeting_scheduled`), e sai da fila como os outros marcadores. É o mesmo marcador da resposta ao NPC rebaixado: o índice parcial da 0025 já o cobre, sem migração. A resposta sai pelo canal da conversa, com a chave `event:<id>:<by>`.
 - **Fora do gancho:** qualquer outra mensagem segue o turno de sempre.
 - **Proposta aberta:** enquanto há uma proposta do NPC esperando, o governador responde:
   - "sim", "pode ser", "fechado"... confirma;
@@ -63,15 +63,16 @@ Um pedido sem hora também vira proposta do NPC. A reunião marcada ou proposta 
 
 - **Uma reunião viva por par** (governador, NPC): os estados vivos são `proposed`, `scheduled` e `waiting`. Pedir de novo devolve o horário que já existe.
 - **Lembrete:** um SMS do próprio NPC, `LW_GOV_AGENDA_REMIND_MIN` (padrão 30) minutos virtuais antes. Ele fica no histórico da conversa (`npc_proactive_messages`, canal `gov_agenda`). Sem número dos dois lados, não vai.
-- **Painel:** o `/governo` ganha a visão Agenda, só do governador, com as próximas reuniões e as últimas encerradas. É uma visão nova do registro (`setView`); a NUI atual já mostra visão desconhecida como aba e seções de texto, sem mudança na tela.
+- **Painel:** o `/governo` ganha a visão Agenda, só do governador, com as próximas reuniões e as últimas encerradas. É uma visão nova do registro (`setView`). Na ponte, só entra a aba conhecida `agenda` em `modules/gov/view.lua`; as seções são de texto, sem mudança na tela.
 - **Proposta sem resposta:** expira (`expired`) seis horas virtuais depois do pedido, ou no horário proposto, o que vier antes.
 
 ### 2.4 O gabinete
 
 - **Chegada:** na hora marcada, a reunião passa a `waiting`, e o NPC passa a estar no gabinete do palácio.
 - **A ponte** (capacidade `gov_agenda`):
-  - pergunta ao motor por `GET /v1/bridge/agenda?citizenid=` enquanto o governador está no gabinete;
-  - cria o NPC num ponto de visitante, ao lado da mesa, só fora da vista dele;
+  - pergunta ao motor por `GET /v1/bridge/agenda?citizenid=` (a cada 15 s com visitante, 1 min sem ele e 5 min para quem não é o governador; 5 min para todos depois de 404 ou 401) e manda o visitante ao cliente do governador;
+  - exige `lw_places_enabled 1` (o gabinete) e `setr lw_gov_agenda_enabled 1`;
+  - o cliente cria o NPC no ponto `visitor` do gabinete (`modules/places/config.lua`), ao lado da mesa, só fora da vista dele, e o servidor confere o ped (dono, modelo e distância do ponto) antes de registrá-lo;
   - o ped vai para a rede, para a conversa presencial achá-lo como acha qualquer NPC materializado.
 - **Comparecimento**, por qualquer um destes dois caminhos:
   - o governador chega a 3 m do NPC (`POST /v1/bridge/agenda/attend`, que o servidor confere pela posição dele);

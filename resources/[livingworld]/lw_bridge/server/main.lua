@@ -304,11 +304,22 @@ local voice = require('server.voice').start({
     speak = function(src, text, cam) return talk_api ~= nil and talk_api.speak(src, text, cam) end,
     nearest = function(src) return talk_api ~= nil and talk_api.nearest(src) or nil end,
 })
+-- Agenda do governador no gabinete (capacidade gov_agenda): o visitante que espera o governador entra
+-- na conversa presencial junto dos NPCs do orquestrador físico (o do gabinete primeiro na fala).
+local agenda = require('server.agenda').start({
+    http = http, log = log,
+    get_citizenid = function(src) return online[tonumber(src)] end,
+})
 talk_api = require('server.talk').start({
     http = http, emit = emit, dispatcher = dispatcher, log = log, directory = phone.directory,
     get_citizenid = function(src) return online[tonumber(src)] end,
     get_source = active_source,
-    npcs = physical.npcs, ped_net_of = physical.ped_net_of,
+    npcs = function()
+        local out = physical.npcs()
+        for _, n in ipairs(agenda.npcs()) do out[#out + 1] = n end
+        return out
+    end,
+    ped_net_of = function(cid) return agenda.ped_net_of(cid) or physical.ped_net_of(cid) end,
     deliver = voice.deliver,
 })
 

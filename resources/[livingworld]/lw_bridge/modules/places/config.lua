@@ -143,6 +143,8 @@ M.OFFICES = {
         -- a mesa do governador fica na sala do cofre; a recepção, perto da entrada.
         desk = v4(-126.2, -639.0, 168.82, 40.0), -- est
         reception = v4(-140.5, -624.9, 168.82, 10.0), -- est
+        -- Visitante da agenda (capacidade gov_agenda): de pé diante da mesa, virado para ela.
+        visitor = v4(-124.9, -637.4, 168.82, 220.0), -- est
         staff = {
             { name = 'recepcionista', label = 'Recepcionista', model = 'a_f_y_business_02', pos = v4(-140.5, -624.9, 168.82, 10.0), scenario = 'WORLD_HUMAN_CLIPBOARD' }, -- est
             { name = 'assessor', label = 'Assessor', model = 'a_m_m_business_01', pos = v4(-127.7, -632.5, 168.82, 193.0), scenario = 'WORLD_HUMAN_STAND_MOBILE' }, -- est
@@ -157,6 +159,7 @@ M.OFFICES = {
         -- Pelo eixo entrada -> cofre (Safe.Position -82.59, -801.0), como no Arcadius.
         desk = v4(-81.8, -803.9, 243.39, 195.0), -- est
         reception = v4(-74.8, -823.1, 243.39, 165.0), -- est
+        visitor = v4(-82.3, -805.6, 243.39, 15.0), -- est
         staff = {
             { name = 'recepcionista', label = 'Recepcionista', model = 'a_f_y_business_02', pos = v4(-74.8, -823.1, 243.39, 165.0), scenario = 'WORLD_HUMAN_CLIPBOARD' }, -- est
             { name = 'assessor', label = 'Assessor', model = 'a_m_m_business_01', pos = v4(-83.2, -810.5, 243.39, 348.0), scenario = 'WORLD_HUMAN_STAND_MOBILE' }, -- est

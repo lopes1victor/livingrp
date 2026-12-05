@@ -43,6 +43,8 @@ client_scripts {
     'client/story.lua',
     -- Locais do governo (residência oficial e palácio; capacidade só do cliente, `setr lw_places_enabled 1`).
     'client/places.lua',
+    -- Agenda do governador (capacidade gov_agenda; `setr lw_gov_agenda_enabled 1`): o NPC que espera no gabinete.
+    'client/agenda.lua',
 }
 
 -- Tela do painel do governador: HTML/CSS/JS puros, sem CDN nem build.
@@ -69,4 +71,5 @@ files {
     'modules/voice/voice.lua', -- voz no jogo (client/talk.lua, client/voice.lua)
     'modules/voice/scene.lua', -- escolha aberta e NPC que confirma por voz (client/voice.lua, client/talk.lua)
     'modules/story/actors.lua', -- peds de cena: animações e regras de nascer/sumir (client/story.lua)
+    'modules/agenda/visitor.lua', -- visitante da agenda no gabinete (client/agenda.lua)
 }

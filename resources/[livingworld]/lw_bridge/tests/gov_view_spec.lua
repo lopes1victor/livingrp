@@ -176,7 +176,8 @@ describe('gov view: modelo da tela a partir do gov.panel', function()
 
     it('visão desconhecida e seção não reconhecida: nada se perde (aba extra, tabela, ação genérica)', function()
         local vm = View.build({
-            title = 'Governo de San Andreas: Agenda',
+            -- (Agenda virou visão conhecida com a F5-20; o exemplo de visão desconhecida é outro.)
+            title = 'Governo de San Andreas: Cerimonial',
             sections = { { title = 'Compromissos', rows = {
                 { label = 'a', value = 'x' }, { label = 'b', value = 'y' }, { label = 'c', value = 'z' },
                 { label = 'd', value = 'w' }, { label = 'e', value = 'v' },
