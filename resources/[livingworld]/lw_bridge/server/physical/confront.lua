@@ -180,14 +180,16 @@ end
 
 ---R2 da revisão do #133: a procura (até 8 client_call de 1,5 s) roda numa thread própria, sem travar o
 ---juiz nem o freio do stop_hp. Uma por vez por cena; o laço segue.
+---@return boolean started false quando a procura anterior ainda roda (R8: a vez não é gasta)
 local function witnesses_async(C, sc)
-    if sc.scanning then return end
+    if sc.scanning then return false end
     sc.scanning = true
     CreateThread(function()
         local ok, err = pcall(witnesses, C, sc)
         sc.scanning = false
         if not ok then log('warn', 'testemunhas: ' .. tostring(err)) end
     end)
+    return true
 end
 
 ---------------------------------------------------------------------------
@@ -272,9 +274,9 @@ local function loop(C, sc)
             if not sc.gone and GetPlayerRoutingBucket(sc.src) ~= (entry.bucket or 0) then sc.gone = true end
         end
         -- testemunhas: um segundo depois do começo do degrau e de novo no primeiro contato
-        if (scans == 0 and now - sc.started >= 1000) or (scans == 1 and sc.contact) then
+        -- R8: a vez só conta quando a procura sai; com a anterior ainda rodando, tenta na próxima volta
+        if ((scans == 0 and now - sc.started >= 1000) or (scans == 1 and sc.contact)) and witnesses_async(C, sc) then
             scans = scans + 1
-            witnesses_async(C, sc)
         end
         local outcome = Confront.judge(observe(sc, now), p, sc.started)
         if not outcome and sc.shoved_at and now - sc.shoved_at >= M.SHOVE_SETTLE_MS then outcome = 'done' end
@@ -452,15 +454,15 @@ end
 ---------------------------------------------------------------------------
 -- Início
 ---------------------------------------------------------------------------
----R5: quem já está dentro quando a ponte sobe tem a base pelo valor atual do deathState (a próxima
----mudança é uma transição real; sem isso ela viraria base).
-function M.seed_bases()
-    for _, s in ipairs(GetPlayers()) do
-        local src = math.tointeger(tonumber(s))
-        local cid = src and deps.get_citizenid(src)
-        local state = cid and DownState.state_of(Player(src).state['qbx_medical:deathState'])
-        if state then tracker:base(cid, state) end
-    end
+---R5 e B3 da revisão do #133: quando a ponte passa a conhecer o jogador (o player.loaded do login, ou a
+---ressincronização de quem já estava dentro depois de um restart da ponte), a base é o valor atual do
+---deathState. A próxima mudança é uma transição real; quem entra já morto não gera `dead`. Antes disso
+---o get_citizenid ainda não resolve o jogador, então semear no start não alcança ninguém.
+function M.on_player_known(src)
+    src = math.tointeger(tonumber(src))
+    local cid = src and deps and deps.get_citizenid(src)
+    local state = cid and DownState.state_of(Player(src).state['qbx_medical:deathState'])
+    if state then tracker:seed(cid, state) end
 end
 
 ---@param d { emit: function, log: function, store: table, get_citizenid: fun(src: integer): string? }
@@ -470,7 +472,6 @@ function M.start(d)
     UNARMED = GetHashKey('WEAPON_UNARMED')
     tracker = DownState.new({ store = d.store })
     scenes, recent, per_scene, expected, last_downed = {}, {}, {}, {}, {}
-    M.seed_bases()
 
     AddStateBagChangeHandler(M.BAG, nil, function(bag_name, _, value) M.on_bag_change(bag_name, value) end)
     RegisterNetEvent('lw_bridge:confront:shoved', function(net) M.on_shoved(tonumber(source), net) end)

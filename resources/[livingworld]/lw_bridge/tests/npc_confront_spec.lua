@@ -335,7 +335,7 @@ end)
 describe('confront: servidor', function()
     local Server, saved, clock, world, health, owner, states, in_veh, dead, convars, resources
     local emitted, timeouts, client_events, handlers, los, entries, intents, kvp
-    local threads, in_thread, buckets, players, dstate
+    local threads, in_thread, buckets, players, dstate, hold
     local NPED, TPED, WPED, OTHER_PED = 1001, 2001, 3001, 4001
     local NET = NPED + 500
     local GLOBALS = {
@@ -400,7 +400,7 @@ describe('confront: servidor', function()
         convars, resources = {}, { qbx_ambulancejob = 'started' }
         emitted, timeouts, client_events, handlers, los, intents = {}, {}, {}, {}, {}, {}
         kvp = {}
-        threads, in_thread, buckets, players, dstate = {}, false, {}, {}, {}
+        threads, in_thread, buckets, players, dstate, hold = {}, false, {}, {}, {}, false
         entry = { citizen_id = NPC, state = S.CONFRONTING, ped = NPED, bucket = 0 }
         entries = { [NPC] = entry }
         Server.start({
@@ -414,6 +414,7 @@ describe('confront: servidor', function()
 
     ---As threads criadas (testemunhas) rodam no próximo Wait, fora do laço do juiz.
     local function drain_threads()
+        if hold then return end -- a thread ainda roda (procura lenta)
         local q = threads
         threads = {}
         in_thread = true
@@ -656,6 +657,20 @@ describe('confront: servidor', function()
         assert.are.equal(0, outside) -- nenhum client_call na thread do juiz
     end)
 
+    it('R8 (#133): procura pulada porque a anterior ainda roda não gasta a vez do contato', function()
+        world[WPED] = { x = 10, y = 0, z = 30 }
+        entries[WIT] = { citizen_id = WIT, ped = WPED }
+        local asked = 0
+        los = setmetatable({}, { __index = function() asked = asked + 1 return false end })
+        run({}, function(tick)
+            if tick == 3 then hold = true end   -- a primeira procura (1 s) fica presa
+            if tick == 6 then Server.on_hit(7, NET, 'npc') end -- contato com a primeira ainda rodando
+            if tick == 9 then hold = false end  -- a primeira termina
+            if tick == 14 then dead[7] = true end
+        end)
+        assert.are.equal(2, asked) -- a segunda procura (do contato) saiu depois
+    end)
+
     it('R3 (#133): o alvo trocou de routing bucket no meio -> target_left; testemunha noutro bucket não conta', function()
         world[WPED] = { x = 10, y = 0, z = 30 }
         entries[WIT] = { citizen_id = WIT, ped = WPED, bucket = 3 }
@@ -788,19 +803,49 @@ describe('confront: servidor', function()
         assert.are.same({ 'alive' }, { health_events()[1].state })
     end)
 
-    it('R5 (#133): quem já estava dentro quando a ponte subiu tem a base pelo deathState atual', function()
-        players, dstate[7] = { '7' }, 2
+    ---A ponte acabou de subir: o mapa source -> citizenid ainda está vazio (a ressincronização vem
+    ---depois do Wait(1000) do server/main.lua).
+    local function restart(known)
         Server.start({
             emit = function(t, p) emitted[#emitted + 1] = { type = t, payload = p } end,
             log = function() end,
             store = { get = function(k) return kvp[k] end, set = function(k, v) kvp[k] = v end },
-            get_citizenid = function(src) return src == 7 and 'ABC123' or nil end,
+            get_citizenid = function(src) return known[src] end,
         })
         threads = {}
-        Server.on_death_state(7, 3) -- de last stand para morto: transição real
+    end
+
+    it('B3 (#133): restart da ponte com o jogador em last stand: a base sai na ressincronização e a queda seguinte é real', function()
+        local known = {}
+        players, dstate[7] = { '7' }, 2
+        restart(known) -- get_citizenid vazio no start
+        known[7] = 'ABC123'
+        Server.on_player_known(7) -- ressincronização (player.loaded de quem já estava dentro)
+        Server.on_death_state(7, 3) -- de last stand para morto: transição real, não base
         clock.now = clock.now + 3000
         Server.flush()
-        assert.are.same({ 'dead' }, { health_events()[1].state })
+        assert.are.same({ 'dead' }, { health_events()[1] and health_events()[1].state })
+    end)
+
+    it('B3 (#133): login novo já morto não gera dead; a base não apaga um estado já visto', function()
+        local known = {}
+        restart(known)
+        dstate[7] = 3
+        known[7] = 'ABC123'
+        Server.on_player_known(7) -- login: o qbx_medical restaurou deathState = 3
+        Server.on_death_state(7, 3)
+        clock.now = clock.now + 3000
+        Server.flush()
+        assert.are.equal(0, #health_events())
+        -- o jogador já tem estado: uma segunda carga (troca de personagem, ressincronização) não refaz a base
+        Server.on_death_state(7, 1)
+        dstate[7] = 3
+        Server.on_player_known(7)
+        Server.on_death_state(7, 3)
+        clock.now = clock.now + 3000
+        Server.flush()
+        local ev = health_events()
+        assert.are.same({ 'alive', 'dead' }, { ev[1].state, ev[2].state })
     end)
 
     it('AGR-TB5: a cena acabou há menos de 10 s: o NPC ainda é o atacante; state bag antes do cliente', function()

@@ -104,6 +104,15 @@ function Tracker:base(cid, state)
     self.last[cid] = state
 end
 
+---B3 da revisão do #133: a base de quem a ponte acabou de conhecer (login, ou a ressincronização depois
+---de um restart), só se ainda não houver estado: nunca apaga uma transição já vista.
+---@return boolean seeded
+function Tracker:seed(cid, state)
+    if self.last[cid] ~= nil then return false end
+    self.last[cid] = state
+    return true
+end
+
 ---`qbx_medical:server:playerRespawned` (o jogador apertou a tecla; o hospital é do qbx_ambulancejob).
 ---@param fee_source string? 'qbx_ambulancejob' quando o recurso está rodando
 ---@return boolean nova transição?

@@ -1052,4 +1052,7 @@ function M.start(d)
     end)
 end
 
+---B3 da revisão do #133: a ponte passou a conhecer o jogador (login ou ressincronização).
+M.on_player_known = function(src) Confronts.on_player_known(src) end
+
 return M
