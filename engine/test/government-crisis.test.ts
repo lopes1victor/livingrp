@@ -14,6 +14,16 @@ import { weekByPeriod, weekInstant } from '../src/domain/economy/weeks.js';
 import {
   applyBps,
   approvalPenalty,
+  billDetail,
+  CRISIS_CONSUMPTION_TAX_BPS,
+  CRISIS_INCOME_TAX_BPS,
+  CRISIS_SHARES_BPS,
+  CRISIS_TAX_RATES,
+  estimateRevenue,
+  splitTaxMilli,
+  TAX_BASE_FLOOR_BPS,
+  taxBaseFactorBps,
+  taxOpinionMilli,
   crisisSeeded,
   isPaydayWeek,
   issueCapCents,
@@ -132,6 +142,46 @@ describe('contas da crise (inteiras)', () => {
     payroll_late_days: 9,
     supplier_late_days: 15,
   };
+
+  it('B4: o custo de opinião do imposto em milipontos soma sem perder nada; baixar devolve metade', () => {
+    const step = taxOpinionMilli(CRISIS_TAX_RATES, { income_tax_bps: 1400, consumption_tax_bps: 1250 });
+    expect(step).toEqual({ low: -500, mid: -300, high: -150 });
+    // Sozinho, o degrau não fecha ponto em nenhuma faixa: tudo fica pendente.
+    expect(splitTaxMilli(step)).toEqual({ points: { low: 0, mid: 0, high: 0 }, rest: step });
+    const once = taxOpinionMilli(CRISIS_TAX_RATES, { income_tax_bps: 1400, consumption_tax_bps: 1700 });
+    expect(once).toEqual({ low: -5000, mid: -3000, high: -1500 });
+    expect({ low: step.low * 10, mid: step.mid * 10, high: step.high * 10 }).toEqual(once);
+    expect(taxOpinionMilli({ income_tax_bps: 1400, consumption_tax_bps: 1700 }, CRISIS_TAX_RATES)).toEqual({ low: 2500, mid: 1500, high: 750 });
+    expect(splitTaxMilli({ low: -1200, mid: 2500, high: -999 })).toEqual({ points: { low: -1, mid: 2, high: 0 }, rest: { low: -200, mid: 500, high: -999 } });
+  });
+
+  it('B5: o painel estima a arrecadação pela curva da crise com a flag ligada e linear com ela desligada', () => {
+    const B = 100_000_000;
+    const week = '2027-W05';
+    const crisis = { first_week: '2027-W03' };
+    // IR de 14% a 40%: linear promete 2,86x; a curva (base a 25%) entrega 0,71x.
+    const off = estimateRevenue('income', B, 1400, 4000, week, null);
+    const on = estimateRevenue('income', B, 1400, 4000, week, crisis);
+    expect(off).toMatchObject({ cents: 40_000_000, factor_bps: 10_000 });
+    expect(on).toMatchObject({ cents: 10_000_000, factor_bps: TAX_BASE_FLOOR_BPS });
+    expect(Math.round((on.cents * 100) / applyBps(B, 1400))).toBe(71);
+    // A base gravada a 18% já encolheu: volta à base sem resposta antes do fator novo.
+    const at18 = applyBps(B, taxBaseFactorBps(1800, CRISIS_INCOME_TAX_BPS));
+    expect(estimateRevenue('income', at18, 1800, 1800, week, crisis).cents).toBe(Math.trunc((at18 * 1800) / 10_000));
+    // Semana antes da crise: a base não respondeu, o fator entra só pela alíquota nova.
+    expect(estimateRevenue('income', B, 1400, 4000, '2027-W02', crisis).cents).toBe(10_000_000);
+    // Abaixo da referência, a curva não aumenta a base: igual ao linear.
+    expect(estimateRevenue('consumption', B, 1200, 1000, week, crisis)).toEqual({ ...estimateRevenue('consumption', B, 1200, 1000, week, null), ref_bps: CRISIS_CONSUMPTION_TAX_BPS });
+
+    const tax = { income: 14_000_000, consumption: 0, income_base: B, consumption_base: 0, income_capped: false, consumption_capped: false, income_bps: 1400, consumption_bps: 1200, people: 0, workers: 0, by_region: {} };
+    const now = { income_tax_bps: 1400, consumption_tax_bps: 1200, spending_weekly_cents: 0, shares_bps: CRISIS_SHARES_BPS };
+    const e = [{ kind: 'set_tax_rate' as const, tax: 'income' as const, rate_bps: 4000 }];
+    const dOff = billDetail(e, now, govOptions(), { week, tax, revenue: 0, spend: 0 }, null);
+    const dOn = billDetail(e, now, govOptions(), { week, tax, revenue: 0, spend: 0 }, crisis);
+    expect(dOff.expected).toEqual(['Arrecadação estimada: $ 400.000 por semana (+$ 260.000 vs 2027-W05).']);
+    expect(dOn.expected![0]).toBe('Arrecadação estimada: $ 100.000 por semana (-$ 40.000 vs 2027-W05).');
+    expect(dOn.expected![1]).toContain('a base encolhe');
+  });
 
   it('saúde fiscal do estado inicial: 1 + 3 + 1 + 5 + 4 + 8 = 22; a nota-alvo é C, pelo déficit de 78%', () => {
     expect(healthParts(seed, 'B-')).toEqual({ cash: 1, arrears: 3, deficit: 1, interest: 5, debt: 4, grade: 8, total: 22 });

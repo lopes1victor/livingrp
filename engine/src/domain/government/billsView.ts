@@ -3,6 +3,8 @@ import { AREA_LABEL, authorOf, BILL_EVENT_TEXT, clip, forecastOf, partiesWithSea
 import { AREAS, type Area, type GovOptions } from './options.js';
 import { fmtBps, fmtDate, fmtMoney, spendingBillOptions, taxBillOption, treasuryBalance, type GovView, type PanelOption, type PanelSection } from './panel.js';
 import { latestFiscal, type BillEffect, type FiscalState } from './vote.js';
+import { CRISIS_CONSUMPTION_TAX_BPS, CRISIS_INCOME_TAX_BPS, crisisMarker, taxBaseFactorBps } from './crisis.js';
+import { applyBps, mulDiv } from './math.js';
 
 /**
  * Visão Projetos do painel (ADR 0011 §5.2): projetos em votação, com autor (nome, cargo e partido),
@@ -42,6 +44,26 @@ const signedMoney = (c: number) => (c > 0 ? `+${fmtMoney(c)}` : fmtMoney(c));
 /** base × bps / 10000, truncado (mesma regra de arredondamento do imposto). */
 const ofBps = (base: number, bps: number) => Number((BigInt(base) * BigInt(bps)) / 10_000n);
 
+/**
+ * Arrecadação estimada de um imposto com a alíquota proposta. Fora da crise, linear na base da última
+ * semana. Na crise (revisão do PR 113, B5), a mesma curva do fechamento: a base gravada já respondeu à
+ * alíquota daquela semana, então volta à base sem resposta e aplica o fator da alíquota nova.
+ */
+export function estimateRevenue(
+  tax: 'income' | 'consumption',
+  base: number,
+  baseRateBps: number,
+  rateBps: number,
+  baseWeek: string,
+  crisis: { first_week: string } | null,
+): { cents: number; factor_bps: number; ref_bps: number } {
+  const ref = tax === 'income' ? CRISIS_INCOME_TAX_BPS : CRISIS_CONSUMPTION_TAX_BPS;
+  if (!crisis) return { cents: ofBps(base, rateBps), factor_bps: 10_000, ref_bps: ref };
+  const raw = baseWeek >= crisis.first_week ? mulDiv(base, 10_000, taxBaseFactorBps(baseRateBps, ref)) : base;
+  const f = taxBaseFactorBps(rateBps, ref);
+  return { cents: ofBps(applyBps(raw, f), rateBps), factor_bps: f, ref_bps: ref };
+}
+
 type BillItem = Extract<GovPanelBlock, { kind: 'bills' }>['items'][number];
 type Detail = Pick<BillItem, 'theme' | 'category' | 'summary' | 'objective' | 'proposal' | 'areas' | 'expected'>;
 
@@ -58,6 +80,8 @@ export function billDetail(
   now: FiscalState | null,
   o: Pick<GovOptions, 'taxMinBps' | 'taxMaxBps'>,
   last: { week: string; tax: TaxWeek | null; revenue: number; spend: number } | null,
+  /** Modo crise ligado: a base responde à alíquota (Laffer, crisis.ts taxBaseFactorBps). */
+  crisis: { first_week: string } | null = null,
 ): Detail {
   const e = effects[0];
   if (!e) return {};
@@ -81,8 +105,11 @@ export function billDetail(
     if (last && t && from !== undefined) {
       const base = e.tax === 'income' ? t.income_base : t.consumption_base;
       const today = e.tax === 'income' ? t.income : t.consumption;
-      const est = ofBps(base, e.rate_bps);
-      expected.push(clip(`Arrecadação estimada: ${fmtMoney(est)} por semana (${signedMoney(est - today)} vs ${last.week}).`, 120));
+      const est = estimateRevenue(e.tax, base, e.tax === 'income' ? t.income_bps : t.consumption_bps, e.rate_bps, last.week, crisis);
+      expected.push(clip(`Arrecadação estimada: ${fmtMoney(est.cents)} por semana (${signedMoney(est.cents - today)} vs ${last.week}).`, 120));
+      if (est.factor_bps < 10_000) {
+        expected.push(clip(`Na crise a base encolhe com o imposto acima de ${fmtBps(est.ref_bps)}: a estimativa conta com ${fmtBps(est.factor_bps)} da base.`, 120));
+      }
       if (e.tax === 'income' ? t.income_capped : t.consumption_capped) expected.push('Estimativa sem o teto: em parte da população o imposto já bate no limite da renda.');
     }
   } else if (e.kind === 'set_spending_total') {
@@ -158,6 +185,7 @@ export const billsView: GovView = {
     // A estimativa com a última semana fechada (arrecadação, resultado) é número do tesouro: só para o
     // governador. Quem só lê recebe os efeitos que saem da lei vigente (pública), sem o ledger.
     const lastWeek = inOffice ? ((await weekFacts(client, treasury.accountId, 1))[0] ?? null) : null;
+    const crisis = lastWeek && law.fiscalCrisis ? await crisisMarker(client) : null;
     // Teto de nomes (previsão por deputado + voto nominal) somado entre os projetos, para o `data`
     // ficar bem abaixo do limite de nós da ponte (MAX_DATA_NODES = 4000) mesmo com assembleia maior.
     // Os projetos em votação vêm primeiro e ficam com a lista; o placar por partido sempre vai.
@@ -266,7 +294,7 @@ export const billsView: GovView = {
         vote_by: fmtDate(new Date(b.voting_deadline_virtual)),
         ...(b.sanction_deadline_virtual ? { sanction_by: fmtDate(new Date(b.sanction_deadline_virtual)) } : {}),
         ...(b.governor_position !== null ? { gov_position: b.governor_position } : {}),
-        ...billDetail(b.effects, isOpen ? ref : null, law, lastWeek),
+        ...billDetail(b.effects, isOpen ? ref : null, law, lastWeek, crisis),
         ...(votedAt ? { voted: fmtDate(new Date(votedAt)) } : {}),
         ...(governorMandateId && b.author_ref === `mandate:${governorMandateId}` ? { mine: true } : {}),
         events: timeline,

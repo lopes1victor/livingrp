@@ -57,6 +57,8 @@ export const SERVANT_WEIGHT_BPS: Record<'low' | 'mid' | 'high', number> = { low:
 /** Roteiro §2: imposto de renda 14%, consumo 12%; custeio por área (saúde 3,9; segurança 3,6; educação 3,4; infra 2,9). */
 export const CRISIS_INCOME_TAX_BPS = 1400;
 export const CRISIS_CONSUMPTION_TAX_BPS = 1200;
+/** As alíquotas do roteiro: o "antes" do custo de opinião na primeira semana da crise (B4). */
+export const CRISIS_TAX_RATES = { income_tax_bps: CRISIS_INCOME_TAX_BPS, consumption_tax_bps: CRISIS_CONSUMPTION_TAX_BPS } as const;
 export const CRISIS_SHARES_BPS: Record<Area, number> = { security: 2609, health: 2826, education: 2464, infrastructure: 2101 };
 
 /**
@@ -106,19 +108,23 @@ export function taxResponsiveBases(
 /**
  * Custo de opinião de mudar o imposto (B3), em milipontos por ponto percentual, por faixa: o consumo
  * pesa mais na renda baixa (K15-A: +5 pp no consumo = −5 na renda baixa), a renda pesa mais na média
- * e na alta. Uma vez, na semana em que a alíquota muda (a pesquisa seguinte repete a última); baixar
- * o imposto devolve metade.
+ * e na alta. Cobrado na semana em que a alíquota muda; baixar o imposto devolve metade. O que não
+ * fecha ponto inteiro fica pendente (milipontos) para a semana seguinte (B4): subir aos poucos custa
+ * o mesmo que subir de uma vez.
  */
 export const TAX_OPINION_MILLI_PER_PP: Record<'consumption' | 'income', Record<'low' | 'mid' | 'high', number>> = {
   consumption: { low: 1000, mid: 600, high: 300 },
   income: { low: 300, mid: 800, high: 1000 },
 };
 
-/** Pontos de aprovação (com sinal) por faixa pela mudança de alíquota de uma semana para a outra. */
-export function taxOpinionPoints(
+export type BandMilli = Record<'low' | 'mid' | 'high', number>;
+const BANDS = ['low', 'mid', 'high'] as const;
+
+/** Milipontos de aprovação (com sinal) por faixa pela mudança de alíquota de uma semana para a outra. */
+export function taxOpinionMilli(
   prev: { consumption_tax_bps: number; income_tax_bps: number },
   next: { consumption_tax_bps: number; income_tax_bps: number },
-): Record<'low' | 'mid' | 'high', number> {
+): BandMilli {
   const out = { low: 0, mid: 0, high: 0 };
   for (const band of ['low', 'mid', 'high'] as const) {
     let milli = 0;
@@ -129,9 +135,36 @@ export function taxOpinionPoints(
       const cost = Math.floor((TAX_OPINION_MILLI_PER_PP[tax][band] * Math.abs(d)) / 100);
       milli += d > 0 ? -cost : Math.floor(cost / 2);
     }
-    out[band] = tdiv(milli, 1000) + 0;
+    out[band] = milli;
   }
   return out;
+}
+
+/**
+ * Divide o custo acumulado (pendente + desta semana) em pontos inteiros, que a pesquisa aplica, e o
+ * resto em milipontos, que fica para a seguinte (trunca para zero: o resto tem o sinal do custo).
+ */
+export function splitTaxMilli(total: BandMilli): { points: BandMilli; rest: BandMilli } {
+  const points = { low: 0, mid: 0, high: 0 };
+  const rest = { low: 0, mid: 0, high: 0 };
+  for (const b of BANDS) {
+    points[b] = tdiv(total[b], 1000) + 0;
+    rest[b] = total[b] - points[b] * 1000 + 0;
+  }
+  return { points, rest };
+}
+
+const addMilli = (a: BandMilli, b: BandMilli): BandMilli => ({ low: a.low + b.low, mid: a.mid + b.mid, high: a.high + b.high });
+const anyMilli = (a: BandMilli) => BANDS.some((b) => a[b] !== 0);
+
+/** O custo de opinião do imposto ainda pendente da última semana fechada em crise antes de `week`. */
+async function taxPendingMilli(client: Db, week: string): Promise<BandMilli> {
+  const { rows } = await client.query<{ p: Partial<BandMilli> | null }>(
+    `SELECT detail->'tax_opinion'->'pending_milli' AS p FROM gov_crisis_weeks WHERE week < $1 ORDER BY week DESC LIMIT 1`,
+    [week],
+  );
+  const p = rows[0]?.p ?? {};
+  return { low: Number(p.low ?? 0), mid: Number(p.mid ?? 0), high: Number(p.high ?? 0) };
 }
 
 const DAY = 86_400_000;
@@ -669,7 +702,7 @@ export async function seedFiscalCrisis(pool: Pool, o: GovOptions): Promise<Crisi
 
 export interface CrisisPenalty {
   kind: 'payroll_late' | 'supplier_late' | 'tax_change';
-  /** tax_change: pontos de aprovação por faixa (com sinal), de taxOpinionPoints. */
+  /** tax_change: pontos de aprovação por faixa (com sinal): os inteiros do custo acumulado (splitTaxMilli). */
   points_by_band?: Record<'low' | 'mid' | 'high', number>;
   /**
    * Folha: o atraso do governo do jogador (contado do início da primeira semana da crise, ver
@@ -779,6 +812,13 @@ export interface CrisisWeekSummary {
   reads?: TargetReads;
   penalties: CrisisPenalty[];
   penalty_effect?: Record<string, unknown>;
+  /**
+   * Custo de opinião do imposto (B4), em milipontos por faixa: o que veio pendente, o desta semana, os
+   * pontos que a pesquisa aplicou e o que fica para a seguinte (tudo, se a semana já tinha pesquisa).
+   */
+  tax_opinion?: { carried_milli: BandMilli; delta_milli: BandMilli; points: BandMilli; applied: boolean; pending_milli: BandMilli };
+  /** Fator da base (Laffer) com as alíquotas da semana, para a E6 conferir a curva. */
+  tax_base_factor_bps?: { consumption: number; income: number };
   review?: { review_no: number; grade: Grade; outlook: Outlook; target: Grade };
 }
 
@@ -808,7 +848,7 @@ export async function closeCrisisWeek(
     revenue: number;
     spend: Record<Area, number>;
     marker: CrisisMarker;
-    /** Alíquotas de W e da semana anterior (custo de opinião da mudança; só depois da primeira semana da crise). */
+    /** Alíquotas de W e da semana anterior (custo de opinião da mudança; na primeira semana da crise, o "antes" é CRISIS_TAX_RATES). */
     rates?: { now: { consumption_tax_bps: number; income_tax_bps: number }; prev: { consumption_tax_bps: number; income_tax_bps: number } | null };
   },
   hook: CrisisPenaltyHook = approvalPenalty,
@@ -922,13 +962,29 @@ export async function closeCrisisWeek(
   const supplierDays = Math.max(s.supplier_max_days, s.supplier_paid_late_days);
   if (s.payroll_penalty_days > 0) s.penalties.push({ kind: 'payroll_late', days: s.payroll_penalty_days, amount_cents: s.payroll_overdue_cents });
   if (supplierDays > 0) s.penalties.push({ kind: 'supplier_late', days: supplierDays, amount_cents: s.open_supplier_cents });
-  if (ctx.rates?.prev && w.period > marker.first_week) {
-    const pts = taxOpinionPoints(ctx.rates.prev, ctx.rates.now);
-    if (Object.values(pts).some((v) => v !== 0)) s.penalties.push({ kind: 'tax_change', days: 0, amount_cents: 0, points_by_band: pts });
+  // Custo de opinião do imposto (B3, B4): em milipontos, somado ao que ficou pendente; a pesquisa leva
+  // os pontos inteiros e o resto passa para a semana seguinte. Na primeira semana da crise o "antes" é
+  // a alíquota do roteiro (14/12): a lei que já vale ali também custa.
+  const before = w.period === marker.first_week ? CRISIS_TAX_RATES : (ctx.rates?.prev ?? null);
+  const carried = await taxPendingMilli(client, w.period);
+  const delta = ctx.rates && before ? taxOpinionMilli(before, ctx.rates.now) : { low: 0, mid: 0, high: 0 };
+  const taxTotal = addMilli(carried, delta);
+  const taxSplit = splitTaxMilli(taxTotal);
+  if (anyMilli(taxSplit.points)) s.penalties.push({ kind: 'tax_change', days: 0, amount_cents: 0, points_by_band: taxSplit.points });
+  if (ctx.rates) {
+    s.tax_base_factor_bps = {
+      consumption: taxBaseFactorBps(ctx.rates.now.consumption_tax_bps, CRISIS_CONSUMPTION_TAX_BPS),
+      income: taxBaseFactorBps(ctx.rates.now.income_tax_bps, CRISIS_INCOME_TAX_BPS),
+    };
   }
   // O gancho roda toda semana: sem penalidade, ainda pode devolver o que a folha atrasada tirou.
   const effect = await hook(client, { week: w.period, vt, penalties: s.penalties });
   if (effect) s.penalty_effect = effect;
+  if (anyMilli(taxTotal)) {
+    // Semana que já tinha pesquisa: nada foi gravado, o custo inteiro fica pendente (não se perde).
+    const applied = !(effect && 'skipped_existing' in effect);
+    s.tax_opinion = { carried_milli: carried, delta_milli: delta, points: taxSplit.points, applied, pending_milli: applied ? taxSplit.rest : taxTotal };
+  }
   // 8. Saúde fiscal e revisão da nota (quando vencida). Juros e estoque com os títulos da semana.
   const inputs: HealthInputs = {
     cash_cents: balance,

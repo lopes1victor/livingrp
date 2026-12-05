@@ -6,7 +6,9 @@
 //  - ajuste fiscal (custeio cortado até fechar o déficit): a nota se segura em B- e a saúde sobe;
 //  - imposto no teto (renda e consumo em 40%): a base encolhe (Laffer), a receita não salva a conta e
 //    a aprovação cai na semana da lei (revisão do PR 113, B3);
-//  - ajuste sério (renda 18%, consumo 17%, custeio −30%): a nota sobe a B.
+//  - ajuste sério (renda 18%, consumo 17%, custeio −30%): a nota sobe a B;
+//  - custo de opinião do imposto (revisão do PR 113, B4): subir aos poucos custa o mesmo que de uma
+//    vez, a lei da primeira semana também custa, e a semana que já tinha pesquisa deixa o custo pendente.
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { withTransaction, type Pool, type PoolClient } from '../src/db.js';
@@ -14,7 +16,11 @@ import { closeCohortWeek, economyOptions } from '../src/domain/economy/index.js'
 import { weekOf } from '../src/domain/economy/weeks.js';
 import {
   CRISIS_SHARES_BPS,
+  CRISIS_INCOME_TAX_BPS,
   closeTreasuryWeek,
+  crisisMarker,
+  taxBaseFactorBps,
+  type CrisisWeekSummary,
   crisisState,
   currentRating,
   debtIssue,
@@ -62,15 +68,22 @@ interface Step {
   /** Aprovação média (última pesquisa de cada região e faixa até a semana). */
   approval: number;
   target?: Grade;
+  /** crisis_tax gravado na pesquisa da semana, por faixa (um valor por região). */
+  tax: Record<string, number[]>;
+  summary: CrisisWeekSummary;
 }
 
+const BANDS = ['low', 'mid', 'high'] as const;
+/** Soma do crisis_tax por faixa ao longo da trajetória. */
+const taxSum = (t: Step[]) => Object.fromEntries(BANDS.map((b) => [b, t.reduce((n, s) => n + (s.tax[b] ?? []).reduce((x, y) => x + y, 0), 0)]));
+
 /** Roda WEEKS fechamentos numa transação desfeita; `before` age no começo de cada semana. */
-async function trajectory(before: (c: PoolClient, vt: Date, k: number) => Promise<number>): Promise<Step[]> {
+async function trajectory(before: (c: PoolClient, vt: Date, k: number) => Promise<number>, weeks = WEEKS): Promise<Step[]> {
   const c = await pool.connect();
   try {
     await c.query('BEGIN');
     const out: Step[] = [];
-    for (let k = 0; k < WEEKS; k++) {
+    for (let k = 0; k < weeks; k++) {
       const vt = new Date(at(3 + k).getTime() + 3_600_000);
       const issued = await before(c, vt, k);
       const w = (await closeTreasuryWeek(c, END, GOV))!;
@@ -87,6 +100,8 @@ async function trajectory(before: (c: PoolClient, vt: Date, k: number) => Promis
         revenue: s.revenue,
         approval: await approvalAt(c, w.week),
         ...(s.review ? { target: s.review.target } : {}),
+        tax: await taxAt(c, w.week),
+        summary: s,
       });
     }
     return out;
@@ -103,6 +118,15 @@ async function approvalAt(c: PoolClient, week: string): Promise<number> {
     [week],
   );
   return Math.round(Number(rows[0]!.a) * 10) / 10;
+}
+
+async function taxAt(c: PoolClient, week: string): Promise<Record<string, number[]>> {
+  const { rows } = await c.query<{ income_band: string; v: number[] }>(
+    `SELECT income_band, array_agg(coalesce((inputs->>'crisis_tax')::int, 0) ORDER BY region_code) AS v
+       FROM opinion_snapshots WHERE week = $1 GROUP BY income_band`,
+    [week],
+  );
+  return Object.fromEntries(rows.map((r) => [r.income_band, r.v]));
 }
 
 /** Lei fiscal a partir da semana corrente (linha nova de fiscal_params, como a sanção grava). */
@@ -236,5 +260,71 @@ describe('estado quebrado: trajetórias de 13 semanas', () => {
     // Custa aprovação, mas proporcional: bem menos que o teto.
     expect(t[1]!.approval).toBeLessThan(t[0]!.approval);
     expect(t[1]!.approval).toBeGreaterThan(t[0]!.approval - 10);
+  });
+
+  it('B4: subir o consumo em degraus de 0,5 pp custa na pesquisa o mesmo que a lei única de 5 pp', async () => {
+    const single = await trajectory(async (c, vt, k) => {
+      if (k === 1) await law(c, vt, { consumption: 1700 });
+      return 0;
+    }, 11);
+    const steps = await trajectory(async (c, vt, k) => {
+      // +0,5 pp por semana, de 12% a 17%: cada degrau sozinho fica abaixo de 1 ponto em toda faixa.
+      if (k >= 1 && k <= 10) await law(c, vt, { consumption: 1200 + 50 * k });
+      return 0;
+    }, 11);
+    const n = single[1]!.tax.low!.length;
+    expect(n).toBeGreaterThan(0);
+    // 5 pp de consumo: renda baixa −5, média −3, alta −1 (e meio ponto pendente) por região.
+    expect(taxSum(single)).toEqual({ low: -5 * n, mid: -3 * n, high: -1 * n });
+    expect(taxSum(steps)).toEqual(taxSum(single));
+    expect(single.at(-1)!.summary.tax_opinion!.pending_milli).toEqual({ low: 0, mid: 0, high: -500 });
+    expect(steps.at(-1)!.summary.tax_opinion!.pending_milli).toEqual({ low: 0, mid: 0, high: -500 });
+    // Nos degraus o custo vem aos poucos: a primeira semana só acumula.
+    expect(steps[1]!.summary.tax_opinion).toMatchObject({ points: { low: 0, mid: 0, high: 0 }, pending_milli: { low: -500, mid: -300, high: -150 } });
+  });
+
+  it('B4: a lei que vale desde a primeira semana da crise custa (o "antes" é 14% e 12%); o fator da Laffer fica gravado', async () => {
+    const first = (await crisisMarker(pool))!.first_week;
+    const t = await trajectory(async (c, vt, k) => {
+      if (k === 0) await law(c, vt, { income: 1800 });
+      return 0;
+    }, 2);
+    expect(t[0]!.week).toBe(first);
+    // +4 pp de renda: baixa −1,2, média −3,2, alta −4 pontos; os inteiros na pesquisa, o resto pendente.
+    expect(new Set(t[0]!.tax.low)).toEqual(new Set([-1]));
+    expect(new Set(t[0]!.tax.mid)).toEqual(new Set([-3]));
+    expect(new Set(t[0]!.tax.high)).toEqual(new Set([-4]));
+    expect(t[0]!.summary.tax_opinion).toMatchObject({ delta_milli: { low: -1200, mid: -3200, high: -4000 }, applied: true, pending_milli: { low: -200, mid: -200, high: 0 } });
+    expect(t[0]!.summary.tax_base_factor_bps).toEqual({ income: taxBaseFactorBps(1800, CRISIS_INCOME_TAX_BPS), consumption: 10_000 });
+    expect(t[0]!.summary.tax_base_factor_bps!.income).toBe(9_744);
+    // Sem lei nova, a semana seguinte não cobra de novo (o resto continua pendente).
+    expect(t[1]!.summary.tax_opinion).toMatchObject({ delta_milli: { low: 0, mid: 0, high: 0 }, points: { low: 0, mid: 0, high: 0 }, pending_milli: { low: -200, mid: -200, high: 0 } });
+    // Sem lei, a primeira semana não cobra nada (a crise põe 14/12, que é o "antes").
+    const none = await trajectory(async () => 0, 1);
+    expect(none[0]!.summary.tax_opinion).toBeUndefined();
+  });
+
+  it('B4: com a semana já tendo pesquisa, o custo do imposto fica pendente e entra na pesquisa seguinte', async () => {
+    const single = await trajectory(async (c, vt, k) => {
+      if (k === 1) await law(c, vt, { consumption: 1700 });
+      return 0;
+    }, 3);
+    const t = await trajectory(async (c, vt, k) => {
+      if (k === 1) {
+        await law(c, vt, { consumption: 1700 });
+        const week = weekOf(vt).period;
+        await c.query(
+          `INSERT INTO opinion_snapshots (region_code, income_band, week, approval, inputs, rules_version, caused_by)
+           SELECT region_code, income_band, $1, approval, '{}'::jsonb, rules_version, 'tick:gov:' || $1
+             FROM opinion_snapshots ORDER BY week DESC LIMIT 1`,
+          [week],
+        );
+      }
+      return 0;
+    }, 3);
+    expect(t[1]!.summary.tax_opinion).toMatchObject({ points: { low: -5, mid: -3, high: -1 }, applied: false, pending_milli: { low: -5000, mid: -3000, high: -1500 } });
+    expect(taxSum([t[1]!])).toEqual({ low: 0, mid: 0, high: 0 });
+    expect(t[2]!.summary.tax_opinion).toMatchObject({ carried_milli: { low: -5000, mid: -3000, high: -1500 }, applied: true, pending_milli: { low: 0, mid: 0, high: -500 } });
+    expect(taxSum(t)).toEqual(taxSum(single));
   });
 });
