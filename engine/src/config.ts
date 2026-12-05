@@ -332,6 +332,14 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
+    // Comboio do governador em formação (fase B): viatura da PM à frente (giroflex, sirene muda), SUV da
+    // frente, carro oficial e SUV de trás, ocupantes sentados desde o nascimento e um segurança no banco do
+    // passageiro do carro oficial. LIGADO por padrão, mas só vale com `convoy` em LW_BRIDGE_CAPABILITIES
+    // (ponte que entende position/lights/crew/board_citizen_id); sem ela, a escolta de antes (SUVs atrás).
+    LW_GOV_CONVOY_FORMATION_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((v) => v === 'true' || v === '1'),
     // Motorista do governador de prontidão (Task F). LIGADO por padrão e só para o staff do governador
     // (motorista e seguranças da escolta), com o governador em exercício pedindo: no serviço e sem tarefa,
     // o staff espera a 300–600 m da última posição do governador; a busca dele materializa logo depois

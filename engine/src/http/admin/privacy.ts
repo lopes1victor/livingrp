@@ -109,7 +109,8 @@ export const EVENT_FIELDS: Record<EventType, FieldPolicy> = {
 
 export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   'npc.materialize': {
-    show: ['citizen_id', 'task_id', 'ped_model', 'relevant_citizenid', 'coords', 'heading', 'max_snap_m', 'vehicle'],
+    show: ['citizen_id', 'task_id', 'ped_model', 'relevant_citizenid', 'coords', 'heading', 'max_snap_m', 'vehicle', 'crew',
+      'board_citizen_id', 'board_seat'],
     hide: [],
   },
   'npc.drive_to': {
@@ -137,7 +138,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
   'money.pay_player': { show: ['citizenid', 'account', 'amount_cents', 'idempotency_key'], hide: ['reason'] },
   // O conteúdo do painel (números do governo, contatos) fica no jogo, não no admin.
   'gov.panel': { show: ['citizenid', 'reply_to', 'title'], hide: ['sections', 'options', 'notice', 'data'] },
-  'npc.escort_follow': { show: ['citizen_id', 'task_id', 'leader_citizen_id', 'follow_citizen_id', 'distance_m', 'timeout_s', 'protect_citizenid'], hide: [] },
+  'npc.escort_follow': { show: ['citizen_id', 'task_id', 'leader_citizen_id', 'follow_citizen_id', 'distance_m', 'timeout_s', 'protect_citizenid', 'position', 'lights'], hide: [] },
   'npc.patrol': { show: ['citizen_id', 'task_id', 'waypoints', 'driving_style', 'timeout_s'], hide: [] },
   'npc.stop_target': {
     show: ['citizen_id', 'task_id', 'target_citizen_id', 'target_citizenid', 'coords', 'stop_distance_m', 'siren', 'flee_distance_m',
@@ -150,7 +151,7 @@ export const COMMAND_FIELDS: Record<CommandType, FieldPolicy> = {
 
 /** Campos de `data` no resultado (e na conciliação) de cada tipo. */
 export const RESULT_DATA_FIELDS: Record<CommandType, FieldPolicy> = {
-  'npc.materialize': { show: ['ped_net_id', 'vehicle_net_id', 'coords', 'heading', 'snapped_m'], hide: [] },
+  'npc.materialize': { show: ['ped_net_id', 'vehicle_net_id', 'coords', 'heading', 'snapped_m', 'crew', 'seat'], hide: [] },
   'npc.drive_to': { show: ['coords', 'heading', 'parked', 'distance_m'], hide: [] },
   'npc.wait_for_player': { show: ['entered', 'seat'], hide: [] },
   'npc.dematerialize': { show: ['coords', 'heading', 'hidden', 'vehicle_condition'], hide: [] },
