@@ -134,6 +134,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     promotionsPerDay: config.LW_POP_PROMOTIONS_PER_DAY,
     demotionsPerDay: config.LW_POP_DEMOTIONS_PER_DAY,
     demotionRecentDays: config.LW_POP_DEMOTION_RECENT_DAYS,
+    seed: config.LW_POP_SEED,
   });
   registerPopulation(tickRegistry, {
     flows: {
