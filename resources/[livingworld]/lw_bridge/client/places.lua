@@ -121,6 +121,12 @@ local function fade_move(pos, before, after)
         DoScreenFadeOut(600)
         wait_faded(true)
         local ped = PlayerPedId()
+        -- Sentado num carro (fim do prólogo, DRIVE_TO do Carlos): sai antes, senão o teleporte deixa o carro para trás.
+        if IsPedInAnyVehicle(ped, false) then
+            TaskLeaveVehicle(ped, GetVehiclePedIsIn(ped, false), 16)
+            local t = GetGameTimer() + 3000
+            while IsPedInAnyVehicle(ped, false) and GetGameTimer() < t do Wait(50) end
+        end
         FreezeEntityPosition(ped, true)
         if before then pcall(before) end
         RequestCollisionAtCoord(pos.x + 0.0, pos.y + 0.0, pos.z + 0.0)
@@ -187,7 +193,7 @@ local function setup_armed(ped, scenario)
     SetPedCombatRange(ped, 2)
     SetPedAlertness(ped, 3)
     SetPedArmour(ped, 100)
-    GiveWeaponToPed(ped, joaat('WEAPON_PISTOL'), 100, false, true)
+    GiveWeaponToPed(ped, joaat('WEAPON_PISTOL'), 100, false, false) -- no coldre; o jogo saca na hora da briga
     if scenario then TaskStartScenarioInPlace(ped, scenario, 0, true) end
 end
 
@@ -217,6 +223,7 @@ local function start_patrol(ped, points)
             if IsPedInCombat(ped, 0) then
                 Wait(1000)
             else
+                SetCurrentPedWeapon(ped, joaat('WEAPON_UNARMED'), true)
                 i = Rules.patrol_next(i, #points)
                 local p = points[i]
                 local z = ground_z(p)
@@ -235,10 +242,40 @@ local function start_patrol(ped, points)
     end)
 end
 
+---Posto fixo: depois de reagir (briga, tiro), guarda a arma e volta ao lugar, retomando o cenário.
+local function start_hold(ped, pos, scenario)
+    CreateThread(function()
+        local fought = false
+        while DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) do
+            if IsPedInCombat(ped, 0) then
+                fought = true
+            elseif fought then
+                fought = false
+                SetCurrentPedWeapon(ped, joaat('WEAPON_UNARMED'), true)
+                local z = ground_z(pos)
+                TaskFollowNavMeshToCoord(ped, pos.x + 0.0, pos.y + 0.0, z, 1.5, -1, 0.5, 0, (pos.h or 0.0) + 0.0)
+                local t = GetGameTimer() + 30000
+                while DoesEntityExist(ped) and not IsPedDeadOrDying(ped, true) and not IsPedInCombat(ped, 0)
+                    and GetGameTimer() < t and #(GetEntityCoords(ped) - vector3(pos.x + 0.0, pos.y + 0.0, z)) > 1.2 do
+                    Wait(500)
+                end
+                if DoesEntityExist(ped) and not IsPedInCombat(ped, 0) and scenario then
+                    TaskStartScenarioInPlace(ped, scenario, 0, true)
+                end
+            end
+            Wait(1000)
+        end
+    end)
+end
+
 ---A vaga da viatura está livre? (o carro oficial do comboio pode estar estacionado ali)
 local function spot_free(pos, radius)
-    local v = GetClosestVehicle(pos.x + 0.0, pos.y + 0.0, pos.z + 0.0, radius, 0, 70)
-    return not (v and v ~= 0)
+    -- GetClosestVehicle não devolve viatura de polícia nem veículo de script (o carro oficial): varre o pool.
+    local here = vector3(pos.x + 0.0, pos.y + 0.0, pos.z + 0.0)
+    for _, v in ipairs(GetGamePool('CVehicle')) do
+        if #(GetEntityCoords(v) - here) < radius then return false end
+    end
+    return true
 end
 
 local function make_car(model, pos)
@@ -267,6 +304,15 @@ local function drop(post_id)
     entities[post_id] = nil
 end
 
+---Onde a entidade está de fato (ronda e corpo que rolou saem do posto); nil se não existe.
+local function entity_pos(post_id)
+    local e = entities[post_id]
+    local h = e and (e.ped or e.veh)
+    if not h or not DoesEntityExist(h) then return nil end
+    local c = GetEntityCoords(h)
+    return { x = c.x, y = c.y, z = c.z }
+end
+
 ---@return boolean present existe (viva ou corpo), boolean dead
 local function exists(post_id)
     local e = entities[post_id]
@@ -276,7 +322,7 @@ local function exists(post_id)
         entities[post_id] = nil -- sumiu (outro recurso apagou): o materializador conta como perda
         return false, false
     end
-    return true, e.ped ~= nil and IsPedDeadOrDying(e.ped, true) == 1
+    return true, e.ped ~= nil and Rules.is_dead(IsPedDeadOrDying(e.ped, true), IsEntityDead(e.ped))
 end
 
 ---------------------------------------------------------------------------
@@ -312,11 +358,14 @@ local function materialize(post)
         local ped = make_ped(Config.GUARD_MODEL, post.pos, post.scenario, true)
         if ped then
             entities[post.id] = { ped = ped, citizen_id = post.citizen_id }
-            start_patrol(ped, post.patrol)
+            if post.patrol then start_patrol(ped, post.patrol) else start_hold(ped, post.pos, post.scenario) end
         end
     elseif post.kind == 'cop' then
         local ped = make_ped(Config.COP_MODEL, post.pos, post.scenario, true)
-        if ped then entities[post.id] = { ped = ped } end
+        if ped then
+            entities[post.id] = { ped = ped }
+            start_hold(ped, post.pos, post.scenario)
+        end
     elseif post.kind == 'car' then
         local veh = make_car(post.model, post.pos)
         if veh then entities[post.id] = { veh = veh } end
@@ -335,7 +384,7 @@ step_posts = function()
     for _, p in ipairs(posts) do
         by_id[p.id] = p
         local present, dead = exists(p.id)
-        input[#input + 1] = { id = p.id, pos = p.pos, present = present, dead = dead, hidden = function() return is_hidden(p.pos) end }
+        input[#input + 1] = { id = p.id, pos = p.pos, present = present, dead = dead, hidden = function() return is_hidden(entity_pos(p.id) or p.pos) end }
     end
     local pos = nil
     if state.governor then

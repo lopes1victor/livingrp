@@ -12,6 +12,16 @@ function M.left_palace(in_palace, dist_to_entry, limit)
     return dist_to_entry > (limit or 60.0)
 end
 
+---Native BOOL pode chegar como true/false ou 1/0 conforme o runtime: aceita os dois (e o IsEntityDead).
+---@return boolean
+function M.is_dead(...)
+    for i = 1, select('#', ...) do
+        local v = select(i, ...)
+        if v == true or v == 1 then return true end
+    end
+    return false
+end
+
 ---Próximo ponto da ronda (1..n, volta ao primeiro).
 ---@param i integer
 ---@param n integer

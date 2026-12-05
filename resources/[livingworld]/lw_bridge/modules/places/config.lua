@@ -33,8 +33,8 @@ M.RESIDENCES = {
             -- portão (pivô em -844.05, 155.96): dentro, ao lado da pista que o comboio usa, nunca no vão
             { slot = 1, name = 'portao_1', label = 'Portão (esquerda)', pos = v4(-842.7, 162.2, 66.0, 165.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
             { slot = 2, name = 'portao_2', label = 'Portão (direita)', pos = v4(-837.7, 156.0, 66.0, 90.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
-            { slot = 3, name = 'porta_1', label = 'Porta (norte)', pos = v4(-818.3, 175.4, 72.2, 285.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
-            { slot = 4, name = 'porta_2', label = 'Porta (sul)', pos = v4(-817.8, 181.8, 72.2, 285.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 3, name = 'porta_1', label = 'Porta (sul)', pos = v4(-818.3, 175.4, 72.2, 285.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 4, name = 'porta_2', label = 'Porta (norte)', pos = v4(-820.0, 180.0, 72.2, 290.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
             { slot = 5, name = 'jardim', label = 'Jardim da frente', pos = v4(-822.5, 170.0, 72.2, 0.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est
                 patrol = { v4(-822.5, 170.0, 72.2), v4(-826.0, 162.0, 71.6) } },
             { slot = 6, name = 'fundos', label = 'Fundos (piscina)', pos = v4(-790.0, 181.0, 72.4, 270.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est

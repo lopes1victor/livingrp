@@ -66,7 +66,6 @@ export const SLICE_PLACES: PlaceRow[] = [
 
 /** Apelido (texto livre do jogador) → id do lugar. Normalizados com normalizeText. */
 export const SLICE_ALIASES: Record<string, string> = {
-  prefeitura: SEED_IDS.places.cityHall,
   'city hall': SEED_IDS.places.cityHall,
   'ponto de taxi': SEED_IDS.places.taxiStand,
   'ponto do taxi': SEED_IDS.places.taxiStand,

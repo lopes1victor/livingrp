@@ -11,7 +11,7 @@ dentro do palácio. Tudo é opt-in e vive na `lw_bridge` (cliente e servidor) ma
   funcionários trabalhando.
 - **Segurança**: 8 seguranças em postos fixos espalhados (2 no portão, 2 na porta, jardim, fundos, garagem e
   lateral; o do jardim e o da lateral fazem ronda) e uma viatura da PM com 2 policiais na porta, criados só
-  perto do governador e fora da vista dele. Reagem a ataques (grupo de relação do jogador, sem fugir).
+  perto do governador e fora da vista dele. Reagem quando são atacados (grupo de relação companheiro do jogador, sem fugir), guardam a arma e voltam ao posto depois. Como são locais ao cliente do governador, não defendem contra outros jogadores (etapa futura).
 - **Lar**: a residência oficial vira o spawn do governador a partir da primeira entrada depois do prólogo.
 
 ## O que o servidor já tem (verificado, só leitura)
@@ -36,9 +36,8 @@ Nada em `server-data` foi alterado. Os interiores são ligados pelos **exports**
 
 | Residência | Interior | Ponto | Coordenada | Origem |
 | --- | --- | --- | --- | --- |
-| Casa do Michael (`michael`, build qualquer) | 166657 | porta (spawn de fora) | -816.72, 179.10, 72.15, h 270 | est |
+| Casa do Michael (`michael`, build qualquer) | 166657 | porta (spawn de fora, fora da folha da porta) | -818.2, 178.6, 72.2, h 290 | est |
 | | | dentro (sala) | -802.31, 175.06, 72.84, h 110 | ref |
-| | | porta (corrigida) | -818.2, 178.6, 72.2, h 290 | est |
 | | | postos 1 a 8 (portão x2 fora da faixa do comboio, porta x2, jardim, fundos, garagem, lateral) | ver `config.lua` | est |
 | | | viatura da PM + 2 policiais | -823.5, 181.5, 71.9 | est |
 | Richman Villa (`richman`, build >= 3717) | 302593 | porta = dentro | -1630.43, 470.85, 128.0 | ref |
@@ -119,6 +118,10 @@ quem não é governador não vê nada.
 **`lw_npc_ped_models` / `lw_npc_vehicle_models`**: não precisam mudar (os peds e a viatura da residência são
 locais e não passam pelo orquestrador físico).
 
+## Atualizar um mundo já semeado
+
+Rodar `npm run seed` de novo move a equipe de escolta (posição, agenda e cargo) do City Services antigo para o palácio, só de quem ainda estava lá, e o apelido "prefeitura" passa a apontar para a fachada do palácio ("city hall" continua no City Services). A migração 0055 não foi aplicada em nenhum banco do servidor; quem aplicou a versão da primeira rodada do PR precisa recriar a linha em `schema_migrations` (checksum mudou).
+
 ## Como funciona
 
 - `GET /v1/bridge/residence?citizenid=` (motor): diz se o jogador é o governador e lista os seguranças do
@@ -138,7 +141,7 @@ locais e não passam pelo orquestrador físico).
   outros jogadores e não sobram quando ele sai); tornar visível para todos é uma etapa futura.
 - **Lar**: no `QBCore:Client:OnPlayerLoaded`, o servidor decide (`lw_bridge:places:home_spawn`); só então o
   cliente escurece a tela, teleporta e avisa (`home_done`), e é aí que o modo `first` grava o metadata
-  `lw_home_set` (`qbx_core:SetMetadata`). Com o prólogo em andamento o motor devolve `home_spawn_hold` e
+  `lw_home_set` (`qbx_core:SetMetadata`). Com o prólogo em andamento (ou ligado e ainda por começar, e só se a ponte tem a capacidade `story`; sem ela o `hold` não prende) o motor devolve `home_spawn_hold` e
   nada é gravado nem teleportado; o fim do prólogo termina entrando no gabinete (operação `enter_palace`) e
   os logins seguintes nascem na residência.
 - **Robustez**: se o motor cair, o servidor mantém o último estado bom (nada some à vista do governador);

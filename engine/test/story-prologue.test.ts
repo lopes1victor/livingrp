@@ -787,6 +787,8 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     await tick(b);
     expect((await run(GOVERNOR, b))!.status).toBe('completed');
     expect(await flags(b, 'capitulo')).toEqual([1]);
+    // chegou ao gabinete: a cena final leva o governador para dentro (a ponte tira do carro e faz o fade)
+    expect((await last()).ops.map((o) => o.op)).toEqual(['clear', 'objective', 'ambient', 'enter_palace', 'fade']);
     const tr = (await b.pool.query<{ to_step: string; checkpoint: string | null }>('SELECT to_step, checkpoint FROM story_transitions WHERE run_id = $1 ORDER BY step_seq', [runId])).rows;
     expect(tr.map((t) => t.to_step)).toEqual([
       'p1_estacionamento',

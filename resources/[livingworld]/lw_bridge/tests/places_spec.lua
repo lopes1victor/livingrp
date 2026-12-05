@@ -258,6 +258,32 @@ describe('regras do cliente dos locais', function()
         assert.is_true(Rules.left_palace(true, 30, 20))
     end)
 
+    it('morte: native BOOL como true/false ou 1/0, ou IsEntityDead (corpo no chão)', function()
+        assert.is_true(Rules.is_dead(true, false))
+        assert.is_true(Rules.is_dead(1, false))
+        assert.is_true(Rules.is_dead(false, true))
+        assert.is_true(Rules.is_dead(0, 1))
+        assert.is_false(Rules.is_dead(false, false))
+        assert.is_false(Rules.is_dead(0, 0))
+        assert.is_false(Rules.is_dead(nil, nil))
+    end)
+
+    it('corpo (dead = true): perto fica; longe só some escondido; e não nasce outro por cima', function()
+        local m = Materializer.new()
+        local seen = true
+        local function post(x) return { id = 'a', pos = { x = x, y = 0, z = 0 }, present = true, dead = true, hidden = function() return not seen end } end
+        local function kinds(acts) local k = {} for _, a in ipairs(acts) do k[#k + 1] = a[1] end return k end
+        -- perto (10 m), escondido ou não: o corpo fica e nada nasce
+        assert.are.same({}, kinds(m:step({ now_ms = 1000, pos = { x = 0, y = 0, z = 0 }, faded = false, posts = { post(10) } })))
+        seen = false
+        assert.are.same({}, kinds(m:step({ now_ms = 2000, pos = { x = 0, y = 0, z = 0 }, faded = false, posts = { post(10) } })))
+        -- longe (200 m): à vista fica; escondido, some
+        seen = true
+        assert.are.same({}, kinds(m:step({ now_ms = 3000, pos = { x = 0, y = 0, z = 0 }, faded = false, posts = { post(200) } })))
+        seen = false
+        assert.are.same({ 'despawn' }, kinds(m:step({ now_ms = 4000, pos = { x = 0, y = 0, z = 0 }, faded = false, posts = { post(200) } })))
+    end)
+
     it('ronda volta ao primeiro ponto', function()
         assert.are.equal(2, Rules.patrol_next(1, 3))
         assert.are.equal(1, Rules.patrol_next(3, 3))

@@ -575,8 +575,12 @@ RegisterNetEvent('apartments:client:setupSpawnUI', function() creating(true) end
 RegisterNetEvent('qb-clothes:client:CreateFirstCharacter', function() creating(true) end)
 RegisterNetEvent('lw_bridge:story:creating', function(on) creating(on == true) end)
 
+-- O state bag é do jogador e sobrevive ao restart do recurso: quem sobe zera o que a cena anterior deixou.
+LocalPlayer.state:set('lwStoryScene', false, false)
+
 AddEventHandler('onResourceStop', function(name)
     if name ~= GetCurrentResourceName() then return end
+    LocalPlayer.state:set('lwStoryScene', false, false)
     for id in pairs(actors) do delete_ped(id) end
     for id in pairs(pieces) do delete_piece(id) end
     ambient.peds, ambient.vehicles = 1.0, 1.0

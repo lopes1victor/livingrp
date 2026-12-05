@@ -36,6 +36,7 @@ const SEED_VT = new Date('2027-01-04T01:00:00.000Z');
 const GOVERNOR = 'QBXGOV';
 const TOKEN = 'token-de-teste-residence-0123456789';
 const GUARD_IDS = RESIDENCE_GUARDS.map((g) => g.id);
+const SEED_IDS_OTHER = '30000000-0000-4000-8000-000000000001';
 const RULES = { thresholdACents: 200_000, thresholdBCents: 800_000, followDistanceM: 12 };
 
 let db: TestDatabase;
@@ -193,6 +194,32 @@ describe('um palácio só', () => {
 
   it('a escolta de plantão fica no palácio (não no City Services do qbx_cityhall)', async () => {
     expect(await count(`SELECT count(*) AS n FROM citizens WHERE id = ANY($1::uuid[]) AND logical_position->>'place_id' = $2`, [[STAFF_IDS.chief, STAFF_IDS.guard1, STAFF_IDS.guard2], PALACE_PLACE_ID])).toBe(3);
+  });
+
+  it('mundo já semeado com a equipe no City Services é movido para o palácio, só quem ainda estava lá', async () => {
+    const hall = (await import('../src/seed/carlos.js')).SEED_IDS.places.cityHall;
+    const old = JSON.stringify({ kind: 'at_place', place_id: hall });
+    const move = async (ids: string[], to: string) => {
+      await withTransaction(pool, async (c) => {
+        for (const id of ids) {
+          await c.query(`SELECT lw_set_cause('position_cause', 'teste:residencia')`);
+          await c.query(`UPDATE citizens SET logical_position = $2::jsonb WHERE id = $1`, [id, to]);
+        }
+      });
+    };
+    await move([STAFF_IDS.chief, STAFF_IDS.guard1], old);
+    await move([STAFF_IDS.guard2], JSON.stringify({ kind: 'at_place', place_id: SEED_IDS_OTHER }));
+    await seedGovernorStaff(pool, RULES);
+    const at = async (id: string) => (await pool.query<{ p: string }>(`SELECT logical_position->>'place_id' AS p FROM citizens WHERE id = $1`, [id])).rows[0]!.p;
+    expect(await at(STAFF_IDS.chief)).toBe(PALACE_PLACE_ID);
+    expect(await at(STAFF_IDS.guard1)).toBe(PALACE_PLACE_ID);
+    expect(await at(STAFF_IDS.guard2)).toBe(SEED_IDS_OTHER); // movido por outro motivo: fica
+    await move([STAFF_IDS.guard2], JSON.stringify({ kind: 'at_place', place_id: PALACE_PLACE_ID }));
+  });
+
+  it('o apelido "prefeitura" leva à fachada do palácio', async () => {
+    const r = await pool.query<{ place_id: string }>(`SELECT place_id FROM place_aliases WHERE alias_norm = 'prefeitura'`);
+    expect(r.rows[0]!.place_id).toBe(PALACE_PLACE_ID);
   });
 
   it('a fachada da ponte (modules/places/config.lua) tem a mesma coordenada do lugar do motor', () => {
