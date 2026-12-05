@@ -138,7 +138,6 @@ export interface HealthStateInput {
   coords?: { x: number; y: number; z: number } | null;
   /** Hora virtual da transição. */
   at: Date;
-  /** Hora REAL da transição (carência e teto do episódio); padrão: agora. */
   /** Hora REAL da transição, pelo relógio injetado (`cfg.realNowMs`); nunca `new Date()` aqui. */
   realAt: Date;
   /** Só no `respawned`: quem cobrou a conta do hospital (§6.4). */
