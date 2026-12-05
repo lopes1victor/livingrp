@@ -42,6 +42,7 @@ const EXPECTED_TABLES = [
   'custody_slots',
   'demographic_events',
   'demographic_moves',
+  'dir_rules_versions',
   'economy_checks',
   'economy_endowments',
   'economy_household_weeks',
@@ -102,6 +103,11 @@ const EXPECTED_TABLES = [
   'police_patrol_transitions',
   'police_patrol_units',
   'police_stops',
+  'political_acts',
+  'political_campaigns',
+  'political_evaluations',
+  'political_selections',
+  'political_triggers',
   'population_cohorts',
   'population_reconciliations',
   'prison_visits',
@@ -329,6 +335,9 @@ describe('runner de migrações', () => {
       const no47 = '0047_governo_crise_fiscal.sql';
       // A 0053 (interesses) usa lw_gov_append_only, da 0033, e as funções do voto da 0036.
       const no53 = '0053_interesses_politicos.sql';
+      // A 0056 (diretor político) usa lw_gov_append_only, da 0033, e bills, da 0036; reescreve o CHECK
+      // de activity_jobs.kind da 0035 com a lista inteira.
+      const no56 = '0056_diretor_politico.sql';
       // Ordem normal: 0033, 0034, 0035.
       const normal = await createTestDatabase('migrate_0035n');
       dbs.push(normal);
@@ -337,9 +346,9 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no53]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no53, no56]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no53]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no53, no56]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
@@ -348,7 +357,7 @@ describe('runner de migrações', () => {
       const last = await runMigrations(mid.pool, { dir: full });
       expect(last.applied).toEqual([no34, no44]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
-      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'/);
+      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'.*'pol_select'.*'pol_eval'/);
     } finally {
       for (const d of dirs) await rm(d, { recursive: true, force: true });
       for (const d of dbs) await d.drop();

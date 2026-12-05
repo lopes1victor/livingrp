@@ -14,8 +14,9 @@ export const DIR_WORLD_LOCK = `SELECT pg_advisory_xact_lock(hashtext('dir:world'
 
 /**
  * O cidadão técnico do diretor (§3.1, §19 item 5): o `citizen_id` dos jobs `pol_select`, como as
- * outras instituições. Não conta na população (status `emigrated`, sem camada de atividade), não tem
- * número nem posição, e nunca é ator nem alvo de nada.
+ * outras instituições. Não conta na população (status `emigrated`: o livro demográfico só conta
+ * `alive` e `missing`, então não precisa de evento), não tem camada de atividade, número nem posição,
+ * e nunca é ator nem alvo de nada. Região e sexo só porque todo NPC os tem (CHECKs da 0017).
  */
 export const DIRECTOR_CITIZEN_ID = stableUuid('livingworld:director:system');
 export const DIRECTOR_CAUSE = 'seed:dir:system';
@@ -24,8 +25,8 @@ export const DIRECTOR_CAUSE = 'seed:dir:system';
 export async function ensureDirectorCitizen(db: Pool | PoolClient): Promise<boolean> {
   const run = async (client: PoolClient) => {
     const r = await client.query(
-      `INSERT INTO citizens (id, kind, first_name, last_name, status, traits)
-       VALUES ($1, 'npc', 'Diretor político', '(sistema)', 'emigrated', '{"system": "director"}'::jsonb)
+      `INSERT INTO citizens (id, kind, first_name, last_name, status, traits, region, sex)
+       VALUES ($1, 'npc', 'Diretor político', '(sistema)', 'emigrated', '{"system": "director"}'::jsonb, 'los_santos', 'f')
        ON CONFLICT (id) DO NOTHING`,
       [DIRECTOR_CITIZEN_ID],
     );

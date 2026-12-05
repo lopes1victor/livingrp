@@ -6,6 +6,7 @@
 import type { PoolClient } from '../../db.js';
 import type { GovernorContact } from '../government/briefing.js';
 import { governorPositionAt, voteTerms, type DeputyForVote, type GovernorNow, type VotePosition } from '../government/vote.js';
+import { sentSubjects } from '../government/proactive.js';
 import { readTone } from '../relations/repository.js';
 import { hash32, stableUuid } from '../population/random.js';
 import { DIR_FORMULA } from './config.js';
@@ -16,7 +17,10 @@ type Q = Pick<PoolClient, 'query'>;
 const HOUR = 3_600_000;
 
 export interface DirOption {
-  /** stableUuid('dir:opt:' || chave da avaliação || ':' || kind || ':' || alvo). */
+  /**
+   * stableUuid('dir:opt:' || chave da avaliação || ':' || kind || ':' || alvo). O alvo usa o NÚMERO do
+   * projeto (não o uuid, que é aleatório): dois bancos com a mesma semente dão as mesmas opções.
+   */
   id: string;
   kind: PolKind;
   /** Nível do ato (N1, N2; apoio usa o nível de Y). */
@@ -88,7 +92,7 @@ async function positionOption(i: OptionInput): Promise<DirOption | null> {
     return null;
   }
   const position = dir > 0 ? 'favor' : 'contra';
-  return option(i, 'POL_POSITION', bill ? `bill:${bill.id}` : t.source_key, stance, 1, {
+  return option(i, 'POL_POSITION', bill ? `bill:${bill.number}` : t.source_key, stance, 1, {
     target_ref: null,
     bill_id: bill?.id ?? null,
     params: { position, source_key: t.source_key, fact: t.kind, ...(bill ? { bill_number: bill.number, bill_id: bill.id } : {}) },
@@ -128,7 +132,7 @@ async function lobbyDeputiesOption(i: OptionInput, desired: VotePosition, stance
   }
   if (picked.length === 0) return null;
   const targets = picked.map((p) => p.citizen_id);
-  return option(i, 'POL_LOBBY', `bill:${bill.id}:${targets.join(',')}`, stance, 1, {
+  return option(i, 'POL_LOBBY', `bill:${bill.number}:${targets.join(',')}`, stance, 1, {
     target_ref: `bill:${bill.number}`,
     bill_id: bill.id,
     params: { desired, targets, target_names: picked.map((p) => p.name), bill_number: bill.number, bill_id: bill.id, channel: 'npc' },
@@ -142,10 +146,11 @@ async function lobbyGovernorOption(i: OptionInput, desired: VotePosition, dir: n
   if (!i.contact || !i.actor.phone || !i.smsOk || i.governor?.kind !== 'player') return null;
   const g = await governorPositionAt(i.client, bill.id, i.at);
   if (g === dir) return null;
-  if (await hasAct(i.client, i.actor.citizen_id, 'POL_LOBBY', 'params.subject', `bill:${bill.id}`)) return null;
+  // Um pedido por projeto ao governador (de quem for primeiro): o assunto é o do canal pol_lobby.
+  if ((await sentSubjects(i.client, 'pol_lobby', i.contact.citizen_id, [`bill:${bill.id}`])).size > 0) return null;
   const stance: ActStance = g === 0 ? 'neutral' : 'hostile';
   if (!allowed(i, stance, 1)) return null;
-  return option(i, 'POL_LOBBY', `citizen:${i.contact.citizen_id}:bill:${bill.id}`, stance, 1, {
+  return option(i, 'POL_LOBBY', `citizen:${i.contact.citizen_id}:bill:${bill.number}`, stance, 1, {
     target_ref: `citizen:${i.contact.citizen_id}`,
     bill_id: bill.id,
     params: { desired, bill_number: bill.number, bill_id: bill.id, channel: 'pol_lobby', subject: `bill:${bill.id}` },
@@ -190,6 +195,7 @@ async function collectOption(i: OptionInput): Promise<DirOption | null> {
   const deadline = new Date(c.deadline).getTime();
   if (deadline > i.at.getTime() + i.deps.cfg.collectWindowH * HOUR || deadline <= i.at.getTime() - 24 * HOUR) return null;
   if (await hasAct(i.client, null, 'POL_COLLECT', 'params.commitment_id', id)) return null;
+  if ((await sentSubjects(i.client, 'pol_collect', i.contact.citizen_id, [`commitment:${id}`])).size > 0) return null;
   return option(i, 'POL_COLLECT', `commitment:${id}`, 'neutral', 2, {
     target_ref: `citizen:${i.contact.citizen_id}`,
     bill_id: null,

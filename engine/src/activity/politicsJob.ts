@@ -295,7 +295,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
         return close('blocked_limit', { reason: blocked });
       }
 
-      const chosen = chooseByRules(options);
+      const chosen = (deps.politics.choose ?? chooseByRules)(options);
       const intent: ProposedIntent = chosen ? { kind: chosen.kind, option_id: chosen.id } : { kind: 'NOOP' };
       const decision = validatePlan([intent], options);
       const seq = await record({ ...base, result: chosen && decision.outcome === 'accept' ? 'act' : 'noop', ...(decision.outcome === 'decline' ? { reason: decision.reasons.join(',') } : {}) });

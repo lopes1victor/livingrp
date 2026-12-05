@@ -73,7 +73,7 @@ export interface Advisor {
 }
 
 export interface BriefingTopic {
-  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'treasury' | 'approval' | `area_budget:${Area}`;
+  key: 'bill_voting' | 'bill_sanction' | 'deputy_request' | 'dir_tip' | 'treasury' | 'approval' | `area_budget:${Area}`;
   /** Versão do dado: o aviso sai uma vez por assunto (o pedido do deputado e a votação do mesmo PL dividem um). */
   subject: string;
   /** Cargo de quem manda. */

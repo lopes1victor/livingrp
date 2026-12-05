@@ -21,6 +21,7 @@ import { knownReputation, type ReputationBand } from '../relations/reputation.js
 import { hash32 } from '../population/random.js';
 import { DIR_FORMULA, type DirectorConfig } from './config.js';
 import { billDesire, stakeOf } from './rules.js';
+import type { DirOption } from './options.js';
 import type { TriggerKind } from './triggers.js';
 
 type Q = Pick<PoolClient, 'query'>;
@@ -32,6 +33,11 @@ export interface DirectorDeps {
   cfg: DirectorConfig;
   gov: GovOptions;
   rel: RelConfig;
+  /**
+   * Só para testes: troca o desempate do escolhedor por regras (a população sorteada muda o hash
+   * dos ids a cada banco novo). Em produção fica vazio e vale `chooseByRules`.
+   */
+  choose?: (options: readonly DirOption[]) => DirOption | null;
 }
 
 export interface TriggerRow {
