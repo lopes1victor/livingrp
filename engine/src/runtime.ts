@@ -35,6 +35,7 @@ import { AgentService } from './agent/DecisionCommitter.js';
 import { DEFAULT_VALIDATOR_CONFIG } from './domain/agent/index.js';
 import { AgentTurnWorker } from './agent/TurnWorker.js';
 import { provocationHook } from './domain/aggression/triggers.js';
+import { aggressionJusticeHooks } from './domain/aggression/consequences.js';
 import { loadRelConfig } from './domain/relations/config.js';
 import { RelationshipEventConsumer } from './domain/relations/consumer.js';
 import { warmRulesVersion } from './domain/relations/repository.js';
@@ -152,8 +153,15 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
 
   // Justiça (ADR 0009, etapa 2): o tick médio só enfileira; o JusticeWorker executa. Só com
   // LW_JUSTICE_ENABLED (desligada por padrão). Regras lidas do ambiente; semente do mundo = LW_POP_SEED.
+  // Com a agressão ligada (ADR 0013, AGR-04), a prisão e a condenação avisam o domínio dela: o
+  // `arrested_after_report` no par e o job da indenização.
+  const agrOn = activityCfg.enabled && activityCfg.agr.enabled;
   const justiceOpts: JusticeOptions | null = config.LW_JUSTICE_ENABLED
-    ? { rules: loadJusticeRules(process.env), worldSeed: config.LW_POP_SEED }
+    ? {
+        rules: loadJusticeRules(process.env),
+        worldSeed: config.LW_POP_SEED,
+        ...(agrOn ? { hooks: aggressionJusticeHooks(activityCfg.agr.rel) } : {}),
+      }
     : null;
   if (justiceOpts) registerJusticeTicks(tickRegistry, justiceOpts);
 
@@ -178,7 +186,10 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       cfg: activityCfg,
       logger,
       budget: aiBudget,
-      agr: { tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) } },
+      agr: {
+        tasks: { signal: (client, taskId, signal, causedBy) => taskEngine.signal(client, taskId, signal, causedBy) },
+        ...(justiceOpts?.rules ? { justice: justiceOpts.rules } : {}),
+      },
     });
     if (activityCfg.bUseLlm) {
       logger.warn('LW_ACTIVITY_B_USE_LLM ignorado: ainda não há planner com LLM (o plano da camada B usa regras)');

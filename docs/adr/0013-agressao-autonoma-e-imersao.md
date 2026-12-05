@@ -306,7 +306,7 @@ N              = I − C
 | briga sem freio, ou D4 ou D5, sem queda | `assault`, com `serious = true` |
 | vítima NPC morta (fatias com arma) | `homicide` |
 
-- `serious` fica nos dados do incidente (`incidents.details` jsonb, a coluna de detalhes da 0026; se a 0026 não a tiver, a migração da AGR-04 a acrescenta). Ele pesa na pena pela tabela de regras da justiça.
+- `serious` fica nos dados do incidente (`incidents.details` jsonb; a 0026 não tinha a coluna, e a 0059 da AGR-04 a acrescenta). Ele pesa na pena pela tabela de regras da justiça.
 - Não existe "morreu ou não": sem médico jogador, todo last stand termina em `DEAD` pelo tempo, então isso não diz nada sobre o agressor.
 
 **Quem começou:** a ponte relata o primeiro golpe (`first_hit_by`). Se o jogador bateu primeiro e o NPC só reagiu, o incidente tem o jogador como autor, e a reação do NPC fica como `legitimate_defense` nos detalhes. Valem as mesmas regras para todos (documento §4, princípio 6), e o jogador só vai à cela pela condenação (Emenda 1).
@@ -316,7 +316,9 @@ N              = I − C
 - **Percepção física:** durante a cena, a ponte emite `npc.perceived` (`witnessed_act`, contrato v0.3) para cada cidadão materializado com linha de visão para o agressor (`HasEntityClearLosToEntity`), uma vez por observador e cena. O motor grava as percepções no fechamento, com o instante original. Um policial que viu tem flagrante direto (ADR 0009 §3.5).
 - **Testemunhas NPC** denunciam pela regra do ADR 0009 §3.2 (temperamento, medo, relação com o autor) e identificam o autor pela regra de lá.
 - **O jogador** pode ligar para a polícia. A ligação classificada vira a denúncia dele, uma percepção como a de qualquer testemunha (ADR 0009 §3.5). Ela identifica o autor quando o jogador o nomeia e o nome resolve para um cidadão no contexto da ligação. Dentro da janela de flagrante (`LW_JUSTICE_FLAGRANTE_WINDOW_MIN`) e com identificação, é flagrante; fora dela, percepção `told`.
-- **Hospital:** no `respawned` de um episódio atribuído, o hospital comunica a polícia. É uma percepção pelo canal `informant`, com observador = o hospital (registro da instituição), `identified = false` e o lugar e o instante da queda. Ela abre o caso, então toda queda causada por agressão é investigada, mesmo que o jogador não ligue. **O hospital não identifica o autor:** o motor não lê a autoria do incidente para isso (ADR 0009 §3.2). A identificação vem só das testemunhas, da denúncia do jogador e da investigação.
+- **Hospital:** no `respawned` de um episódio atribuído, o hospital comunica a polícia. É uma percepção pelo canal `informant`, com fonte = o hospital (`perceptions.source_institution = 'hospital'`, lista fechada da 0059), `identified = false` e o lugar e o instante da queda.
+  - **Quem recebe (decisão da AGR-04):** o observador é um policial cidadão vivo (ocupação vigente com papel `police` pelo `publicRoleOf`), escolhido sem sorteio: o delegado primeiro (título que começa com "Delegado"/"Delegada"), depois o de menor id. Nunca o agressor nem a vítima. Não existe cidadão institucional para o hospital.
+  - **Sem policial vivo:** o alerta `agr.hospital_no_police` (um por cena) e nenhum caso pela notícia; o incidente fica gravado e as outras vias (testemunhas, ligação do jogador) seguem valendo. Ela abre o caso, então toda queda causada por agressão é investigada, mesmo que o jogador não ligue. **O hospital não identifica o autor:** o motor não lê a autoria do incidente para isso (ADR 0009 §3.2). A identificação vem só das testemunhas, da denúncia do jogador e da investigação.
 
 ### 5.3 Do caso à cela
 
@@ -497,7 +499,7 @@ player_down_episodes (id uuid PK, citizenid text, started_at timestamptz, ended_
 - `tasks.type` ganha `CONFRONT`, com `is_movement = false`.
 - `task_transitions` aceita o código `interrupted_by_confront` (§4.5).
 - `relationship_entries.kind` aceita `aggression_done`, `aggression_received`, `aggression_witnessed` e `arrested_after_report`.
-- `incidents`, `perceptions` e `legal_cases` são os do ADR 0009 (0026). Este ADR não cria tabela de justiça; no máximo acrescenta `incidents.details` se a 0026 não a tiver (§5.1).
+- `incidents`, `perceptions` e `legal_cases` são os do ADR 0009 (0026). Este ADR não cria tabela de justiça; a 0059 (AGR-04) acrescenta `incidents.details` e `perceptions.source_institution` (§5.1, §5.2, §12.2).
 
 ## 11. Testes de aceitação
 
@@ -576,6 +578,21 @@ Decisões tomadas ao implementar, para a AGR-03 e a AGR-04 partirem delas:
 - **Gatilhos ligados:** `provocation` (ato `insult`/`threat` confirmado no turno, pelo gancho do `SocialActRules`) e `encounter` (`npc.entity.state` `materialized`). O `scene_step` tem `registerSceneStep` e `recordSceneResult`, que a AGR-03 chama com o resultado do `npc.confront`.
 - **Janela do `encounter` em tempo virtual:** o §4.2 fala em uma verificação a cada 30 s reais; a implementação usa a janela de `LW_AGR_ENCOUNTER_CHECK_S` em hora virtual, com id `enc:<npc>:<jogador>:<janela>` (um gatilho por NPC, jogador e janela, sejam quais forem os eventos de origem). Assim o id do gatilho e o `scene_id` derivado dele não carregam relógio real e ficam reprodutíveis. A criação da cena confere o `rowCount` do INSERT e nunca reaproveita uma cena de outro NPC.
 - **Métricas:** `aggression.agr_evaluations_total` (`none`, `verbal`, `contact`, `blocked_limit`, `blocked_state`) e `aggression.agr_scenes_active` em `/v1/admin/metrics`, sem pessoa nem degrau por pessoa.
+
+### 12.2 Notas de implementação da AGR-04 (migração 0059)
+
+Tudo atrás de `LW_AGR_ENABLED` (segue desligado). A ponte não muda: o v0.7 e a chamada de `recordSceneResult` e de `recordHealthState` a partir do `player.health_state` são da AGR-03.
+
+- **Episódio de queda** (`recordHealthState`, `domain/aggression/consequences.ts`): dedupe pelo `seq` da transição (`last_seq`). O `last_stand` (ou um `dead` sem episódio aberto) abre o episódio com id `stableUuid('agr:down:<citizenid>:<seq>')`; a atribuição vale só se o atacante é o NPC de uma cena `active` ou `closing` contra esse jogador. O `dead` seguinte só atualiza o estado e herda a atribuição. O `respawned` ou o `alive` encerra, com hora real e virtual e `fee_source`. No `respawned` atribuído saem o `player.hospitalized` (`caused_by = agr:<scene_id>`) e o despertar do `agr_close` pendente do agressor.
+- **Espera do fechamento:** a cena guarda `result_real` (hora real do resultado). Sem episódio, o `agr_close` reagenda até `result_real + 10 s`. Com episódio aberto, até o fim dele ou o teto `LW_AGR_EPISODE_MAX_S` contado do início. No teto fecha com o que se sabe (sem a notícia do hospital); o `respawned` depois disso só gera o `player.hospitalized`.
+- **Contato:** há incidente quando houve golpe em qualquer direção (`hits_dealt` ou `hits_taken`) ou queda atribuída. Sem isso, só a memória e o `aggression_done`.
+- **Travas (passo 2 do §10):** o worker calcula o conjunto (`closeLockIds`: NPC, alvo, testemunhas e, com episódio terminado no `respawned`, o policial do hospital) e trava tudo por id numa chamada só (`lockCitizens`). Se o job acha um id fora do conjunto travado (testemunha nova entre as duas leituras), reagenda já. A ordem segue a do ADR 0009: cidadãos, depois cena, depois caso.
+- **Percepções no fechamento:** uma por testemunha (`npc.perceived` `witnessed_act` com `scene_id`, observador vivo), com o instante original, identificação do autor e chave `agr:scene:<id>:witness:<cidadão>`. Policial que viu tem flagrante pela regra do ADR 0009 (o `recordPerception` chama o `reportPerception`). A do hospital tem chave `agr:scene:<id>:hospital`.
+- **Denúncia do jogador** (`reportAssaultByPlayer`): dentro da janela de flagrante, o `reportByPlayer` de sempre; fora dela, uma percepção `told` (com a confiança de boato) e o `reportPerception` pela polícia. O `reportByPlayer` e o parser não mudam.
+- **Carma:** `aggression_d<degrau>` com os pesos do §5.4, ou `attempted_homicide` (−25) no lugar do degrau; defesa legítima, 0. Chave `agr:<scene_id>:karma:<autor>`. O `aggression_done` grava com a versão das regras de RELAÇÕES (a AGR-02 passava a versão da agressão, que é outra tabela; com as duas em 1 o erro não aparecia).
+- **`arrested_after_report`:** pelo gancho `onArrest` da justiça (`JusticeOptions.hooks`, ligado no `runtime.ts` só com a agressão ligada), na transação da prisão: para cada observador cuja percepção no caso identificou o preso, `grudge` +10 × (0,5 + rancor/100) do temperamento do preso.
+- **Indenização:** o gancho `onSentence` só enfileira o job `agr_restitution:<legal_case_id>` (citizen = o agressor). O job roda depois do COMMIT da sentença: trava o agressor, o domicílio e a conta (ADR 0008 §5.3), paga `min(teto, disponível)` arredondado para baixo a reais inteiros (o `money.pay_player` só aceita múltiplos de 100) e grava o marcador `agr.restitution` (id estável por caso), que impede pagar de novo.
+- **Pendências do ADR 0009 (não desta fatia):** a regra interna da polícia que transforma flagrante ou mandado em `ARREST_ORDER`, o julgamento automático e a etapa 3 física. O AGR-T10 passa pelo caminho abstrato, chamando `orderArrest` e `sentenceCustody` direto. A parte de visita do AGR-T10 espera a etapa 4.
 
 ## 13. Padrões do guardião, revisáveis pelo usuário
 

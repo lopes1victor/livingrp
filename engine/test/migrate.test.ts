@@ -228,12 +228,22 @@ describe('runner de migrações', () => {
       // (e a 0050, que referencia a 0049, junto).
       await rm(join(dir, '0049_historia_cenas.sql'));
       await rm(join(dir, '0050_historia_efeitos.sql'));
+      // A 0059 (AGR-04) acrescenta colunas e CHECKs em incidents e perceptions, da 0026: sai junto e entra
+      // por último (o CHECK do informante sem nome é achado pela definição).
+      await rm(join(dir, '0059_agressao_consequencias.sql'));
       await runMigrations(late.pool, { dir });
       await late.pool.query(
         `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
       );
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0026_justica_base_legal.sql', '0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql', '0049_historia_cenas.sql', '0050_historia_efeitos.sql']);
+      expect(second.applied).toEqual([
+        '0026_justica_base_legal.sql',
+        '0034_justica_operacao_custodia.sql',
+        '0044_policia_patrulha.sql',
+        '0049_historia_cenas.sql',
+        '0050_historia_efeitos.sql',
+        '0059_agressao_consequencias.sql',
+      ]);
       const shape = async (pool: TestDatabase['pool']) =>
         (
           await pool.query<{ t: string }>(
@@ -372,6 +382,8 @@ describe('runner de migrações', () => {
       expect(last.applied).toEqual([no34, no44, no49, no50]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
       expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'/);
+      // A 0059 (AGR-04) parte da lista unida e acrescenta agr_restitution.
+      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'pol_eval'.*'agr_restitution'/);
     } finally {
       for (const d of dirs) await rm(d, { recursive: true, force: true });
       for (const d of dbs) await d.drop();

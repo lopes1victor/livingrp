@@ -10,7 +10,10 @@ import { writeMemory } from '../memory/index.js';
 import { stableUuid } from '../population/random.js';
 import { currentTemperament, readPair, writeEntry } from '../relations/repository.js';
 import { ZERO } from '../relations/math.js';
+import { lockCitizens } from '../relations/repository.js';
+import { DEFAULT_JUSTICE_RULES, type JusticeRules } from '../justice/index.js';
 import { contractAtLeast, type AggressionConfig } from './config.js';
+import { AGR_CONSEQUENCES, applySceneConsequences, closeLockIds, sceneEpisode, sceneWitnesses } from './consequences.js';
 import { barkFor, createConfrontTask, physicalInheritance, setConfrontStep, type ConfrontEmitter } from './confront.js';
 import { nearness, protectedState, resolveTarget, worldContext, type TargetInfo } from './context.js';
 import { decide, stepName, type AggressionInputs } from './rules.js';
@@ -41,6 +44,8 @@ export interface AgrDeps {
   emitter?: ConfrontEmitter;
   /** Timeout de presença das camadas (testemunhas e polícia pelo último sinal recente). */
   presenceTimeoutMs: number;
+  /** Regras da justiça (percepção, flagrante) para as consequências do fechamento (AGR-04). */
+  justice?: JusticeRules;
 }
 
 export interface AgrJobContext {
@@ -50,6 +55,11 @@ export interface AgrJobContext {
   now: Date;
   deps: AgrDeps;
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  /**
+   * Cidadãos já travados pelo worker no passo 2 do `agr_close` (NPC, alvo e testemunhas, closeLockIds).
+   * Sem ele, o fechamento trava aqui mesmo, num passo só.
+   */
+  locked?: readonly string[];
 }
 
 /** Causa dos efeitos da cena (`caused_by`): `agr:<scene_id>`. */
@@ -321,13 +331,15 @@ export async function recordSceneResult(
     hitsDealt: number;
     hitsTaken: number;
     firstHitBy: 'npc' | 'target' | null;
+    /** Hora REAL da chegada do resultado (o relógio real do motor); padrão: agora. */
+    realAt?: Date;
   },
 ): Promise<{ closing: boolean }> {
   const upd = await client.query<{ npc_citizen_id: string; target_ref: string }>(
     `UPDATE aggression_scenes
-        SET status = 'closing', outcome = $2, hits_dealt = $3, hits_taken = $4, first_hit_by = $5
+        SET status = 'closing', outcome = $2, hits_dealt = $3, hits_taken = $4, first_hit_by = $5, result_real = $6
       WHERE id = $1 AND status = 'active' RETURNING npc_citizen_id, target_ref`,
-    [r.sceneId, r.outcome, r.hitsDealt, r.hitsTaken, r.firstHitBy],
+    [r.sceneId, r.outcome, r.hitsDealt, r.hitsTaken, r.firstHitBy, r.realAt ?? new Date()],
   );
   const row = upd.rows[0];
   if (!row) return { closing: false };
@@ -342,25 +354,50 @@ const MEMORY_TEXT: Record<number, (name: string) => string> = {
 };
 const MEMORY_IMPORTANCE: Record<number, number> = { 1: 4, 2: 6, 3: 7 };
 
-/** Job `agr_close`: fecha a cena (por resultado, `disengage` ou duração máxima). */
+/**
+ * Job `agr_close`: fecha a cena (por resultado, `disengage` ou duração máxima). AGR-04 (§5.1): sem
+ * queda, espera 10 s reais depois do resultado; com queda atribuída à cena, espera o fim do episódio
+ * (teto `LW_AGR_EPISODE_MAX_S` reais); depois grava as consequências (incidente, percepções, hospital,
+ * par e carma).
+ */
 export async function runAgrClose(ctx: AgrJobContext): Promise<{ closed: boolean } | null> {
   const { client, citizenId: npcId, now, deps, log } = ctx;
   const cfg = deps.cfg;
   const scene = await openSceneOf(client, npcId);
   if (!scene) return null;
+  const realNow = cfg.realNowMs();
+  // Rodou antes da hora (o relógio real do job é o do banco): reagenda para o que falta.
+  const reschedule = async (ms: number) => {
+    await client.query(
+      `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by, not_before)
+       VALUES ($1, $2, 'agr_close', $3, $4, now() + make_interval(secs => $5::float8)) ON CONFLICT DO NOTHING`,
+      [`agr_close:${scene.id}:r${Math.ceil(realNow / 1000)}`, npcId, now, sceneCause(scene.id), Math.max(0, ms) / 1000],
+    );
+    return { closed: false };
+  };
   if (scene.status === 'active') {
-    const remainingMs = scene.started_real.getTime() + cfg.sceneMaxS * 1000 - cfg.realNowMs();
-    if (remainingMs > 0) {
-      // Rodou antes da hora (o relógio real do job é o do banco): reagenda para o que falta.
-      await client.query(
-        `INSERT INTO activity_jobs (dedupe_key, citizen_id, kind, virtual_time, caused_by, not_before)
-         VALUES ($1, $2, 'agr_close', $3, $4, now() + make_interval(secs => $5::float8)) ON CONFLICT DO NOTHING`,
-        [`agr_close:${scene.id}:r${Math.ceil(cfg.realNowMs() / 1000)}`, npcId, now, sceneCause(scene.id), remainingMs / 1000],
-      );
-      return { closed: false };
-    }
+    const remainingMs = scene.started_real.getTime() + cfg.sceneMaxS * 1000 - realNow;
+    if (remainingMs > 0) return reschedule(remainingMs);
     await client.query(`UPDATE aggression_scenes SET status = 'closing', outcome = coalesce(outcome, 'timeout') WHERE id = $1`, [scene.id]);
     scene.outcome ??= 'timeout';
+  }
+  // Queda atribuída: espera o fim do episódio (ou o teto). Sem queda: 10 s sem `last_stand` do alvo.
+  const episode = await sceneEpisode(client, scene.id);
+  if (episode && !episode.ended_at) {
+    const capMs = episode.started_at.getTime() + cfg.episodeMaxS * 1000 - realNow;
+    if (capMs > 0) return reschedule(capMs);
+  } else if (!episode && scene.result_real) {
+    const quietMs = scene.result_real.getTime() + AGR_CONSEQUENCES.quietS * 1000 - realNow;
+    if (quietMs > 0) return reschedule(quietMs);
+  }
+  // Passo 2 (§10): o NPC, o alvo e as testemunhas, por id, num passo só. Testemunha nova que não
+  // estava no passo do worker: reagenda já (a próxima rodada trava todas juntas).
+  const ids = await closeLockIds(client, npcId);
+  if (ctx.locked) {
+    const locked = new Set(ctx.locked);
+    if (ids.some((id) => !locked.has(id))) return reschedule(0);
+  } else {
+    await lockCitizens(client, ids);
   }
   const outcome = scene.outcome ?? 'done';
   await client.query(`UPDATE aggression_scenes SET status = 'closed', outcome = $2, closed_virtual = $3 WHERE id = $1`, [scene.id, outcome, now]);
@@ -368,9 +405,10 @@ export async function runAgrClose(ctx: AgrJobContext): Promise<{ closed: boolean
   // Conclui o CONFRONT e manda o NPC embora fora da visão (`npc.dematerialize when_hidden`).
   if (scene.task_id) await deps.tasks.signal(client, scene.task_id, { kind: 'scene_end' }, `${cause}:close`);
   const target = await resolveTarget(client, scene.target_ref);
+  let consequences: Awaited<ReturnType<typeof applySceneConsequences>> | null = null;
   if (target) {
-    const version = await ensureAgrRulesVersion(client, cfg);
     // `aggression_done` (§5.4): o agressor desabafa, e a raiva dele cai pela metade. O rancor não muda.
+    // A versão é a das regras de RELAÇÕES (FK de relationship_entries), não a da agressão.
     await writeEntry(client, cfg.rel, {
       subject: npcId,
       object: target.citizenId,
@@ -379,8 +417,16 @@ export async function runAgrClose(ctx: AgrJobContext): Promise<{ closed: boolean
       idempotencyKey: `${cause}:done:${npcId}:${target.citizenId}`,
       causedBy: cause,
       at: now,
-      rulesVersion: version,
       delta: (cur) => ({ ...ZERO, anger: -Math.round(cur.anger * 0.5) }),
+    });
+    consequences = await applySceneConsequences(client, {
+      cfg,
+      justice: deps.justice ?? DEFAULT_JUSTICE_RULES,
+      scene,
+      target,
+      episode: episode && (episode.ended_at || episode.started_at.getTime() + cfg.episodeMaxS * 1000 <= realNow) ? episode : null,
+      witnesses: await sceneWitnesses(client, scene.id, [npcId, target.citizenId]),
+      now,
     });
     const text = MEMORY_TEXT[Math.min(scene.max_step, 3)]!;
     await writeMemory(client, {
@@ -395,7 +441,13 @@ export async function runAgrClose(ctx: AgrJobContext): Promise<{ closed: boolean
       virtual_time: now.toISOString(),
     });
   }
-  await recordAgrEvent(client, 'agr.scene_closed', { scene_id: scene.id, outcome, max_step: scene.max_step }, now, cause);
-  log.info({ scene_id: scene.id, outcome, max_step: scene.max_step }, 'agressão: cena fechada');
+  const summary = {
+    crime: consequences?.crime ?? null,
+    incident_id: consequences?.incidentId ?? null,
+    witnesses: consequences?.witnesses ?? 0,
+    hospital: consequences?.hospital ?? 'none',
+  };
+  await recordAgrEvent(client, 'agr.scene_closed', { scene_id: scene.id, outcome, max_step: scene.max_step, ...summary }, now, cause);
+  log.info({ scene_id: scene.id, outcome, max_step: scene.max_step, crime: summary.crime, witnesses: summary.witnesses, hospital: summary.hospital }, 'agressão: cena fechada');
   return { closed: true };
 }
