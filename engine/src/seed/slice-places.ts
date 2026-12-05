@@ -1,6 +1,7 @@
 import { withTransaction, type Pool } from '../db.js';
 import { normalizeText } from '../domain/agent/index.js';
 import { SEED_IDS } from './carlos.js';
+import { ensurePalacePlace, PALACE_ALIASES, PALACE_PLACE_ID } from '../domain/government/palace.js';
 
 /**
  * Lugares públicos que faltavam no slice (ADR 0004 §3.3/§14: hospital, delegacia,
@@ -103,8 +104,11 @@ export async function seedSlicePlaces(pool: Pool): Promise<SlicePlacesReport> {
       );
       places += r.rowCount ?? 0;
     }
+    // O Palácio Estadual (fachada de Rockford Hills) e os apelidos dele; o lugar não entra na contagem acima.
+    await ensurePalacePlace(client);
     let aliases = 0;
-    for (const [alias, placeId] of Object.entries(SLICE_ALIASES)) {
+    const allAliases: Array<[string, string]> = [...Object.entries(SLICE_ALIASES), ...PALACE_ALIASES.map((a): [string, string] => [a, PALACE_PLACE_ID])];
+    for (const [alias, placeId] of allAliases) {
       // Lugar ausente (seed do Carlos não rodou) → pula o apelido em vez de falhar.
       const r = await client.query(
         `INSERT INTO place_aliases (alias_norm, place_id)

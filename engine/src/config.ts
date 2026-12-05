@@ -332,6 +332,14 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
+    // Residência oficial do governador (docs/residencia-palacio.md): semeia quatro seguranças de posto
+    // fixo (papel gov_staff `seguranca_residencia`, fora da escolta) e liga GET /v1/bridge/residence,
+    // que a ponte consulta para saber quem é o governador e quem guarda a casa. DESLIGADO por padrão;
+    // exige LW_GOV_ENABLED. Independe da escolta.
+    LW_GOV_RESIDENCE_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
     // Comboio do governador em formação (fase B): viatura da PM à frente (giroflex, sirene muda), SUV da
     // frente, carro oficial e SUV de trás, ocupantes sentados desde o nascimento e um segurança no banco do
     // passageiro do carro oficial. LIGADO por padrão, mas só vale com `convoy` em LW_BRIDGE_CAPABILITIES
