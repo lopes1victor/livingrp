@@ -18,12 +18,12 @@ import { bindPlayerGovernor, GovDriverStandby, GovEscort, govOptions, seedGovern
 import { seedPopulationMvp } from '../src/domain/population/index.js';
 import { stableUuid } from '../src/domain/population/random.js';
 import { ensureProloguePlaces, PROLOGUE_DEF, PROLOGUE_PLACES, StoryRunner } from '../src/domain/story/index.js';
-import { along, arrivalOf, at, CROWD_TOTAL, curbOfPosse, northSide, stepsFootOf, type Anchor } from '../src/domain/story/legionSquare.js';
+import { along, arrivalOf, at, CROWD_TOTAL, curbOfPosse, northSide, stepsFootOf, vanOf, type Anchor } from '../src/domain/story/legionSquare.js';
 import {
   ARRIVE_RETRIES_MAX,
   ARRIVE_RETRY_S,
   BOARD_REMINDERS_MAX,
-  DENISE_CALL_S, DENISE_PHONE, LINES, OATH_OPTION, OATH_PROMPT, OATH_READ_MS, STAIRS_HOLD_S } from '../src/domain/story/prologue.js';
+  DENISE_CALL_S, DENISE_PHONE, LEGION_AMBIENT, LINES, OBRA_AT_S, POSTO_AT_S, SET_PIECE_AHEAD_M, OATH_OPTION, OATH_PROMPT, OATH_READ_MS, STAIRS_HOLD_S } from '../src/domain/story/prologue.js';
 import { ingestEvents } from '../src/events/ingest.js';
 import { EventHandlerRegistry } from '../src/events/registry.js';
 import { registerReplayableHandlers } from '../src/events/replay-check.js';
@@ -261,7 +261,7 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     ).rows;
     expect(tasks.map((t) => [t.type, t.assignee_citizen_id, t.dest])).toEqual([
       ['PICKUP_PLAYER', CARLOS, PROLOGUE_PLACES.parking],
-      ['DRIVE_TO', CARLOS, PROLOGUE_PLACES.posse],
+      ['DRIVE_TO', CARLOS, PROLOGUE_PLACES.dropoff],
     ]);
     expect(tasks[1]!.status).toBe('pending');
     // a comitiva da chamada direta (decisão derivada do passo da história)
@@ -353,6 +353,7 @@ describe('prólogo A Posse (a): estacionamento do tribunal até o embarque', () 
     expect(last.ops).toEqual([
       { op: 'clear', mode: 'now' },
       { op: 'objective', text: null },
+      { op: 'ambient', peds: 1, vehicles: 1 },
       { op: 'fade', dir: 'in', ms: 500 },
     ]);
     const n = (await scenes(runId)).length;
@@ -451,6 +452,27 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     // longe da praça, o comboio segue
     await pos({ x: 0, y: 0, z: 70 });
     expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
+    // perto da praça AINDA no carro: a praça não monta em volta do carro andando
+    await ingest('player.position', { citizenid: GOVERNOR, coords: posse.coords, heading: 0, in_vehicle_net_id: 77 }, b);
+    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
+  });
+
+  it('pelo caminho: o posto sem combustível e a obra parada, montados à frente do carro, com o comentário do Carlos', async () => {
+    await ageB(POSTO_AT_S + 1);
+    await tick(b);
+    const posto = opsOf((await last()).ops, 'set_piece');
+    expect(posto).toEqual([
+      { op: 'set_piece', id: 'p3_posto', kit: 'posto_fechado', ahead_m: SET_PIECE_AHEAD_M, say: { name: 'Carlos', text: LINES.carlosPosto, tone: 'neutro' } },
+    ]);
+    const n = (await scenes(runId, b)).length;
+    await tick(b);
+    expect(await scenes(runId, b)).toHaveLength(n);
+    await ageB(OBRA_AT_S + 1);
+    await tick(b);
+    const s = await last();
+    expect(opsOf(s.ops, 'set_piece').map((o) => [o.id, o.kit, o.say?.text])).toEqual([['p3_obra', 'obra_parada', LINES.carlosObra]]);
+    commandPayloadSchemas['story.scene'].parse({ to_citizenid: GOVERNOR, story: 'prologo', run_id: runId, step: s.step, seq: s.seq, ops: s.ops });
+    expect((await run(GOVERNOR, b))!.step).toBe('p3_comboio');
   });
 
   it('a ida termina: Legion Square com 60 na multidão (32/11/17), a vaia ao norte, os deputados por partido e o elenco', async () => {
@@ -474,7 +496,16 @@ describe('prólogo A Posse (b): comboio, Legion Square, escadaria e juramento', 
     expect(crowd!.filter((a) => kind(a.id) === 'clap')).toHaveLength(32);
     expect(crowd!.filter((a) => kind(a.id) === 'boo')).toHaveLength(11);
     expect(crowd!.filter((a) => kind(a.id) === 'film')).toHaveLength(17);
-    expect(crowd!.filter((a) => a.anim === 'sign').length).toBeGreaterThan(0);
+    // a vaia vaia de verdade: todos com placa (protest); ninguém do sindicato comemora
+    expect(crowd!.filter((a) => kind(a.id) === 'boo').every((a) => a.anim === 'protest')).toBe(true);
+    expect(crowd!.some((a) => a.anim === 'sign')).toBe(false);
+    // menos gente comum na praça e a van da rádio, montados com a tela escura (antes do fade-in)
+    const amb = opsOf(s.ops, 'ambient')[0]!;
+    expect(amb).toMatchObject({ peds: LEGION_AMBIENT.peds, vehicles: LEGION_AMBIENT.vehicles, clear: { radius_m: LEGION_AMBIENT.clearRadiusM } });
+    const van = opsOf(s.ops, 'set_piece').find((o) => o.id === 'p4_van')!;
+    expect(van).toMatchObject({ kit: 'van_radio', coords: vanOf(posse).coords });
+    expect(order.indexOf('ambient')).toBeLessThan(order.lastIndexOf('fade'));
+    expect(order.indexOf('set_piece')).toBeLessThan(order.lastIndexOf('fade'));
     const north = northSide(posse);
     expect(crowd!.filter((a) => kind(a.id) === 'boo').every((a) => Math.sign(along(posse, a.coords).right) === north)).toBe(true);
     // o corredor fica livre

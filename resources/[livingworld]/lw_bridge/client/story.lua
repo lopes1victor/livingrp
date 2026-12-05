@@ -6,7 +6,12 @@
 --  * outfit: veste os componentes pelo illenium-appearance (exports) e tira máscara, mochila, colete,
 --    decalques e chapéu. backup: antes, guarda a roupa atual como outfit "Roupa anterior" e avisa; persist:
 --    grava a aparência pelo evento do próprio illenium. Sem illenium, SetPedComponentVariation (não salva);
---  * actors: peds de cena LOCAIS (não vão para a rede); nascem só com a tela escura ou fora da vista;
+--  * actors: peds de cena LOCAIS (não vão para a rede), no chão achado perto do ponto; nascem com a tela
+--    escura ou, sem ela, perto o bastante para ter chão e fora da vista; o que não pôde nascer na hora
+--    nasce em segundo plano (a cena não espera). A vaia (boo, protest) grita de tempos em tempos;
+--  * set_piece: cenário montado (posto sem combustível, obra parada, van da rádio) num ponto ou à frente
+--    do jogador na beira da estrada, com uma fala opcional quando ele passa perto;
+--  * ambient: menos pedestres e carros comuns durante a cena (e limpa a área da praça);
 --  * clear: apaga os peds de cena já (now) ou quando o jogador não os vê (when_hidden);
 --  * line: legenda e boca pela fila da conversa presencial (client/talk.lua, evento local);
 --  * walk: o ped de cena anda até um ponto; objective: texto na tela e rota no mapa; prompt: menu do
@@ -18,19 +23,73 @@ local Scene = require 'modules.story.actors'
 local SPAWN_GIVE_UP_MS = 60000
 
 local actors = {} -- id -> ped
+local held = {} -- id -> objeto na mão do ped (placa da vaia)
+local jeering = {} -- id -> próximo grito (ms)
 local hiding = {} -- id -> true (some quando ninguém vê)
+local pieces = {} -- id -> { entities = {}, origin = vec, done = bool }
+local ambient = { peds = 1.0, vehicles = 1.0 }
 local queue = Scene.Queue.new()
 local gate = Scene.Gate.new()
 local running = false
 local objective = { blip = nil, shown = false }
 
+local function delete_entity(e)
+    if e and DoesEntityExist(e) then
+        SetEntityAsMissionEntity(e, true, true)
+        DeleteEntity(e)
+    end
+end
+
+local function delete_piece(id)
+    local p = pieces[id]
+    pieces[id] = nil
+    hiding[id] = nil
+    if not p then return end
+    p.cancelled = true
+    for _, e in ipairs(p.entities) do delete_entity(e) end
+end
+
 local function delete_ped(id)
+    if pieces[id] then return delete_piece(id) end
     local ped = actors[id]
     actors[id] = nil
     hiding[id] = nil
+    jeering[id] = nil
+    delete_entity(held[id])
+    held[id] = nil
     if ped and DoesEntityExist(ped) then
         SetEntityAsMissionEntity(ped, true, true)
         DeletePed(ped)
+    end
+end
+
+-- Chão perto do ponto (a coordenada do lugar é aproximada): o ped não flutua nem afunda.
+local function ground_z(c)
+    RequestCollisionAtCoord(c.x, c.y, c.z)
+    local found, z = GetGroundZFor_3dCoord(c.x, c.y, c.z + 2.0, false)
+    return Scene.spawn_z(found, z, c.z)
+end
+
+local function play_anim(ped, id, anim)
+    local a = Scene.anim_for(anim, id)
+    if type(a) == 'string' then
+        TaskStartScenarioInPlace(ped, a, 0, true)
+    elseif type(a) == 'table' then
+        lib.requestAnimDict(a.dict, 5000)
+        TaskPlayAnim(ped, a.dict, a.clip, 8.0, -8.0, -1, 1, 0.0, false, false, false)
+        if a.prop then
+            local m = joaat(a.prop.model)
+            if IsModelInCdimage(m) then
+                lib.requestModel(m, 5000)
+                local c = GetEntityCoords(ped)
+                local obj = CreateObject(m, c.x, c.y, c.z, false, false, false)
+                SetModelAsNoLongerNeeded(m)
+                AttachEntityToEntity(obj, ped, GetPedBoneIndex(ped, a.prop.bone), a.prop.pos[1], a.prop.pos[2], a.prop.pos[3],
+                    a.prop.rot[1], a.prop.rot[2], a.prop.rot[3], true, true, false, true, 1, true)
+                held[id] = obj
+            end
+        end
+        if a.jeer then jeering[id] = GetGameTimer() + math.random(Scene.JEER_MIN_MS, Scene.JEER_MAX_MS) end
     end
 end
 
@@ -44,7 +103,7 @@ local function spawn_actor(a)
     local model = joaat(a.model)
     if not IsModelInCdimage(model) then return end
     lib.requestModel(model, 10000)
-    local ped = CreatePed(4, model, a.coords.x, a.coords.y, a.coords.z - 1.0, a.heading, false, true)
+    local ped = CreatePed(4, model, a.coords.x, a.coords.y, ground_z(a.coords), a.heading, false, true)
     SetModelAsNoLongerNeeded(model)
     if not ped or ped == 0 then return end
     SetEntityAsMissionEntity(ped, true, true)
@@ -53,29 +112,182 @@ local function spawn_actor(a)
     SetPedCanRagdoll(ped, false)
     SetEntityInvincible(ped, true)
     SetPedKeepTask(ped, true)
-    local scenario = Scene.ANIMS[a.anim or 'idle']
-    if scenario then TaskStartScenarioInPlace(ped, scenario, 0, true) end
     actors[a.id] = ped
+    play_anim(ped, a.id, a.anim)
 end
 
--- Peds de cena nascem fora da vista: com a tela escura, todos já; senão, cada um quando o ponto dele sai
--- da tela (até SPAWN_GIVE_UP_MS; depois disso, desiste daquele ped).
+-- Uma passada: cria os que podem nascer agora; devolve os que ficaram.
+local function spawn_pass(pending)
+    local faded = IsScreenFadedOut()
+    for i = #pending, 1, -1 do
+        local a = pending[i]
+        local visible = IsSphereVisible(a.coords.x, a.coords.y, a.coords.z, 1.0)
+        if Scene.may_spawn(faded, visible, dist_to_player(a.coords)) then
+            spawn_actor(a)
+            table.remove(pending, i)
+        end
+    end
+    return pending
+end
+
+-- Peds de cena: com a tela escura, todos já; os que não puderam nascer (longe, na tela) nascem em segundo
+-- plano quando der (até SPAWN_GIVE_UP_MS), sem segurar a cena.
 local function spawn_actors(list)
     local pending = {}
     for _, a in ipairs(list) do pending[#pending + 1] = a end
-    local started = GetGameTimer()
-    while #pending > 0 and GetGameTimer() - started < SPAWN_GIVE_UP_MS do
-        local faded = IsScreenFadedOut()
-        for i = #pending, 1, -1 do
-            local a = pending[i]
-            local visible = IsSphereVisible(a.coords.x, a.coords.y, a.coords.z, 1.0)
-            if Scene.may_spawn(faded, visible, dist_to_player(a.coords)) then
-                spawn_actor(a)
-                table.remove(pending, i)
+    if #spawn_pass(pending) == 0 then return end
+    CreateThread(function()
+        local started = GetGameTimer()
+        while #pending > 0 and GetGameTimer() - started < SPAWN_GIVE_UP_MS do
+            Wait(250)
+            spawn_pass(pending)
+        end
+    end)
+end
+
+-- A vaia grita de tempos em tempos, só perto do jogador (a fala ambiente do GTA, gritada).
+CreateThread(function()
+    while true do
+        local now, me = GetGameTimer(), GetEntityCoords(PlayerPedId())
+        for id, at in pairs(jeering) do
+            local ped = actors[id]
+            if not ped or not DoesEntityExist(ped) then
+                jeering[id] = nil
+            elseif now >= at then
+                if #(GetEntityCoords(ped) - me) <= Scene.JEER_RANGE_M then
+                    PlayPedAmbientSpeechNative(ped, Scene.JEERS[math.random(#Scene.JEERS)], 'SPEECH_PARAMS_FORCE_SHOUTED')
+                end
+                jeering[id] = now + math.random(Scene.JEER_MIN_MS, Scene.JEER_MAX_MS)
             end
         end
-        if #pending > 0 then Wait(250) end
+        Wait(next(jeering) and 500 or 2000)
     end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Cenários montados (set_piece)
+-- ---------------------------------------------------------------------------
+local PIECE_GIVE_UP_MS = 180000
+local PIECE_BUILD_M = 200.0
+local PIECE_PEDS_M = 110.0
+local PIECE_SAY_M = 40.0
+
+-- Ponto da beira da estrada à frente do jogador (ou do carro dele) e o heading do cenário.
+local function ahead_of_player(meters)
+    local ped = PlayerPedId()
+    local veh = GetVehiclePedIsIn(ped, false)
+    local e = veh ~= 0 and veh or ped
+    local c, h = GetEntityCoords(e), GetEntityHeading(e)
+    local r = math.rad(h)
+    local x, y = c.x - math.sin(r) * meters, c.y + math.cos(r) * meters
+    local ok, node, node_h = GetClosestVehicleNodeWithHeading(x, y, c.z, 1, 3.0, 0)
+    if not ok then return vector3(x, y, c.z), h end
+    return node, Scene.road_heading(node_h, h)
+end
+
+local function spawn_static(kind, p)
+    local m = joaat(p.model)
+    if not IsModelInCdimage(m) then return nil end
+    lib.requestModel(m, 10000)
+    local e
+    if kind == 'vehicle' then
+        e = CreateVehicle(m, p.coords.x, p.coords.y, p.coords.z, p.heading, false, false)
+        if e ~= 0 then
+            SetVehicleOnGroundProperly(e)
+            SetVehicleDoorsLocked(e, 2)
+            SetVehicleEngineOn(e, false, true, true)
+            SetEntityInvincible(e, true)
+        end
+    else
+        e = CreateObject(m, p.coords.x, p.coords.y, p.coords.z, false, false, false)
+        if e ~= 0 then
+            SetEntityHeading(e, p.heading)
+            PlaceObjectOnGroundProperly(e)
+        end
+    end
+    SetModelAsNoLongerNeeded(m)
+    if not e or e == 0 then return nil end
+    FreezeEntityPosition(e, true)
+    return e
+end
+
+local function spawn_piece_ped(p)
+    local m = joaat(p.model)
+    if not IsModelInCdimage(m) then return nil end
+    lib.requestModel(m, 10000)
+    local ped = CreatePed(4, m, p.coords.x, p.coords.y, ground_z(p.coords), p.heading, false, true)
+    SetModelAsNoLongerNeeded(m)
+    if not ped or ped == 0 then return nil end
+    SetEntityAsMissionEntity(ped, true, true)
+    SetBlockingOfNonTemporaryEvents(ped, true)
+    SetEntityInvincible(ped, true)
+    SetPedKeepTask(ped, true)
+    if p.scenario then TaskStartScenarioInPlace(ped, p.scenario, 0, true) end
+    return ped
+end
+
+-- Monta o cenário em segundo plano: objetos e carros quando o ponto está a até PIECE_BUILD_M e fora da
+-- vista (ou já longe), peds a até PIECE_PEDS_M (com chão), e a fala quando o jogador passa perto.
+local function set_piece(op, say_line)
+    if pieces[op.id] then delete_piece(op.id) end
+    local origin, h
+    if op.coords then
+        origin, h = vector3(op.coords.x, op.coords.y, op.coords.z), op.heading
+    else
+        origin, h = ahead_of_player(op.ahead_m)
+    end
+    local layout = Scene.kit_layout(op.kit, { x = origin.x, y = origin.y, z = origin.z }, h)
+    if not layout then return end
+    local piece = { entities = {}, origin = origin }
+    pieces[op.id] = piece
+    CreateThread(function()
+        local started = GetGameTimer()
+        local built, peds, said = false, false, op.say == nil
+        while not piece.cancelled and GetGameTimer() - started < PIECE_GIVE_UP_MS and not (built and peds and said) do
+            local d = #(GetEntityCoords(PlayerPedId()) - origin)
+            if not built and d <= PIECE_BUILD_M and (IsScreenFadedOut() or not IsSphereVisible(origin.x, origin.y, origin.z, 8.0) or d >= 120.0) then
+                for _, p in ipairs(layout) do
+                    if p.kind ~= 'ped' then piece.entities[#piece.entities + 1] = spawn_static(p.kind, p) end
+                end
+                built = true
+            end
+            if not peds and d <= PIECE_PEDS_M then
+                for _, p in ipairs(layout) do
+                    if p.kind == 'ped' then piece.entities[#piece.entities + 1] = spawn_piece_ped(p) end
+                end
+                peds = true
+            end
+            if not said and d <= PIECE_SAY_M then
+                say_line(op.say)
+                said = true
+            end
+            Wait(250)
+        end
+    end)
+end
+
+-- Densidade do ambiente: os multiplicadores valem a cada quadro enquanto a cena pede menos gente.
+local ambient_running = false
+local function set_ambient(op)
+    ambient.peds, ambient.vehicles = op.peds, op.vehicles
+    if op.clear then
+        local c = op.clear.coords
+        ClearAreaOfPeds(c.x, c.y, c.z, op.clear.radius_m + 0.0, 1)
+        ClearAreaOfVehicles(c.x, c.y, c.z, op.clear.radius_m + 0.0, false, false, false, false, false)
+    end
+    if ambient_running or not Scene.ambient_active(ambient) then return end
+    ambient_running = true
+    CreateThread(function()
+        while Scene.ambient_active(ambient) do
+            SetPedDensityMultiplierThisFrame(ambient.peds)
+            SetScenarioPedDensityMultiplierThisFrame(ambient.peds, ambient.peds)
+            SetVehicleDensityMultiplierThisFrame(ambient.vehicles)
+            SetRandomVehicleDensityMultiplierThisFrame(ambient.vehicles)
+            SetParkedVehicleDensityMultiplierThisFrame(ambient.vehicles)
+            Wait(0)
+        end
+        ambient_running = false
+    end)
 end
 
 local function clear(op)
@@ -83,6 +295,7 @@ local function clear(op)
     if not ids then
         ids = {}
         for id in pairs(actors) do ids[#ids + 1] = id end
+        for id in pairs(pieces) do ids[#ids + 1] = id end
     end
     for _, id in ipairs(ids) do
         if op.mode == 'now' then delete_ped(id) else hiding[id] = true end
@@ -96,7 +309,11 @@ CreateThread(function()
         for id in pairs(hiding) do
             any = true
             local ped = actors[id]
-            if not ped or not DoesEntityExist(ped) then
+            local piece = pieces[id]
+            if piece then
+                local o = piece.origin
+                if Scene.may_despawn(IsSphereVisible(o.x, o.y, o.z, 8.0), #(o - GetEntityCoords(PlayerPedId()))) then delete_piece(id) end
+            elseif not ped or not DoesEntityExist(ped) then
                 actors[id], hiding[id] = nil, nil
             elseif Scene.may_despawn(IsEntityOnScreen(ped), #(GetEntityCoords(ped) - GetEntityCoords(PlayerPedId()))) then
                 delete_ped(id)
@@ -242,6 +459,10 @@ local RUN = {
     objective = function(_, op) set_objective(op) end,
     prompt = function(scene, op) prompt(scene.run_id, op) end,
     wait = function(_, op) Wait(op.ms) end,
+    set_piece = function(_, op)
+        set_piece(op, function(say) line({ actor = nil, parts = say.parts, speech = say.speech, tone = say.tone }) end)
+    end,
+    ambient = function(_, op) set_ambient(op) end,
 }
 
 -- Espera a criação do personagem e a tela livre; false se a cena ficou velha enquanto esperava.
@@ -294,6 +515,8 @@ RegisterNetEvent('lw_bridge:story:creating', function(on) creating(on == true) e
 AddEventHandler('onResourceStop', function(name)
     if name ~= GetCurrentResourceName() then return end
     for id in pairs(actors) do delete_ped(id) end
+    for id in pairs(pieces) do delete_piece(id) end
+    ambient.peds, ambient.vehicles = 1.0, 1.0
     if objective.blip and DoesBlipExist(objective.blip) then RemoveBlip(objective.blip) end
     if objective.shown then lib.hideTextUI() end
 end)

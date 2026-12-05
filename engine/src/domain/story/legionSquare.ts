@@ -93,7 +93,8 @@ export function crowdActors(p: Anchor): SceneActor[] {
       model: pool[(n * 7 + i * 3) % pool.length]!,
       coords,
       heading: facing(coords, stage),
-      anim: kind === 'boo' ? (i % 3 === 0 ? 'sign' : 'boo') : kind,
+      // A vaia do sindicato: todos com placa (a ponte varia a placa) e gritando.
+      anim: kind === 'boo' ? 'protest' : kind,
     });
     n += 1;
   };
@@ -182,6 +183,9 @@ export function castActors(p: Anchor): SceneActor[] {
     named('seg_2', 's_m_m_highsec_01', at(p, LEGION.arrivalFwd - 2, -1), p.heading, 'Segurança', 'guard'),
   ];
 }
+
+/** A van da rádio Voz do Deserto: atrás do Juvenal, de lado para o corredor. */
+export const vanOf = (p: Anchor) => ({ coords: at(p, -17, 18), heading: norm(p.heading + 90) });
 
 /** Onde `c` está no eixo da posse: metros à frente (fwd) e à direita (right) do lugar. */
 export function along(p: Anchor, c: Vec3): { fwd: number; right: number } {

@@ -6,7 +6,7 @@ import type { PlannedTask, ResolvedLocation } from '../agent/validate/types.js';
 import { stableUuid } from '../population/random.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
 import type { SpeechTone } from '../agent/reply/speech.js';
-import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, type Deputy } from './legionSquare.js';
+import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, vanOf, type Deputy } from './legionSquare.js';
 import type { Next, StepDef, StepEnv, StoryDef, Vec3 } from './types.js';
 
 /**
@@ -27,6 +27,8 @@ export const PROLOGUE = 'prologo';
 export const PROLOGUE_PLACES = {
   parking: 'story:tribunal_estacionamento',
   posse: 'story:posse_legion_square',
+  /** Onde o carro oficial para na posse: atrás da multidão, fora da praça (ajustável). */
+  dropoff: 'story:posse_desembarque',
 } as const;
 
 interface PlaceSeed {
@@ -66,6 +68,24 @@ export const PROLOGUE_PLACE_SEED: PlaceSeed[] = [
     source: 'prólogo A Posse (roteiro v1 §4 P4): Legion Square; validar in-game',
   },
 ];
+
+// O desembarque parte do lugar da posse (atrás da multidão, no eixo): o admin acerta para a rua mais
+// próxima fora da praça, onde o carro e a escolta param sem entrar no meio do povo.
+{
+  const posse = PROLOGUE_PLACE_SEED[1]!;
+  const c = curbOfPosse({ coords: { x: posse.x, y: posse.y, z: posse.z }, heading: posse.heading });
+  PROLOGUE_PLACE_SEED.push({
+    id: stableUuid('place:story:posse_desembarque'),
+    code: PROLOGUE_PLACES.dropoff,
+    name: 'Legion Square (desembarque da posse)',
+    kind: 'landmark',
+    x: c.x,
+    y: c.y,
+    z: c.z,
+    heading: posse.heading,
+    source: 'prólogo A Posse (roteiro v1 §4 P3/P4): onde o carro oficial para, fora da multidão; validar in-game',
+  });
+}
 
 /** Cria os lugares da cena que faltam (idempotente; não mexe no que o admin ajustou). */
 export async function ensureProloguePlaces(db: Db): Promise<number> {
@@ -179,6 +199,9 @@ export const LINES = {
     'Juro manter a Constituição do Estado de San Andreas, cumprir e fazer cumprir as leis, e governar com igual respeito a Los Santos, Sandy Shores e Paleto Bay, prestando contas à Assembleia e ao povo.',
   juro: 'Juro.',
   ademarEmpossado: 'Declaro empossado o Governador do Estado de San Andreas.',
+  // P3, pelo caminho (o motorista comenta o que o carro passa)
+  carlosPosto: 'Mais um posto sem combustível, governador. Tem fila aí desde ontem.',
+  carlosObra: 'Essa obra parou faz dois meses. Dizem que o Estado não pagou a empreiteira.',
 } as const;
 
 /** Nome na legenda da ligação (P3): a Denise não está na cena, fala pelo telefone. */
@@ -202,6 +225,8 @@ interface CarData {
   driver_id?: string;
   driver_name?: string;
   denise_called?: boolean;
+  posto_shown?: boolean;
+  obra_shown?: boolean;
   otavio_said?: boolean;
 }
 const car = (env: StepEnv) => env.data as CarData;
@@ -256,7 +281,9 @@ async function planCar(env: StepEnv, parking: Place, posse: Place): Promise<bool
   const scale = env.services.timeScale;
   const addReal = (min: number) => new Date(env.at.getTime() + min * 60_000 * scale).toISOString();
   const pickup: ResolvedLocation = { kind: 'place', place_id: parking.id, code: parking.code, label: parking.name, coords: curbOf(parking), heading: parking.heading };
-  const destination: ResolvedLocation = { kind: 'place', place_id: posse.id, code: posse.code, label: posse.name, coords: curbOfPosse(posse), heading: posse.heading };
+  // O carro para no desembarque (fora da multidão), não no lugar da posse.
+  const drop = await place(env.client, PROLOGUE_PLACES.dropoff);
+  const destination: ResolvedLocation = { kind: 'place', place_id: drop.id, code: drop.code, label: posse.name, coords: drop.coords, heading: drop.heading };
   const plan: PlannedTask[] = [
     {
       seq: 0,
@@ -485,6 +512,13 @@ const p2Embarcado: StepDef = {
 
 /** A ligação da Denise vem uns segundos depois da saída (roteiro P3). */
 export const DENISE_CALL_S = 10;
+/** O posto e a obra do caminho aparecem a estes segundos da saída, montados esta distância à frente. */
+export const POSTO_AT_S = 22;
+export const OBRA_AT_S = 55;
+export const SET_PIECE_AHEAD_M = 220;
+/** Menos gente comum na praça: a cena já põe uns 100 peds (perto do limite do jogo). */
+export const LEGION_AMBIENT = { peds: 0.15, vehicles: 0.25, clearRadiusM: 70 } as const;
+
 /** Comboio que não chega (trânsito, carro preso): corta para a posse depois de 10 min reais. */
 export const CONVOY_MAX_S = 600;
 
@@ -498,7 +532,9 @@ const p3Comboio: StepDef = {
   },
   async react(env, t) {
     const posse = await place(env.client, PROLOGUE_PLACES.posse);
-    if (t.kind === 'position') return dist2d(t.coords, posse.coords) <= ARRIVE_RADIUS_M ? 'p4_legion' : null;
+    // Chegar perto vale a pé (ficou sem carro); de carro, a praça só monta quando a ida termina, para a
+    // multidão não nascer em volta do carro andando.
+    if (t.kind === 'position') return !t.inVehicle && dist2d(t.coords, posse.coords) <= ARRIVE_RADIUS_M ? 'p4_legion' : null;
     if (t.kind !== 'tick') return null;
     const d = car(env);
     const st = await taskStatus(env, d.drive_task_id);
@@ -515,6 +551,17 @@ const p3Comboio: StepDef = {
     if (!d.denise_called && t.elapsedS >= DENISE_CALL_S) {
       d.denise_called = true;
       env.ops.push(line(undefined, DENISE_PHONE, LINES.deniseImproviso), line(undefined, DENISE_PHONE, LINES.deniseOtavio));
+    }
+    // Pelo caminho (roteiro P3): um posto sem combustível e uma obra parada, montados à frente do carro, e
+    // o motorista comenta quando passam.
+    const driver = d.driver_name ?? 'Carlos';
+    if (!d.posto_shown && t.elapsedS >= POSTO_AT_S) {
+      d.posto_shown = true;
+      env.ops.push({ op: 'set_piece', id: 'p3_posto', kit: 'posto_fechado', ahead_m: SET_PIECE_AHEAD_M, say: { name: driver, text: LINES.carlosPosto, tone: 'neutro' } });
+    }
+    if (!d.obra_shown && t.elapsedS >= OBRA_AT_S) {
+      d.obra_shown = true;
+      env.ops.push({ op: 'set_piece', id: 'p3_obra', kit: 'obra_parada', ahead_m: SET_PIECE_AHEAD_M, say: { name: driver, text: LINES.carlosObra, tone: 'reclamar' } });
     }
     return null;
   },
@@ -537,10 +584,13 @@ async function deputies(client: PoolClient): Promise<Deputy[]> {
 async function legionOps(env: StepEnv, posse: Place, where: Vec3): Promise<void> {
   const crowd = crowdActors(posse);
   const stage = [...deputyActors(posse, await deputies(env.client)), ...castActors(posse)];
+  const van = vanOf(posse);
   env.ops.push(
     { op: 'fade', dir: 'out', ms: 800 },
     { op: 'clear', mode: 'now' },
     { op: 'teleport', coords: where, heading: posse.heading },
+    { op: 'ambient', peds: LEGION_AMBIENT.peds, vehicles: LEGION_AMBIENT.vehicles, clear: { coords: posse.coords, radius_m: LEGION_AMBIENT.clearRadiusM } },
+    { op: 'set_piece', id: 'p4_van', kit: 'van_radio', coords: van.coords, heading: van.heading },
   );
   // Pulo ou retomada: veste o terno (guarda a roupa anterior e grava só se for a primeira troca da tentativa).
   if (env.via === 'skip' || env.via === 'resume') {
@@ -649,6 +699,11 @@ export const PROLOGUE_DEF: StoryDef = {
   steps: Object.fromEntries([p1Estacionamento, p1Carro, p2Porta, p2Embarcado, p3Comboio, p4Legion, p5Escadaria, p6Juramento, p6Jurado].map((s) => [s.id, s])),
   async finish(env, status) {
     await cancelCarTasks(env);
-    env.ops.push({ op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' }, { op: 'objective', text: null }, { op: 'fade', dir: 'in', ms: 500 });
+    env.ops.push(
+      { op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' },
+      { op: 'objective', text: null },
+      { op: 'ambient', peds: 1, vehicles: 1 },
+      { op: 'fade', dir: 'in', ms: 500 },
+    );
   },
 };
