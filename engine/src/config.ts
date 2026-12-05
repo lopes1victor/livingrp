@@ -294,6 +294,18 @@ export const configFields = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((v) => v === 'true' || v === '1'),
+    // Agenda do governador (ADR 0018): o governador pede por SMS ou cara a cara a um secretário, ao vice
+    // ou a um deputado para marcar uma reunião; o NPC aceita, recusa ou propõe outro horário, lembra por
+    // SMS e espera no gabinete do palácio. DESLIGADA por padrão; exige LW_GOV_ENABLED. O NPC no gabinete
+    // precisa da capacidade `gov_agenda` em LW_BRIDGE_CAPABILITIES (sem ela, falta não custa).
+    LW_GOV_AGENDA_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Lembrete por SMS este tanto antes da reunião (minutos virtuais).
+    LW_GOV_AGENDA_REMIND_MIN: z.coerce.number().int().min(5).max(240).default(30),
+    // Espera no gabinete antes de contar a falta (minutos virtuais).
+    LW_GOV_AGENDA_TOLERANCE_MIN: z.coerce.number().int().min(5).max(120).default(20),
     // Presença do governador: (a) o vice e os secretários mandam SMS ao governador (jogador em
     // exercício, online) com assunto real do estado, no máximo um a cada LW_GOV_BRIEFING_INTERVAL_S
     // segundos reais (conferido no tick rápido); (b) cara a cara, o cidadão comum reconhece o governador

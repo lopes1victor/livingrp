@@ -58,6 +58,7 @@ const EXPECTED_TABLES = [
   'gov_crisis_weeks',
   'gov_escort_rules',
   'gov_fiscal_crisis',
+  'gov_meetings',
   'gov_payables',
   'gov_policy_reactions',
   'gov_rules_versions',

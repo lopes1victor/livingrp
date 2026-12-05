@@ -12,7 +12,9 @@ import { economyOptionsFromConfig, govOptionsFromConfig } from './domain/economy
 import { randomUUID } from 'node:crypto';
 import { JusticeWorker, loadJusticeRules, registerJusticeTicks, type JusticeOptions } from './domain/justice/index.js';
 import { PatrolOccupants, PolicePatrol, ensurePatrolRules, ensurePatrolSupport } from './domain/police/index.js';
-import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis } from './domain/government/index.js';
+import { GovDriverStandby, ensureJournalist, GovPress, publicRoleOf, ensureAdvisorPhones, GovBriefing, ensureEscortSupport, ensureGuardsSupport, ensureGovPanelSupport, ensureRecognitionSupport, type RecognitionDeps, EscortOccupants, GovernmentPolitics, GovEscort, GovLegislatureWorker, GovPolicyReactions, govOptions, GovTreasuryWorker, registerGovPanel, resolveVoteWeights, defaultGovRegistry, crisisSeeded, seedFiscalCrisis, withFiscalCrisis, type GovRegistry } from './domain/government/index.js';
+import { ensureAgendaSupport, GovAgenda } from './domain/government/agenda/service.js';
+import type { AgendaRouteDeps } from './http/routes/bridge-agenda.js';
 import { ensureSeedDialogues } from './domain/ambient/seed.js';
 import type { AmbientDeps } from './domain/ambient/talk.js';
 import { configurePopulation } from './domain/population/config.js';
@@ -439,6 +441,27 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       );
     }
   }
+  // Agenda do governador (ADR 0018, LW_GOV_AGENDA_ENABLED, desligada por padrão): pedido de reunião por
+  // SMS ou cara a cara, resposta por template antes do turno, lembrete e falta no tick rápido, aba Agenda
+  // do /governo. O NPC no gabinete exige a capacidade `gov_agenda` da ponte; sem ela, o boot grava
+  // gov.agenda_unsupported, as rotas não existem e a reunião sem comparecimento expira sem custo.
+  let agenda: GovAgenda | undefined;
+  let agendaRoutes: AgendaRouteDeps | undefined;
+  if (config.LW_GOV_AGENDA_ENABLED && !config.LW_GOV_ENABLED) {
+    logger.warn('agenda: LW_GOV_AGENDA_ENABLED exige LW_GOV_ENABLED; desligada');
+  } else if (config.LW_GOV_AGENDA_ENABLED) {
+    const physical = await ensureAgendaSupport(pool, config.LW_BRIDGE_CAPABILITIES, randomUUID());
+    if (!physical) {
+      logger.warn({ alert: 'gov.agenda_unsupported', capabilities: config.LW_BRIDGE_CAPABILITIES }, 'agenda: ponte sem a capacidade gov_agenda, NPC não aparece no gabinete e falta não custa');
+    }
+    agenda = new GovAgenda({
+      cfg: { enabled: true, physical, remindMin: config.LW_GOV_AGENDA_REMIND_MIN, toleranceMin: config.LW_GOV_AGENDA_TOLERANCE_MIN },
+      rel: relations,
+      logger,
+    });
+    agenda.register(tickRegistry);
+    if (physical) agendaRoutes = { pool, agenda, virtualNow: (c) => clock.peek(c), stamp: (c, t) => clock.stamp(c, t) };
+  }
   // Painel do governador (ADR 0011 §5): gov.action → gov.panel, só com LW_GOV_ENABLED. Com a ponte
   // abaixo da v0.5 do contrato, nada do painel é emitido e o boot grava gov.panel_unsupported.
   if (config.LW_GOV_ENABLED) {
@@ -447,7 +470,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       actionRate: config.LW_GOV_ACTION_RATE,
       contractVersion: config.LW_BRIDGE_CONTRACT_VERSION,
       law: govOpts,
-      ...(govOpts.fiscalCrisis ? { gov: withFiscalCrisis(defaultGovRegistry()) } : {}),
+      ...(govOpts.fiscalCrisis || agenda ? { gov: govRegistryWith(govOpts.fiscalCrisis, agenda) } : {}),
     });
     if (!(await ensureGovPanelSupport(pool, config.LW_BRIDGE_CONTRACT_VERSION, randomUUID()))) {
       logger.warn({ alert: 'gov.panel_unsupported', contract_version: config.LW_BRIDGE_CONTRACT_VERSION }, 'governo: ponte abaixo da v0.5, painel desligado');
@@ -483,6 +506,8 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     ...(provocation ? { provocation } : {}),
     ...(escort ? { delegation: escort } : {}),
     ...(standby ? { standby } : {}),
+    // Agenda do governador (ADR 0018): pedido de reunião respondido antes do turno.
+    ...(agenda ? { preTurn: agenda } : {}),
     // Presença do governador (b): cara a cara, o cidadão pode reconhecer o governador pela fama.
     ...(config.LW_GOV_ENABLED && config.LW_GOV_PRESENCE_ENABLED ? { publicRole: publicRoleOf } : {}),
     config: {
@@ -586,6 +611,7 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
     ...(recognition ? { recognition } : {}),
     ...(voice ? { voice } : {}),
     ...(ambient ? { ambient } : {}),
+    ...(agendaRoutes ? { agenda: agendaRoutes } : {}),
     // Residência oficial do governador (GET /v1/bridge/residence): só com o governo ligado.
     ...(config.LW_GOV_ENABLED && config.LW_GOV_RESIDENCE_ENABLED ? { residence: { prologueEnabled: config.LW_STORY_PROLOGUE_ENABLED && config.LW_BRIDGE_CAPABILITIES.includes('story') } } : {}),
   });
@@ -628,4 +654,11 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
       await pool.end();
     },
   };
+}
+
+/** Registro do painel com a crise fiscal e a aba Agenda, conforme as flags (o padrão sem nenhuma das duas). */
+function govRegistryWith(fiscalCrisis: boolean, agenda: GovAgenda | undefined): GovRegistry {
+  const gov = fiscalCrisis ? withFiscalCrisis(defaultGovRegistry()) : defaultGovRegistry();
+  if (agenda) gov.setView('agenda', agenda.view());
+  return gov;
 }

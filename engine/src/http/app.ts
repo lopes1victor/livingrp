@@ -24,6 +24,7 @@ import { bridgeVoiceRoutes, type VoiceDeps } from './routes/bridge-voice.js';
 import { bridgeAmbientRoutes } from './routes/bridge-ambient.js';
 import type { AmbientDeps } from '../domain/ambient/talk.js';
 import { bridgeResidenceRoutes } from './routes/bridge-residence.js';
+import { bridgeAgendaRoutes, type AgendaRouteDeps } from './routes/bridge-agenda.js';
 import { bridgeRoutes } from './routes/bridge.js';
 import { healthRoutes } from './routes/health.js';
 
@@ -56,6 +57,8 @@ export interface AppDeps {
   ambient?: AmbientDeps;
   /** Residência oficial do governador (LW_GOV_RESIDENCE_ENABLED): sem isto, a rota não existe (404). */
   residence?: { prologueEnabled: boolean };
+  /** Agenda do governador no gabinete (capacidade `gov_agenda`): sem isto, as rotas não existem (404). */
+  agenda?: AgendaRouteDeps;
 }
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
@@ -115,6 +118,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   if (deps.recognition) await app.register(bridgeRecognitionRoutes, { prefix: '/v1/bridge', token, deps: deps.recognition });
   if (deps.voice) await app.register(bridgeVoiceRoutes, { prefix: '/v1/bridge', token, deps: deps.voice });
   if (deps.ambient) await app.register(bridgeAmbientRoutes, { prefix: '/v1/bridge', token, deps: deps.ambient });
+  if (deps.agenda) await app.register(bridgeAgendaRoutes, { prefix: '/v1/bridge', token, deps: deps.agenda });
   if (deps.residence) await app.register(bridgeResidenceRoutes, { prefix: '/v1/bridge', token, pool: deps.pool, prologueEnabled: deps.residence.prologueEnabled });
   if (deps.config.LW_ADMIN_TOKEN) {
     await app.register(adminRoutes, {

@@ -1,5 +1,5 @@
 import type { Logger } from 'pino';
-import { titleFor, regardOf } from '../../../agent/civic.js';
+import { readCivic, regardOf, titleFor } from '../../../agent/civic.js';
 import type { TickRegistry } from '../../../clock/scheduler.js';
 import type { EnqueueInput } from '../../../commands/outbox.js';
 import type { PoolClient } from '../../../db.js';
@@ -169,7 +169,7 @@ async function setStatus(client: Db, id: string, status: MeetingStatus, vt: Date
 
 /** Os termos da decisão do NPC, lidos do banco (cargo, relação, interesse, lealdade). */
 export async function meetingInputs(client: Db, rel: RelConfig, npcId: string, govId: string, at: Date): Promise<MeetingInputs | null> {
-  const role = await meetingRoleOf(client, npcId);
+  const role = await meetingRoleOf(client, npcId, govId, at);
   if (!role) return null;
   const tone = await readTone(client as PoolClient, rel, npcId, govId, at);
   const impact = await client.query<{ s: string | null }>(
@@ -221,7 +221,7 @@ export class GovAgenda {
       return null;
     }
 
-    const role = await meetingRoleOf(client, input.npcId);
+    const role = await meetingRoleOf(client, input.npcId, gov.id, now);
     if (!role) return null;
 
     const cancel = isCancel(input.text);
@@ -394,7 +394,7 @@ export class GovAgenda {
       for (const m of remind.rows) {
         if (!contact || contact.citizen_id !== m.governor_citizen_id || !m.phone || !NPC_NUMBER.test(m.phone)) continue;
         const text = reminderText({ sex: contact.sex ?? null, at: m.starts_virtual!, now: vt });
-        if (this.sms(client, m, contact, `meeting:${m.id}:reminder`, text, vt, causedBy, enqueue) && (await this.recorded)) {
+        if (await this.sms(client, m, contact, `meeting:${m.id}:reminder`, text, vt, causedBy, enqueue)) {
           await client.query('UPDATE gov_meetings SET reminded_virtual = $2, updated_at = now() WHERE id = $1', [m.id, vt]);
           await event(client, 'gov.meeting.reminded', causedBy, { meeting_id: m.id }, vt);
           n++;
@@ -441,10 +441,8 @@ export class GovAgenda {
     return n + (done.rowCount ?? 0);
   }
 
-  private recorded: Promise<boolean> = Promise.resolve(false);
-
-  /** SMS do NPC ao governador, gravado no histórico da conversa; false se faltou número. */
-  private sms(
+  /** SMS do NPC ao governador, gravado no histórico da conversa; false se faltou número ou já foi. */
+  private async sms(
     client: Db,
     m: Pick<MeetingRow, 'npc_citizen_id' | 'governor_citizen_id'> & { phone: string | null },
     contact: { citizen_id: string; citizenid: string; phone: string },
@@ -453,11 +451,11 @@ export class GovAgenda {
     vt: Date,
     causedBy: string,
     enqueue: (c: EnqueueInput) => void,
-  ): boolean {
+  ): Promise<boolean> {
     if (!m.phone || !NPC_NUMBER.test(m.phone)) return false;
     const now = (this.deps.now ?? (() => new Date()))();
     const key = `gov:agenda:${subject}`;
-    this.recorded = recordProactive(client, {
+    const fresh = await recordProactive(client, {
       channel: AGENDA_CHANNEL,
       npcId: m.npc_citizen_id,
       toId: contact.citizen_id,
@@ -467,18 +465,16 @@ export class GovAgenda {
       virtualTime: vt,
       sentAt: now,
       causedBy,
-    }).then((fresh) => {
-      if (fresh) {
-        enqueue({
-          type: 'phone.send_message',
-          payload: { from_number: m.phone!, to_citizenid: contact.citizenid, to_number: contact.phone, text },
-          causedBy,
-          idempotencyKey: key,
-          deadline: new Date(now.getTime() + PROACTIVE_DEADLINE_S * 1000),
-        } as EnqueueInput);
-      }
-      return fresh;
     });
+    if (!fresh) return false;
+    const cmd: EnqueueInput<'phone.send_message'> = {
+      type: 'phone.send_message',
+      payload: { from_number: m.phone, to_citizenid: contact.citizenid, to_number: contact.phone, text },
+      causedBy,
+      idempotencyKey: key,
+      deadline: new Date(now.getTime() + PROACTIVE_DEADLINE_S * 1000),
+    };
+    enqueue(cmd as EnqueueInput);
     return true;
   }
 
@@ -513,8 +509,8 @@ export class GovAgenda {
     });
     const contact = await governorContact(client);
     const phone = (await client.query<{ phone: string | null }>('SELECT phone_number AS phone FROM citizens WHERE id = $1', [m.npc_citizen_id])).rows[0]?.phone ?? null;
-    if (contact && contact.citizen_id === m.governor_citizen_id && this.sms(client, { ...m, phone }, contact, `meeting:${m.id}:missed`, missedText({ sex }), vt, cause, enqueue)) {
-      await this.recorded;
+    if (contact && contact.citizen_id === m.governor_citizen_id) {
+      await this.sms(client, { ...m, phone }, contact, `meeting:${m.id}:missed`, missedText({ sex }), vt, cause, enqueue);
     }
     this.deps.logger.info({ meeting_id: m.id, caused_by: cause }, 'agenda: governador faltou à reunião');
   }
@@ -523,8 +519,13 @@ export class GovAgenda {
   register(ticks: TickRegistry): void {
     ticks.register('fast', AGENDA_TICK, async (ctx) => {
       const cmds: EnqueueInput[] = [];
-      await isolated(ctx.client, 'gov_agenda', ctx.log, () => this.step(ctx.client, ctx.virtualTime, ctx.causedBy, (c) => cmds.push(c)));
-      for (const c of cmds) ctx.enqueueCommand(c);
+      let ok = false;
+      await isolated(ctx.client, 'gov_agenda', ctx.log, async () => {
+        await this.step(ctx.client, ctx.virtualTime, ctx.causedBy, (c) => cmds.push(c));
+        ok = true;
+      });
+      // O savepoint desfez o passo: os SMS dele também não saem.
+      if (ok) for (const c of cmds) ctx.enqueueCommand(c);
     });
   }
 

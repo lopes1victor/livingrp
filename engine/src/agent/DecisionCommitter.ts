@@ -74,6 +74,7 @@ import { IntentResolver } from './IntentResolver.js';
 import { readReplyContext } from './ReplyContext.js';
 import type { TurnDelegate, TurnDelegation } from './delegation.js';
 import { applyOfferEffects, loadPendingOffers } from './offers.js';
+import type { PreTurnHook } from './preTurn.js';
 import { readNpcSnapshot, readRequesterSnapshot } from './snapshot.js';
 
 /** Classe da chave do advisory lock por NPC (forma de 2 chaves: não colide com as de 1 chave). */
@@ -261,6 +262,11 @@ export interface AgentDeps {
     client: PoolClient,
     args: { npcId: string; requesterId: string; at: Date; channel: 'presencial' | 'sms' },
   ) => Promise<NonNullable<ReplySpeaker['public_role']> | null>;
+  /**
+   * Gancho antes do turno (agent/preTurn.ts): a agenda do governador (ADR 0018) responde o pedido de
+   * reunião por template, sem parser. Ausente (LW_GOV_AGENDA_ENABLED=false): turno de sempre.
+   */
+  preTurn?: PreTurnHook;
 }
 
 /**
@@ -884,6 +890,30 @@ export class AgentService {
       return { kind: 'done', result: { status: 'ignored' } };
     }
     if (await this.earlierPending(client, npcId, npcPhone, ev.ingest_seq)) return { kind: 'done', result: { status: 'deferred' } };
+    // Gancho antes do turno (ADR 0018): com o NPC travado (ordem evento → NPC → relógio → seq).
+    if (this.deps.preTurn && msg.from_citizenid) {
+      await client.query('SELECT pg_advisory_xact_lock($1, hashtext($2))', [NPC_LOCK_CLASS, npcId]);
+      const at = await this.deps.clock.peek(client);
+      const reply = await this.deps.preTurn.handle(client, {
+        eventId,
+        npcId,
+        requesterCitizenid: msg.from_citizenid,
+        text: msg.text,
+        channel: channel === 'presencial' ? 'presencial' : 'sms',
+        at,
+      });
+      if (reply) {
+        const addr = replyAddressFor(channel, npcPhone, msg.from_citizenid, msg.from_number)!;
+        await this.event(client, 'agent.inbound_ignored', `event:${eventId}`, { citizen_id: npcId, reason: 'pre_turn', by: reply.by }, at);
+        await this.send(client, {
+          ...replyCommand(channel, npcId, addr, reply.text, reply.tone, npc.rows[0]!.first_name),
+          causedBy: `event:${eventId}`,
+          idempotencyKey: `event:${eventId}:${reply.by}`,
+        });
+        this.deps.logger.info({ event_id: eventId, citizen_id: npcId, by: reply.by, caused_by: `event:${eventId}` }, 'agente: mensagem respondida antes do turno');
+        return { kind: 'done', result: { status: 'ignored' } };
+      }
+    }
     return { kind: 'turn', msg, npcId, ingestSeq: ev.ingest_seq, receivedAt: ev.received_at };
   }
 
