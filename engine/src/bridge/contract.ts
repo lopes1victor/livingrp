@@ -100,6 +100,20 @@ const storyCode = z.string().regex(/^[a-z][a-z0-9_]{0,31}$/, 'story: [a-z0-9_], 
 /** Id curto de passo, ator, prompt ou opção da cena. */
 const storyId = z.string().regex(/^[a-z][a-z0-9_]{0,47}$/, 'id: [a-z0-9_], até 48');
 
+/**
+ * Capacidade `confront` (ADR 0013 §7.1, AGR-03): a briga no mundo. Degraus da v1 (sem arma), falas
+ * ambientes permitidas (a ponte confere de novo pela convar `lw_agr_speech_codes`) e os eventos.
+ */
+export const CONFRONT_STEPS = ['verbal', 'shove', 'brawl'] as const;
+export const AGR_SPEECH_CODES = ['GENERIC_INSULT_MED', 'GENERIC_INSULT_HIGH'] as const;
+export const CONFRONT_OUTCOMES = ['done', 'target_down', 'target_floor', 'target_left', 'npc_hurt'] as const;
+export type ConfrontOutcome = (typeof CONFRONT_OUTCOMES)[number];
+export const COMBAT_KINDS = ['hit_dealt', 'hit_taken', 'target_down', 'disengaged'] as const;
+export const HEALTH_STATES = ['alive', 'last_stand', 'dead', 'respawned'] as const;
+/** Arma do golpe: `unarmed`, ou `h<hash sem sinal>` para qualquer outra (a ponte não nomeia). */
+const weaponCode = z.string().regex(/^(unarmed|h[0-9]{1,10})$/, 'weapon_code: unarmed ou h<hash>');
+const bridgeAt = z.iso.datetime({ offset: true });
+
 export const eventPayloadSchemas = {
   // Contrato §1 (notas): phone_number sempre presente, "" = sem número → normalizado para
   // null (citizens.phone_number é UNIQUE); coords/heading só quando o ped já existe.
@@ -204,6 +218,42 @@ export const eventPayloadSchemas = {
       message: 'scene_done exige run_id e seq',
       path: ['seq'],
     }),
+  // Capacidade `confront`: progresso da briga (no máximo um por tipo a cada 2 s). Só registro: a decisão
+  // vem do resultado do npc.confront.
+  'npc.combat': z.object({
+    citizen_id: z.uuid(),
+    task_id: z.uuid(),
+    scene_id: z.uuid(),
+    kind: z.enum(COMBAT_KINDS),
+    by: z.enum(['npc', 'target', 'other']),
+    weapon_code: weaponCode,
+    coords: coordsSchema,
+    at: bridgeAt,
+  }),
+  // Capacidade `confront`: transição do estado de vida do jogador (qbx_medical), emitida SÓ pelo
+  // servidor da ponte. transition_seq cresce sempre, inclusive depois de a ponte reiniciar (base no
+  // relógio em ms), como o state_seq. attacker_citizen_id só com a regra do ADR 0013 §6.1.
+  'player.health_state': z.object({
+    citizenid,
+    state: z.enum(HEALTH_STATES),
+    transition_seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    attacker_citizen_id: z.uuid().optional(),
+    weapon_code: weaponCode.optional(),
+    coords: coordsSchema,
+    at: bridgeAt,
+    fee_source: z.literal('qbx_ambulancejob').optional(),
+  }),
+  // Capacidade `confront`: só o `witnessed_act` de uma cena (linha de visão de um cidadão
+  // materializado para o agressor, uma vez por observador e cena). O `target_sighted` e o resto do
+  // npc.perceived são da polícia física (ADR 0009, v0.3) e entram com ela.
+  'npc.perceived': z.object({
+    observer_citizen_id: z.uuid(),
+    subject_citizen_id: z.uuid(),
+    kind: z.literal('witnessed_act'),
+    scene_id: z.uuid(),
+    coords: coordsSchema,
+    at: bridgeAt,
+  }),
 } as const;
 
 export type EventType = keyof typeof eventPayloadSchemas;
@@ -628,6 +678,9 @@ export const sceneOpSchema = z.discriminatedUnion('op', [
     ahead_m: z.number().min(40).max(400).optional(),
     say: z.object({ name: sceneLine(64), text: bridgeText(300), tone: z.enum(SPEECH_TONES) }).optional(),
   }),
+  // Entra no gabinete do palácio (lw_bridge, locais do governo: fade, teleporte e equipe). Sem `lw_places_enabled`
+  // na ponte, a operação é ignorada.
+  z.object({ op: z.literal('enter_palace') }),
   // Densidade do ambiente (multiplicadores 0..1 por quadro) até a próxima ambient; 1 e 1 devolvem ao normal.
   // clear: apaga pedestres e carros comuns (não os da cena nem os dos NPCs) num raio.
   z.object({
@@ -660,6 +713,14 @@ export const commandPayloadSchemas = {
         condition: vehicleConditionSchema.optional(),
       })
       .optional(),
+    // Extensão `escort`, comboio em formação (fase B): ocupantes sentados desde o nascimento (bancos 0
+    // a 2, com carro) e o ped que nasce no banco de outro NPC no mundo (sem carro próprio).
+    crew: z
+      .array(z.object({ citizen_id: z.uuid(), ped_model: npcModel, seat: z.number().int().min(0).max(2) }))
+      .max(3)
+      .optional(),
+    board_citizen_id: z.uuid().optional(),
+    board_seat: z.number().int().min(0).max(2).optional(),
   }),
   'npc.drive_to': z.object({
     citizen_id: z.uuid(),
@@ -729,6 +790,12 @@ export const commandPayloadSchemas = {
     // Capacidade `guards` (Task E): citizenid do Qbox do governador; com ele, o segurança desce do
     // carro quando o governador anda a pé, segue ao lado dele e volta ao carro quando ele embarca.
     protect_citizenid: cmdCitizenid.optional(),
+    // Comboio em formação (fase B): 'ahead' = à frente do líder (só seguindo o líder), a distance_m;
+    // lights = giroflex ligado com a sirene muda (a viatura da PM). Fase C: 'aboard' = o segurança
+    // no banco do passageiro do carro do líder (entrada criada com board_citizen_id = o líder), que
+    // com protect_citizenid desce no embarque e no destino e abre a porta traseira do governador.
+    position: z.enum(['behind', 'ahead', 'aboard']).optional(),
+    lights: z.boolean().optional(),
   }),
   // extensão patrol (polícia física, Leva 1): viatura que patrulha uma rota em volta do jogador...
   'npc.patrol': z.object({
@@ -769,6 +836,26 @@ export const commandPayloadSchemas = {
     cut: z.boolean().optional(),
     ops: z.array(sceneOpSchema).min(1).max(100),
   }),
+  // Capacidade `confront` (ADR 0013 §7.1): um degrau da briga do NPC contra o jogador. stop_hp é a
+  // vida absoluta do ped do jogador em que a ponte para (0 = sem freio); só vale em brawl.
+  'npc.confront': z.object({
+    citizen_id: z.uuid(),
+    task_id: z.uuid(),
+    scene_id: z.uuid(),
+    target: z.object({ citizenid: cmdCitizenid }),
+    step: z.enum(CONFRONT_STEPS),
+    weapon: z.literal('none'),
+    bark: z
+      .object({
+        text: bridgeText(120, { singleLine: true }).refine((v) => !/[<>~]/.test(v), 'texto sem marcação'),
+        speech: z.enum(AGR_SPEECH_CODES),
+      })
+      .optional(),
+    // Os mesmos limites da config (LW_AGR_FALL_HP + margem, raio × 2, LW_AGR_SCENE_MAX_S) e da ponte.
+    stop_hp: z.number().int().min(0).max(1000),
+    max_distance_m: z.number().min(1).max(1000),
+    timeout_s: z.number().int().min(1).max(3600),
+  }),
 } as const;
 
 export type CommandType = keyof typeof commandPayloadSchemas;
@@ -805,6 +892,8 @@ export const commandResultDataSchemas = {
     coords: coordsSchema.optional(),
     heading: heading.optional(),
     snapped_m: z.number().nonnegative().optional(),
+    crew: z.number().int().nonnegative().optional(),
+    seat: seat.optional(),
   }),
   'npc.drive_to': z.looseObject({
     coords: coordsSchema,
@@ -843,6 +932,14 @@ export const commandResultDataSchemas = {
   }),
   // skipped: a convar lw_story_skip_prologue mandou pular (a ponte emite story.signal skip_all).
   'story.scene': z.looseObject({ shown: z.boolean(), skipped: z.boolean().optional() }),
+  'npc.confront': z.looseObject({
+    outcome: z.enum(CONFRONT_OUTCOMES),
+    hits_dealt: z.number().int().nonnegative(),
+    hits_taken: z.number().int().nonnegative(),
+    // Ausente = null: a ponte (Lua) não tem como mandar null num campo de tabela.
+    first_hit_by: z.enum(['npc', 'target']).nullable().optional(),
+    npc_health: z.number().int().nonnegative().optional(),
+  }),
 } as const satisfies Record<CommandType, z.ZodType>;
 
 /** Confere o `data` de um resultado `ok` (só para log). Devolve a descrição do problema ou null. */

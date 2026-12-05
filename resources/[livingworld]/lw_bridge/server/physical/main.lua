@@ -1,6 +1,7 @@
 -- Orquestrador físico do NPC (ADR 0002; F2-08 + F2-09). Direção, estacionar, espera e a escada
 -- de stuck ficam em server/physical/drive.lua; a escolta em comboio (extensão escort) em
--- server/physical/escort.lua; a patrulha e a abordagem da polícia (extensão patrol) em server/physical/police.lua.
+-- server/physical/escort.lua; a patrulha e a abordagem da polícia (extensão patrol) em server/physical/police.lua;
+-- a briga no mundo (capacidade confront) em server/physical/confront.lua.
 -- Comandos npc.* são ASSÍNCRONOS: o handler aceita, roda numa thread própria e reporta o
 -- resultado no fim; o progresso vai por eventos npc.entity.state.
 -- A ponte só executa e reporta: decidir abortar, trocar de carro etc. é do motor.
@@ -16,11 +17,16 @@ local Journal = require 'modules.command_journal'
 local RunError = require 'modules.physical.run_error'
 local geo = require 'modules.physical.geo'
 local Vanish = require 'modules.physical.vanish'
+local Recall = require 'modules.physical.recall'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
+local Park = require 'modules.physical.park'
 local Escort = require 'server.physical.escort'
 local Police = require 'server.physical.police'
+local Riders = require 'server.physical.rider'
+local Guards = require 'server.physical.guards'
 local PolicePayload = require 'modules.physical.police'
+local Confronts = require 'server.physical.confront'
 
 local M = {}
 
@@ -212,7 +218,15 @@ local function watch_points(entry, snap)
         ped_c = { x = c.x, y = c.y, z = c.z }
         in_main = Spawn.exists(entry.veh) and GetVehiclePedIsIn(entry.ped, false) == entry.veh
     end
-    return Vanish.points(snap and snap.coords or nil, ped_c, in_main)
+    local points = Vanish.points(snap and snap.coords or nil, ped_c, in_main)
+    -- ocupantes fora do carro (desceram) também precisam estar fora da vista
+    for _, c in ipairs(entry.crew or {}) do
+        if Spawn.exists(c.ped) and GetVehiclePedIsIn(c.ped, false) ~= entry.veh then
+            local cc = GetEntityCoords(c.ped)
+            points[#points + 1] = { x = cc.x, y = cc.y, z = cc.z }
+        end
+    end
+    return points
 end
 
 local function owners_of(entry)
@@ -225,6 +239,17 @@ end
 ---------------------------------------------------------------------------
 -- npc.materialize
 ---------------------------------------------------------------------------
+local visible_to_someone, nobody_near -- definidos adiante (npc.dematerialize)
+
+local function crew_nets(crew)
+    if not crew or #crew == 0 then return nil end
+    local out = {}
+    for _, c in ipairs(crew) do
+        if Spawn.exists(c.ped) then out[#out + 1] = NetworkGetNetworkIdFromEntity(c.ped) end
+    end
+    return out
+end
+
 local function run_materialize(entry, job, p)
     local function abort(status, detail, data)
         if stale(job) then return end
@@ -257,6 +282,56 @@ local function run_materialize(entry, job, p)
     local bucket = GetPlayerRoutingBucket(src)
     local me = player_coords(src)
     if not me then return abort('failed', 'player_unreachable') end
+
+    -- Segurança que nasce sentado no carro de outro NPC (board_citizen_id: o banco do passageiro do
+    -- carro oficial). Sem ponto de spawn: nasce dentro do carro, só com o carro fora da vista de todos.
+    if p.board_citizen_id then
+        local host = entries[p.board_citizen_id]
+        if not (host and host.has_vehicle and Spawn.exists(host.veh) and Fsm.has_entity(host.state)) then
+            return abort('rejected', 'board_not_materialized')
+        end
+        local t0 = GetGameTimer()
+        while true do
+            if stale(job) then return release_if_orphan() end
+            if not Spawn.exists(host.veh) then return abort('rejected', 'board_not_materialized') end
+            if not IsVehicleSeatFree(host.veh, p.board_seat) then return abort('failed', 'board_seat_taken') end
+            local hc = GetEntityCoords(host.veh)
+            local at = { x = hc.x, y = hc.y, z = hc.z }
+            if nobody_near({ bucket = bucket }, at) and not visible_to_someone({ bucket = bucket }, at) then break end
+            if GetGameTimer() - t0 >= 15000 then return abort('failed', 'board_visible') end
+            Wait(500)
+        end
+        local hc = GetEntityCoords(host.veh)
+        local ents, err = Spawn.create({
+            citizen_id = entry.citizen_id, task_id = entry.task_id, command_id = job.cmd_id,
+            ped_model = p.ped_model, board = { veh = host.veh, seat = p.board_seat },
+            coords = { x = hc.x, y = hc.y, z = hc.z }, heading = GetEntityHeading(host.veh), bucket = bucket,
+            alive = function() return not stale(job) and not deadline_passed(job) end,
+        })
+        if stale(job) then
+            if ents then Spawn.delete(ents.ped) end
+            return release_if_orphan()
+        end
+        if not ents then
+            return abort('failed', (err == 'cancelled' and deadline_passed(job)) and 'deadline' or (err or 'spawn_error'))
+        end
+        entry.ped, entry.veh, entry.has_vehicle, entry.bucket = ents.ped, nil, false, bucket
+        entry.board_of = p.board_citizen_id
+        entry.board_seat = p.board_seat
+        set_drive(entry, { op = 'hold' }) -- perfil do NPC da ponte, sentado no carro do outro
+        entry.last_coords, entry.last_heading = { x = hc.x, y = hc.y, z = hc.z }, GetEntityHeading(host.veh)
+        entry.health = Health.new({ orphan_grace_ms = cfg.orphan_grace_ms, idle_ttl_ms = cfg.idle_ttl_ms }, GetGameTimer())
+        registry:put(entry.citizen_id, {
+            task_id = entry.task_id, command_id = job.cmd_id, coords = entry.last_coords, heading = entry.last_heading,
+            ped_net = NetworkGetNetworkIdFromEntity(ents.ped),
+        })
+        apply_event(entry, 'spawned')
+        return finish(entry, job, 'ok', nil, {
+            ped_net_id = NetworkGetNetworkIdFromEntity(ents.ped),
+            coords = { x = geo.round(hc.x), y = geo.round(hc.y), z = geo.round(hc.z) },
+            heading = geo.round(entry.last_heading, 1), seat = p.board_seat,
+        })
+    end
     -- Âncora fora da faixa de spawn (bug 16): colada no jogador ou longe demais -> empurra para
     -- dentro da faixa, ao longo da reta jogador -> âncora (o motor também faz isto).
     local anchor = SpawnPick.push_anchor(p.anchor, me, cfg.min_spawn_m + 30.0, cfg.max_spawn_m - 30.0)
@@ -301,12 +376,12 @@ local function run_materialize(entry, job, p)
 
     local ents, err = Spawn.create({
         citizen_id = entry.citizen_id, task_id = entry.task_id, command_id = job.cmd_id,
-        ped_model = p.ped_model, vehicle = p.vehicle, vehicle_type = vehicle_type,
+        ped_model = p.ped_model, vehicle = p.vehicle, vehicle_type = vehicle_type, crew = p.crew,
         coords = chosen.coords, heading = chosen.heading, bucket = bucket,
         alive = function() return not stale(job) and not deadline_passed(job) end,
     })
     if stale(job) then
-        if ents then Spawn.delete(ents.ped, ents.veh) end
+        if ents then Spawn.delete(ents.ped, ents.veh, ents.crew) end
         return release_if_orphan()
     end
     if not ents then
@@ -314,6 +389,7 @@ local function run_materialize(entry, job, p)
     end
 
     entry.ped, entry.veh, entry.has_vehicle, entry.bucket = ents.ped, ents.veh, ents.veh ~= nil, bucket
+    entry.crew = ents.crew
     entry.last_coords, entry.last_heading = chosen.coords, chosen.heading
     entry.health = Health.new({ orphan_grace_ms = cfg.orphan_grace_ms, idle_ttl_ms = cfg.idle_ttl_ms }, GetGameTimer())
     local st = Style.resolve('normal')
@@ -324,6 +400,7 @@ local function run_materialize(entry, job, p)
         -- net ids: no start só são apagadas entidades marcadas cujo net id esteja aqui
         ped_net = NetworkGetNetworkIdFromEntity(ents.ped),
         veh_net = ents.veh and NetworkGetNetworkIdFromEntity(ents.veh) or nil,
+        crew_nets = crew_nets(ents.crew),
     })
     apply_event(entry, 'spawned')
     finish(entry, job, 'ok', nil, {
@@ -333,6 +410,7 @@ local function run_materialize(entry, job, p)
         heading = geo.round(chosen.heading, 1),
         snapped_m = chosen.snapped_m,
         spawn_attempts = tries,
+        crew = (ents.crew and #ents.crew > 0) and #ents.crew or nil,
     })
     log('info', ('%s materializado a %.0fm do jogador (desvio da âncora %.0fm)')
         :format(entry.citizen_id, chosen.dist_player_m, chosen.snapped_m))
@@ -355,16 +433,22 @@ local function run_wait(entry, job, p) return Drive.run_wait(C, entry, job, p, s
 ---------------------------------------------------------------------------
 -- npc.escort_follow (extensão escort; server/physical/escort.lua)
 ---------------------------------------------------------------------------
-local function run_escort(entry, job, p) return Escort.run_escort(C, entry, job, p) end
+-- position 'aboard' (fase C): o segurança do banco do passageiro do carro oficial (server/physical/rider.lua)
+local function run_escort(entry, job, p)
+    if p.position == 'aboard' then return Riders.run_aboard(C, entry, job, p) end
+    return Escort.run_escort(C, entry, job, p)
+end
 -- npc.patrol / npc.stop_target (extensão patrol; server/physical/police.lua)
 ---------------------------------------------------------------------------
 local function run_patrol(entry, job, p) return Police.run_patrol(C, entry, job, p) end
 local function run_stop(entry, job, p) return Police.run_stop(C, entry, job, p) end
+-- npc.confront (capacidade confront; server/physical/confront.lua)
+local function run_confront(entry, job, p) return Confronts.run(C, entry, job, p) end
 
 ---------------------------------------------------------------------------
 -- npc.dematerialize (when_hidden | now) e despawn interno (safety_ttl)
 ---------------------------------------------------------------------------
-local function visible_to_someone(entry, coords)
+function visible_to_someone(entry, coords)
     local bucket = entry.bucket or 0
     for _, pl in ipairs(players_in_bucket(bucket)) do
         if geo.dist(pl.coords, coords) <= SCOPE_M then
@@ -375,16 +459,133 @@ local function visible_to_someone(entry, coords)
     return false
 end
 
-local function nobody_near(entry, coords)
+function nobody_near(entry, coords)
     for _, pl in ipairs(players_in_bucket(entry.bucket or 0)) do
         if geo.dist(pl.coords, coords) < cfg.min_spawn_m then return false end
     end
     return true
 end
 
+---Quem está a pé (segurança da escolta ao lado do governador, policial da abordagem) volta ao
+---volante antes de a saída seguir dirigindo (modules/physical/recall.lua). true = sentou; false =
+---desistiu do carro e saiu andando ('wander_foot'); nil = job encerrado.
+local function clear_seat(entry)
+    if Spawn.exists(entry.ped) and Entity(entry.ped).state['lw:seat'] ~= nil then
+        Entity(entry.ped).state:set('lw:seat', nil, true)
+    end
+end
+
+local function recall_on_foot(entry, job)
+    if not entry.on_foot then return true end
+    local r = Recall.new(GetGameTimer())
+    while not stale(job) do
+        local now = GetGameTimer()
+        local seated = Spawn.exists(entry.ped) and Spawn.exists(entry.veh) and GetPedInVehicleSeat(entry.veh, -1) == entry.ped
+        local unseen = nil
+        if not seated and Spawn.exists(entry.ped) and Spawn.exists(entry.veh) and r:wants_view(now) then
+            -- o mesmo critério do apagamento: longe de jogadores E fora da vista (o cone da câmera
+            -- sozinho deixaria o segurança sumir para dentro do carro a 2 m de alguém de costas)
+            local points = watch_points(entry, Spawn.snapshot(entry.ped, entry.veh))
+            unseen = Vanish.all_far(points, function(pt) return not nobody_near(entry, pt) end)
+                and not Vanish.any_seen(points, function(pt) return visible_to_someone(entry, pt) end)
+            if stale(job) then
+                clear_seat(entry)
+                return nil
+            end
+        end
+        -- prazo do comando: desiste já (o laço da saída aplica o 'deadline')
+        if job.cmd and deadline_passed(job) then r.t0 = now - Recall.GIVE_UP_MS end
+        local actions, outcome = r:step(now, { seated = seated, unseen = unseen })
+        for _, a in ipairs(actions) do
+            if a == 'enter' then
+                set_drive(entry, { op = 'enter' })
+            elseif a == 'seat' then
+                Entity(entry.ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(entry.veh), seat = -1 }, true)
+            elseif a == 'wander_foot' then
+                -- sem o plano B pendurado: um cliente que receber o ped depois o sentaria ao volante
+                clear_seat(entry)
+                set_drive(entry, { op = 'wander_foot' })
+            end
+        end
+        if outcome == 'seated' then
+            entry.on_foot = nil
+            clear_seat(entry)
+            return true
+        elseif outcome == 'gave_up' then
+            return false
+        end
+        Wait(500)
+    end
+    clear_seat(entry)
+    return nil
+end
+
+---Sai dirigindo para longe (rumo ao away_hint do motor, ou a esmo).
+local function drive_away(entry, p)
+    -- Viatura com sirene ligada (abordagem): desliga ao sair.
+    local siren = nil
+    if entry.siren_on then siren, entry.siren_on = false, nil end
+    local st = Style.resolve('normal')
+    if p.away_hint then
+        set_drive(entry, { op = 'longrange', x = p.away_hint.x, y = p.away_hint.y, z = p.away_hint.z,
+            speed = st.speed, flags = st.flags, stop_range = 10.0,
+            ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
+    else
+        set_drive(entry, { op = 'wander', speed = st.speed, flags = st.flags,
+            ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
+    end
+end
+
+---R4 (fase C): o segurança desistiu do carro (wander_foot) e a SUV ficou sem motorista, parada onde
+---ele desceu. Na faixa, ela vai para o acostamento (o mesmo encosto de 3 m do park, à direita da
+---direção dela) num salto, só com o carro e o ponto fora da vista de todos, nenhum jogador perto do
+---carro (nobody_near, o critério do apagamento) e nenhum colado no ponto; até lá fica com o
+---pisca-alerta (o cliente liga no wander_foot), como uma fila dupla curta. Olha a cada 3 s, até 20 vezes.
+local ABANDON_RETRY_MS, ABANDON_TRIES = 3000, 20
+local function curb_abandoned(entry, job)
+    local a = entry.abandoned
+    if not a or a.done then return end
+    local now = GetGameTimer()
+    if now < (a.next_at or 0) then return end
+    a.next_at, a.tries = now + ABANDON_RETRY_MS, (a.tries or 0) + 1
+    if a.tries > ABANDON_TRIES or not Spawn.exists(entry.veh) or GetPedInVehicleSeat(entry.veh, -1) ~= 0 then
+        a.done = true -- desistiu, sumiu ou alguém pegou o volante
+        return
+    end
+    local snap = Spawn.snapshot(nil, entry.veh)
+    if not snap or snap.speed > 0.5 or visible_to_someone(entry, snap.coords) then return end
+    -- alguém perto do carro, mesmo de costas, veria a SUV "andar" (revisão do #129, R3)
+    if not nobody_near(entry, snap.coords) then return end
+    local src = Drive.owner_src(entry)
+    if not src then return end
+    local node = client_call('lw_bridge:physical:park_node', src, 2000, snap.coords)
+    if stale(job) or not Spawn.exists(entry.veh) then return end
+    local people = {}
+    for _, pl in ipairs(players_in_bucket(entry.bucket or 0)) do people[#people + 1] = pl.coords end
+    local target, why = Park.abandoned_target(snap.coords, Park.curb_point(Park.aligned(node, snap.heading)), people)
+    if why == 'at_curb' or why == 'off_road' then
+        a.done = true
+        return
+    end
+    if not target then return end
+    -- confere de novo logo antes do salto (a sonda leva tempo): ninguém vê a saída nem a chegada
+    if GetPedInVehicleSeat(entry.veh, -1) ~= 0 or visible_to_someone(entry, snap.coords)
+        or visible_to_someone(entry, target) or not nobody_near(entry, snap.coords) then return end
+    SetEntityCoords(entry.veh, target.x, target.y, target.z + 0.5, false, false, false, false)
+    SetEntityHeading(entry.veh, target.heading or snap.heading)
+    a.done = true
+    log('info', ('%s: carro deixado na faixa foi para o acostamento (%.1f m)'):format(
+        tostring(entry.citizen_id), geo.dist2d(snap.coords, target)))
+end
+
 local function run_dematerialize(entry, job, p)
     local t0 = GetGameTimer()
     local moved_away = false
+    -- Segurança do banco do passageiro do oficial a pé (fase C): volta ao banco se o carro oficial está
+    -- ali parado (some com ele, fora da vista); senão sai andando até ninguém ver.
+    if entry.board_of and not entry.has_vehicle and p.mode ~= 'now' then
+        if Riders.recall(C, entry, job) == nil then return end
+    end
     while not stale(job) do
         local now = GetGameTimer()
         local timed_out = now - t0 >= p.timeout_s * 1000
@@ -429,10 +630,17 @@ local function run_dematerialize(entry, job, p)
             if stale(job) then return end
         end
 
+        if not delete and entry.board_of and not entry.has_vehicle and p.mode ~= 'now'
+            and not has_passenger(entry) and not rides_with_player(entry) then
+            -- segurança do banco do passageiro do oficial: não espera o forced sentado ao lado do
+            -- governador (revisão do #129, R4)
+            Riders.dissolve_tick(C, entry, now - t0)
+        end
+
         if delete then
             if snap then entry.last_coords, entry.last_heading = snap.coords, snap.heading end
             entry.deleting = true
-            Spawn.delete(entry.ped, entry.veh)
+            Spawn.delete(entry.ped, entry.veh, entry.crew)
             apply_event(entry, 'deleted', detail)
             drop_entry(entry)
             local c = entry.last_coords or { x = 0.0, y = 0.0, z = 0.0 }
@@ -447,23 +655,17 @@ local function run_dematerialize(entry, job, p)
         if not moved_away and entry.has_vehicle and not entry.broken and not has_passenger(entry) then
             moved_away = true
             entry.safe_stopped = nil
-            -- Policial a pé (abordagem, extensão patrol): volta ao volante antes de sair dirigindo.
-            -- Sem conseguir em 20 s, fica onde está e a saída segue pelo critério de distância.
-            if entry.on_foot and Police.reenter(C, entry, job) == nil then return end
-            if stale(job) then return end
-            -- Viatura com sirene ligada (abordagem): desliga ao sair.
-            local siren = nil
-            if entry.siren_on then siren, entry.siren_on = false, nil end
-            local st = Style.resolve('normal')
-            if p.away_hint then
-                set_drive(entry, { op = 'longrange', x = p.away_hint.x, y = p.away_hint.y, z = p.away_hint.z,
-                    speed = st.speed, flags = st.flags, stop_range = 10.0,
-                    ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
-            else
-                set_drive(entry, { op = 'wander', speed = st.speed, flags = st.flags,
-                    ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
-            end
+            -- A pé (policial da abordagem, segurança da escolta): volta ao volante antes de sair
+            -- dirigindo. Sem conseguir, sai andando (wander_foot) e o carro fica estacionado; a saída
+            -- segue pelo critério de distância e vista (nunca parado à vista à espera do 'forced').
+            local back = recall_on_foot(entry, job)
+            if back == nil or stale(job) then return end
+            -- ocupantes a pé (fase C: cercavam o governador): voltam aos bancos antes de o carro sair
+            if Guards.recall_crew(C, entry, job) == nil or stale(job) then return end
+            if back then drive_away(entry, p) else entry.abandoned = {} end
         end
+        curb_abandoned(entry, job)
+        if stale(job) then return end
         Wait(1000)
     end
 end
@@ -490,6 +692,8 @@ local RUNNERS = {
     ['npc.escort_follow'] = { validate = Payload.escort_follow, run = run_escort },
     ['npc.patrol'] = { validate = PolicePayload.patrol_payload, run = run_patrol },
     ['npc.stop_target'] = { validate = PolicePayload.stop_payload, run = run_stop },
+    -- com lw_agr_enabled desligada, o validate responde aggression_disabled e limpa lw:combat
+    ['npc.confront'] = { validate = Confronts.validate, run = run_confront },
 }
 
 local function count_physical()
@@ -512,7 +716,12 @@ local function make_handler(cmd_type)
         if cmd_type == 'npc.materialize' and entry.state == Fsm.S.IDLE and count_physical() >= cfg.max_physical then
             return 'rejected', 'capacity'
         end
-        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player' or cmd_type == 'npc.escort_follow')
+        -- position 'aboard' (fase C): sem carro próprio, só quem nasceu no carro do próprio líder
+        local aboard = cmd_type == 'npc.escort_follow' and p.position == 'aboard'
+        if aboard and (entry.has_vehicle or entry.board_of ~= p.leader_citizen_id) then
+            return 'rejected', 'invalid_state'
+        end
+        if (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player' or (cmd_type == 'npc.escort_follow' and not aboard))
             and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
         end
@@ -532,6 +741,12 @@ local function make_handler(cmd_type)
             if not t or not Fsm.has_entity(t.state) or not Spawn.exists(t.ped) then
                 return 'rejected', 'target_not_materialized'
             end
+        end
+        -- Briga (capacidade confront): NPC a pé, alvo online no mesmo bucket e a até max_distance_m.
+        if cmd_type == 'npc.confront' then
+            local src, why = Confronts.precheck(C, entry, p)
+            if not src then return 'rejected', why end
+            p.target_src = src
         end
         -- Jogador dentro do carro (bug 18: "cancela"/"para aqui" a bordo): nunca apaga com ele dentro,
         -- mas PARA o carro com segurança e espera ele sair (run_dematerialize); com o jogador ainda
@@ -570,7 +785,7 @@ local function make_handler(cmd_type)
             if not ok then
                 log('error', ('%s %s falhou: %s'):format(cmd_type, cmd.id, tostring(e)))
                 -- SPAWNING sem zumbi nem entidade largada; failed bridge_internal_error com data.error
-                RunError.handle(entry, job, e, { delete = Spawn.delete, drop_entry = drop_entry, finish = finish })
+                RunError.handle(entry, job, e, { delete = function(ped, veh) Spawn.delete(ped, veh, entry.crew) end, drop_entry = drop_entry, finish = finish })
             end
         end)
         return nil -- resultado vem por complete()
@@ -726,6 +941,20 @@ C = {
     client_call = client_call, nobody_near = nobody_near, visible_to_someone = visible_to_someone,
     get_source = function(cid) return deps.get_source(cid) end,
     entry_of = function(cid) return entries[cid] end,
+    -- todos os NPCs da ponte (só leitura: testemunhas da briga)
+    entries = function() return entries end,
+    -- comboio do governador: carros de escolta em escorting presos a este líder (com carro no mundo)
+    convoy_of = function(leader_cid)
+        local out = {}
+        for _, e in pairs(entries) do
+            -- carros da formação e o segurança do banco do passageiro do oficial (position 'aboard')
+            if e.convoy and e.convoy.leader == leader_cid and e.state == Fsm.S.ESCORTING
+                and ((e.has_vehicle and Spawn.exists(e.veh)) or (e.convoy.position == 'aboard' and Spawn.exists(e.ped))) then
+                out[#out + 1] = e
+            end
+        end
+        return out
+    end,
     -- nome do NPC no diretório (legenda do segurança, Task E); nil sem diretório
     name_of = function(cid) return deps.name_of and deps.name_of(cid) or nil end,
     log = function(level, msg) log(level, msg) end,
@@ -761,7 +990,7 @@ end
 ---------------------------------------------------------------------------
 -- Início
 ---------------------------------------------------------------------------
----@param d { dispatcher: table, emit: function, log: function, store: table, get_source: fun(cid: string): integer?, position_interval_ms: integer, name_of?: fun(cid: string): string? }
+---@param d { dispatcher: table, emit: function, log: function, store: table, get_source: fun(cid: string): integer?, get_citizenid: fun(src: integer): string?, position_interval_ms: integer, name_of?: fun(cid: string): string? }
 function M.start(d)
     deps = d
     cfg = PhysConfig.load(GetConvar, GetConvarInt)
@@ -791,6 +1020,8 @@ function M.start(d)
     C.position_interval_ms = d.position_interval_ms
     C.cfg = cfg
     CreateThread(monitor)
+    -- briga no mundo e player.health_state (escuta do qbx_medical só por eventos e state bags)
+    Confronts.start({ emit = d.emit, log = d.log, store = d.store, get_citizenid = d.get_citizenid })
 
     -- IsPedDeadOrDying só existe no cliente: o dono avisa; só vale vindo do dono atual do ped.
     RegisterNetEvent('lw_bridge:physical:ped_dead', function(ped_net)
@@ -817,8 +1048,11 @@ function M.start(d)
     -- avisar o motor (bridge_restart).
     AddEventHandler('onResourceStop', function(res)
         if res ~= GetCurrentResourceName() then return end
-        for _, entry in pairs(entries) do Spawn.delete(entry.ped, entry.veh) end
+        for _, entry in pairs(entries) do Spawn.delete(entry.ped, entry.veh, entry.crew) end
     end)
 end
+
+---B3 da revisão do #133: a ponte passou a conhecer o jogador (login ou ressincronização).
+M.on_player_known = function(src) Confronts.on_player_known(src) end
 
 return M

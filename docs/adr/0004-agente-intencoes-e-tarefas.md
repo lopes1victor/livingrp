@@ -308,6 +308,10 @@ Regras do resolver (todas determinísticas):
 
 ### 4.2 Montagem de contexto (C1, percepção)
 
+> **Emenda 1** ([0004-emenda-world-brief.md](0004-emenda-world-brief.md)): além dos dados do próprio NPC, o
+> contexto pode trazer `world_brief`, com fatos públicos ou do cargo dele, em palavras e faixas, filtrados por
+> cargo e com teto de tamanho.
+
 ```ts
 export interface AgentContext {
   npc: { citizen_id: string; display_name: string; persona: PersonaCard };       // dados próprios

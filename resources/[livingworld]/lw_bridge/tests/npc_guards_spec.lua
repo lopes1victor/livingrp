@@ -125,12 +125,38 @@ describe('segurança a pé: máquina (pura)', function()
         assert.are.same({ 'enter' }, kinds(far:step(foot(4000, { gov_dist_guard = 81.0 }))))
     end)
 
+    it('plano B adiado (alguém perto ou vendo): o seat volta em SEAT_RETRY_MS, não em 20 s', function()
+        local g = on_foot()
+        g:step(foot(4000, { gov_on_foot = false }))
+        g:step(foot(5000, { gov_on_foot = false }))
+        assert.are.same({ 'seat' }, kinds(g:step(foot(25000, { gov_on_foot = false }))))
+        g:defer_seat(25000)
+        -- até lá, só o enter de sempre (o último foi aos 5 s; R2 da revisão do #127)
+        assert.are.same({ 'enter' }, kinds(g:step(foot(25000 + Guard.SEAT_RETRY_MS - 1, { gov_on_foot = false }))))
+        assert.are.same({ 'seat' }, kinds(g:step(foot(25000 + Guard.SEAT_RETRY_MS, { gov_on_foot = false }))))
+        -- fora do ENTERING não mexe em nada
+        local car = Guard.new(0)
+        car:defer_seat(1000)
+        assert.are.equal(0, car.since)
+    end)
+
+    it('lado e porta: formação pelo position; fila de antes pelo follow (dois seguranças nunca no mesmo lugar nem na mesma porta)', function()
+        -- formação com 2 SUVs: a da frente fica com o lado 1 e a porta; a de trás com o lado 2, sem porta
+        assert.are.same({ 1, true }, { Guard.side_of('ahead', true, false) })
+        assert.are.same({ 2, false }, { Guard.side_of('behind', true, true) })
+        -- só a SUV de trás (verba para 1): ela abre a porta
+        assert.are.same({ 1, true }, { Guard.side_of('behind', true, false) })
+        -- fila de antes: o 1º carro (segue o líder) e o 2º (segue o 1º)
+        assert.are.same({ 1, true }, { Guard.side_of(nil, true, false) })
+        assert.are.same({ 2, false }, { Guard.side_of(nil, false, false) })
+    end)
+
     it('voltando ao carro: sem sentar em 20 s, plano B (seat) a cada 20 s; governador desceu de novo perto: volta ao lado dele', function()
         local g = on_foot()
         g:step(foot(4000, { gov_on_foot = false }))
         g:step(foot(5000, { gov_on_foot = false }))
         assert.are.equal(G.ENTERING, g.state)
-        assert.are.same({}, g:step(foot(24000, { gov_on_foot = false })))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(24000, { gov_on_foot = false })))) -- 10 s sem sentar: enter de novo
         assert.are.same({ 'seat' }, kinds(g:step(foot(25000, { gov_on_foot = false }))))
         assert.are.same({}, g:step(foot(30000, { gov_on_foot = false })))
         assert.are.same({ 'seat' }, kinds(g:step(foot(45000, { gov_on_foot = false }))))
@@ -142,6 +168,20 @@ describe('segurança a pé: máquina (pura)', function()
         assert.are.same({}, again:step(foot(7000, { gov_dist_guard = 50.0 })))
         assert.are.same({ 'bodyguard' }, kinds(again:step(foot(8000))))
         assert.are.equal(G.ON_FOOT, again.state)
+    end)
+
+    it('voltando ao carro: o enter se repete a cada 10 s (a tarefa nativa desiste sozinha; R2 da revisão do #127)', function()
+        local g = on_foot()
+        g:step(foot(4000, { gov_on_foot = false }))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(5000, { gov_on_foot = false }))))
+        local enters = {}
+        for t = 6000, 24000, 1000 do
+            local a = kinds(g:step(foot(t, { gov_on_foot = false })))
+            if a[1] == 'enter' then enters[#enters + 1] = t end
+        end
+        assert.are.same({ 15000 }, enters)
+        assert.are.same({ 'seat' }, kinds(g:step(foot(25000, { gov_on_foot = false }))))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(35000, { gov_on_foot = false }))))
     end)
 
     it('escolta renovada com o segurança a pé: começa ao lado do governador e republica o bodyguard uma vez', function()
@@ -166,7 +206,7 @@ describe('segurança a pé: máquina (pura)', function()
         end
         -- desceu: agora vai para o próprio carro, com o prazo do plano B recomeçando
         assert.are.same({ 'enter' }, kinds(g:step(foot(61000, { gov_on_foot = false }))))
-        assert.are.same({}, g:step(foot(80000, { gov_on_foot = false })))
+        assert.are.same({ 'enter' }, kinds(g:step(foot(80000, { gov_on_foot = false })))) -- 10 s sem sentar
         assert.are.same({ 'seat' }, kinds(g:step(foot(81000, { gov_on_foot = false }))))
         assert.are.same({ 'escort' }, kinds(g:step(foot(82000, { gov_on_foot = false, guard_in_car = true, guard_on_foot = false }))))
         assert.are.equal(G.CAR, g.state)
@@ -516,6 +556,130 @@ describe('segurança a pé: laço do servidor', function()
             leader_citizen_id = LEADER, follow_citizen_id = FRONT })))
         for _, d in ipairs(calls2.drives) do assert.are.equal('escort', d.op) end
         assert.are.equal('leader_gone', calls2.finish[2])
+    end)
+
+    it('formação com 2 SUVs (B1): a de trás fica no lado 2 e não abre a porta; a da frente no lado 1 e abre', function()
+        local function run_as(position, others)
+            clock.now = 0
+            local me = car(ME, 1, S.ESCORTING, -12)
+            local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+            state.in_veh[GOV_PED] = 2
+            local C, job, calls = harness(entries, function(tick, drives)
+                local last = drives[#drives]
+                if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+                if tick == 2 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = -5.0, y = 0.0, z = 30.0 } end
+                if tick == 10 then world[2] = nil end
+            end)
+            C.convoy_of = function() return others end
+            Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+                leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV, position = position,
+                distance_m = 12 })))
+            for _, d in ipairs(calls.drives) do if d.op == 'bodyguard' then return d end end
+        end
+        local front_suv = { convoy = { leader = LEADER, position = 'ahead', protect = true } }
+        local police = { convoy = { leader = LEADER, position = 'ahead', protect = false } }
+        local rear = run_as('behind', { front_suv, police })
+        assert.are.same({ 2 }, { rear.side })
+        assert.is_nil(rear.door_veh)
+        -- só a viatura à frente (sem segurança): a SUV de trás abre a porta
+        local alone = run_as('behind', { police })
+        assert.are.same({ 1, 502 }, { alone.side, alone.door_veh })
+    end)
+
+    it('a pé, o lado acompanha o comboio (R1 da revisão do #127): a SUV da frente volta e desce, a de trás passa ao lado 2 sem porta', function()
+        clock.now = 0
+        local me = car(ME, 1, S.ESCORTING, -12)
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        state.in_veh[GOV_PED] = 2
+        local others = {}
+        local C, job, calls = harness(entries, function(tick, drives)
+            local last = drives[#drives]
+            if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+            if tick == 2 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = -5.0, y = 0.0, z = 30.0 } end
+            -- a SUV da frente renasce (reagrupamento) e o segurança dela desce na mesma parada
+            if tick == 12 then others = { { convoy = { leader = LEADER, position = 'ahead', protect = true } } } end
+            if tick == 20 then others = {} end -- e sai de novo: a de trás volta a abrir a porta
+            if tick == 30 then world[2] = nil end
+        end)
+        C.convoy_of = function() return others end
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV, position = 'behind',
+            distance_m = 12 })))
+        local bg = {}
+        for _, d in ipairs(calls.drives) do if d.op == 'bodyguard' then bg[#bg + 1] = { d.side, d.door_veh or false } end end
+        assert.are.same({ { 1, 502 }, { 2, false }, { 1, 502 } }, bg)
+    end)
+
+    it('embarque (revisão do #129, R1): com o carro oficial esperando, o cerco passa para trás e volta depois', function()
+        clock.now = 0
+        local me = car(ME, 1, S.ESCORTING, -12)
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        state.in_veh[GOV_PED] = 2
+        local C, job, calls = harness(entries, function(tick, drives)
+            local last = drives[#drives]
+            if last and last.op == 'exit' then state.in_veh[1001], state.driver[1] = nil, nil end
+            if tick == 2 then state.in_veh[GOV_PED] = nil; world[GOV_PED] = { x = -20.0, y = 0.0, z = 30.0 } end
+            if tick == 12 then state.bags[2] = { ['lw:waiting'] = { citizenid = GOV } } end
+            if tick == 20 then state.bags[2] = {} end
+            if tick == 30 then world[2] = nil end
+        end)
+        C.convoy_of = function() return {} end
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV, position = 'behind',
+            distance_m = 12 })))
+        local bg = {}
+        for _, d in ipairs(calls.drives) do if d.op == 'bodyguard' then bg[#bg + 1] = d.boarding == true end end
+        assert.are.same({ false, true, false }, bg)
+    end)
+
+    it('ocupante que ficou para trás (revisão do #129, R2): sai andando já, sem lw:seat, e não segura a partida', function()
+        local spawn = package.loaded['server.physical.spawn']
+        local sent = {}
+        spawn.set_drive = function(ped, _, intent) sent[ped] = intent end
+        local me = car(ME, 1, S.ESCORTING, -12)
+        world[1101] = { x = -12.0, y = 2.0, z = 30.0 }
+        world[1102] = { x = -14.0, y = 2.0, z = 30.0 }
+        state.in_veh[1101] = 1
+        me.crew = { { ped = 1101, seat = 1 }, { ped = 1102, seat = 2 } }
+        state.bags[1102] = { ['lw:seat'] = { veh = 501, seat = 2 } }
+        assert.is_false(Guards.crew_seated(me))
+        Guards.leave_behind(me)
+        assert.is_nil(me.crew[1].left)
+        assert.is_true(me.crew[2].left)
+        assert.are.equal('wander_foot', sent[1102].op)
+        assert.is_nil(sent[1101])
+        assert.is_nil(state.bags[1102]['lw:seat'])
+        assert.is_true(Guards.crew_seated(me)) -- não segura mais a partida
+        -- e não recebe mais as intenções do cerco
+        Guards.crew_drive(me, function() return { op = 'bodyguard' } end)
+        assert.are.equal('wander_foot', sent[1102].op)
+        assert.are.equal('bodyguard', sent[1101].op)
+        spawn.set_drive = nil
+    end)
+
+    it('plano B só fora da vista e longe de todos (R3): com alguém perto, adia; livre, senta', function()
+        local me = car(ME, 1, S.ESCORTING, -12)
+        me.on_foot = true
+        state.in_veh[1001], state.driver[1] = nil, nil
+        world[1001] = { x = -14.0, y = 0.0, z = 30.0 }
+        state.in_veh[GOV_PED] = 2 -- o governador embarcou: o segurança volta ao carro
+        local entries = { [LEADER] = car(LEADER, 2, S.CARRYING, 0), [ME] = me }
+        local near, seat_at = true, nil
+        local jobref
+        local C, job = harness(entries, function(tick)
+            if not seat_at and state.bags[1001] and state.bags[1001]['lw:seat'] then seat_at = clock.now end
+            if tick == 30 then near = false end
+            if tick == 45 then jobref.done = true end
+        end)
+        jobref = job
+        C.nobody_near = function() return not near end
+        C.visible_to_someone = function() return false end
+        Escort.run_escort(C, me, job, assert(Payload.escort_follow({ citizen_id = ME, task_id = TASK,
+            leader_citizen_id = LEADER, follow_citizen_id = LEADER, protect_citizenid = GOV })))
+        -- aos 20 s alguém estava perto: nada de lw:seat; liberado aos 30 s, senta em até SEAT_RETRY_MS
+        assert.is_not_nil(seat_at)
+        assert.is_true(seat_at >= 30000)
+        assert.is_true(seat_at <= 30000 + Guard.SEAT_RETRY_MS + 1000)
     end)
 
     it('escolta renovada com o segurança a pé: não republica o comboio, volta ao lado do governador', function()

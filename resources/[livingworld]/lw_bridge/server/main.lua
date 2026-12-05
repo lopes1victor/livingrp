@@ -99,12 +99,18 @@ local online = {}         -- source -> citizenid (jogadores ativos segundo a pr�
 local pending_loaded = {} -- source -> true enquanto o player.loaded espera o ped existir
 local position_throttle = Throttle.new(cfg.position_interval_ms)
 local LOADED_PED_WAIT_MS = 15000
+-- Quem quer saber que a ponte passou a conhecer um jogador (o físico: a base do player.health_state).
+local player_known_hooks = {}
 
 local function on_player_loaded(player)
     local id = Qbox.identity(player)
     if not id or not id.source then return end
     local src, citizenid = id.source, id.citizenid
     online[src] = citizenid
+    for _, hook in ipairs(player_known_hooks) do
+        local ok, err = pcall(hook, src)
+        if not ok then log('warn', 'player conhecido: ' .. tostring(err)) end
+    end
     pending_loaded[src] = true
     CreateThread(function()
         -- Não inventa posição: espera o ped existir (até 15 s). Sem ped, envia sem coords/heading
@@ -268,12 +274,17 @@ local physical = require('server.physical.main')
 physical.start({
     dispatcher = dispatcher, emit = emit, log = log, store = kvp_store,
     get_source = Qbox.get_source, position_interval_ms = cfg.position_interval_ms,
+    -- player.health_state (capacidade confront): citizenid de quem mudou de estado, pelo mapa da ponte
+    get_citizenid = function(src) return online[tonumber(src)] end,
     -- legenda do segurança a pé (Task E): nome do diretório de números
     name_of = function(cid)
         local e = phone.directory:by_citizen(cid)
         return e and e.display_name or nil
     end,
 })
+-- B3 (#133): a base do player.health_state sai quando o jogador entra no mapa (login ou a
+-- ressincronização de quem já estava dentro, depois do Wait(1000) abaixo).
+player_known_hooks[#player_known_hooks + 1] = physical.on_player_known
 -- npc.wait_for_player responde 'rejected' / 'não implementado' até a F2-09.
 -- Painel do governador (/governo; ADR 0011 §5, contrato v0.5), só com lw_gov_enabled. O citizenid
 -- de quem clica vem do mapa da própria ponte (source -> citizenid), nunca do cliente.
@@ -286,7 +297,7 @@ gov_service = require('server.gov').start({
 -- Conversa presencial (/falar) e comando npc.say (capacidade talk). O diretório de números vem da telefonia
 -- e os NPCs materializados do orquestrador físico.
 require('server.talk').start({
-    emit = emit, dispatcher = dispatcher, log = log, directory = phone.directory,
+    http = http, emit = emit, dispatcher = dispatcher, log = log, directory = phone.directory,
     get_citizenid = function(src) return online[tonumber(src)] end,
     get_source = active_source,
     npcs = physical.npcs, ped_net_of = physical.ped_net_of,
@@ -297,6 +308,12 @@ require('server.story').start({
     emit = emit, dispatcher = dispatcher, log = log,
     get_citizenid = function(src) return online[tonumber(src)] end,
     get_source = active_source,
+})
+
+-- Locais do governo (residência oficial e palácio; lw_places_enabled): o motor diz quem é o governador.
+require('server.places').start({
+    http = http, log = log,
+    get_citizenid = function(src) return online[tonumber(src)] end,
 })
 
 -- Reconhecimento do governador na rua (capacidade recognition): o motor decide, a ponte executa.

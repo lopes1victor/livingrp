@@ -44,7 +44,13 @@ export interface PendingOfferSummary {
 }
 
 export interface AgentContext {
-  npc: { citizen_id: string; display_name: string; persona: PersonaCard };
+  npc: {
+    citizen_id: string;
+    display_name: string;
+    persona: PersonaCard;
+    /** Cargo ou ocupação da própria pessoa, em pt-BR ("secretária estadual de Infraestrutura"). */
+    role?: string;
+  };
   /** Instante virtual ISO-8601 (UTC). */
   now_virtual: string;
   self_state: {
@@ -59,6 +65,11 @@ export interface AgentContext {
   active_tasks: TaskSummary[];
   requester: { known_as: string; relationship?: string; trust?: number };
   memories: MemorySnippet[];
+  /**
+   * Resumo do momento do mundo (emenda ao ADR 0004 §4.2): fatos públicos ou do cargo da pessoa, em
+   * palavras e faixas, já filtrados pelo cargo e cortados pelo teto (perception/brief.ts).
+   */
+  world_brief?: string[];
   recent_dialogue: DialogueTurn[];
   /** Proposta viva da pessoa para este contato (no máximo uma). */
   pending_offer?: PendingOfferSummary;

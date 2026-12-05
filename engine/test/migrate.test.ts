@@ -86,6 +86,7 @@ const EXPECTED_TABLES = [
   'memories',
   'money_request_commands',
   'money_requests',
+  'motorcade_crew',
   'motorcade_members',
   'motorcade_transitions',
   'motorcades',
@@ -127,6 +128,7 @@ const EXPECTED_TABLES = [
   'story_flags',
   'story_runs',
   'story_transitions',
+  'street_dialogues',
   'system_alerts',
   'target_sightings',
   'task_signals',
@@ -255,12 +257,25 @@ describe('runner de migrações', () => {
       // (e a 0050, que referencia a 0049, junto).
       await rm(join(dir, '0049_historia_cenas.sql'));
       await rm(join(dir, '0050_historia_efeitos.sql'));
+      // A 0059 (AGR-04) acrescenta colunas e CHECKs em incidents e perceptions, da 0026: sai junto e entra
+      // por último (o CHECK do informante sem nome é achado pela definição).
+      await rm(join(dir, '0059_agressao_consequencias.sql'));
+      // A 0060 (AGR-03) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
+      await rm(join(dir, '0060_agressao_ponte.sql'));
       await runMigrations(late.pool, { dir });
       await late.pool.query(
         `INSERT INTO places (code, name, kind, region, x, y, z, heading, source) VALUES ('abrigo:t', 'Abrigo', 'shelter', 'los_santos', 0, 0, 0, 0, 'teste')`,
       );
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0026_justica_base_legal.sql', '0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql', '0049_historia_cenas.sql', '0050_historia_efeitos.sql']);
+      expect(second.applied).toEqual([
+        '0026_justica_base_legal.sql',
+        '0034_justica_operacao_custodia.sql',
+        '0044_policia_patrulha.sql',
+        '0049_historia_cenas.sql',
+        '0050_historia_efeitos.sql',
+        '0059_agressao_consequencias.sql',
+        '0060_agressao_ponte.sql',
+      ]);
       const shape = async (pool: TestDatabase['pool']) =>
         (
           await pool.query<{ t: string }>(
@@ -292,9 +307,16 @@ describe('runner de migrações', () => {
       await rm(join(dir, '0044_policia_patrulha.sql'));
       await rm(join(dir, '0049_historia_cenas.sql'));
       await rm(join(dir, '0050_historia_efeitos.sql'));
+      await rm(join(dir, '0060_agressao_ponte.sql'));
       await runMigrations(late.pool, { dir });
       const second = await runMigrations(late.pool);
-      expect(second.applied).toEqual(['0034_justica_operacao_custodia.sql', '0044_policia_patrulha.sql', '0049_historia_cenas.sql', '0050_historia_efeitos.sql']);
+      expect(second.applied).toEqual([
+        '0034_justica_operacao_custodia.sql',
+        '0044_policia_patrulha.sql',
+        '0049_historia_cenas.sql',
+        '0050_historia_efeitos.sql',
+        '0060_agressao_ponte.sql',
+      ]);
       const tables = ['places', 'flagrante_records', 'tasks', 'police_operations', 'police_operation_members', 'target_sightings', 'capture_attempts',
         'custody_slots', 'custody', 'custody_arrests', 'prison_visits', 'justice_jobs'];
       const shape = async (pool: TestDatabase['pool']) =>
@@ -371,10 +393,16 @@ describe('runner de migrações', () => {
       const no49 = '0049_historia_cenas.sql';
       // A 0050 (efeitos das decisões) referencia story_decisions, da 0049: sai junto.
       const no50 = '0050_historia_efeitos.sql';
+      // A 0051 (comboio em formação) reescreve CHECKs de gov_staff e motorcade_members, da 0040.
+      const no51 = '0051_comboio_formacao.sql';
       // A 0052 (contingenciamento) usa lw_gov_append_only, da 0033.
       const no52 = '0052_governo_contingenciamento.sql';
       // A 0053 (interesses) usa lw_gov_append_only, da 0033, e as funções do voto da 0036.
       const no53 = '0053_interesses_politicos.sql';
+      // A 0055 (residência) recria o CHECK do papel em gov_staff, da 0040.
+      const no55 = '0055_governo_residencia.sql';
+      // A 0060 (briga pela ponte) regrava o CHECK bridge_commands_known_type da 0049: entra depois dela.
+      const no60 = '0060_agressao_ponte.sql';
       // A 0056 (diretor político) usa lw_gov_append_only, da 0033, e bills, da 0036; reescreve o CHECK
       // de activity_jobs.kind da 0035 com a lista inteira.
       const no56 = '0056_diretor_politico.sql';
@@ -388,18 +416,20 @@ describe('runner de migrações', () => {
       // A 0035 aplicada sem a 0033 (e sem a 0034): as duas chegam depois, fora de ordem.
       const early = await createTestDatabase('migrate_0035e');
       dbs.push(early);
-      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no52, no53, no56, no58]) });
+      await runMigrations(early.pool, { dir: await mk({}, [no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60]) });
       const second = await runMigrations(early.pool, { dir: full });
-      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no52, no53, no56, no58]);
+      expect(second.applied).toEqual([no33, no34, no36, no39, no40, no44, no45, no47, no49, no50, no51, no52, no53, no55, no56, no58, no60]);
       expect(await shape(early.pool)).toBe(await shape(normal.pool));
       // 0033 e 0035 aplicadas, 0034 por último.
       const mid = await createTestDatabase('migrate_0035m');
       dbs.push(mid);
-      await runMigrations(mid.pool, { dir: await mk({}, [no34, no44, no49, no50]) });
+      await runMigrations(mid.pool, { dir: await mk({}, [no34, no44, no49, no50, no60]) });
       const last = await runMigrations(mid.pool, { dir: full });
-      expect(last.applied).toEqual([no34, no44, no49, no50]);
+      expect(last.applied).toEqual([no34, no44, no49, no50, no60]);
       expect(await shape(mid.pool)).toBe(await shape(normal.pool));
       expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'layer_a'.*'layer_b_plan'.*'layer_c_step'.*'relevance'.*'agr_eval'.*'agr_close'.*'pol_select'.*'pol_eval'/);
+      // A 0059 (AGR-04) parte da lista unida e acrescenta agr_restitution.
+      expect(await shape(normal.pool)).toMatch(/activity_jobs_kind_check:CHECK .*'pol_eval'.*'agr_restitution'/);
     } finally {
       for (const d of dirs) await rm(d, { recursive: true, force: true });
       for (const d of dbs) await d.drop();

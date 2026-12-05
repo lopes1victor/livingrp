@@ -6,6 +6,9 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { loadRelConfig, type RelConfig } from '../relations/config.js';
 
+/** Nome da capacidade da ponte que traz a briga no mundo (ADR 0013 §7, AGR-03). */
+export const AGR_CAPABILITY = 'confront';
+
 const bool = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
 const num = (def: number, min: number, max: number) => z.coerce.number().min(min).max(max).default(def);
 const int = (def: number, min: number, max: number) => z.coerce.number().int().min(min).max(max).default(def);
@@ -32,8 +35,14 @@ export const agrEnvSchema = z.object({
   LW_AGR_FIREARM_P: num(0.02, 0, 1),
   LW_AGR_GRACE_MIN: num(30, 0, 100_000),
   LW_AGR_SCENE_MAX_S: int(90, 1, 3600),
-  // Versão do contrato motor ↔ ponte instalada. A cena só cria o comando com a v0.7 ou mais (§7.1).
-  LW_BRIDGE_CONTRACT_VERSION: z.string().regex(/^\d+\.\d+$/).default('0.2'),
+  LW_AGR_EPISODE_MAX_S: int(900, 30, 86_400),
+  LW_AGR_RESTITUTION_CENTS: int(200_000, 0, 100_000_000),
+  // Capacidades da ponte (docs/CONTRACT.md, regra da v0.5: extensão nova = capacidade nomeada). A
+  // cena só cria o comando com `confront` na lista (ADR 0013 §7, AGR-03).
+  LW_BRIDGE_CAPABILITIES: z
+    .string()
+    .default('')
+    .transform((v) => v.split(',').map((x) => x.trim()).filter((x) => x !== '')),
   LW_POP_SEED: z.string().min(1).max(64).default('mvp'),
 });
 
@@ -85,8 +94,12 @@ export interface AggressionConfig {
   firearmP: number;
   graceMin: number;
   sceneMaxS: number;
-  /** Contrato instalado (major, minor). */
-  bridgeContract: { major: number; minor: number };
+  /** Teto REAL do episódio de queda para o fechamento da cena esperar o fim dele (§5.1, AGR-04). */
+  episodeMaxS: number;
+  /** Teto da indenização paga ao jogador pelo domicílio do agressor condenado (§6.4, AGR-04). */
+  restitutionCents: number;
+  /** A ponte declara a capacidade `confront` (LW_BRIDGE_CAPABILITIES): `npc.confront`, `npc.combat`, `player.health_state`. */
+  bridgeConfront: boolean;
   /** Semente do mundo (LW_POP_SEED): entra no sorteio de cada degrau. */
   worldSeed: string;
   /** Configuração das relações (leitura do par e do temperamento). */
@@ -96,8 +109,7 @@ export interface AggressionConfig {
 }
 
 export function loadAggressionConfig(env: Record<string, string | undefined>): AggressionConfig {
-  const e = agrEnvSchema.parse(Object.fromEntries(Object.entries(env).filter(([k, v]) => /^LW_(AGR_|BRIDGE_CONTRACT_VERSION$|POP_SEED$)/.test(k) && v !== undefined && v !== '')));
-  const [major, minor] = e.LW_BRIDGE_CONTRACT_VERSION.split('.').map(Number) as [number, number];
+  const e = agrEnvSchema.parse(Object.fromEntries(Object.entries(env).filter(([k, v]) => /^LW_(AGR_|BRIDGE_CAPABILITIES$|POP_SEED$)/.test(k) && v !== undefined && v !== '')));
   return {
     enabled: e.LW_AGR_ENABLED,
     maxStep: e.LW_AGR_MAX_STEP,
@@ -120,7 +132,9 @@ export function loadAggressionConfig(env: Record<string, string | undefined>): A
     firearmP: e.LW_AGR_FIREARM_P,
     graceMin: e.LW_AGR_GRACE_MIN,
     sceneMaxS: e.LW_AGR_SCENE_MAX_S,
-    bridgeContract: { major, minor },
+    episodeMaxS: e.LW_AGR_EPISODE_MAX_S,
+    restitutionCents: e.LW_AGR_RESTITUTION_CENTS,
+    bridgeConfront: e.LW_BRIDGE_CAPABILITIES.includes(AGR_CAPABILITY),
     worldSeed: e.LW_POP_SEED,
     rel: loadRelConfig(env),
     realNowMs: () => Date.now(),
@@ -159,7 +173,3 @@ export function agrRulesHash(cfg: AggressionConfig): string {
   return createHash('sha256').update(canonical(rulesParams(cfg))).digest('hex').slice(0, 32);
 }
 
-/** O contrato instalado é ao menos `major.minor`? */
-export function contractAtLeast(cfg: Pick<AggressionConfig, 'bridgeContract'>, major: number, minor: number): boolean {
-  return cfg.bridgeContract.major > major || (cfg.bridgeContract.major === major && cfg.bridgeContract.minor >= minor);
-}

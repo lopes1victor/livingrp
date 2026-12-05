@@ -1,5 +1,6 @@
 import type { TickContext, TickRegistry } from '../clock/scheduler.js';
 import type { PoolClient } from '../db.js';
+import { enqueueOrphanAgrClose } from '../domain/aggression/jobs.js';
 import type { ActivityConfig } from './config.js';
 
 /**
@@ -132,9 +133,10 @@ export const ACTIVITY_TICK_HANDLERS = {
   a: 'activity.a.enqueue',
   relevance: 'activity.relevance.enqueue',
   b: 'activity.b.enqueue',
+  agrSweep: 'activity.agr.sweep',
 } as const;
 
-export function registerActivityTicks(ticks: TickRegistry, cfg: Cfg): void {
+export function registerActivityTicks(ticks: TickRegistry, cfg: Cfg & { agr?: { enabled: boolean } }): void {
   ticks.register('fast', ACTIVITY_TICK_HANDLERS.c, async (ctx) => {
     await enqueueLayerC(ctx, cfg);
   });
@@ -148,6 +150,12 @@ export function registerActivityTicks(ticks: TickRegistry, cfg: Cfg): void {
   ticks.register('medium', ACTIVITY_TICK_HANDLERS.a, async (ctx) => {
     await enqueueLayerA(ctx, cfg);
   });
+  // Agressão (ADR 0013): cena aberta sem `agr_close` pendente (reagendamento perdido) ganha um job.
+  if (cfg.agr?.enabled) {
+    ticks.register('medium', ACTIVITY_TICK_HANDLERS.agrSweep, async (ctx) => {
+      await withLocalTimeouts(ctx.client, { lockMs: cfg.tickLockTimeoutMs, statementMs: cfg.tickStatementTimeoutMs }, () => enqueueOrphanAgrClose(ctx.client, ctx));
+    });
+  }
   if (cfg.bEnabled) {
     ticks.register('slow', ACTIVITY_TICK_HANDLERS.b, async (ctx) => {
       await enqueueLayerB(ctx, cfg);

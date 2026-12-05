@@ -6,7 +6,19 @@ export * from './parser/IntentParser.js';
 export { RuleBasedIntentParser } from './parser/rules/RuleBasedIntentParser.js';
 export { normalizeText } from './parser/rules/normalize.js';
 export * from './validate/types.js';
-export { validate } from './validate/Validator.js';
+export { validate, politicalVerdict } from './validate/Validator.js';
+export { billWords, politicalDecisionWords, politicalRequestWords, politicalWhyWords, reasonWords } from './validate/reasons.js';
+export {
+  alignmentOf,
+  regardAfterMessage,
+  choosePoliticalOption,
+  politicalOptionMeaning,
+  politicalOptions,
+  scorePoliticalOption,
+  type PoliticalChoiceInput,
+  type PoliticalChooser,
+  type PoliticalSetup,
+} from './validate/political.js';
 export { guardGist } from './validate/GistGuard.js';
 export { etaMinutes } from './validate/eta.js';
 export { checkReply } from './reply/ReplyGuard.js';

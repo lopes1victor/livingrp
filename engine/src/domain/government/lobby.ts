@@ -76,6 +76,15 @@ export class GovernmentPolitics implements PoliticsPort {
     return { bill: (ref) => bills.get(ref) ?? null, office: (text) => offices.get(text) ?? null, speaker_is_deputy: (dep.rowCount ?? 0) > 0 };
   }
 
+  async voteWouldBe(client: PoolClient, input: { deputyId: string; bill_ref: string; position: 'yes' | 'no' | 'abstain'; at: Date }): Promise<boolean | null> {
+    const deputy = (await client.query<DeputyForVote>(DEPUTY_SQL, [input.deputyId])).rows[0];
+    if (!deputy) return null;
+    const bill = await billByNumber(client, Number(input.bill_ref));
+    if (!bill || bill.status !== 'voting' || input.at.getTime() >= new Date(bill.voting_deadline_virtual).getTime()) return null;
+    const terms = await voteTerms(client, this.relCfg, this.o, deputy, bill, input.at, { position: input.position, withOffer: false });
+    return terms.vote === input.position;
+  }
+
   async lobby(client: PoolClient, input: LobbyInput): Promise<LobbyOutcome> {
     const deputy = (await client.query<DeputyForVote>(DEPUTY_SQL, [input.deputyId])).rows[0];
     if (!deputy || deputy.citizen_id === input.speakerId) return 'not_applicable';
