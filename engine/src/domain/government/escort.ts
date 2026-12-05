@@ -491,26 +491,24 @@ export class GovEscort implements TurnDelegation {
             if (mem.waiting || !leaderUp) continue;
             spawn = spawn === undefined ? await this.spawnContext(client, m, leader) : spawn;
             if (spawn) await this.materialize(client, m.id, mem, spawn, enqueue, causedBy, vt);
-          } else if (mem.status === 'materialized' && mem.kind === 'rider') {
-            // Segurança no banco do passageiro do carro oficial: sem follow, vai com o carro. O carro
-            // oficial saiu do mundo (viagem abstrata): sai também e volta quando o carro voltar.
-            if (!leaderUp) await this.dematerialize(client, m.id, mem, enqueue, causedBy, vt, REGROUP);
-            else if (state === 'forming') state = await this.setState(client, m.id, state, 'following', null, causedBy, vt);
           } else if (mem.status === 'materialized' && this.formation) {
             // Formação: quem vai à frente (viatura, SUV da frente) recebe o follow `ahead`; a SUV de trás
-            // segue o líder. Todos presos ao líder (o carro oficial), sem esperar uns pelos outros.
+            // segue o líder; o segurança do banco do passageiro vai `aboard` (sentado no carro oficial,
+            // faz o ritual da porta no embarque e no destino). Todos presos ao líder, sem esperar uns
+            // pelos outros. O carro oficial saindo do mundo encerra o follow dele (leader_gone) e ele
+            // reagrupa como os outros: sai fora da vista e volta quando o carro voltar.
             const pos = positionOf(mem.slot);
             const payload: CommandPayload<'npc.escort_follow'> = {
               citizen_id: mem.citizen_id,
               task_id: mem.id,
               leader_citizen_id: m.leader_citizen_id,
               follow_citizen_id: m.leader_citizen_id,
-              distance_m: pos.gap ?? rule.follow_distance_m,
               timeout_s: ESCORT_FOLLOW_TIMEOUT_S,
               position: pos.position,
             };
+            if (pos.position !== 'aboard') payload.distance_m = pos.gap ?? rule.follow_distance_m;
             if (mem.kind === 'police') payload.lights = true;
-            if (this.onFoot && mem.kind === 'suv') {
+            if (this.onFoot && mem.kind !== 'police') {
               const protect = await this.protectCitizenid(client, m);
               if (protect) payload.protect_citizenid = protect;
             }

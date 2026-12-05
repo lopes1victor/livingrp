@@ -64,7 +64,7 @@ describe('Formation.ahead: quem vai na frente do líder', function()
 
     it('ordem na rua e bancos dos ocupantes', function()
         assert.are.same({ 'police', 'front', 'official', 'rear' }, Formation.ORDER)
-        assert.are.same({ 0, 1 }, Formation.SEATS.suv)
+        assert.are.same({ 1, 2 }, Formation.SEATS.suv)
         assert.are.same({ 0 }, Formation.SEATS.official)
     end)
 end)

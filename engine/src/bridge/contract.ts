@@ -741,8 +741,10 @@ export const commandPayloadSchemas = {
     // carro quando o governador anda a pé, segue ao lado dele e volta ao carro quando ele embarca.
     protect_citizenid: cmdCitizenid.optional(),
     // Comboio em formação (fase B): 'ahead' = à frente do líder (só seguindo o líder), a distance_m;
-    // lights = giroflex ligado com a sirene muda (a viatura da PM).
-    position: z.enum(['behind', 'ahead']).optional(),
+    // lights = giroflex ligado com a sirene muda (a viatura da PM). Fase C: 'aboard' = o segurança
+    // no banco do passageiro do carro do líder (entrada criada com board_citizen_id = o líder), que
+    // com protect_citizenid desce no embarque e no destino e abre a porta traseira do governador.
+    position: z.enum(['behind', 'ahead', 'aboard']).optional(),
     lights: z.boolean().optional(),
   }),
   // extensão patrol (polícia física, Leva 1): viatura que patrulha uma rota em volta do jogador...

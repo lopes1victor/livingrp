@@ -62,7 +62,9 @@ local function park(C, entry, job, dest)
     local src = owner_src(entry)
     if src then
         local node = C.client_call('lw_bridge:physical:park_node', src, OWNER_TIMEOUT_MS, dest)
-        target = Park.curb_point(node)
+        -- à direita da direção do próprio carro (o nó pode ser o da mão contrária; revisão do #129, B1)
+        local me = Spawn.snapshot(entry.ped, entry.veh)
+        target = Park.curb_point(Park.aligned(node, me and me.heading or nil))
         if target and geo.dist2d(target, dest) > 60.0 then target = nil end -- nó longe demais
     end
     if C.stale(job) then return nil end
@@ -199,17 +201,42 @@ local function formation_view(C, entry, snap)
     local list = {}
     if not C.convoy_of or not snap then return list end
     for _, e in ipairs(C.convoy_of(entry.citizen_id)) do
-        local s = Spawn.snapshot(e.ped, e.veh)
-        if s then
-            list[#list + 1] = {
-                position = e.convoy.position, gap = e.convoy.gap,
-                along = Formation.along(snap.coords, snap.heading, s.coords),
-                dist = geo.dist(snap.coords, s.coords),
-                seated = Spawn.exists(e.veh) and GetPedInVehicleSeat(e.veh, -1) == e.ped,
-            }
+        if e.convoy.position == 'aboard' then
+            -- segurança do banco do passageiro deste carro (fase C): no lugar = sentado nele
+            list[#list + 1] = { position = 'aboard', gap = 0, along = 0, dist = 0,
+                seated = Spawn.exists(e.ped) and GetVehiclePedIsIn(e.ped, false) == entry.veh }
+        else
+            local s = Spawn.snapshot(e.ped, e.veh)
+            if s then
+                list[#list + 1] = {
+                    position = e.convoy.position, gap = e.convoy.gap,
+                    along = Formation.along(snap.coords, snap.heading, s.coords),
+                    dist = geo.dist(snap.coords, s.coords),
+                    -- motorista e ocupantes vivos sentados (fase C: voltam do cerco ao governador)
+                    seated = Spawn.exists(e.veh) and GetPedInVehicleSeat(e.veh, -1) == e.ped and M.crew_seated(e),
+                }
+            end
         end
     end
     return list
+end
+
+---Ocupantes vivos do carro de escolta sentados nele (sem ocupantes: true). Quem ficou para trás
+---(c.left, server/physical/guards.lua) não segura a partida.
+function M.crew_seated(e)
+    for _, c in ipairs(e.crew or {}) do
+        if not c.left and Spawn.exists(c.ped) and GetEntityHealth(c.ped) > 0 and GetVehiclePedIsIn(c.ped, false) ~= e.veh then return false end
+    end
+    return true
+end
+
+-- Chegada (fase C): o carro oficial parou no destino. Os carros da formação param em fila no meio-fio
+-- (escort.lua) e, com o governador a bordo, o segurança do banco do passageiro abre a porta para ele
+-- descer (rider.lua). Cada chegada tem id próprio (o ritual acontece uma vez por chegada).
+local curb_seq = 0
+local function mark_curb(entry, parked, passenger)
+    curb_seq = curb_seq + 1
+    entry.curb = { id = curb_seq, parked = parked == true, passenger = passenger }
 end
 
 ---O carro oficial só parte com a formação montada (Formation.depart): parado no lugar, sem
@@ -247,6 +274,7 @@ function M.run_drive(C, entry, job, p)
     -- aqui" com o dematerialize freando), não publica o destino velho por cima da parada.
     if C.stale(job) then return end
     local arrival = Arrival.new()
+    entry.curb = nil -- partindo: a fila parada se desfaz e a formação monta de novo
     -- comboio do governador: espera a formação montar antes de sair (teto curto)
     if not wait_formation(C, entry, job) then return end
 
@@ -323,6 +351,7 @@ function M.run_drive(C, entry, job, p)
                     remaining = geo.dist(snap.coords, dest)
                 end
                 C.set_drive(entry, { op = 'stop' }) -- para e liga o pisca-alerta
+                mark_curb(entry, parked, p.passenger_citizenid)
                 C.apply_event(entry, 'arrived', detail, { distance_remaining_m = geo.round(remaining, 1) })
                 entry.recovery:reset_ladder()
                 return C.finish(entry, job, 'ok', detail, {
@@ -337,6 +366,7 @@ function M.run_drive(C, entry, job, p)
             if why then
                 entry.health:stop_drive()
                 C.set_drive(entry, { op = 'stop' })
+                mark_curb(entry, false, p.passenger_citizenid)
                 C.apply_event(entry, 'arrived', 'double_parked', { distance_remaining_m = geo.round(remaining, 1) })
                 entry.recovery:reset_ladder()
                 C.log('info', ('%s: chegada forçada perto do destino (%s, %.0f m)'):format(entry.citizen_id, why, remaining))
