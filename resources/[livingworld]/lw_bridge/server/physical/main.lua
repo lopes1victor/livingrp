@@ -422,7 +422,7 @@ end
 ---------------------------------------------------------------------------
 local function run_drive(entry, job, p)
     -- a pé (on_foot, extensão confront): o ped sem carro anda até o ponto ou atrás do jogador
-    if p.on_foot then return Drive.run_walk(C, entry, job, p) end
+    if Walk.runner(p) == 'walk' then return Drive.run_walk(C, entry, job, p) end
     return Drive.run_drive(C, entry, job, p)
 end
 
@@ -727,10 +727,10 @@ local function make_handler(cmd_type)
             return 'rejected', 'invalid_state'
         end
         -- drive_to a pé (on_foot, extensão confront): só o ped sem carro (modules/physical/walk.lua)
-        if cmd_type == 'npc.drive_to' and p.on_foot then
-            local ok, why = Walk.accepts(entry.has_vehicle)
-            if not ok then return 'rejected', why end
-        elseif (cmd_type == 'npc.drive_to' or cmd_type == 'npc.wait_for_player' or (cmd_type == 'npc.escort_follow' and not aboard))
+        if cmd_type == 'npc.drive_to' then
+            local why = Walk.drive_check(p, entry.has_vehicle)
+            if why then return 'rejected', why end
+        elseif (cmd_type == 'npc.wait_for_player' or (cmd_type == 'npc.escort_follow' and not aboard))
             and not entry.has_vehicle then
             return 'rejected', 'no_vehicle'
         end

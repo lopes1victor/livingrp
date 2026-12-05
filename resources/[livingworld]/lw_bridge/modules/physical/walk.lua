@@ -49,4 +49,27 @@ function M.accepts(has_vehicle)
     return true
 end
 
+---Quem atende o npc.drive_to (revisão delta do #136, R5): 'walk' com on_foot (Drive.run_walk), senão
+---'drive' (o carro, Drive.run_drive).
+---@param p table payload validado
+---@return string
+function M.runner(p)
+    return p.on_foot and 'walk' or 'drive'
+end
+
+---A aceitação do npc.drive_to pelo carro da entidade (make_handler): nil aceita; senão o motivo da
+---recusa (a pé com carro: invalid_state; dirigindo sem carro: no_vehicle).
+---@param p table payload validado
+---@param has_vehicle boolean?
+---@return string?
+function M.drive_check(p, has_vehicle)
+    if p.on_foot then
+        local ok, why = M.accepts(has_vehicle)
+        if not ok then return why end
+        return nil
+    end
+    if not has_vehicle then return 'no_vehicle' end
+    return nil
+end
+
 return M

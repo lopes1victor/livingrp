@@ -297,7 +297,7 @@ export async function payContract(
   if (!c || c.status !== 'contracted') return 'stale';
   const off = attackSwitchOff(input.cfg, input.agr);
   if (off) {
-    await abortConspiracy(client, { conspiracyId: c.id, reason: 'disabled', detail: { act_id: input.actId, ...off }, at: input.at, causedBy: `${cause}:contract` });
+    await abortConspiracy(client, { conspiracyId: c.id, reason: 'disabled', detail: { act_id: input.actId, tries: 0, ...off }, at: input.at, causedBy: `${cause}:contract` });
     return 'disabled';
   }
   if (await hasEvent(client, c.id, 'paid')) {
@@ -315,7 +315,7 @@ export async function payContract(
   const midHh = hhOf.get(contract.intermediary_citizen_id);
   const execHh = hhOf.get(contract.executor_citizen_id);
   const abort = async (reason: string, detail: Record<string, unknown>) => {
-    await abortConspiracy(client, { conspiracyId: c.id, reason, detail: { act_id: input.actId, ...detail }, at: input.at, causedBy: `${cause}:contract` });
+    await abortConspiracy(client, { conspiracyId: c.id, reason, detail: { act_id: input.actId, tries: 0, ...detail }, at: input.at, causedBy: `${cause}:contract` });
   };
   if (!leaderHh || !midHh || !execHh || new Set([leaderHh, midHh, execHh]).size < 3) {
     await abort(leaderHh ? 'no_executor' : 'no_funds', { household: !leaderHh ? 'leader' : !midHh ? 'intermediary' : !execHh ? 'executor' : 'shared' });
@@ -427,7 +427,7 @@ export async function runStrike(
   const end = async (reason: 'disabled' | 'expired', detail: Record<string, unknown>): Promise<StrikeResult> => {
     const causedBy = `${cause}:strike:${n}`;
     const cancelled = await cancelStrikeTasks(client, { tasks: input.tasks, actId, causedBy });
-    await abortConspiracy(client, { conspiracyId: c.id, reason, detail: { act_id: actId, tries: n - (reason === 'expired' ? 1 : 0), cancelled, ...detail }, at, causedBy });
+    await abortConspiracy(client, { conspiracyId: c.id, reason, detail: { act_id: actId, tries: n - 1, cancelled, ...detail }, at, causedBy });
     return { result: reason, cancelled };
   };
   const off = attackSwitchOff(input.cfg, input.agr);
@@ -604,4 +604,27 @@ export async function blockLateEscort(
   // Causa própria do cancelamento: a do despacho (`dir:<ato>:strike:<n>`) já tem transições nas pernas.
   await cancelStrikeTasks(client, { tasks: input.tasks, actId: strike.actId, causedBy: `${causedBy}:escorted`, n: strike.n });
   return true;
+}
+
+/**
+ * O executor chegou e a cena não abriu (revisão delta do #136, R3): o `agr_eval` do gatilho `contract`
+ * (`dir:<ato>:strike:<n>`) terminou sem `start` (bloqueado, sem motivo bastante, longe, outra cena no
+ * mundo). Ele desiste da tentativa, sem ficar parado olhando o governador até o prazo de 2 h: grava
+ * `strike` com `abandoned` e o motivo (uma vez) e cancela as pernas abertas da tentativa. A próxima
+ * tentativa (ou o fechamento) segue pelo `pol_strike` do dia seguinte. Devolve quantas pernas cancelou.
+ */
+export async function abandonStrike(
+  client: PoolClient,
+  input: { npcId: string; eventId: string; reason: string; tasks: Pick<AgrTaskPort, 'signal'> | undefined; at: Date },
+): Promise<number> {
+  const m = /^dir:([0-9a-f-]{36}):strike:(\d+)$/.exec(input.eventId);
+  if (!m) return 0;
+  const strike = await contractStrikeOf(client, input.npcId);
+  if (!strike || strike.actId !== m[1] || strike.n !== Number(m[2])) return 0;
+  const detail = { n: strike.n, blocked_reason: input.reason, abandoned: true };
+  if (!(await hasEvent(client, strike.conspiracyId, 'strike', { n: strike.n, abandoned: true }))) {
+    await event(client, { conspiracyId: strike.conspiracyId, kind: 'strike', citizenId: input.npcId, detail, at: input.at, causedBy: input.eventId });
+  }
+  // Causa própria do cancelamento: a do despacho (`dir:<ato>:strike:<n>`) já tem transições nas pernas.
+  return cancelStrikeTasks(client, { tasks: input.tasks, actId: strike.actId, causedBy: `${input.eventId}:no_scene`, n: strike.n });
 }

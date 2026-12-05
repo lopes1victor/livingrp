@@ -49,6 +49,7 @@ import { loadAiBudgetEnv, uncappedPurposes } from './domain/ai/config.js';
 import { PgAiBudget } from './domain/ai/PgAiBudget.js';
 import { EngineMetrics } from './observability/metrics.js';
 import { ActivityService, loadActivityConfig } from './activity/index.js';
+import { directorMount } from './activity/politicsJob.js';
 import { ensureContractors, ensureDirectorCitizen, ensureDirectorPhones, loadDirectorConfig, registerDirectorTicks } from './domain/politics/index.js';
 import { PhysicalDensity, combineAmbients, regionOfFor } from './tasks/density.js';
 import { TaskEngine } from './tasks/TaskEngine.js';
@@ -448,9 +449,17 @@ export async function startEngine(config: Config, logger: Logger, opts: StartOpt
   // Diretor político (ADR 0015): gatilhos no tick médio (só SQL) e os jobs pol_select / pol_eval no
   // worker das camadas. Exige o governo e as camadas; desligado por padrão (LW_DIR_ENABLED).
   const dirCfg = loadDirectorConfig(process.env);
-  if (dirCfg.enabled && (!config.LW_GOV_ENABLED || !activity)) {
+  const dirMount = directorMount(dirCfg, { gov: config.LW_GOV_ENABLED, activity: activity !== null });
+  const dirOn = dirMount === 'full';
+  if (dirCfg.enabled && !dirOn) {
     logger.warn({ gov: config.LW_GOV_ENABLED, activity: activity !== null }, 'diretor: LW_DIR_ENABLED exige LW_GOV_ENABLED e as camadas de atividade; diretor desligado');
-  } else if (dirCfg.enabled && activity) {
+  }
+  if (dirMount === 'contract_only' && activity) {
+    // A chave de desligar (revisão delta do #136, R1): com o diretor desligado, o worker ainda monta os
+    // jobs do contrato em curso (pol_strike, dir_contract_pay) com a configuração desligada, e eles
+    // abortam com `disabled` e cancelam a aproximação. pol_select e pol_eval não rodam (enabled=false).
+    activity.worker.setPolitics({ cfg: { ...dirCfg, enabled: false }, gov: govOpts, rel: relations, metrics });
+  } else if (dirOn && activity) {
     await ensureDirectorCitizen(pool);
     const phones = await ensureDirectorPhones(pool);
     // DIR-05 (§6.3 item 6): o conjunto fixo de executores e intermediários nasce no boot, só com o

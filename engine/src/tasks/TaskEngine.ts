@@ -1279,7 +1279,9 @@ export class TaskEngine {
             task_id: task.id,
             ped_model: npc.ped_model ?? this.cfg.defaultPedModel,
             relevant_citizenid: relevant,
-            ...(npc.vehicle
+            // A pé (`on_foot`, DIR-05) nasce sem o carro: a ponte recusa o npc.drive_to a pé com veículo
+            // (revisão delta do #136, R2).
+            ...(npc.vehicle && params.on_foot !== true
               ? { vehicle: { ...npc.vehicle, ...(params.vehicle_condition ? { condition: params.vehicle_condition } : {}) } }
               : {}),
             coords: at,

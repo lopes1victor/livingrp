@@ -425,8 +425,9 @@ export class ActivityWorker {
       { kinds: ['layer_a'], n: w.A, perSlot: SHORT_JOBS_PER_SLOT },
       { kinds: ['layer_b_plan'], n: this.deps.cfg.bEnabled ? w.B : 0, perSlot: 1 },
       // O contrato em curso roda mesmo com LW_DIR_ENABLED desligado: é a chave de desligar (revisão do
-      // #136, B3), e o job aborta com `disabled` e cancela a aproximação em vez de seguir. Antes da
-      // avaliação: o pagamento que ela enfileira fica para a passada seguinte, como sempre.
+      // #136, B3). O runtime monta o diretor com `enabled=false` nesse caso (revisão delta, R1), e o job
+      // aborta com `disabled` e cancela a aproximação em vez de seguir. Antes da avaliação: o pagamento
+      // que ela enfileira fica para a passada seguinte, como sempre.
       { kinds: ['pol_strike', 'dir_contract_pay'], n: this.politics ? Math.max(1, this.politics.cfg.workers) : 0, perSlot: 1 },
       { kinds: ['pol_select', 'pol_eval'], n: this.politics?.cfg.enabled ? this.politics.cfg.workers : 0, perSlot: 1 },
     ];

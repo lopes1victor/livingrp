@@ -8,6 +8,7 @@ import type { PoolClient } from '../../db.js';
 import type { Signal } from '../../tasks/stateMachine.js';
 import type { InsertPlanInput } from '../../tasks/TaskEngine.js';
 import { ESCORT_ACTIVE } from '../government/escort.js';
+import { abandonStrike } from '../politics/attack.js';
 import { markContractScene } from '../politics/conspiracy.js';
 import { writeMemory } from '../memory/index.js';
 import { stableUuid } from '../population/random.js';
@@ -92,8 +93,24 @@ function inputsJson(i: AggressionInputs, t: TriggerRow, extra: Record<string, un
   return { ...i, trigger_kind: t.kind, trigger_p: t.p_milli / 1000, ...(t.caused_by.startsWith('dir:') ? { contract: true } : {}), ...extra };
 }
 
-/** Job `agr_eval`. Devolve o que foi decidido (para teste e log), sem efeito além do banco. */
+/**
+ * Job `agr_eval`. Devolve o que foi decidido (para teste e log), sem efeito além do banco. Numa
+ * tentativa do atentado (gatilho `contract` sem cena aberta) que não abre cena, o executor desiste e as
+ * pernas da tentativa são canceladas (revisão delta do #136, R3).
+ */
 export async function runAgrEval(ctx: AgrJobContext): Promise<{ action: string } | null> {
+  const { client, citizenId: npcId, now, deps } = ctx;
+  const first = deps.cfg.enabled ? (await unconsumedTriggers(client, npcId))[0] : undefined;
+  const attempt = first?.kind === 'contract' && !(await openSceneOf(client, npcId)) ? first.event_id : null;
+  const r = await evaluate(ctx);
+  if (attempt && r && r.action !== 'start') {
+    const cancelled = await abandonStrike(client, { npcId, eventId: attempt, reason: r.action.replace(/^blocked:/, ''), tasks: deps.tasks, at: now });
+    if (cancelled > 0) ctx.log.info({ event_id: attempt, action: r.action, cancelled }, 'agressão: cena encomendada não abriu; o executor desiste da tentativa');
+  }
+  return r;
+}
+
+async function evaluate(ctx: AgrJobContext): Promise<{ action: string } | null> {
   const { client, citizenId: npcId, now, deps, log } = ctx;
   const cfg = deps.cfg;
   if (!cfg.enabled) return null;

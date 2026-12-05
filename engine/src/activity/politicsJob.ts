@@ -7,9 +7,9 @@ import { governorContact } from '../domain/government/briefing.js';
 import { governorNow } from '../domain/government/vote.js';
 import { stableUuid } from '../domain/population/random.js';
 import { actText, applyAct, lockActCitizens } from '../domain/politics/apply.js';
-import { payContract, runStrike } from '../domain/politics/attack.js';
+import { attackSwitchOff, payContract, runStrike } from '../domain/politics/attack.js';
 import { buildOptions, type DirOption } from '../domain/politics/options.js';
-import { DIR_FORMULA } from '../domain/politics/config.js';
+import { DIR_FORMULA, type DirectorConfig } from '../domain/politics/config.js';
 import { directorBands, directorChoiceInput, fallbackOutcome, guardDirectorText, type ChooserOutcome, type LlmTextViolation } from '../domain/politics/llm.js';
 import {
   abortConspiracy,
@@ -710,6 +710,17 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
 // DIR-05: dir_contract_pay e pol_strike (§6.3)
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * Como o runtime monta o diretor no worker (revisão delta do #136, R1): `full` com LW_DIR_ENABLED, o
+ * governo e as camadas; sem o diretor, mas com as camadas, `contract_only`: só os jobs do contrato em
+ * curso (pol_strike, dir_contract_pay), com a configuração desligada, para abortarem com `disabled`.
+ * Sem as camadas não há worker (`none`).
+ */
+export function directorMount(cfg: Pick<DirectorConfig, 'enabled'>, env: { gov: boolean; activity: boolean }): 'full' | 'contract_only' | 'none' {
+  if (!env.activity) return 'none';
+  return cfg.enabled && env.gov ? 'full' : 'contract_only';
+}
+
 /** O ato do job pela chave (`dir_contract_pay:<ato>` ou `pol_strike:<ato>:<n>`). */
 function actOfKey(dedupeKey: string): { actId: string; n: number } {
   const parts = dedupeKey.split(':');
@@ -737,8 +748,10 @@ export async function runPolStrike(worker: WorkerLike, job: JobRow, deps: Politi
       await client.query(DIR_WORLD_LOCK);
       const at = deps.clock.now();
       const { actId, n } = actOfKey(job.dedupe_key);
-      // Uma tentativa por dia virtual: a seguinte nasce com a hora virtual dela e espera chegar.
-      if (at.getTime() < new Date(job.virtual_time).getTime() && worker.defer) {
+      // Uma tentativa por dia virtual: a seguinte nasce com a hora virtual dela e espera chegar. Com a
+      // chave do atentado desligada não espera: aborta já com `disabled` (revisão delta do #136, R1).
+      const off = attackSwitchOff(deps.politics.cfg, deps.politics.agr);
+      if (!off && at.getTime() < new Date(job.virtual_time).getTime() && worker.defer) {
         await worker.defer(client, job.id, 60);
         return 'done' as const;
       }

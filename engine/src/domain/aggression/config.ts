@@ -116,7 +116,10 @@ export interface AggressionConfig {
    * chave de desligar do operador para o contrato em curso, revisão do #136 B3).
    */
   contractEnabled: boolean;
-  /** A ponte declara a capacidade `confront` (LW_BRIDGE_CAPABILITIES): `npc.confront`, `npc.combat`, `player.health_state`. */
+  /**
+   * A ponte declara a capacidade `confront` (LW_BRIDGE_CAPABILITIES): `npc.confront`, o `npc.drive_to` a pé
+   * (`on_foot`, a aproximação do executor da DIR-05), `npc.combat` e `player.health_state`.
+   */
   bridgeConfront: boolean;
   /** Semente do mundo (LW_POP_SEED): entra no sorteio de cada degrau. */
   worldSeed: string;

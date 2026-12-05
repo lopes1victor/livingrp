@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ActivityService, ActivityWorker, loadActivityConfig, type ActivityConfig } from '../src/activity/index.js';
+import { directorMount } from '../src/activity/politicsJob.js';
 import type { VirtualClock } from '../src/clock/clock.js';
 import { TickRegistry } from '../src/clock/scheduler.js';
 import { withTransaction, type Pool } from '../src/db.js';
@@ -656,7 +657,7 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     await w.svc.worker.drain();
     expect((await w.pool.query(`SELECT status, ended_reason FROM conspiracies WHERE id = $1`, [k.conspiracyId])).rows[0]).toEqual({ status: 'aborted', ended_reason: 'no_funds' });
     const aborted = (await w.pool.query<{ caused_by: string; detail: Record<string, unknown> }>(`SELECT caused_by, detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'aborted'`, [k.conspiracyId])).rows;
-    expect(aborted).toEqual([{ caused_by: `dir:${act.id}:contract`, detail: { reason: 'no_funds', act_id: act.id, cents: p.cents } }]);
+    expect(aborted).toEqual([{ caused_by: `dir:${act.id}:contract`, detail: { reason: 'no_funds', act_id: act.id, tries: 0, cents: p.cents } }]);
     expect((await ledgerOf(act.id)).rows).toHaveLength(0);
     expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_strike'`)).toBe(0);
     expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'dir_contract_pay' AND status = 'done'`)).toBe(1);
@@ -1011,7 +1012,7 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
       expect(await statusOf(k.conspiracyId)).toEqual({ status: 'aborted', ended_reason: 'disabled' });
       const aborted = (await w.pool.query<{ detail: Record<string, unknown> }>(`SELECT detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'aborted'`, [k.conspiracyId])).rows;
       expect(aborted).toEqual([
-        { detail: { reason: 'disabled', act_id: act.id, tries: 3, cancelled: 0, dir_enabled: true, attack_enabled: false, agr_enabled: true, bridge_confront: true } },
+        { detail: { reason: 'disabled', act_id: act.id, tries: 2, cancelled: 0, dir_enabled: true, attack_enabled: false, agr_enabled: true, bridge_confront: true } },
       ]);
       expect((await ledgerOf(act.id)).rows).toHaveLength(4);
       expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_strike' AND status = 'pending'`)).toBe(0);
@@ -1042,6 +1043,125 @@ describe('mundo L: o atentado pelo diretor (DIR-T19, T20, T21, DIR-A3)', () => {
     expect((await ledgerOf(act.id)).rows).toHaveLength(0);
     expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_strike' AND caused_by = $1`, [`dir:${act.id}`])).toBe(0);
     expect(await count(w.pool, `SELECT count(*) AS n FROM tasks WHERE caused_by = $1`, [`dir:${act.id}`])).toBe(0);
+  });
+
+  it('R1 (revisão delta): sem o diretor (LW_DIR_ENABLED=false), o worker monta só o contrato em curso; a tentativa seguinte aborta já com `disabled` e nenhuma avaliação roda', async () => {
+    expect(directorMount({ enabled: true }, { gov: true, activity: true })).toBe('full');
+    expect(directorMount({ enabled: false }, { gov: true, activity: true })).toBe('contract_only');
+    expect(directorMount({ enabled: true }, { gov: false, activity: true })).toBe('contract_only');
+    expect(directorMount({ enabled: true }, { gov: true, activity: false })).toBe('none');
+    await fund('r1');
+    const k = await arm();
+    ripen();
+    await attackCycle();
+    const act = (await attackAct(k.conspiracyId))[0]!;
+    const exec = (act.option.params as { executor_id: string }).executor_id;
+    const [wait] = await legsOf(act.id, 1);
+    expect(wait!.status).toBe('en_route');
+    // Uma avaliação do diretor já na fila (um fato novo e o tick anterior ao desligamento).
+    await govBill(w);
+    await withTransaction(w.pool, (c) => enqueueDirector({ client: c, virtualTime: w.vt, causedBy: `tick:test:${w.tick}`, tickNo: w.tick++ }, w.cfg, TIMEOUTS));
+    const queued = await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind IN ('pol_select', 'pol_eval') AND status = 'pending'`);
+    expect(queued).toBeGreaterThan(0);
+    // O operador desliga o diretor e reinicia: o runtime monta o worker como `contract_only` (a configuração
+    // desligada) e a agressão lê LW_DIR_ENABLED=false.
+    w.svc.worker.setPolitics({ cfg: { ...w.cfg, enabled: false }, gov: GOV, rel: REL, choose: (o) => w.choose(o), realNow: () => new Date(w.real.t) });
+    w.agr.contractEnabled = false;
+    try {
+      // O próximo sinal do executor: a perna para, nada dispara.
+      await ingest(exec, wait!.id, 'materialized', { x: GOV_POS.x + 2, y: GOV_POS.y, z: 30 });
+      expect((await legsOf(act.id, 1)).map((t) => t.status)).toEqual(['cancelled', 'cancelled']);
+      // Sem esperar o dia virtual da tentativa 2: aborta já.
+      await w.pool.query(`UPDATE activity_jobs SET not_before = now() WHERE kind = 'pol_strike' AND status = 'pending'`);
+      await w.svc.worker.drain();
+      expect(await statusOf(k.conspiracyId)).toEqual({ status: 'aborted', ended_reason: 'disabled' });
+      const aborted = (await w.pool.query<{ detail: Record<string, unknown> }>(`SELECT detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'aborted'`, [k.conspiracyId])).rows;
+      expect(aborted).toEqual([
+        { detail: { reason: 'disabled', act_id: act.id, tries: 1, cancelled: 0, dir_enabled: false, attack_enabled: true, agr_enabled: true, bridge_confront: true } },
+      ]);
+      // pol_select e pol_eval não rodam com o diretor desligado.
+      expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind IN ('pol_select', 'pol_eval') AND status = 'pending'`)).toBe(queued);
+    } finally {
+      w.svc.worker.setPolitics({ cfg: w.cfg, gov: GOV, rel: REL, choose: (o) => w.choose(o), realNow: () => new Date(w.real.t) });
+      w.agr.contractEnabled = true;
+      await w.pool.query(`UPDATE activity_jobs SET status = 'skipped', finished_at = now() WHERE kind IN ('pol_select', 'pol_eval') AND status = 'pending'`);
+    }
+  });
+
+  it('R5 e R3 (revisão delta): o gancho para as pernas com LW_AGR_ENABLED=false e sem a capacidade confront; o agr_eval do contrato com a chave desligada dá `contract_disabled`, e a cena que não abre faz o executor desistir', async () => {
+    // Os dias virtuais dos cenários anteriores esfriaram a raiva do mandante: o rancor de volta.
+    for (const h of [leader, member]) await setPair(w.pool, h.citizen_id, w.governor, -30, w.vt, 95);
+    await fund('r5');
+    const k = await arm();
+    ripen();
+    await attackCycle();
+    const act = (await attackAct(k.conspiracyId))[0]!;
+    const exec = (act.option.params as { executor_id: string }).executor_id;
+    const trig = (n: number) =>
+      count(w.pool, `SELECT count(*) AS n FROM aggression_triggers WHERE npc_citizen_id = $1 AND event_id = $2`, [exec, `dir:${act.id}:strike:${n}`]);
+    const stopped = [
+      ['cancelled', 'contract_ended'],
+      ['cancelled', 'predecessor_failed'],
+    ];
+    // Tentativa 1, com LW_AGR_ENABLED=false: o próximo sinal do executor cancela as pernas.
+    const [wait1] = await legsOf(act.id, 1);
+    w.agr.enabled = false;
+    try {
+      await ingest(exec, wait1!.id, 'materialized', { x: GOV_POS.x + 2, y: GOV_POS.y, z: 30 });
+    } finally {
+      w.agr.enabled = true;
+    }
+    expect((await legsOf(act.id, 1)).map((t) => [t.status, t.failure_reason])).toEqual(stopped);
+    expect(await trig(1)).toBe(0);
+    // Tentativa 2, sem a capacidade confront na ponte: o mesmo.
+    await nextDay();
+    const [wait2] = await legsOf(act.id, 2);
+    expect(wait2!.status).toBe('en_route');
+    w.agr.bridgeConfront = false;
+    try {
+      await ingest(exec, wait2!.id, 'materialized', { x: GOV_POS.x + 2, y: GOV_POS.y, z: 30 });
+    } finally {
+      w.agr.bridgeConfront = true;
+    }
+    expect((await legsOf(act.id, 2)).map((t) => [t.status, t.failure_reason])).toEqual(stopped);
+    expect(await trig(2)).toBe(0);
+    // Tentativa 3: o executor chega ao fim da aproximação (gatilho registrado) e a chave cai antes do
+    // agr_eval: `contract_disabled`, a cena não abre, e ele desiste (R3), sem ficar parado a 3 m até o prazo.
+    await nextDay();
+    const [wait3, approach3] = await legsOf(act.id, 3);
+    await result(wait3!.id, 'npc.materialize');
+    await result(wait3!.id, 'npc.drive_to');
+    expect((await legsOf(act.id, 3)).map((t) => t.status)).toEqual(['completed', 'en_route']);
+    const dest = (await cmdOf(approach3!.id, 'npc.drive_to'))!.payload.destination as { x: number; y: number; z: number };
+    await ingest(exec, approach3!.id, 'arrived', { x: dest.x + WALK_ARRIVE_RADIUS_M, y: dest.y, z: dest.z });
+    expect(await trig(3)).toBe(1);
+    w.agr.contractEnabled = false;
+    try {
+      await w.svc.worker.drain();
+    } finally {
+      w.agr.contractEnabled = true;
+    }
+    const ev = (await w.pool.query<{ action: string; blocked_reason: string; caused_by: string }>(
+      `SELECT action, blocked_reason, caused_by FROM aggression_evaluations WHERE npc_citizen_id = $1 ORDER BY seq DESC LIMIT 1`,
+      [exec],
+    )).rows[0]!;
+    expect(ev).toEqual({ action: 'blocked', blocked_reason: 'contract_disabled', caused_by: `dir:${act.id}` });
+    expect(await count(w.pool, `SELECT count(*) AS n FROM aggression_scenes WHERE caused_by = $1`, [`dir:${act.id}`])).toBe(0);
+    expect((await legsOf(act.id, 3)).map((t) => [t.status, t.failure_reason])).toEqual([
+      ['completed', null],
+      ['cancelled', 'contract_ended'],
+    ]);
+    expect(await cmdOf(approach3!.id, 'npc.dematerialize')).not.toBeNull();
+    const gaveUp = (await w.pool.query<{ detail: Record<string, unknown>; caused_by: string }>(
+      `SELECT detail, caused_by FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'strike' AND detail ? 'abandoned'`,
+      [k.conspiracyId],
+    )).rows;
+    expect(gaveUp).toEqual([{ detail: { n: 3, blocked_reason: 'contract_disabled', abandoned: true }, caused_by: `dir:${act.id}:strike:3` }]);
+    // O fechamento no dia seguinte: `expired`, três tentativas feitas (R6), nada a cancelar.
+    await nextDay();
+    expect(await statusOf(k.conspiracyId)).toEqual({ status: 'aborted', ended_reason: 'expired' });
+    const aborted = (await w.pool.query<{ detail: Record<string, unknown> }>(`SELECT detail FROM conspiracy_events WHERE conspiracy_id = $1 AND kind = 'aborted'`, [k.conspiracyId])).rows;
+    expect(aborted).toEqual([{ detail: { reason: 'expired', act_id: act.id, tries: 3, cancelled: 0 } }]);
   });
 
 });
