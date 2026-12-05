@@ -23,6 +23,9 @@ import {
   DENSITY_RELEASED,
   ESCORT_DEMATERIALIZE_TIMEOUT_S,
   ESCORT_PASSENGER_RETRIES,
+  ESCORT_FOLLOW_RETRIES,
+  ESCORT_REJOIN_MAX,
+  rejoinDelayS,
   EscortOccupants,
   escortOccupantPriority,
   escortRequestPriority,
@@ -153,7 +156,7 @@ beforeAll(async () => {
   await seedPopulationMvp(pool);
   await seedGovernment(pool, govOptions());
   const staff = await seedGovernorStaff(pool, RULES);
-  expect(staff.inserted).toEqual({ citizens: 3, vehicles: 2, occupations: 3, staff: 4 });
+  expect(staff.inserted).toEqual({ citizens: 10, vehicles: 3, occupations: 10, staff: 11 });
   expect(staff.rules_inserted).toBe(true);
   // de novo: nada duplica e a regra igual não ganha linha nova
   const again = await seedGovernorStaff(pool, RULES);
@@ -431,6 +434,20 @@ describe('delegação e comitiva', () => {
     expect(d2).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard2, mode: 'when_hidden' } });
     expect((await motorcade(m.id)).state).toBe('following');
     await outbox.report(d2!.id, { status: 'ok', data: { hidden: true } });
+    // revisão da fase A: a volta espera 10 s (1ª) antes de nascer de novo; nem o resultado nem o tick a gastam
+    const wait2 = (
+      await pool.query<{ status: string; s: number }>(
+        `SELECT status, extract(epoch FROM retry_at - now())::float AS s FROM motorcade_members WHERE motorcade_id = $1 AND citizen_id = $2`,
+        [m.id, STAFF_IDS.guard2],
+      )
+    ).rows[0]!;
+    expect(wait2.status).toBe('pending');
+    expect(wait2.s).toBeGreaterThan(8);
+    expect(wait2.s).toBeLessThanOrEqual(10);
+    await tick();
+    expect((await currentCommands(m.id))[1]!.id).toBe(d2!.id);
+    await pool.query(`UPDATE motorcade_members SET retry_at = now() - interval '1 second' WHERE motorcade_id = $1 AND citizen_id = $2`, [m.id, STAFF_IDS.guard2]);
+    await tick();
     const [, n2] = await currentCommands(m.id);
     expect(n2).toMatchObject({ type: 'npc.materialize', payload: { citizen_id: STAFF_IDS.guard2, coords: { x: -250, y: -950, z: 31 } } });
     await outbox.report(n2!.id, { status: 'ok', data: { ped_net_id: 5 } });
@@ -448,7 +465,8 @@ describe('delegação e comitiva', () => {
     await tick();
     expect((await members(m.id))[0]!.status).toBe('pending');
     expect(Number((await pool.query(`SELECT count(*) AS n FROM bridge_commands WHERE idempotency_key LIKE $1 AND status = 'pending'`, [`escort:${(await members(m.id))[0]!.id}:%:npc.materialize`])).rows[0].n)).toBe(0);
-    // o Carlos volta ao jogo: o carro nasce de novo atrás dele
+    // o Carlos volta ao jogo: passada a espera da volta, o carro nasce de novo atrás dele
+    await pool.query(`UPDATE motorcade_members SET retry_at = now() - interval '1 second' WHERE motorcade_id = $1`, [m.id]);
     await leaderIn(true);
     await tick();
     expect((await currentCommands(m.id))[0]).toMatchObject({ type: 'npc.materialize', payload: { citizen_id: STAFF_IDS.guard1 } });
@@ -461,6 +479,97 @@ describe('delegação e comitiva', () => {
     for (const c of await currentCommands(m.id)) if (c.type === 'npc.dematerialize') await outbox.report(c.id, { status: 'ok', data: { hidden: true } });
     await tick();
     expect((await motorcade(m.id)).state).toBe('dissolved');
+  });
+
+  it('esgotamento (revisão da fase A): ESCORT_FOLLOW_RETRIES reenvios do follow e depois reagrupa; ESCORT_REJOIN_MAX voltas e depois sai da comitiva', async () => {
+    const ev = await sms(GOVERNOR, 'me busca na prefeitura');
+    const d = (await pool.query('SELECT id, outcome FROM agent_decisions WHERE inbound_event_id = $1', [ev])).rows[0];
+    expect(d.outcome).toBe('accept');
+    const m = (await pool.query('SELECT id, cars, chain_task_ids FROM motorcades WHERE decision_id = $1', [d.id])).rows[0];
+    expect(m.cars).toBe(2);
+    await pool.query(
+      `UPDATE tasks SET params = params || '{"physical":"materialized","materialize_anchor":{"x":-250,"y":-950,"z":31}}'::jsonb WHERE id = ANY($1::uuid[])`,
+      [m.chain_task_ids],
+    );
+    await tick();
+    for (const c of await currentCommands(m.id)) await outbox.report(c.id, { status: 'ok', data: { ped_net_id: 1 } });
+    const count = async (memberCitizen: string, detail: string) =>
+      (
+        await pool.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM motorcade_transitions t JOIN motorcade_members mm ON mm.id = t.member_id
+            WHERE mm.motorcade_id = $1 AND mm.citizen_id = $2 AND t.detail = $3`,
+          [m.id, memberCitizen, detail],
+        )
+      ).rows[0]!.n;
+    const clearWait = (citizen: string) =>
+      pool.query(`UPDATE motorcade_members SET retry_at = now() - interval '1 second' WHERE motorcade_id = $1 AND citizen_id = $2`, [m.id, citizen]);
+
+    // 1) líder sumido com o Carlos no jogo: o follow vai de novo ESCORT_FOLLOW_RETRIES vezes...
+    for (let i = 0; i < ESCORT_FOLLOW_RETRIES; i++) {
+      const [f1] = await currentCommands(m.id);
+      expect(f1!.type).toBe('npc.escort_follow');
+      await outbox.report(f1!.id, { status: 'ok', detail: 'leader_gone', data: { distance_m: 30 } });
+      const [r1] = await currentCommands(m.id);
+      expect(r1).toMatchObject({ type: 'npc.escort_follow', payload: { citizen_id: STAFF_IDS.guard1 } });
+      expect(r1!.id).not.toBe(f1!.id);
+    }
+    expect(await count(STAFF_IDS.guard1, 'follow_retry')).toBe(ESCORT_FOLLOW_RETRIES);
+    // ...e na seguinte, esgotado, o carro sai da vista para reagrupar (não fica reenviando para sempre)
+    const [last1] = await currentCommands(m.id);
+    await outbox.report(last1!.id, { status: 'ok', detail: 'leader_gone', data: { distance_m: 30 } });
+    const [dm1] = await currentCommands(m.id);
+    expect(dm1).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard1, mode: 'when_hidden' } });
+    expect(await count(STAFF_IDS.guard1, 'follow_retry')).toBe(ESCORT_FOLLOW_RETRIES);
+    await outbox.report(dm1!.id, { status: 'ok', data: { hidden: true } });
+    expect((await members(m.id))[0]!.status).toBe('pending');
+
+    // 2) o 2º carro fica para trás ESCORT_REJOIN_MAX vezes: cada volta espera rejoinDelayS (10, 20, 30, 30... s)
+    for (let i = 0; i < ESCORT_REJOIN_MAX; i++) {
+      const [, f2] = await currentCommands(m.id);
+      expect(f2!.type).toBe('npc.escort_follow');
+      await outbox.report(f2!.id, { status: 'failed', detail: 'escort_lost' });
+      const [, d2] = await currentCommands(m.id);
+      expect(d2).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard2, mode: 'when_hidden' } });
+      await outbox.report(d2!.id, { status: 'ok', data: { hidden: true } });
+      const w = (
+        await pool.query<{ status: string; s: number }>(
+          `SELECT status, extract(epoch FROM retry_at - now())::float AS s FROM motorcade_members WHERE motorcade_id = $1 AND citizen_id = $2`,
+          [m.id, STAFF_IDS.guard2],
+        )
+      ).rows[0]!;
+      expect(w.status).toBe('pending');
+      expect(w.s).toBeGreaterThan(rejoinDelayS(i) - 2);
+      expect(w.s).toBeLessThanOrEqual(rejoinDelayS(i));
+      await tick();
+      expect((await currentCommands(m.id))[1]!.id).toBe(d2!.id); // ainda esperando
+      await clearWait(STAFF_IDS.guard2);
+      await tick();
+      const [, n2] = await currentCommands(m.id);
+      expect(n2).toMatchObject({ type: 'npc.materialize', payload: { citizen_id: STAFF_IDS.guard2 } });
+      await outbox.report(n2!.id, { status: 'ok', data: { ped_net_id: 10 + i } });
+    }
+    expect([10, 20, 30, 30].map((_, i) => rejoinDelayS(i))).toEqual([10, 20, 30, 30]);
+    expect(await count(STAFF_IDS.guard2, 'rejoin')).toBe(ESCORT_REJOIN_MAX);
+    // esgotado: a próxima perda tira o carro da comitiva (sai da vista e não volta)
+    const [, f2] = await currentCommands(m.id);
+    expect(f2!.type).toBe('npc.escort_follow');
+    await outbox.report(f2!.id, { status: 'failed', detail: 'escort_lost' });
+    const [, d2] = await currentCommands(m.id);
+    expect(d2).toMatchObject({ type: 'npc.dematerialize', payload: { citizen_id: STAFF_IDS.guard2, mode: 'when_hidden' } });
+    await outbox.report(d2!.id, { status: 'ok', data: { hidden: true } });
+    expect((await members(m.id))[1]!.status).toBe('gone');
+    await clearWait(STAFF_IDS.guard2);
+    await tick();
+    expect((await currentCommands(m.id))[1]!.id).toBe(d2!.id);
+    expect(await count(STAFF_IDS.guard2, 'rejoin')).toBe(ESCORT_REJOIN_MAX);
+    expect((await motorcade(m.id)).state).toBe('following'); // o 1º carro segue na comitiva
+
+    await withTransaction(pool, (c) => engine.cancelTasks(c, m.chain_task_ids, 'requester_cancel', 'decision:teste'));
+    for (let i = 0; i < 4 && !['dissolved', 'cancelled'].includes((await motorcade(m.id)).state); i++) {
+      await tick();
+      for (const c of await currentCommands(m.id)) if (c.type === 'npc.dematerialize') await outbox.report(c.id, { status: 'ok', data: { hidden: true } });
+    }
+    expect(['dissolved', 'cancelled']).toContain((await motorcade(m.id)).state);
   });
 
   it('verba de segurança zero → comitiva cancelled no_budget, sem carros', async () => {
@@ -851,6 +960,11 @@ describe('correções da revisão do #90', () => {
     await leaderInGame(r.chain);
     await tick();
     const [c1] = await currentCommands(r.id);
+    // Como no outbox: os comandos do handler de resultado só são gravados no fim (flushA).
+    const deferredA: EnqueueInput[] = [];
+    const flushA = async (client: import('pg').PoolClient) => {
+      for (const x of deferredA.splice(0)) await enqueueCommand(client, x);
+    };
     const ctxFor = (client: import('pg').PoolClient) => ({
       client,
       command: { id: c1!.id, seq: 0n, type: 'npc.materialize' as const, payload: c1!.payload, caused_by: c1!.caused_by, issued_at: new Date() },
@@ -858,6 +972,7 @@ describe('correções da revisão do #90', () => {
       resultClass: 'final' as never,
       reconciliation: false,
       log: logger,
+      enqueueCommand: (x: EnqueueInput) => void deferredA.push(x),
     });
     // 1) o resultado segura a comitiva e o membro; o tick espera e termina depois
     const a = await pool.connect();
@@ -869,6 +984,7 @@ describe('correções da revisão do #90', () => {
       const cmds: EnqueueInput[] = [];
       const t = escort.advanceAll(b, PLAY_VT, 'tick:test', (x) => cmds.push(x));
       await new Promise((res) => setTimeout(res, 300));
+      await flushA(a);
       await a.query('COMMIT');
       await t;
       for (const x of cmds) await enqueueCommand(b, x);
@@ -886,6 +1002,7 @@ describe('correções da revisão do #90', () => {
       await new Promise((res) => setTimeout(res, 300));
       await b.query('ROLLBACK');
       await p;
+      await flushA(a);
       await a.query('COMMIT');
     } finally {
       a.release();
@@ -943,7 +1060,7 @@ describe('M1: seed com a escolta desligada', () => {
       expect(off).toMatchObject({ staff: 0, rules: 0, team: 0 });
       await seedWorld(db2.pool, { gov: true, govStaff: RULES });
       const on = await snap();
-      expect(on).toEqual({ ...off, citizens: off.citizens + 3, vehicles: off.vehicles + 2, occupations: off.occupations + 3, staff: 4, rules: 1, team: 3 });
+      expect(on).toEqual({ ...off, citizens: off.citizens + 10, vehicles: off.vehicles + 3, occupations: off.occupations + 10, staff: 11, rules: 1, team: 3 });
       await seedWorld(db2.pool, { gov: true, govStaff: RULES });
       expect(await snap()).toEqual(on);
       // B1 com a regra do #88: a semana inicial do tesouro fechada SEM receita → verba 0 (o tesouro

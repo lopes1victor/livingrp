@@ -218,6 +218,14 @@ export interface CommandResultContext {
    */
   reconciliation: boolean;
   log: Pick<Logger, 'info' | 'warn' | 'error' | 'debug'>;
+  /**
+   * Enfileira um comando no FIM da transação do resultado, depois de todos os handlers.
+   * O INSERT pega a trava de `seq`; feito no meio, ele a seguraria enquanto os handlers
+   * seguintes ainda travam linhas de domínio (ordem invertida em relação aos ticks, que
+   * travam o domínio e só então enfileiram). Comandos de um handler que falhou são
+   * descartados junto com o SAVEPOINT dele. Valida o payload já aqui.
+   */
+  enqueueCommand: <T extends CommandType>(input: EnqueueInput<T>) => void;
 }
 
 export type CommandResultHandler = (ctx: CommandResultContext) => Promise<void>;
@@ -486,6 +494,9 @@ export class CommandOutbox {
     result: StoredResult,
     reconciliation: boolean,
   ): Promise<string | undefined> {
+    // Comandos do handler corrente; viram `accepted` só se ele terminar sem erro.
+    let current = new DeferredCommands();
+    const accepted: { name: string; cmds: DeferredCommands }[] = [];
     const ctx: CommandResultContext = {
       client,
       command: {
@@ -500,13 +511,16 @@ export class CommandOutbox {
       resultClass: classifyResult(result),
       reconciliation,
       log: this.deps.logger.child(commandLogFields(row)),
+      enqueueCommand: (input) => current.add(input),
     };
     const errors: string[] = [];
     for (const h of this.resultHandlers.get(row.type) ?? []) {
+      current = new DeferredCommands();
       await client.query('SAVEPOINT lw_result_handler');
       try {
         await h.fn(ctx);
         await client.query('RELEASE SAVEPOINT lw_result_handler');
+        if (current.size > 0) accepted.push({ name: h.name, cmds: current });
       } catch (err) {
         if (isRetryableTxError(err)) throw err;
         await client.query('ROLLBACK TO SAVEPOINT lw_result_handler');
@@ -514,6 +528,22 @@ export class CommandOutbox {
         const message = `${h.name}: ${(err as Error).message ?? String(err)}`.slice(0, 1000);
         errors.push(message);
         ctx.log.error({ err, handler: h.name, reconciliation }, 'ALERTA: handler de resultado falhou; conciliar manualmente');
+      }
+    }
+    // Fim da transação: só agora a trava de `seq`. Cada handler grava num SAVEPOINT próprio;
+    // se o INSERT falhar (chave repetida com outro conteúdo = bug do emissor), os comandos
+    // daquele handler caem e o erro vai para handler_error, como uma falha do handler.
+    for (const a of accepted) {
+      await client.query('SAVEPOINT lw_result_enqueue');
+      try {
+        await a.cmds.flush(client, ctx.log);
+        await client.query('RELEASE SAVEPOINT lw_result_enqueue');
+      } catch (err) {
+        if (isRetryableTxError(err)) throw err;
+        await client.query('ROLLBACK TO SAVEPOINT lw_result_enqueue');
+        await client.query('RELEASE SAVEPOINT lw_result_enqueue');
+        errors.push(`${a.name}: enqueue: ${(err as Error).message ?? String(err)}`.slice(0, 1000));
+        ctx.log.error({ err, handler: a.name, reconciliation }, 'ALERTA: comandos do handler de resultado não gravados; conciliar manualmente');
       }
     }
     if (errors.length === 0) return undefined;

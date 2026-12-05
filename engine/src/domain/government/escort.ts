@@ -2,7 +2,7 @@ import type { Logger } from 'pino';
 import type { DelegatedPlan, TurnDelegate, TurnDelegation } from '../../agent/delegation.js';
 import type { CommandPayload } from '../../bridge/contract.js';
 import type { TickRegistry } from '../../clock/scheduler.js';
-import { enqueueCommand, type CommandOutbox, type CommandResultContext, type EnqueueInput } from '../../commands/outbox.js';
+import { type CommandOutbox, type CommandResultContext, type EnqueueInput } from '../../commands/outbox.js';
 import type { Pool, PoolClient } from '../../db.js';
 import type { AdmitRequest, AdmitResult, AmbientOccupant, PhysicalAmbient, PhysicalPriority, Queryable } from '../../tasks/density.js';
 import type { Xyz } from '../citizens/index.js';
@@ -50,7 +50,7 @@ type Db = Pool | PoolClient;
  * Com a sessão viva, a escolta não é descartada: o fim por prazo (`deadline`) renova o
  * escort_follow; líder sumido com o motorista ainda no jogo recebe o follow de novo (até
  * ESCORT_FOLLOW_RETRIES); ficou para trás (`escort_lost`) ou o líder saiu do mundo: o carro sai fora
- * da vista e volta a pendente (até ESCORT_REJOIN_MAX), para nascer de novo atrás do líder. Só morte,
+ * da vista e volta a pendente (até ESCORT_REJOIN_MAX, com espera de 10 a 30 s: rejoinDelayS), para nascer de novo atrás do líder. Só morte,
  * carro perdido ou o teto físico tiram um carro da comitiva.
  * Um pedido novo durante o dissolving abre outra comitiva (o índice de "uma por líder" só olha
  * planned/forming/following).
@@ -117,6 +117,16 @@ export const ESCORT_SPAWN_BEHIND_M = 35;
 export const ESCORT_FOLLOW_RETRIES = 3;
 /** Carro que sai da vista para reagrupar (ficou para trás, líder fora do mundo): voltas por carro. */
 export const ESCORT_REJOIN_MAX = 8;
+/**
+ * Espera (s reais) antes de o carro que saiu para reagrupar nascer de novo: 10 s na 1ª volta,
+ * +10 s a cada volta, até 30 s. Se o motor e a ponte discordam (o motor vê o líder no jogo, a
+ * ponte devolve `escort_lost` de novo), as voltas não se gastam todas num segundo.
+ */
+export const ESCORT_REJOIN_DELAY_S = 10;
+export const ESCORT_REJOIN_DELAY_MAX_S = 30;
+export function rejoinDelayS(previousRejoins: number): number {
+  return Math.min(ESCORT_REJOIN_DELAY_MAX_S, ESCORT_REJOIN_DELAY_S * (1 + Math.max(0, previousRejoins)));
+}
 /** Fins do escort_follow que, com a sessão viva, reagrupam o carro em vez de tirá-lo da comitiva. */
 const REJOIN_DETAILS = new Set(['leader_gone', 'leader_not_materialized', 'escort_lost']);
 /** Fins de líder sumido: com o motorista ainda no jogo, o follow é reenviado antes de reagrupar. */
@@ -571,16 +581,18 @@ export class GovEscort implements TurnDelegation {
       coords: validXyz(data.coords) ? { x: data.coords.x, y: data.coords.y, z: data.coords.z } : null,
       heading: typeof data.heading === 'number' && Number.isFinite(data.heading) ? data.heading : null,
     };
-    await this.kick(ctx.client, m, `command:${ctx.command.id}`, leader);
+    await this.kick(ctx, m, `command:${ctx.command.id}`, leader);
   }
 
-  /** Avança a comitiva dentro de um resultado (comandos gravados no fim, como no tick). */
-  private async kick(client: PoolClient, m: MotorcadeRow, cause: string, leader?: LeaderAt): Promise<void> {
-    const cur = (await client.query<MotorcadeRow>(`SELECT ${MOTORCADE_COLS} FROM motorcades WHERE id = $1`, [m.id])).rows[0];
+  /**
+   * Avança a comitiva dentro de um resultado. Os comandos vão para `ctx.enqueueCommand`, que
+   * os grava no fim da transação, depois de todos os handlers: a trava de `seq` vem sempre
+   * depois das travas da comitiva, na mesma ordem do tick.
+   */
+  private async kick(ctx: CommandResultContext, m: MotorcadeRow, cause: string, leader?: LeaderAt): Promise<void> {
+    const cur = (await ctx.client.query<MotorcadeRow>(`SELECT ${MOTORCADE_COLS} FROM motorcades WHERE id = $1`, [m.id])).rows[0];
     if (!cur || !(ESCORT_ALIVE as readonly string[]).includes(cur.state)) return;
-    const cmds: EnqueueInput[] = [];
-    await this.advance(client, cur, await this.deps.clock.peek(client), cause, (c) => cmds.push(c), leader);
-    for (const c of cmds) await enqueueCommand(client, c);
+    await this.advance(ctx.client, cur, await this.deps.clock.peek(ctx.client), cause, (c) => ctx.enqueueCommand(c), leader);
   }
 
   /** Resultado de um comando de carro de escolta (casado pela chave do comando corrente). */
@@ -640,8 +652,11 @@ export class GovEscort implements TurnDelegation {
         if (mem.status !== 'dematerialize_sent') return;
         if (status === 'ok') {
           if (active && !mem.released && mem.last_detail === REGROUP) {
-            // Saiu da vista para reagrupar: volta pendente e nasce de novo atrás do líder.
+            // Saiu da vista para reagrupar: volta pendente e nasce de novo atrás do líder, depois
+            // de uma espera que cresce a cada volta (rejoinDelayS).
+            const delay = rejoinDelayS(await this.countDetail(ctx.client, mem.id, 'rejoin'));
             await this.setMember(ctx.client, m.id, mem, 'pending', null, 'rejoin', cause, vt);
+            await ctx.client.query(`UPDATE motorcade_members SET retry_at = now() + make_interval(secs => $2) WHERE id = $1`, [mem.id, delay]);
           } else {
             await this.setMember(ctx.client, m.id, mem, 'gone', null, detail, cause, vt);
           }
@@ -660,7 +675,7 @@ export class GovEscort implements TurnDelegation {
     }
     // O próximo passo sai no próprio resultado (follow logo depois do materialize, renovação,
     // reagrupamento, dissolução), sem esperar o tick.
-    await this.kick(ctx.client, m, cause);
+    await this.kick(ctx, m, cause);
   }
 
   /** O motorista está no jogo agora (alguma tarefa da cadeia com o carro materializado). */

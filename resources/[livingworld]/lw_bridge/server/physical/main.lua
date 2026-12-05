@@ -16,6 +16,7 @@ local Journal = require 'modules.command_journal'
 local RunError = require 'modules.physical.run_error'
 local geo = require 'modules.physical.geo'
 local Vanish = require 'modules.physical.vanish'
+local Recall = require 'modules.physical.recall'
 local Spawn = require 'server.physical.spawn'
 local Drive = require 'server.physical.drive'
 local Escort = require 'server.physical.escort'
@@ -453,6 +454,63 @@ function nobody_near(entry, coords)
     return true
 end
 
+---Quem está a pé (segurança da escolta ao lado do governador, policial da abordagem) volta ao
+---volante antes de a saída seguir dirigindo (modules/physical/recall.lua). true = sentou; false =
+---desistiu do carro e saiu andando ('wander_foot'); nil = job encerrado.
+local function recall_on_foot(entry, job)
+    if not entry.on_foot then return true end
+    local r = Recall.new(GetGameTimer())
+    while not stale(job) do
+        local now = GetGameTimer()
+        local seated = Spawn.exists(entry.ped) and Spawn.exists(entry.veh) and GetPedInVehicleSeat(entry.veh, -1) == entry.ped
+        local unseen = nil
+        if not seated and Spawn.exists(entry.ped) and Spawn.exists(entry.veh) and r:wants_view(now) then
+            local points = watch_points(entry, Spawn.snapshot(entry.ped, entry.veh))
+            unseen = not Vanish.any_seen(points, function(pt) return visible_to_someone(entry, pt) end)
+            if stale(job) then return nil end
+        end
+        -- prazo do comando: desiste já (o laço da saída aplica o 'deadline')
+        if job.cmd and deadline_passed(job) then r.t0 = now - Recall.GIVE_UP_MS end
+        local actions, outcome = r:step(now, { seated = seated, unseen = unseen })
+        for _, a in ipairs(actions) do
+            if a == 'enter' then
+                set_drive(entry, { op = 'enter' })
+            elseif a == 'seat' then
+                Entity(entry.ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(entry.veh), seat = -1 }, true)
+            elseif a == 'wander_foot' then
+                set_drive(entry, { op = 'wander_foot' })
+            end
+        end
+        if outcome == 'seated' then
+            entry.on_foot = nil
+            if Spawn.exists(entry.ped) and Entity(entry.ped).state['lw:seat'] ~= nil then
+                Entity(entry.ped).state:set('lw:seat', nil, true)
+            end
+            return true
+        elseif outcome == 'gave_up' then
+            return false
+        end
+        Wait(500)
+    end
+    return nil
+end
+
+---Sai dirigindo para longe (rumo ao away_hint do motor, ou a esmo).
+local function drive_away(entry, p)
+    -- Viatura com sirene ligada (abordagem): desliga ao sair.
+    local siren = nil
+    if entry.siren_on then siren, entry.siren_on = false, nil end
+    local st = Style.resolve('normal')
+    if p.away_hint then
+        set_drive(entry, { op = 'longrange', x = p.away_hint.x, y = p.away_hint.y, z = p.away_hint.z,
+            speed = st.speed, flags = st.flags, stop_range = 10.0,
+            ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
+    else
+        set_drive(entry, { op = 'wander', speed = st.speed, flags = st.flags,
+            ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
+    end
+end
+
 local function run_dematerialize(entry, job, p)
     local t0 = GetGameTimer()
     local moved_away = false
@@ -518,22 +576,12 @@ local function run_dematerialize(entry, job, p)
         if not moved_away and entry.has_vehicle and not entry.broken and not has_passenger(entry) then
             moved_away = true
             entry.safe_stopped = nil
-            -- Policial a pé (abordagem, extensão patrol): volta ao volante antes de sair dirigindo.
-            -- Sem conseguir em 20 s, fica onde está e a saída segue pelo critério de distância.
-            if entry.on_foot and Police.reenter(C, entry, job) == nil then return end
-            if stale(job) then return end
-            -- Viatura com sirene ligada (abordagem): desliga ao sair.
-            local siren = nil
-            if entry.siren_on then siren, entry.siren_on = false, nil end
-            local st = Style.resolve('normal')
-            if p.away_hint then
-                set_drive(entry, { op = 'longrange', x = p.away_hint.x, y = p.away_hint.y, z = p.away_hint.z,
-                    speed = st.speed, flags = st.flags, stop_range = 10.0,
-                    ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
-            else
-                set_drive(entry, { op = 'wander', speed = st.speed, flags = st.flags,
-                    ability = st.ability, aggressiveness = st.aggressiveness, siren = siren })
-            end
+            -- A pé (policial da abordagem, segurança da escolta): volta ao volante antes de sair
+            -- dirigindo. Sem conseguir, sai andando (wander_foot) e o carro fica estacionado; a saída
+            -- segue pelo critério de distância e vista (nunca parado à vista à espera do 'forced').
+            local back = recall_on_foot(entry, job)
+            if back == nil or stale(job) then return end
+            if back then drive_away(entry, p) end
         end
         Wait(1000)
     end

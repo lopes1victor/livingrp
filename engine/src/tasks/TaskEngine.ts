@@ -212,12 +212,16 @@ export interface SignalOutcome {
   ignored?: string;
 }
 
-/** Unidade de trabalho de um sinal: acumula comandos e grava no fim. */
+/**
+ * Unidade de trabalho de um sinal: acumula comandos e grava no fim. Com `sink` (dentro de um
+ * handler de resultado), entrega os comandos ao outbox, que os grava depois de todos os handlers.
+ */
 class Unit {
   readonly commands: EnqueueInput[] = [];
   constructor(
     readonly client: PoolClient,
     readonly vt: Date,
+    readonly sink?: (c: EnqueueInput) => void,
   ) {}
 }
 
@@ -393,7 +397,12 @@ export class TaskEngine {
           status: ctx.result.status,
           detail: ctx.result.detail,
         });
-        await this.releaseQueued(ctx.client, (ctx.command.payload as { citizen_id: string }).citizen_id, `command:${ctx.command.id}`);
+        await this.releaseQueued(
+          ctx.client,
+          (ctx.command.payload as { citizen_id: string }).citizen_id,
+          `command:${ctx.command.id}`,
+          (c) => ctx.enqueueCommand(c),
+        );
         return;
       }
     }
@@ -443,9 +452,16 @@ export class TaskEngine {
         ? { purpose: rows[0]?.idempotency_key?.endsWith(':notify') ? ('notify' as const) : ('notice' as const) }
         : {}),
     };
-    await this.signal(ctx.client, taskId, signal, `command:${ctx.command.id}`);
+    // Comandos vão para o fim da transação do resultado (ctx.enqueueCommand): a trava de `seq`
+    // não fica presa enquanto os handlers seguintes (ex.: a escolta) travam as linhas deles.
+    const deferred: EnqueueInput[] = [];
+    const sink = (c: EnqueueInput) => {
+      deferred.push(c);
+      ctx.enqueueCommand(c);
+    };
+    await this.signal(ctx.client, taskId, signal, `command:${ctx.command.id}`, sink);
     if (physicalCmd) {
-      await this.releaseQueued(ctx.client, (ctx.command.payload as { citizen_id: string }).citizen_id, `command:${ctx.command.id}`);
+      await this.releaseQueued(ctx.client, (ctx.command.payload as { citizen_id: string }).citizen_id, `command:${ctx.command.id}`, sink, deferred);
     }
   }
 
@@ -566,8 +582,14 @@ export class TaskEngine {
   }
 
   /** Aplica um sinal a uma tarefa (com cascata para sucessores) e grava os comandos no fim. */
-  async signal(client: PoolClient, taskId: string, signal: Signal, causedBy: string): Promise<SignalOutcome> {
-    const unit = new Unit(client, await this.deps.clock.peek(client));
+  async signal(
+    client: PoolClient,
+    taskId: string,
+    signal: Signal,
+    causedBy: string,
+    sink?: (c: EnqueueInput) => void,
+  ): Promise<SignalOutcome> {
+    const unit = new Unit(client, await this.deps.clock.peek(client), sink);
     const out = await this.process(unit, taskId, signal, causedBy);
     await this.flush(unit);
     return out;
@@ -1597,8 +1619,18 @@ export class TaskEngine {
     return (rowCount ?? 0) > 0;
   }
 
-  /** Libera a materialização enfileirada do cidadão quando não há mais comando físico em voo. */
-  private async releaseQueued(client: PoolClient, citizenId: string, causedBy: string): Promise<void> {
+  /**
+   * Libera a materialização enfileirada do cidadão quando não há mais comando físico em voo.
+   * `deferred`: comandos já decididos nesta transação mas ainda não gravados (handler de
+   * resultado): contam como pendentes.
+   */
+  private async releaseQueued(
+    client: PoolClient,
+    citizenId: string,
+    causedBy: string,
+    sink?: (c: EnqueueInput) => void,
+    deferred: readonly EnqueueInput[] = [],
+  ): Promise<void> {
     const { rows } = await client.query<{ id: string }>(
       `SELECT id FROM tasks
         WHERE assignee_citizen_id = $1 AND status NOT IN ('completed', 'failed', 'cancelled')
@@ -1612,13 +1644,18 @@ export class TaskEngine {
       [citizenId],
     );
     if (busy.rowCount) return;
-    await this.signal(client, rows[0].id, { kind: 'physical_free' }, `${causedBy}:free`);
+    if (deferred.some((c) => c.type.startsWith('npc.') && (c.payload as { citizen_id?: unknown }).citizen_id === citizenId)) return;
+    await this.signal(client, rows[0].id, { kind: 'physical_free' }, `${causedBy}:free`, sink);
   }
 
   private async flush(u: Unit): Promise<void> {
     if (u.commands.length === 0) return;
     // Relógio antes dos comandos (world_clock → advisory do seq).
     await this.deps.clock.stamp(u.client, u.vt);
+    if (u.sink) {
+      for (const c of u.commands.splice(0)) u.sink(c);
+      return;
+    }
     for (const c of u.commands.splice(0)) logEnqueued(this.deps.logger, c, await enqueueCommand(u.client, c));
   }
 
