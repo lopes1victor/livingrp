@@ -1,7 +1,9 @@
 // Diretor político, DIR-02 (ADR 0015 §15): as ações do N2 e do N3 sem LLM. POL_PROPOSE_BILL
 // (contra-projeto pelo `proposeBillAsDeputy`), POL_LEAK (memória pública nos titulares, fato da
-// imprensa e assunto da assessoria), POL_THREATEN (SMS `pol_threat`, sinal de aviso) e POL_BETRAY
-// (quebra do acordo com `verified_by = dir:<ato>`), com a escada até o N3. DIR-T17, T24, DIR-A1, A2, A4.
+// imprensa e assunto da assessoria), POL_THREATEN (SMS `pol_threat`, obstrução e CPI, sinal de aviso)
+// e POL_BETRAY (quebra do acordo com `verified_by = dir:<ato>`, ou o segredo da conversa), com a escada
+// até o N3. DIR-T17 (obstrução), DIR-T24 (contra-projeto fora da faixa ou autor no limite), DIR-A1, A2, A4
+// e as recomendações da revisão (R1, R2, R8, R9, R10, R12).
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadActivityConfig } from '../src/activity/config.js';
@@ -29,6 +31,7 @@ import {
 } from '../src/domain/government/index.js';
 import { writeMemory } from '../src/domain/memory/repository.js';
 import { counterEffect, counterTitle, DEFAULT_DIR_CONFIG, enqueueDirector, ensureDirectorCitizen, ensureDirectorPhones, warningSignals, type DirectorConfig } from '../src/domain/politics/index.js';
+import { applyAct, lockActCitizens } from '../src/domain/politics/apply.js';
 import { buildOptions, type DirOption } from '../src/domain/politics/options.js';
 import { loadTriggerFacts, participationOf, politicalHolders, TRIGGER_COLUMNS, type TriggerRow } from '../src/domain/politics/select.js';
 import { ensureDirRulesVersion, saveCampaign } from '../src/domain/politics/store.js';
@@ -272,6 +275,41 @@ async function voteVow(w: World, creditor: string, debtor: string, bill: { numbe
   return id!;
 }
 
+/**
+ * O acordo do lobby do governador com contrapartida: `appoint` (o governador deve a secretaria ao
+ * deputado) e o `vote` ligado a ela (A = w_deal + contrapartida).
+ */
+async function dealWithOffer(w: World, deputy: string, bill: { number: number }, position: 'yes' | 'no', key: string): Promise<{ vow: string; appoint: string }> {
+  const deadline = new Date((await w.pool.query<{ d: Date }>(`SELECT voting_deadline_virtual AS d FROM bills WHERE number = $1`, [bill.number])).rows[0]!.d);
+  return withTransaction(w.pool, async (c) => {
+    const appoint = (await createCommitment(c, REL, {
+      creditor: deputy,
+      debtor: w.governor,
+      object: { kind: 'appoint', office: 'secretário de Saúde' },
+      stored: { kind: 'appoint', office: 'secretário de Saúde', office_code: 'state.secretary.health', appointee_ref: `citizen:${deputy}`, bill_ref: String(bill.number) },
+      deadline: plus(deadline, 48 * HOUR),
+      idempotencyKey: `test:dir02:appoint:${key}`,
+      causedBy: `msg:test:dir02-appoint-${key}`,
+      at: w.vt,
+      debtorLabel: 'O governador',
+      eventId: `test-${randomUUID()}`,
+    }))!;
+    const vow = (await createCommitment(c, REL, {
+      creditor: w.governor,
+      debtor: deputy,
+      object: { kind: 'vote', bill_ref: String(bill.number), position },
+      stored: { kind: 'vote', bill_ref: String(bill.number), position, counterpart: appoint },
+      deadline,
+      idempotencyKey: `test:dir02:vow-offer:${key}`,
+      causedBy: `msg:test:dir02-vow-offer-${key}`,
+      at: w.vt,
+      debtorLabel: 'Ele',
+      eventId: `test-${randomUUID()}`,
+    }))!;
+    return { vow, appoint };
+  });
+}
+
 async function termsOf(w: World, d: DeputyForVote, bill: { id: string; number: number; effects: BillEffect[] }, at: Date): Promise<VoteInputs> {
   return withTransaction(w.pool, (c) => voteTerms(c, REL, GOV, d, bill, at));
 }
@@ -330,9 +368,33 @@ describe('contra-projeto (puro)', () => {
     const voting = counterEffect({ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 2000 }, now, seed, bounds);
     expect(voting).toEqual({ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 1200 });
     expect(counterTitle(voting!, now, seed)).toBe('Devolve a alíquota de consumo a 12%');
-    expect(counterEffect({ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 1600 }, now, seed, bounds, true)).toEqual(voting);
-    // Lei em vigor que é o próprio seed: nada a devolver.
-    expect(counterEffect({ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 800 }, seed, seed, bounds, true)).toBeNull();
+    // A lei que subiu de 8% para 16% (antes = seed) e segue em vigor: o mesmo "devolve a 12%".
+    expect(counterEffect({ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 1600 }, now, seed, bounds, seed)).toEqual(voting);
+    // Lei em vigor que não mudou nada (o alvo é o próprio valor de antes): nada a desfazer.
+    expect(counterEffect({ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 800 }, seed, seed, bounds, seed)).toBeNull();
+  });
+
+  it('R8: o contra-projeto nunca vai no sentido da lei que o ator rejeita; lei superada não tem contra-projeto', () => {
+    // A lei BAIXOU o consumo de 16% para 12% (rumo ao seed de 8%): o contra-projeto sobe (desfaz metade
+    // do passo, 14%), em vez de "devolver ao seed", que seguiria baixando.
+    const before = { ...seed, consumption_tax_bps: 1600 };
+    const now = { ...seed, consumption_tax_bps: 1200 };
+    const law = { kind: 'set_tax_rate', tax: 'consumption', rate_bps: 1200 } as const;
+    expect(counterEffect(law, now, seed, bounds, before)).toEqual({ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 1400 });
+    // Outra lei já levou o consumo a 6% (o vigente não é mais o alvo desta): nenhum contra-projeto.
+    expect(counterEffect(law, { ...seed, consumption_tax_bps: 600 }, seed, bounds, before)).toBeNull();
+    // Gasto: a lei cortou de 1.300.000 para 1.100.000 (rumo ao seed de 1.000.000): o contra-projeto aumenta.
+    const spendBefore = { ...seed, spending_weekly_cents: 1_300_000 };
+    const spendNow = { ...seed, spending_weekly_cents: 1_100_000 };
+    expect(counterEffect({ kind: 'set_spending_total', weekly_cents: 1_100_000 }, spendNow, seed, bounds, spendBefore)).toEqual({ kind: 'set_spending_total', weekly_cents: 1_200_000 });
+    // Fatias: a lei moveu a verba rumo ao seed; o contra-projeto desfaz no sentido oposto (produto escalar > 0 com a volta).
+    const sharesBefore = { ...seed, shares_bps: { security: 4000, health: 2000, education: 2000, infrastructure: 2000 } };
+    const sharesNow = { ...seed, shares_bps: { security: 3500, health: 2250, education: 2250, infrastructure: 2000 } };
+    const e = counterEffect({ kind: 'set_budget_shares', shares_bps: sharesNow.shares_bps }, sharesNow, seed, bounds, sharesBefore);
+    const v = (e as Extract<BillEffect, { kind: 'set_budget_shares' }>).shares_bps;
+    expect(v.security).toBeGreaterThan(3500);
+    expect(v.health).toBeLessThan(2250);
+    expect(v.security + v.health + v.education + v.infrastructure).toBe(10_000);
   });
 
   it('fatias: o oposto do corte da infraestrutura soma 10.000 e devolve a verba dela', () => {
@@ -450,6 +512,206 @@ describe('mundo T: pré-condições do contra-projeto e da ameaça', () => {
     // A mesma ameaça não sai de novo (assunto do canal).
     expect((await optionsFor(w, actor.citizen_id, t, { side: 'hostile', hostileLevel: 3 })).map((o) => o.kind)).not.toContain('POL_THREATEN');
     await effectsTraceToActs(w.pool);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Mundo S: ameaça de CPI, traição de segredo e o acordo de voto que segura o voto (R1, R2, R10, R12)
+// ---------------------------------------------------------------------------------------------
+
+/** Põe o S do deputado em [lo, hi] mexendo na relação com o governador e no interesse em impostos. */
+async function tuneS(w: World, d: Deputy, bill: { id: string; number: number; effects: BillEffect[] }, lo: number, hi: number): Promise<boolean> {
+  for (const stance of [0, 1, -1] as const) {
+    await setInterests(w.pool, d, stance === 0 ? [] : [{ sector: 'taxes', stance, weight: 1000 }]);
+    if (await tuneInto(w, d, bill, lo, hi)) return true;
+  }
+  return false;
+}
+
+describe('mundo S: ameaça de CPI, traição de segredo e quebra de acordo de voto', () => {
+  let w: World;
+  let actor: Deputy;
+  let teller: Deputy;
+  let peer: Deputy;
+  let voter: Deputy;
+
+  beforeAll(async () => {
+    w = await makeWorld('dir02_s');
+    const gov = (await withTransaction(w.pool, (c) => governorNow(c)))!;
+    actor = (await deputies(w.pool, 'mercado'))[0]!;
+    // Quem conta o segredo é do mercado (a alta do imposto o fere, a campanha sobe); o par sem a memória, de outro partido.
+    const market = await deputies(w.pool, 'mercado');
+    expect(market.length).toBeGreaterThanOrEqual(2);
+    teller = market[1]!;
+    peer = (await deputies(w.pool)).find((d) => d.party_code !== gov.party_code && d.party_code !== 'mercado')!;
+    // O do acordo de voto é da base do governador (a relação com ele cobre as duas janelas de S).
+    voter = (await deputies(w.pool, gov.party_code))[0]!;
+  });
+
+  afterAll(async () => {
+    await w?.db.drop();
+  });
+
+  it('CPI: com um fato conhecido, a ameaça sai por SMS (assunto cpi:<causa>), carma −3; o fato não fica público e ainda pode vazar', async () => {
+    const cause = `commitment:${randomUUID()}`;
+    await writeMemory(w.pool, {
+      citizen_id: actor.citizen_id,
+      kind: 'episodic',
+      content: 'Ele não cumpriu o que me prometeu.',
+      source: 'witnessed',
+      importance: 6,
+      subject_ref: `citizen:${w.governor}`,
+      predicate: 'commitment_outcome',
+      caused_by: cause,
+      virtual_time: w.vt.toISOString(),
+      moral_weight: -4,
+    });
+    await setInterests(w.pool, actor, [{ sector: 'taxes', stance: -1, weight: 1000 }]);
+    await setGrudge(w.pool, actor.citizen_id, w.governor, w.vt);
+    await seedCampaign(w, actor.citizen_id, 3, 30);
+    const bill = await govBill(w, CONSUMPTION_UP, 'Imposto sobre consumo maior');
+    const t = await triggerOf(w, bill.id);
+    const threats = (await optionsFor(w, actor.citizen_id, t, { side: 'hostile', hostileLevel: 3 })).filter((o) => o.kind === 'POL_THREATEN');
+    // Sem bloco de votos, só a CPI.
+    expect(threats).toHaveLength(1);
+    expect(threats[0]).toMatchObject({ level: 3, stance: 'hostile', tier: 'high', target_ref: `citizen:${w.governor}`, bill_id: null });
+    expect(threats[0]!.params).toMatchObject({ variant: 'cpi', fact_cause: cause, fact: 'broken_deal', channel: 'pol_threat', subject: `cpi:${cause}` });
+    // No N2: não.
+    expect((await optionsFor(w, actor.citizen_id, t, { side: 'hostile', hostileLevel: 2 })).map((o) => o.kind)).not.toContain('POL_THREATEN');
+
+    w.choose = only('POL_THREATEN');
+    w.vt = plus(w.vt, HOUR);
+    await w.worker.drain();
+    const act = (await w.pool.query<{ id: string; text: string; option: DirOption }>(`SELECT id, text, option FROM political_acts WHERE kind = 'POL_THREATEN'`)).rows;
+    expect(act).toHaveLength(1);
+    expect(act[0]!.option.params).toMatchObject({ variant: 'cpi', fact_cause: cause });
+    expect(act[0]!.text).toContain('não cumpriu o acordo que fez comigo');
+    expect(act[0]!.text).toContain('CPI');
+    const cmd = `dir:${act[0]!.id}`;
+    const sms = (await w.pool.query<{ payload: { to_number: string; text: string } }>(`SELECT payload FROM bridge_commands WHERE caused_by = $1 AND type = 'phone.send_message'`, [cmd])).rows;
+    expect(sms).toHaveLength(1);
+    expect(sms[0]!.payload).toMatchObject({ to_number: GOV_PHONE, text: act[0]!.text });
+    expect(await count(w.pool, `SELECT count(*) AS n FROM npc_proactive_messages WHERE channel = 'pol_threat' AND subject_key = $1`, [`cpi:${cause}`])).toBe(1);
+    expect((await w.pool.query(`SELECT kind, weight FROM karma_entries WHERE caused_by = $1`, [cmd])).rows).toEqual([{ kind: 'threat', weight: -3 }]);
+    // A ameaça não publica nada: nenhuma memória do ato, e o fato segue vazável (mas a mesma CPI não sai de novo).
+    expect(await count(w.pool, `SELECT count(*) AS n FROM memories WHERE caused_by = $1`, [cmd])).toBe(0);
+    const again = await optionsFor(w, actor.citizen_id, t, { side: 'hostile', hostileLevel: 3 });
+    expect(again.find((o) => o.kind === 'POL_LEAK')?.params.fact_cause).toBe(cause);
+    expect(again.map((o) => o.kind)).not.toContain('POL_THREATEN');
+    await effectsTraceToActs(w.pool);
+  });
+
+  it('segredo: só quem tem acordo com o governador E a memória da conversa; executado, vira fato público com carma −4', async () => {
+    const cause = `event:${randomUUID()}`;
+    await writeMemory(w.pool, {
+      citizen_id: teller.citizen_id,
+      kind: 'episodic',
+      content: 'Ele me ofereceu dinheiro para votar com o governo.',
+      source: `conversation:${randomUUID()}`,
+      importance: 7,
+      subject_ref: `citizen:${w.governor}`,
+      caused_by: cause,
+      virtual_time: w.vt.toISOString(),
+      moral_weight: -3,
+    });
+    w.vt = plus(w.vt, HOUR);
+    const bill = await govBill(w, [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 2000 }], 'Imposto de renda de 20%');
+    const t = await triggerOf(w, bill.id);
+    const secret = async (d: Deputy) =>
+      (await optionsFor(w, d.citizen_id, t, { side: 'hostile', hostileLevel: 3 })).filter((o) => o.kind === 'POL_BETRAY' && o.params.variant === 'secret');
+    // Sem acordo com o governador: não.
+    expect(await secret(teller)).toEqual([]);
+    // Com acordo (aberto): sim, o fato da conversa.
+    await voteVow(w, w.governor, teller.citizen_id, bill, 'yes', 's-teller');
+    const offered = await secret(teller);
+    expect(offered).toHaveLength(1);
+    expect(offered[0]).toMatchObject({ level: 3, stance: 'hostile', tier: 'high', target_ref: `citizen:${w.governor}` });
+    expect(offered[0]!.params).toMatchObject({ variant: 'secret', fact_cause: cause, fact: 'bribe', moral_weight: -3 });
+    // Privacidade: outro deputado com acordo, mas sem a memória da conversa, não tem o que contar.
+    await voteVow(w, w.governor, peer.citizen_id, bill, 'yes', 's-peer');
+    expect(await secret(peer)).toEqual([]);
+
+    await setInterests(w.pool, teller, [{ sector: 'taxes', stance: -1, weight: 1000 }]);
+    await setGrudge(w.pool, teller.citizen_id, w.governor, w.vt);
+    await seedCampaign(w, teller.citizen_id, 3, 30);
+    w.choose = (options) => options.find((o) => o.kind === 'POL_BETRAY' && o.params.variant === 'secret') ?? null;
+    w.vt = plus(w.vt, HOUR);
+    await w.worker.drain();
+    const act = (await w.pool.query<{ id: string; text: string; actor: string; option: DirOption }>(
+      `SELECT id, text, actor_citizen_id AS actor, option FROM political_acts WHERE kind = 'POL_BETRAY'`,
+    )).rows;
+    const evs = (await w.pool.query(`SELECT result, blocked_reason, level, h, y, net, inputs->>'side' AS side, options FROM political_evaluations WHERE citizen_id = $1`, [teller.citizen_id])).rows;
+    expect(act, JSON.stringify(evs)).toHaveLength(1);
+    expect(act[0]!.actor).toBe(teller.citizen_id);
+    expect(act[0]!.text).toMatch(/contou em público que (o governador|a governadora) ofereceu dinheiro a (ele|ela) em troca de um favor do cargo\.$/);
+    const c = `dir:${act[0]!.id}`;
+    const holders = await withTransaction(w.pool, (x) => politicalHolders(x));
+    const mem = (await w.pool.query<{ citizen_id: string; source: string; moral_weight: number }>(`SELECT citizen_id, source, moral_weight FROM memories WHERE caused_by = $1`, [c])).rows;
+    expect(mem).toHaveLength(holders.length - 1);
+    expect(mem.map((m) => m.citizen_id)).not.toContain(teller.citizen_id);
+    for (const m of mem) expect(m).toMatchObject({ source: `public:${c}`, moral_weight: -3 });
+    expect((await w.pool.query(`SELECT kind, weight FROM karma_entries WHERE caused_by = $1`, [c])).rows).toEqual([{ kind: 'broken', weight: -4 }]);
+    const press = await withTransaction(w.pool, (x) => pressFacts(x, plus(w.vt, -48 * HOUR), 'o senhor'));
+    expect(press.find((f) => f.key === `dir_leak:${act[0]!.id}`)).toBeDefined();
+    // O segredo não rompe o acordo de voto (só a traição de voto rompe).
+    expect(await count(w.pool, `SELECT count(*) AS n FROM commitments WHERE debtor_ref = $1 AND status = 'open'`, [`citizen:${teller.citizen_id}`])).toBe(1);
+    // Contado, não se conta de novo.
+    expect(await secret(teller)).toEqual([]);
+    await effectsTraceToActs(w.pool);
+  });
+
+  it('R1, R2 e R12: a traição de voto só existe se o acordo segura o voto; rompida, a contrapartida cai; repetir não grava nada', async () => {
+    const bill = await govBill(w, [{ kind: 'set_budget_shares', shares_bps: { security: 3500, health: 2500, education: 2000, infrastructure: 2000 } }], 'Mais segurança');
+    const full = { ...bill, effects: [{ kind: 'set_budget_shares', shares_bps: { security: 3500, health: 2500, education: 2000, infrastructure: 2000 } }] as BillEffect[] };
+    // A contrapartida do governador (secretaria) e o voto `yes` ligado a ela.
+    const { vow, appoint } = await dealWithOffer(w, voter.citizen_id, bill, 'yes', 's');
+    const theta = GOV.voteWeights.theta;
+    const deal = GOV.voteWeights.deal + GOV.offerAppoint;
+    const t = await triggerOf(w, bill.id);
+    const betray = async () => (await optionsFor(w, voter.citizen_id, t, { side: 'hostile', hostileLevel: 3 })).filter((o) => o.kind === 'POL_BETRAY' && o.params.variant === 'vote');
+    // R1: ele votaria sim mesmo sem o acordo (S − A ≥ θ): romper não mudaria o voto, então não é opção.
+    expect(await tuneS(w, voter, full, theta + deal, theta + deal + 2000)).toBe(true);
+    expect(voteOf((await termsOf(w, voter, full, w.vt)).S - deal, theta)).toBe('yes');
+    expect(await betray()).toEqual([]);
+    // O acordo segura o voto (com ele sim, sem ele não): é opção, com a contrapartida nos parâmetros.
+    expect(await tuneS(w, voter, full, theta, theta + deal - 1)).toBe(true);
+    const terms = await termsOf(w, voter, full, w.vt);
+    expect(terms.vote).toBe('yes');
+    expect(voteOf(terms.S - deal, theta)).not.toBe('yes');
+    const opts = await betray();
+    expect(opts).toHaveLength(1);
+    expect(opts[0]!.params).toMatchObject({ variant: 'vote', commitment_id: vow, counterpart_id: appoint, position: 'yes', bill_number: bill.number });
+
+    // R12: executado, o `vote` fica broken e a contrapartida cancelled (sem carma), as duas pelo ato.
+    const run = (actId: string) =>
+      withTransaction(w.pool, async (c) => {
+        const deps = { cfg: w.cfg, gov: GOV, rel: REL };
+        const actorH = (await politicalHolders(c, voter.citizen_id))[0]!;
+        await lockActCitizens(c, opts[0]!, voter.citizen_id);
+        return applyAct({ client: c, deps, option: opts[0]!, actor: actorH, facts: await loadTriggerFacts(c, t, w.vt), contact: null, actId, eventId: randomUUID(), at: w.vt, now: new Date() }, 'texto');
+      });
+    const actId = randomUUID();
+    const eff = await run(actId);
+    expect(eff.broken).toBe(vow);
+    const ev = (await w.pool.query<{ commitment_id: string; status: string; verified_by: string }>(
+      `SELECT commitment_id, status, verified_by FROM commitment_events WHERE commitment_id = ANY($1::uuid[]) ORDER BY status`,
+      [[vow, appoint]],
+    )).rows;
+    expect(ev).toEqual([
+      { commitment_id: vow, status: 'broken', verified_by: `dir:${actId}` },
+      { commitment_id: appoint, status: 'cancelled', verified_by: `dir:${actId}` },
+    ]);
+    expect((await w.pool.query(`SELECT actor_id, kind, weight FROM karma_entries WHERE caused_by = ANY($1::text[]) ORDER BY kind`, [[`commitment:${vow}`, `commitment:${appoint}`]])).rows).toEqual([
+      { actor_id: voter.citizen_id, kind: 'commitment_broken', weight: -4 },
+    ]);
+    // A contrapartida não pode mais ser cobrada (só compromisso aberto vira POL_COLLECT).
+    expect(await count(w.pool, `SELECT count(*) AS n FROM commitments WHERE id = $1 AND status = 'open'`, [appoint])).toBe(0);
+    // R2: o mesmo ato com o acordo já resolvido falha e a transação inteira volta (nada gravado).
+    const karmaBefore = await count(w.pool, 'SELECT count(*) AS n FROM karma_entries');
+    const eventsBefore = await count(w.pool, 'SELECT count(*) AS n FROM commitment_events');
+    await expect(run(randomUUID())).rejects.toThrow(/já não está aberto/);
+    expect(await count(w.pool, 'SELECT count(*) AS n FROM karma_entries')).toBe(karmaBefore);
+    expect(await count(w.pool, 'SELECT count(*) AS n FROM commitment_events')).toBe(eventsBefore);
   });
 });
 
@@ -593,6 +855,8 @@ describe('DIR-A1 (barrar): o mercado fecha votos contra a alta do imposto e a se
 // DIR-A2: trair o acordo e vazar
 // ---------------------------------------------------------------------------------------------
 
+const A2_SHARES: BillEffect[] = [{ kind: 'set_budget_shares', shares_bps: { security: 3000, health: 2500, education: 2000, infrastructure: 2500 } }];
+
 describe('DIR-A2 (trair): o deputado do acordo com o governador rompe e depois vaza', () => {
   let w: World;
   let actor: Deputy;
@@ -610,11 +874,15 @@ describe('DIR-A2 (trair): o deputado do acordo com o governador rompe e depois v
   });
 
   it('N2 → N3 com o sorteio passando: POL_BETRAY quebra o acordo (verified_by dir:<ato>), carma −4, e o acordo sai de A', async () => {
-    // O deputado aceitou o pedido do governador: `vote yes` aberto num projeto dele em votação.
-    first = await govBill(w, [{ kind: 'set_budget_shares', shares_bps: { security: 3500, health: 2500, education: 2000, infrastructure: 2000 } }], 'Mais segurança');
-    vow = await voteVow(w, w.governor, actor.citizen_id, first, 'yes', 'a2');
-    const firstFull = { ...first, effects: [{ kind: 'set_budget_shares', shares_bps: { security: 3500, health: 2500, education: 2000, infrastructure: 2000 } }] as BillEffect[] };
-    expect((await termsOf(w, actor, firstFull, w.vt)).A).toBe(GOV.voteWeights.deal);
+    // O deputado aceitou o pedido do governador: `vote yes` aberto num projeto dele em votação. O projeto
+    // não mexe na segurança (a área do mercado, P = 0): sem o acordo ele não votaria sim (R1).
+    first = await govBill(w, A2_SHARES, 'Mais obras');
+    // Com a secretaria de contrapartida (A = w_deal + contrapartida): é o acordo que segura o voto sim.
+    let appoint: string;
+    ({ vow, appoint } = await dealWithOffer(w, actor.citizen_id, first, 'yes', 'a2'));
+    const firstFull = { ...first, effects: A2_SHARES };
+    const deal = GOV.voteWeights.deal + GOV.offerAppoint;
+    expect((await termsOf(w, actor, firstFull, w.vt)).A).toBe(deal);
     // Ele sabe de um fato negativo do governador (um compromisso que o governador quebrou com ele).
     factCause = `commitment:${randomUUID()}`;
     await writeMemory(w.pool, {
@@ -634,6 +902,10 @@ describe('DIR-A2 (trair): o deputado do acordo com o governador rompe e depois v
     await setGrudge(w.pool, actor.citizen_id, w.governor, w.vt);
     // A escada já subiu até o N2 há mais de 24 h (DIR-T04 cobre a subida); o sorteio do N3 guardado passa.
     await seedCampaign(w, actor.citizen_id, 2, 30);
+    // R1: o acordo segura o voto (com ele, sim; sem ele, não), então rompê-lo muda o voto de fato.
+    const held = await termsOf(w, actor, firstFull, w.vt);
+    expect(held.vote).toBe('yes');
+    expect(voteOf(held.S - deal, GOV.voteWeights.theta)).not.toBe('yes');
     w.vt = plus(w.vt, HOUR);
     await govBill(w, CONSUMPTION_UP, 'Imposto sobre consumo maior');
     w.choose = only('POL_BETRAY');
@@ -662,6 +934,9 @@ describe('DIR-A2 (trair): o deputado do acordo com o governador rompe e depois v
     expect((await w.pool.query(`SELECT kind, weight FROM karma_entries WHERE actor_id = $1 AND caused_by = $2`, [actor.citizen_id, `commitment:${vow}`])).rows).toEqual([
       { kind: 'commitment_broken', weight: -4 },
     ]);
+    // R12: a secretaria que o governador devia ao traidor cai junto (cancelled, pelo mesmo ato, sem carma).
+    expect((await w.pool.query(`SELECT status, verified_by FROM commitment_events WHERE commitment_id = $1`, [appoint])).rows).toEqual([{ status: 'cancelled', verified_by: `dir:${act[0]!.id}` }]);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM karma_entries WHERE caused_by = $1`, [`commitment:${appoint}`])).toBe(0);
     // Na sessão, o acordo não conta mais em A (o voto continua saindo da S; o diretor não escreve voto).
     const after = await termsOf(w, actor, firstFull, w.vt);
     expect(after.A).toBe(0);
@@ -826,5 +1101,110 @@ describe('DIR-A4 (aliado): o deputado do partido do governador barra o corte da 
     await setRelation(w.pool, ally.citizen_id, w.governor, 100, w.vt);
     const admired = await optionsFor(w, ally.citizen_id, fake, { side: 'support', supportLevel: 2 });
     expect(admired.map((o) => o.kind)).toContain('POL_TIP');
+  });
+
+  it('R2, R9 e R10: contra-projeto recusado não grava nada; o segundo ator não propõe no mesmo PL; reprocessar não duplica', async () => {
+    await setRelation(w.pool, ally.citizen_id, w.governor, 100, w.vt);
+    w.vt = plus(w.vt, 13 * HOUR);
+    const c = await oppositionBill('Quarto corte nas obras');
+    const t = await triggerOf(w, c.id);
+    // Outro deputado, de fora da oposição, também ferido pelo corte e aliado do governador.
+    const second = (await deputies(w.pool)).find((d) => d.citizen_id !== ally.citizen_id && d.party_code === ally.party_code) ?? (await deputies(w.pool)).find((d) => d.citizen_id !== ally.citizen_id && d.party_code !== 'popular')!;
+    await setInterests(w.pool, second, [{ sector: 'infrastructure', stance: 1, weight: 1000 }]);
+    await setRelation(w.pool, second.citizen_id, w.governor, 100, w.vt);
+    const proposes = async (d: Deputy, tr: TriggerRow) => (await optionsFor(w, d.citizen_id, tr, { side: 'support', supportLevel: 2 })).some((o) => o.kind === 'POL_PROPOSE_BILL');
+    // Antes de qualquer contra-projeto, os dois poderiam propor.
+    expect(await proposes(ally, t)).toBe(true);
+    expect(await proposes(second, t)).toBe(true);
+
+    // R2: o projeto é recusado na hora de abrir (aqui, o limite de projetos cai a 0 depois da escolha):
+    // nada fica gravado, nem o ato nem a avaliação, e o job volta para nova tentativa.
+    const gov: GovOptions = { ...GOV };
+    const failing = new ActivityWorker(
+      {
+        pool: w.pool,
+        clock: { now: () => w.vt },
+        cfg: { ...loadActivityConfig({}), workers: { A: 0, B: 0, C: 0 } },
+        logger: SILENT,
+        politics: {
+          cfg: w.cfg,
+          gov,
+          rel: REL,
+          choose: (o) => {
+            const hit = o.find((x) => x.kind === 'POL_PROPOSE_BILL') ?? null;
+            if (hit) gov.openBillsMax = 0;
+            return hit;
+          },
+        },
+      },
+      0,
+    );
+    const bills0 = await count(w.pool, 'SELECT count(*) AS n FROM bills');
+    w.vt = plus(w.vt, HOUR);
+    await failing.drain();
+    const failed = (await w.pool.query<{ id: string; citizen_id: string }>(
+      `SELECT id, citizen_id FROM activity_jobs WHERE kind = 'pol_eval' AND last_error LIKE '%contra-projeto recusado%'`,
+    )).rows;
+    expect(failed).toHaveLength(1);
+    const refusedBy = failed[0]!.citizen_id;
+    expect([ally.citizen_id, second.citizen_id]).toContain(refusedBy);
+    // A nova tentativa (backoff vencido) ainda no mundo que recusa: a avaliação refeita não tem ato.
+    await w.pool.query(`UPDATE activity_jobs SET not_before = now() WHERE id = $1 AND status = 'pending'`, [failed[0]!.id]);
+    await failing.drain();
+    expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE id = $1 AND status = 'done'`, [failed[0]!.id])).toBe(1);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM political_acts WHERE kind = 'POL_PROPOSE_BILL' AND option->'params'->>'against_bill' = $1`, [String(c.number)])).toBe(0);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM political_evaluations WHERE citizen_id = $1 AND trigger_seq = $2 AND result = 'act'`, [refusedBy, t.seq])).toBe(0);
+    expect(await count(w.pool, 'SELECT count(*) AS n FROM bills')).toBe(bills0);
+    // O projeto não fica travado por um contra-projeto fantasma: os dois ainda poderiam propor.
+    expect(await proposes(ally, t)).toBe(true);
+    expect(await proposes(second, t)).toBe(true);
+
+    // Outro corte, no mundo normal: o contra-projeto sai e é um só; o outro ator não recebe a opção.
+    w.vt = plus(w.vt, 13 * HOUR);
+    const d = await oppositionBill('Quinto corte nas obras');
+    w.choose = only('POL_PROPOSE_BILL');
+    w.vt = plus(w.vt, HOUR);
+    await cycle(w);
+    const prop = (await w.pool.query<{ id: string; actor: string }>(
+      `SELECT id, actor_citizen_id AS actor FROM political_acts WHERE kind = 'POL_PROPOSE_BILL' AND option->'params'->>'against_bill' = $1`,
+      [String(d.number)],
+    )).rows;
+    expect(prop).toHaveLength(1);
+    const proposer = prop[0]!.actor;
+    expect([ally.citizen_id, second.citizen_id]).toContain(proposer);
+    const counter = (await w.pool.query<{ id: string; number: number }>(`SELECT id, number FROM bills WHERE caused_by = $1`, [`dir:${prop[0]!.id}`])).rows;
+    expect(counter).toHaveLength(1);
+    const tD = (await w.pool.query<TriggerRow>(`SELECT ${TRIGGER_COLUMNS} FROM political_triggers WHERE bill_id = $1 ORDER BY seq DESC LIMIT 1`, [d.id])).rows[0]!;
+    const other = proposer === ally.citizen_id ? second : ally;
+    expect(await proposes(other, tD)).toBe(false);
+
+    // Reprocessar a mesma avaliação (o job do proponente de novo pendente) não duplica nada.
+    const snapshot = async () =>
+      Promise.all(
+        ['political_acts', 'political_evaluations', 'bills', 'bill_events', 'memories', 'karma_entries', 'commitments', 'npc_proactive_messages'].map((tb) =>
+          count(w.pool, `SELECT count(*) AS n FROM ${tb}`),
+        ),
+      );
+    const before = await snapshot();
+    await w.pool.query(
+      `UPDATE activity_jobs SET status = 'pending', finished_at = NULL, not_before = now()
+        WHERE id = (SELECT max(id) FROM activity_jobs WHERE kind = 'pol_eval' AND citizen_id = $1 AND status = 'done')`,
+      [proposer],
+    );
+    await w.worker.drain();
+    expect(await snapshot()).toEqual(before);
+    expect(await count(w.pool, `SELECT count(*) AS n FROM activity_jobs WHERE kind = 'pol_eval' AND citizen_id = $1 AND status = 'pending'`, [proposer])).toBe(0);
+
+    // R9: na assessoria, o contra-projeto é informado como tal, não como um pedido de apoio.
+    await w.pool.query(
+      `UPDATE bills SET voting_deadline_virtual = (SELECT min(voting_deadline_virtual) FROM bills WHERE status = 'voting') - interval '1 minute' WHERE id = $1`,
+      [counter[0]!.id],
+    );
+    const topics = await withTransaction(w.pool, (x) => briefingTopics(x, w.vt));
+    const topic = topics.find((x) => x.subject === `bill:${counter[0]!.id}:voting`);
+    expect(topic?.key).toBe('dir_counter');
+    expect(topic?.body).toContain(`como contraprojeto ao PL ${d.number}`);
+    expect(topic?.body).not.toContain('pedindo o seu apoio');
+    await effectsTraceToActs(w.pool);
   });
 });

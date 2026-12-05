@@ -47,11 +47,22 @@ export interface ActContext {
 
 const billRef = (f: TriggerFacts): BillRef | null => (f.bill ? { number: f.bill.number, title: f.bill.title } : null);
 
+/**
+ * O sexo do governador em exercício pelo cadastro (citizens), não pelo contato online: o vazamento
+ * e a traição de segredo não exigem o governador online, e o texto fica nas memórias e na imprensa.
+ */
+async function governorSex(client: PoolClient): Promise<'f' | 'm' | null> {
+  const { rows } = await client.query<{ sex: 'f' | 'm' | null }>(
+    `SELECT c.sex FROM mandates m JOIN citizens c ON c.id = m.holder_citizen_id WHERE m.office_code = 'state.governor' AND m.status = 'active'`,
+  );
+  return rows[0]?.sex ?? null;
+}
+
 /** O texto do ato (≤ 280), pelos templates `dir_templates_v1`. */
 export async function actText(c: Omit<ActContext, 'actId' | 'eventId' | 'now'>): Promise<string> {
   const o = c.option;
   const p = o.params;
-  const honorific = governorTitle(c.contact?.sex ?? null);
+  const honorific = governorTitle(await governorSex(c.client));
   const bill = billRef(c.facts);
   let text: string;
   switch (o.kind) {
@@ -111,6 +122,33 @@ export interface ActEffects {
   broken?: string | null;
 }
 
+/** O ato torna público um fato (vazamento ou segredo): mexe na relação dos titulares do partido do governador. */
+const publishes = (o: DirOption) => o.kind === 'POL_LEAK' || (o.kind === 'POL_BETRAY' && o.params.variant === 'secret');
+
+/** Os titulares do partido do governador que gravam o custo do vazamento (fora o ator e o governador). */
+async function governorPartyHolders(client: PoolClient, actorId: string, governorRef: string): Promise<Holder[]> {
+  const gov = await governorNow(client);
+  if (!gov) return [];
+  return (await politicalHolders(client)).filter((h) => h.party.code === gov.party_code && h.citizen_id !== actorId && `citizen:${h.citizen_id}` !== governorRef);
+}
+
+/**
+ * Passo 2 da ordem de travas (§10): numa chamada só, por id, o ator e todo cidadão que o ato vai
+ * tocar: o alvo (o governador, nos atos contra ele), os deputados do lobby e, no vazamento, os
+ * titulares do partido do governador. Nenhuma trava de cidadão é pega depois, aos poucos (o
+ * `resolveCommitment` e o `publishFact` reencontram as mesmas linhas já travadas), então este passo
+ * não fecha ciclo com uma conversa ou com o `verifyVote` (40P01). Chamado depois da escolha, antes
+ * de gravar o ato.
+ */
+export async function lockActCitizens(client: PoolClient, option: DirOption, actorId: string): Promise<void> {
+  const ids = [actorId];
+  if (option.target_ref?.startsWith('citizen:')) ids.push(option.target_ref.slice('citizen:'.length));
+  const targets = option.params.targets;
+  if (Array.isArray(targets)) ids.push(...targets.map(String));
+  if (publishes(option)) ids.push(...(await governorPartyHolders(client, actorId, option.target_ref ?? '')).map((h) => h.citizen_id));
+  await lockCitizens(client, ids);
+}
+
 /**
  * Torna público um fato que o ator sabe (POL_LEAK e o segredo do POL_BETRAY, §6.1): memória
  * `public:dir:<ato>` com o mesmo `moral_weight` em cada titular de cargo (fora o ator e quem já tem
@@ -147,13 +185,9 @@ async function publishFact(c: ActContext, text: string, cause: string): Promise<
     });
     if (r.created) n++;
   }
-  const gov = await governorNow(c.client);
-  const party = gov ? holders.filter((h) => h.party.code === gov.party_code) : [];
+  // Os titulares do partido já estão travados (lockActCitizens, antes do ato).
+  const party = await governorPartyHolders(c.client, c.actor.citizen_id, governor);
   if (party.length > 0 && c.deps.rel.enabled) {
-    await lockCitizens(
-      c.client,
-      party.map((h) => h.citizen_id),
-    );
     for (const h of party) {
       await writeEntry(c.client, c.deps.rel, {
         subject: h.citizen_id,
@@ -252,8 +286,11 @@ export async function applyAct(c: ActContext, text: string): Promise<ActEffects>
 
   if (o.kind === 'POL_PROPOSE_BILL') {
     // O ciclo normal de votação (ADR 0011 §4.2): o projeto nasce com a causa do ato.
+    // Recusa = nada fica gravado: o throw desfaz a avaliação inteira (o ato não conta no teto nem
+    // trava o projeto com um contra-projeto fantasma) e o job refaz com o mundo de agora.
     const r = await proposeBillAsDeputy(c.client, c.deps.gov, { citizenId: c.actor.citizen_id, title: String(p.title), effects: p.effects, at: c.at, causedBy: cause });
-    out.bill = r.ok ? { id: r.bill_id, number: r.number } : null;
+    if (!r.ok) throw new Error(`diretor: contra-projeto recusado (${r.reason}); avaliação desfeita`);
+    out.bill = { id: r.bill_id, number: r.number };
     return out;
   }
 
@@ -273,8 +310,17 @@ export async function applyAct(c: ActContext, text: string): Promise<ActEffects>
     if (p.variant === 'vote') {
       // Só antecipa a quebra (§6.2): o acordo sai de A e a sessão vota pela S sem ele. O carma −4
       // (`commitment_broken`) sai do próprio resolveCommitment; nenhum voto é escrito aqui.
+      // A contrapartida (o `appoint` que o governador devia ao traidor) cai junto: cancelada, sem
+      // carma, e o POL_COLLECT só cobra compromisso aberto. Compromissos travados por id (§10, passo 4).
       const id = String(p.commitment_id);
-      out.broken = (await resolveCommitment(c.client, c.deps.rel, { commitmentId: id, outcome: 'broken', verifiedBy: cause, at: c.at })) ? id : null;
+      const counterpart = p.counterpart_id ? String(p.counterpart_id) : null;
+      await c.client.query('SELECT 1 FROM commitments WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE', [counterpart ? [id, counterpart] : [id]]);
+      // Já resolvido por outro caminho (sessão, saída do mandato): nada fica gravado (throw e rollback).
+      if (!(await resolveCommitment(c.client, c.deps.rel, { commitmentId: id, outcome: 'broken', verifiedBy: cause, at: c.at }))) {
+        throw new Error('diretor: o acordo a romper já não está aberto; avaliação desfeita');
+      }
+      out.broken = id;
+      if (counterpart) await resolveCommitment(c.client, c.deps.rel, { commitmentId: counterpart, outcome: 'cancelled', verifiedBy: cause, at: c.at });
       return out;
     }
     out.memories = await publishFact(c, text, cause);

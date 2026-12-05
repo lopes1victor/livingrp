@@ -8,8 +8,11 @@ import type { PoolClient } from '../../db.js';
 import { openBillsOf } from '../government/bills.js';
 import type { GovernorContact } from '../government/briefing.js';
 import {
+  dealsAt,
+  dealValue,
   governorPositionAt,
   latestFiscal,
+  voteOf,
   voteTerms,
   type BillEffect,
   type DeputyForVote,
@@ -254,8 +257,9 @@ async function seedFiscal(client: Q): Promise<FiscalState> {
 
 /**
  * POL_PROPOSE_BILL (§6.1, §6.2): deputado; o gatilho é um projeto em votação (ou já lei) contra o
- * qual o ator está (direção −1); o efeito é o oposto do mesmo kind (`counterEffect`), dentro da faixa
- * da alíquota; o ator tem menos de `openBillsMax` projetos em votação; um contra-projeto por projeto
+ * qual o ator está (direção −1); o efeito é o oposto do mesmo kind (`counterEffect`), sempre no
+ * sentido contrário ao da medida (na lei, medido contra a linha fiscal anterior a ela; lei superada
+ * não tem contra-projeto), dentro da faixa da alíquota; o ator tem menos de `openBillsMax` projetos em votação; um contra-projeto por projeto
  * (de quem for primeiro). Contra o projeto do governador é hostil (N2 da campanha); contra o da
  * oposição que o governador rejeita, apoio (N2 por Y). Sem lado do governador, não é oferecido.
  */
@@ -273,9 +277,12 @@ async function proposeBillOption(i: OptionInput): Promise<DirOption | null> {
   if ((await openBillsOf(i.client, `mandate:${i.actor.mandate_id}`)) >= i.deps.gov.openBillsMax) return null;
   const current = await latestFiscal(i.client);
   const seed = await seedFiscal(i.client);
+  // Lei em vigor: a referência do passo é a linha fiscal anterior a ela (sem ela, não há contra-projeto).
+  const before = bill.status === 'enacted' ? i.facts.before : undefined;
+  if (before === null) return null;
   let effect: BillEffect | null = null;
   for (const e of bill.effects) {
-    effect = counterEffect(e, current, seed, i.deps.gov, bill.status === 'enacted');
+    effect = counterEffect(e, current, seed, i.deps.gov, before);
     if (effect) break;
   }
   if (!effect) return null;
@@ -392,31 +399,49 @@ async function threatenOptions(i: OptionInput): Promise<DirOption[]> {
 
 /**
  * POL_BETRAY (§6.1, §6.2): N3 hostil, devedor de acordo com o governador. Voto: cada compromisso
- * `vote` aberto do ator com o governador de credor, com o projeto ainda em votação (o diretor só
- * antecipa a quebra; o voto sai da S na sessão). Segredo: as condições do vazamento para um fato
- * que o governador contou ao ator em conversa, de quem tem ou teve acordo com ele.
+ * `vote` aberto do ator com o governador de credor, com o projeto ainda em votação, que HOJE conta
+ * no termo A e segura o voto (com ele, a S dá o voto prometido; sem ele, não): o
+ * diretor só antecipa a quebra e o voto sai da S na sessão; uma quebra que não mudaria o voto não
+ * existe (seria um `broken` falso no carma). Segredo: as condições do vazamento para um fato que o
+ * governador contou ao ator em conversa, de quem tem ou teve acordo com ele.
  */
 async function betrayOptions(i: OptionInput): Promise<DirOption[]> {
   const gov = i.governor?.kind === 'player' ? i.governor.citizen_id : null;
   if (!gov || !allowed(i, 'hostile', 3)) return [];
   const out: DirOption[] = [];
-  const { rows } = await i.client.query<{ id: string; position: VotePosition; bill_id: string; number: number; title: string }>(
-    `SELECT c.id, c.object->>'position' AS position, b.id AS bill_id, b.number, b.title
+  const { rows } = await i.client.query<{ id: string; position: VotePosition; bill_id: string; number: number; title: string; effects: BillEffect[] }>(
+    `SELECT c.id, c.object->>'position' AS position, b.id AS bill_id, b.number, b.title, b.effects
        FROM commitments c JOIN bills b ON b.number::text = c.object->>'bill_ref'
       WHERE c.status = 'open' AND c.object->>'kind' = 'vote' AND c.debtor_ref = 'citizen:' || $1 AND c.creditor_ref = 'citizen:' || $2
         AND b.status = 'voting' AND b.voting_deadline_virtual > $3
       ORDER BY b.number, c.created_virtual, c.id`,
     [i.actor.citizen_id, gov, i.at],
   );
-  for (const c of rows) {
-    out.push(
-      option(i, 'POL_BETRAY', `vote:bill:${c.number}`, 'hostile', 3, {
-        target_ref: `citizen:${gov}`,
-        bill_id: c.bill_id,
-        params: { variant: 'vote', commitment_id: c.id, position: c.position, bill_number: c.number, bill_id: c.bill_id, bill_title: c.title },
-        summary: `romper o acordo com o governador sobre o voto no PL ${c.number}`,
-      }),
-    );
+  if (rows.length > 0 && i.actor.office_kind === 'deputy') {
+    const dep: DeputyForVote = {
+      mandate_id: i.actor.mandate_id,
+      citizen_id: i.actor.citizen_id,
+      office_code: i.actor.office_code,
+      party_code: i.actor.party.code,
+      region_code: i.actor.region_code ?? '',
+    };
+    const w = i.deps.gov.voteWeights;
+    for (const c of rows) {
+      const terms = await voteTerms(i.client, i.deps.rel, i.deps.gov, dep, { id: c.bill_id, number: c.number, effects: c.effects }, i.at);
+      if (!terms.deals_counted.includes(c.id)) continue; // o acordo já não conta: quebrá-lo não muda nada
+      const deal = (await dealsAt(i.client, i.actor.citizen_id, c.number, i.at)).find((d) => d.commitment_id === c.id);
+      const without = terms.S - dealValue(c.position, (deal?.counterpart_id ?? null) !== null, w, i.deps.gov.offerAppoint);
+      // O acordo tem de ser o que segura o voto prometido: com ele, vota o prometido; sem ele, não.
+      if (terms.vote !== c.position || voteOf(without, w.theta) === c.position) continue;
+      out.push(
+        option(i, 'POL_BETRAY', `vote:bill:${c.number}`, 'hostile', 3, {
+          target_ref: `citizen:${gov}`,
+          bill_id: c.bill_id,
+          params: { variant: 'vote', commitment_id: c.id, position: c.position, bill_number: c.number, bill_id: c.bill_id, bill_title: c.title, counterpart_id: deal?.counterpart_id ?? null },
+          summary: `romper o acordo com o governador sobre o voto no PL ${c.number}`,
+        }),
+      );
+    }
   }
   const deal = await i.client.query(
     `SELECT 1 FROM commitments WHERE debtor_ref = 'citizen:' || $1 AND creditor_ref = 'citizen:' || $2 AND status IN ('open', 'kept') LIMIT 1`,

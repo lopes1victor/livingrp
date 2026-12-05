@@ -1,12 +1,13 @@
 // Contra-projeto do POL_PROPOSE_BILL (ADR 0015 §6.2): a regra escolhe o efeito, nunca o LLM. Puro.
 //
-// Contra um projeto fiscal, o contra-projeto é o efeito oposto do MESMO kind:
-// - se o valor do seed fica do lado oposto ao do projeto (o vigente já foi empurrado para lá), vai
-//   ao meio do caminho entre o vigente e o seed ("devolve a alíquota de consumo a 12%");
-// - se não (o vigente é o próprio seed, o caso de um projeto ainda em votação no mundo novo),
-//   espelha metade do passo do projeto, no sentido contrário;
-// - contra uma lei já em vigor (o vigente é o próprio projeto), volta ao meio do caminho do seed.
-// A alíquota fora de `taxMinBps..taxMaxBps` não vira opção (DIR-T24); fatia negativa também não.
+// Contra um projeto fiscal, o contra-projeto é o efeito oposto do MESMO kind, e SEMPRE no sentido
+// contrário ao da medida que o ator rejeita (o passo da medida: alvo − referência; a referência é o
+// vigente, num projeto em votação, ou a linha anterior à lei, numa lei já em vigor):
+// - se o seed fica do lado oposto ao da medida, vai ao meio do caminho entre o vigente e o seed
+//   ("devolve a alíquota de consumo a 12%");
+// - se não, desfaz metade do passo da medida (espelho, em votação; volta para o valor de antes, na lei).
+// Lei já superada (o vigente desse kind não é mais o alvo dela) não tem contra-projeto. A alíquota
+// fora de `taxMinBps..taxMaxBps` não vira opção (DIR-T24); fatia negativa também não.
 import { AREAS, type Area } from '../government/options.js';
 import type { BillEffect, FiscalState } from '../government/vote.js';
 
@@ -18,39 +19,51 @@ export interface CounterBounds {
   taxMaxBps: number;
 }
 
-/** O valor oposto de um escalar: meio caminho do seed se ele está do lado oposto, senão meio passo espelhado. */
-function opposite(current: number, target: number, seed: number, enacted: boolean): number | null {
-  const away = enacted ? sign(seed - current) : sign(current - target);
+/**
+ * O valor oposto de um escalar, ou null. `back` é o passo que desfaz a medida (referência − alvo);
+ * o resultado anda sempre no sentido de `back` (nunca no da medida).
+ */
+function opposite(current: number, back: number, seed: number): number | null {
+  const away = sign(back);
   if (away === 0) return null;
-  const v = sign(seed - current) === away ? current + half(seed - current) : current + half(current - target);
-  return v === current ? null : v;
+  const v = sign(seed - current) === away ? current + half(seed - current) : current + half(back);
+  return sign(v - current) === away ? v : null;
 }
 
-/** Efeito oposto a `e` (o mesmo kind), ou null se não há um válido. */
-export function counterEffect(e: BillEffect, current: FiscalState, seed: FiscalState, o: CounterBounds, enacted = false): BillEffect | null {
+/**
+ * Efeito oposto a `e` (o mesmo kind), ou null se não há um válido. `before`: só para a lei já em
+ * vigor, o estado fiscal anterior a ela (a referência do passo); sem ele, o projeto está em votação e
+ * a referência é o vigente.
+ */
+export function counterEffect(e: BillEffect, current: FiscalState, seed: FiscalState, o: CounterBounds, before?: FiscalState): BillEffect | null {
   if (e.kind === 'set_tax_rate') {
     const key = e.tax === 'income' ? 'income_tax_bps' : 'consumption_tax_bps';
-    const v = opposite(current[key], e.rate_bps, seed[key], enacted);
+    if (before && current[key] !== e.rate_bps) return null; // lei superada
+    const v = opposite(current[key], (before ?? current)[key] - e.rate_bps, seed[key]);
     if (v === null || v < o.taxMinBps || v > o.taxMaxBps) return null;
     return { kind: 'set_tax_rate', tax: e.tax, rate_bps: v };
   }
   if (e.kind === 'set_spending_total') {
-    const raw = opposite(current.spending_weekly_cents, e.weekly_cents, seed.spending_weekly_cents, enacted);
+    const cur = current.spending_weekly_cents;
+    if (before && cur !== e.weekly_cents) return null;
+    const raw = opposite(cur, (before ?? current).spending_weekly_cents - e.weekly_cents, seed.spending_weekly_cents);
     if (raw === null) return null;
     // Múltiplo de 100 (a regra do schema), arredondado em direção ao vigente.
-    const v = current.spending_weekly_cents + Math.trunc((raw - current.spending_weekly_cents) / 100) * 100;
-    if (v === current.spending_weekly_cents || v < 0 || v > 1_000_000_000_000) return null;
+    const v = cur + Math.trunc((raw - cur) / 100) * 100;
+    if (v === cur || v < 0 || v > 1_000_000_000_000) return null;
     return { kind: 'set_spending_total', weekly_cents: v };
   }
   // Fatias: o mesmo critério com o vetor (produto escalar no lugar do sinal), soma 10.000 no fim.
   const C = current.shares_bps;
   const S = seed.shares_bps;
   const T = e.shares_bps;
+  if (before && AREAS.some((a) => C[a] !== T[a])) return null;
+  const ref = (before ?? current).shares_bps;
+  const back = AREAS.map((a) => ref[a] - T[a]);
+  if (back.every((d) => d === 0)) return null;
   const toSeed = AREAS.map((a) => S[a] - C[a]);
-  const away = enacted ? toSeed : AREAS.map((a) => C[a] - T[a]);
-  if (away.every((d) => d === 0)) return null;
-  const dot = AREAS.reduce((t, _a, k) => t + toSeed[k]! * away[k]!, 0);
-  const step = dot > 0 ? toSeed : away;
+  const dot = (x: readonly number[], y: readonly number[]) => x.reduce((t, v, k) => t + v * y[k]!, 0);
+  const step = dot(toSeed, back) > 0 ? toSeed : back;
   const v = Object.fromEntries(AREAS.map((a, k) => [a, C[a] + half(step[k]!)])) as Record<Area, number>;
   const rest = 10_000 - AREAS.reduce((t, a) => t + v[a], 0);
   if (rest !== 0) {
@@ -59,6 +72,8 @@ export function counterEffect(e: BillEffect, current: FiscalState, seed: FiscalS
     v[top] += rest;
   }
   if (AREAS.some((a) => v[a] < 0) || AREAS.every((a) => v[a] === C[a])) return null;
+  // Nunca no sentido da medida: o movimento tem de desfazê-la (produto escalar positivo com `back`).
+  if (dot(AREAS.map((a) => v[a] - C[a]), back) <= 0) return null;
   return { kind: 'set_budget_shares', shares_bps: v };
 }
 

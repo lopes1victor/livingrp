@@ -5,7 +5,7 @@ import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
 import { governorContact } from '../domain/government/briefing.js';
 import { governorNow } from '../domain/government/vote.js';
 import { stableUuid } from '../domain/population/random.js';
-import { actText, applyAct } from '../domain/politics/apply.js';
+import { actText, applyAct, lockActCitizens } from '../domain/politics/apply.js';
 import { buildOptions, type DirOption } from '../domain/politics/options.js';
 import { chooseByRules, motive, rollMilli, sideOf, stepCampaign, supportLevel } from '../domain/politics/rules.js';
 import {
@@ -18,7 +18,7 @@ import {
   type TriggerRow,
 } from '../domain/politics/select.js';
 import { countActs, DIR_WORLD_LOCK, ensureDirRulesVersion, lastDirectorSmsAt, openCampaign, saveCampaign } from '../domain/politics/store.js';
-import { currentTemperament, lockCitizens, readTone } from '../domain/relations/repository.js';
+import { currentTemperament, readTone } from '../domain/relations/repository.js';
 import type { JobRow } from './jobs.js';
 import { uuidv5, validatePlan, type ProposedIntent } from './plan.js';
 import { getActivity } from './store.js';
@@ -147,9 +147,10 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       const started = Date.now();
       const { cfg, gov, rel } = deps.politics;
       const citizen = job.citizen_id;
-      // Ordem das travas (§10): advisory do mundo antes de qualquer cidadão.
+      // Ordem das travas (§10): advisory do mundo antes de qualquer cidadão. Os cidadãos (o ator e
+      // os que o ato toca) são travados num passo só, depois da escolha (lockActCitizens): a leitura
+      // até lá não escreve em linha de cidadão, e todo o diretor está serializado pela advisory.
       await client.query(DIR_WORLD_LOCK);
-      await lockCitizens(client, [citizen]);
       const at = deps.clock.now();
       const now = (deps.realNow ?? (() => new Date()))();
 
@@ -307,6 +308,7 @@ export async function runPolEval(worker: WorkerLike, job: JobRow, deps: Politics
       );
       if (!chosen || decision.outcome !== 'accept') return close('noop', { options: offered.length });
 
+      await lockActCitizens(client, chosen, citizen);
       const actId = stableUuid(`dir:act:${evalKey}`);
       const ctx = { client, deps: deps.politics, option: chosen, actor, facts, contact, at };
       const text = await actText(ctx);
