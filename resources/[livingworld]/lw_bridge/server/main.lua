@@ -322,6 +322,12 @@ require('server.recognition').start({
     get_citizenid = function(src) return online[tonumber(src)] end,
 })
 
+-- Notícias (capacidade press_feed): o servidor busca o feed no motor e manda a lista saneada ao cliente.
+require('server.news').start({
+    http = http, log = log,
+    get_citizenid = function(src) return online[tonumber(src)] end,
+})
+
 -- Relógio do jogo = hora virtual do motor (opt-in; conflita com recursos de clima/tempo).
 if cfg.sync_game_clock then
     require('server.clock_sync').start({ http = http, log = log, interval_s = cfg.sync_game_clock_s })

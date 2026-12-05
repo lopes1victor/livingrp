@@ -41,6 +41,8 @@ client_scripts {
     'client/story.lua',
     -- Locais do governo (residência oficial e palácio; capacidade só do cliente, `setr lw_places_enabled 1`).
     'client/places.lua',
+    -- Notícias (/noticias; capacidade press_feed, `setr lw_press_feed_enabled 1`): tela na mesma NUI (html/news.js).
+    'client/news.lua',
 }
 
 -- Tela do painel do governador: HTML/CSS/JS puros, sem CDN nem build.
@@ -64,5 +66,6 @@ files {
     'html/style.css',
     'html/tax_estimate.js',
     'html/app.js',
+    'html/news.js',
     'modules/story/actors.lua', -- peds de cena: animações e regras de nascer/sumir (client/story.lua)
 }
