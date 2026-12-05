@@ -20,7 +20,7 @@ describe('CHECK bridge_commands_known_type (0043)', () => {
       `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'bridge_commands_known_type'`,
     );
     const def = rows[0]!.def;
-    for (const t of [...COMMAND_TYPES, 'npc.escort_follow', 'npc.patrol', 'npc.stop_target', 'npc.say']) {
+    for (const t of [...COMMAND_TYPES, 'npc.escort_follow', 'npc.patrol', 'npc.stop_target', 'npc.say', 'story.scene']) {
       expect(def, t).toContain(`'${t}'`);
     }
   });
