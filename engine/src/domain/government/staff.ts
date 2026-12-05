@@ -3,6 +3,7 @@ import { npcPhoneSchema } from '../citizens/phone.js';
 import { traitsSchema, weeklyScheduleSchema, type Traits, type WeeklySchedule } from '../citizens/schemas.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
 import { SEED_IDS } from '../../seed/carlos.js';
+import { ensurePalacePlace, PALACE_PLACE_ID } from './palace.js';
 import type { GuardTemperament } from '../agent/reply/voice.js';
 
 /**
@@ -53,7 +54,8 @@ export interface GuardPersona {
 }
 
 const REGION = 'los_santos';
-const CITY_HALL = SEED_IDS.places.cityHall;
+/** De plantão no Palácio Estadual (fachada de Rockford Hills; palace.ts), o mesmo lugar do prólogo e da ponte. */
+const CITY_HALL = PALACE_PLACE_ID;
 const WEEKDAYS = [1, 2, 3, 4, 5];
 const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
 
@@ -265,6 +267,7 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
   return withTransaction(pool, async (client) => {
     const report: StaffSeedReport = { inserted: { citizens: 0, vehicles: 0, occupations: 0, staff: 0 }, rules_id: 0, rules_inserted: false };
     const vt = await worldVirtualTime(client);
+    await ensurePalacePlace(client);
     const atCityHall = JSON.stringify({ kind: 'at_place', place_id: CITY_HALL });
 
     for (const s of STAFF_SEED) {

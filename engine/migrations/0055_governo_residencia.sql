@@ -4,7 +4,7 @@
 -- role = 'seguranca' (escort.ts), então um papel à parte não entra na formação do comboio, na
 -- prontidão do motorista nem no chat da equipe da escolta. Só o CHECK do papel é recriado (lista
 -- ampliada); nenhuma linha existente muda. O slot (1 a 9) é o número do posto na residência.
-ALTER TABLE gov_staff DROP CONSTRAINT IF EXISTS gov_staff_role_check;
+ALTER TABLE gov_staff DROP CONSTRAINT gov_staff_role_check;
 ALTER TABLE gov_staff
   ADD CONSTRAINT gov_staff_role_check
     CHECK (role IN ('chefe_seguranca', 'seguranca', 'motorista', 'seguranca_residencia'));

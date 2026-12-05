@@ -28,4 +28,5 @@ export * from './fame.js';
 export * from './press.js';
 export * from './principal.js';
 export * from './dashboard.js';
+export * from './palace.js';
 export * from './residence.js';

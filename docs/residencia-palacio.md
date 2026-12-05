@@ -5,13 +5,14 @@ dentro do palácio. Tudo é opt-in e vive na `lw_bridge` (cliente e servidor) ma
 
 - **Residência oficial**: Richman Villa (DLC "A Safehouse in the Hills") quando o build do jogo for 3717
   ou maior; senão, a casa do Michael (vanilla). A escolha é automática pelo `GetGameBuildNumber`.
-- **Palácio**: a fachada da prefeitura de Rockford Hills (ou o tribunal de Davis) tem a interação
+- **Palácio**: a fachada da prefeitura de Rockford Hills tem a interação
   "Entrar no palácio"; ela leva, com fade de tela, ao gabinete: um escritório executivo do Finance & Felony
   (Arcadius ou Maze Bank Tower), tema sóbrio, sem "swag", com mesa do governador, recepção e dois
   funcionários trabalhando.
-- **Segurança**: 4 seguranças em postos fixos (portão, porta, 2 jardins) e uma viatura da PM com 2
-  policiais na porta, criados só perto do governador e fora da vista dele.
-- **Lar**: o spawn do governador passa a ser a residência oficial.
+- **Segurança**: 8 seguranças em postos fixos espalhados (2 no portão, 2 na porta, jardim, fundos, garagem e
+  lateral; o do jardim e o da lateral fazem ronda) e uma viatura da PM com 2 policiais na porta, criados só
+  perto do governador e fora da vista dele. Reagem a ataques (grupo de relação do jogador, sem fugir).
+- **Lar**: a residência oficial vira o spawn do governador a partir da primeira entrada depois do prólogo.
 
 ## O que o servidor já tem (verificado, só leitura)
 
@@ -37,10 +38,11 @@ Nada em `server-data` foi alterado. Os interiores são ligados pelos **exports**
 | --- | --- | --- | --- | --- |
 | Casa do Michael (`michael`, build qualquer) | 166657 | porta (spawn de fora) | -816.72, 179.10, 72.15, h 270 | est |
 | | | dentro (sala) | -802.31, 175.06, 72.84, h 110 | ref |
-| | | postos 1 a 4 (portão, porta, jardim frente, jardim fundos) | ver `config.lua` | est |
+| | | porta (corrigida) | -818.2, 178.6, 72.2, h 290 | est |
+| | | postos 1 a 8 (portão x2 fora da faixa do comboio, porta x2, jardim, fundos, garagem, lateral) | ver `config.lua` | est |
 | | | viatura da PM + 2 policiais | -823.5, 181.5, 71.9 | est |
 | Richman Villa (`richman`, build >= 3717) | 302593 | porta = dentro | -1630.43, 470.85, 128.0 | ref |
-| | | postos 1 a 4 e viatura | ver `config.lua` | est |
+| | | postos 1 a 8 e viatura | ver `config.lua` | est |
 
 Na Richman Villa a porta e o "dentro" são o mesmo ponto de referência da mansão; na casa do Michael
 há um par de teleporte (porta de fora <-> sala), já que a porta vanilla não abre.
@@ -49,14 +51,15 @@ há um par de teleporte (porta de fora <-> sala), já que a porta vanilla não a
 
 | Ponto | Coordenada | Origem |
 | --- | --- | --- |
-| Fachada Rockford Hills (`rockford`, padrão) | -544.9, -204.4, 38.2, h 210 | est |
-| Fachada Davis (`davis`) | 360.9, -1584.7, 29.3, h 320 | est (aproximação pela delegacia de Davis) |
+| Fachada Rockford Hills (`rockford`) | -544.9, -204.4, 38.2, h 210 | est |
 | Gabinete Arcadius (`arcadius`, padrão; tema `classical`) | entrada -141.20, -620.91, 168.82 | ref |
 | Gabinete Maze Bank Tower (`maze`; tema `conservative`) | entrada -75.85, -826.99, 243.39 | ref |
 | Mesa, recepção e equipe dos gabinetes | ver `config.lua` | est |
 
-As prefeituras de Rockford Hills e de Davis **não têm interior vanilla**: só a fachada é o ponto de
-entrada; o interior é o escritório executivo (por isso os dois pontos ficam em lugares diferentes).
+A prefeitura de Rockford Hills **não tem interior vanilla**: só a fachada é o ponto de entrada; o interior é
+o escritório executivo (por isso os dois pontos ficam em lugares diferentes). Há um palácio só: o motor tem
+o lugar `palacio` (`engine/src/domain/government/palace.ts`) na mesma coordenada, usado pelo prólogo, pela
+escolta e pela ponte (a rota devolve `palace`, e um teste confere que o `config.lua` bate com ele).
 
 ## O que muda no build 3717
 
@@ -76,7 +79,6 @@ No `server.cfg` (`setr`, porque o cliente também lê), depois de reiniciar `lw_
 
 ```
 setr lw_places_residence auto      # auto | michael | richman
-setr lw_places_facade rockford     # rockford | davis
 setr lw_places_office arcadius     # arcadius | maze
 ```
 
@@ -94,7 +96,7 @@ setr lw_places_enabled 1           # liga a residência, o palácio e o lar
 setr lw_places_spawn first         # first (só na 1a entrada) | always | off
 # opcionais
 setr lw_places_spawn_at door       # door | inside (onde o governador aparece)
-set  lw_places_palace_gov_only 0   # 1 = só o governador entra no palácio
+set  lw_places_palace_gov_only 1   # padrão 1: só o governador entra no palácio (0 libera)
 ```
 
 Não é preciso `ensure` novo: o código roda dentro da `lw_bridge`.
@@ -106,18 +108,13 @@ LW_GOV_ENABLED=true
 LW_GOV_RESIDENCE_ENABLED=true
 ```
 
-e rodar `npm run migrate` (migração 0055) e `npm run seed` (cria os 4 seguranças). Sem o motor, ou sem a
+e rodar `npm run migrate` (migração 0055) e `npm run seed` (cria os 8 seguranças). Sem o motor, ou sem a
 flag, ninguém é governador para a ponte; para testar só a parte do jogo, use
 `set lw_places_force_governors "QBX12345"` (citizenid do seu personagem).
 
-**Spawn pelo `qbx_spawn` (opcional, sua escolha)**: a ponte já leva o governador para a residência logo
-depois de o `qbx_spawn` posicioná-lo (sem editar nada de terceiros), com a tela escura nesse intervalo. Se
-quiser também a opção na tela de escolha do `qbx_spawn`, acrescente em
-`resources/[qbx]/qbx_spawn/config/client.lua`:
-
-```lua
-{ label = 'Residência oficial', coords = vec4(-816.72, 179.10, 72.15, 270.0) },
-```
+**Spawn pelo `qbx_spawn`**: a ponte leva o governador para a residência logo depois de o `qbx_spawn`
+posicioná-lo, sem editar nada de terceiros. A tela só escurece quando há teleporte (o servidor decide antes);
+quem não é governador não vê nada.
 
 **`lw_npc_ped_models` / `lw_npc_vehicle_models`**: não precisam mudar (os peds e a viatura da residência são
 locais e não passam pelo orquestrador físico).
@@ -125,30 +122,37 @@ locais e não passam pelo orquestrador físico).
 ## Como funciona
 
 - `GET /v1/bridge/residence?citizenid=` (motor): diz se o jogador é o governador e lista os seguranças do
-  papel `gov_staff.role = 'seguranca_residencia'` (slots 1 a 4 = portão, porta, jardim 1 e 2). Contrato em
+  papel `gov_staff.role = 'seguranca_residencia'` (slots 1 a 8 = portão 1 e 2, porta 1 e 2, jardim, fundos,
+  garagem, lateral; o esquema aceita 1 a 9). A resposta traz `home_spawn_hold` e `palace`. Contrato em
   `docs/CONTRACT.md`.
 - **Escolta e residência não se misturam**: o comboio (`escort.ts`) só escolhe `role = 'seguranca'`; os da
   residência têm o papel próprio da migração 0055, sem carro, e ficam fora do comboio, da prontidão do
   motorista e da escolta a pé.
 - **Seguranças**: o slot do motor liga o segurança ao posto; o nome dele (do motor) fica no seed
-  determinístico (UUIDs `10000000-0000-4000-8000-0000000000{21..24}`). Se o motor não responder, os postos
+  determinístico (UUIDs `10000000-0000-4000-8000-0000000000{21..28}`). Se o motor não responder, os postos
   existem do mesmo jeito, com seguranças anônimos.
 - **Materialização** (`modules/places/materialize.lua`): cria só até 120 m do posto e com o posto escondido
   (fora da tela ou atrás de parede/objeto, com sonda de linha de visão), ou com a tela apagada (os fades de
   entrada e do lar); apaga só além de 160 m e escondido (além de 400 m, sempre). Quem morre só volta depois
   de 120 s, e longe da vista. Peds e viatura são **locais ao cliente do governador** (não aparecem para
   outros jogadores e não sobram quando ele sai); tornar visível para todos é uma etapa futura.
-- **Lar**: no `QBCore:Client:OnPlayerLoaded`, o cliente escurece a tela, o servidor decide
-  (`lw_bridge:places:home_spawn`) e, no modo `first`, grava o metadata `lw_home_set` pelo export
-  `qbx_core:SetMetadata`. Depois disso o `qbx_spawn` volta a valer.
+- **Lar**: no `QBCore:Client:OnPlayerLoaded`, o servidor decide (`lw_bridge:places:home_spawn`); só então o
+  cliente escurece a tela, teleporta e avisa (`home_done`), e é aí que o modo `first` grava o metadata
+  `lw_home_set` (`qbx_core:SetMetadata`). Com o prólogo em andamento o motor devolve `home_spawn_hold` e
+  nada é gravado nem teleportado; o fim do prólogo termina entrando no gabinete (operação `enter_palace`) e
+  os logins seguintes nascem na residência.
+- **Robustez**: se o motor cair, o servidor mantém o último estado bom (nada some à vista do governador);
+  o corpo de um segurança morto só é removido fora da vista; a TextUI só é escondida quando foi a ponte que a
+  mostrou e nem existe com `ox_target`; se o governador sair do gabinete por outro caminho (a mais de 60 m
+  da entrada) o estado do palácio é desfeito; o restart do recurso no meio de um fade devolve a tela.
 - `/residencia` marca a casa no mapa; `/lwpos` copia `vec4(x, y, z, h)` da sua posição.
 
-## Atenção: prólogo "A Posse"
+## Prólogo "A Posse"
 
-O prólogo da história (`LW_STORY_PROLOGUE_ENABLED`, `client/story.lua`) também teleporta o personagem que vira governador
-no primeiro login. As duas coisas não se coordenam ainda: no primeiro login do governador, o que rodar por último
-vence a posição. Para testar a residência sem o prólogo, use `setr lw_story_skip_prologue 1`. Fazer o fim do prólogo
-terminar na porta da residência é uma etapa seguinte (não está nesta entrega).
+O prólogo (`LW_STORY_PROLOGUE_ENABLED`, `client/story.lua`) e os locais se coordenam: durante a cena o cliente
+publica `LocalPlayer.state.lwStoryScene` e `client/places.lua` não teleporta; a cena, por sua vez, espera o
+fade em curso dos locais (`LwPlacesBusy`). O prólogo termina com a operação `enter_palace`, que entra no
+gabinete. Para testar a residência sem o prólogo, use `setr lw_story_skip_prologue 1`.
 
 ## Calibrar as coordenadas `est`
 
@@ -168,17 +172,18 @@ governador; build 3258 (casa do Michael).
 3. **Interior**: com o alvo (olho do `ox_target`) na porta, "Entrar na residência oficial" leva, com fade, à
    sala com o interior carregado (chão firme, sem buraco); "Sair da residência" volta à porta.
 4. **Seguranças e PM**: a pé, afaste-se mais de 200 m e volte devagar: ninguém aparece nem some à sua vista;
-   perto da casa há o segurança do portão, o da porta, dois rondando o jardim e a viatura com a luz azul acesa
-   (sem sirene) e 2 PMs ao lado. Entre na casa e olhe de dentro: continuam lá fora quando você sai (a tela
+   perto da casa há os 8 seguranças espalhados (dois rondam) e a viatura de luzes apagadas e sirene muda com 2
+   PMs ao lado. Dê um tiro para o alto perto deles: reagem. Entre na casa e olhe de dentro: continuam lá fora quando você sai (a tela
    está escura na troca).
-5. **Respawn**: mate um segurança (admin): ele só volta depois de ~2 min e fora da sua vista.
+5. **Respawn**: mate um segurança (admin): o corpo fica no chão enquanto você o vê; só some e volta (depois
+   de ~2 min) fora da sua vista.
 6. **Palácio**: vá à prefeitura de Rockford Hills (-544.9, -204.4), alvo em "Entrar no palácio": fade, o
    gabinete (Arcadius, tema clássico, sem bebidas e charutos) com a recepcionista e o assessor trabalhando.
    Na mesa, "Mesa do governador" abre o painel `/governo`. "Sair do palácio" na entrada volta à fachada.
-7. **Outro jogador**: com `lw_places_palace_gov_only 1`, um não governador recebe "A entrada do palácio é
+7. **Outro jogador**: com o padrão `lw_places_palace_gov_only 1`, um não governador recebe "A entrada do palácio é
    restrita ao governador", e `/residencia` recusa (não é a casa dele).
 8. **Sem ox_target** (opcional): `stop ox_target` e reinicie a `lw_bridge`: texto "[E] ..." perto dos pontos.
 9. **Build 3717** (quando você decidir trocá-lo): `sv_enforceGameBuild 3717`; o F8 diz `residência richman (auto)`;
    repita 2 a 5 na Richman Villa. Se algum posto cair fora do terreno, calibre com `/lwpos`.
 10. **Motor**: `curl -H "Authorization: Bearer <token>" "http://127.0.0.1:4100/v1/bridge/residence?citizenid=<citizenid>"`
-    devolve `governor: true` e os 4 seguranças; um citizenid qualquer devolve `governor: false`.
+    devolve `governor: true` e os 8 seguranças; um citizenid qualquer devolve `governor: false`.

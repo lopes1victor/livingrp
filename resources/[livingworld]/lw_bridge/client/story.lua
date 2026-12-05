@@ -513,6 +513,8 @@ local RUN = {
         set_piece(op, function(say) line({ actor = nil, parts = say.parts, speech = say.speech, tone = say.tone }) end)
     end,
     ambient = function(_, op) set_ambient(op) end,
+    -- Fim do prólogo: entra no gabinete pelo fluxo de client/places.lua (recurso opcional; sem ele, nada).
+    enter_palace = function() if LwPlacesEnterPalace then LwPlacesEnterPalace() end end,
 }
 
 -- Espera a criação do personagem e a tela livre; false se a cena ficou velha enquanto esperava.
@@ -526,6 +528,11 @@ end
 
 local function play(scene)
     if not wait_ready(scene) then return end
+    -- Um fade/teleporte de client/places.lua em curso termina antes (dois fades juntos deixam a tela presa).
+    local t = GetGameTimer() + 15000
+    while LwPlacesBusy and LwPlacesBusy() and GetGameTimer() < t do Wait(100) end
+    -- Avisa client/places.lua: enquanto a cena posiciona o jogador, nenhum teleporte de lar por cima dela.
+    LocalPlayer.state:set('lwStoryScene', true, false)
     local cut = false
     for _, op in ipairs(scene.ops) do
         -- Chegou outra tentativa ou uma cena cut: o resto desta cena não vale mais.
@@ -541,6 +548,7 @@ local function play(scene)
     end
     -- Nenhuma cena deixa a tela escura.
     if IsScreenFadedOut() or IsScreenFadingOut() then DoScreenFadeIn(500) end
+    LocalPlayer.state:set('lwStoryScene', false, false)
     if not cut then TriggerServerEvent('lw_bridge:story:done', scene.run_id, scene.seq) end
 end
 

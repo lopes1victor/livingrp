@@ -56,6 +56,7 @@ files {
     'modules/places/config.lua', -- residência, palácio e postos (client/places.lua)
     'modules/places/home.lua',
     'modules/places/materialize.lua',
+    'modules/places/rules.lua',
     'html/index.html',
     'html/style.css',
     'html/tax_estimate.js',

@@ -16,8 +16,10 @@ local function v4(x, y, z, h) return { x = x, y = y, z = z, h = h or 0.0 } end
 -- Residências oficiais
 ---------------------------------------------------------------------------
 -- door  = onde o governador aparece (na porta, de frente para ela); inside = dentro da casa.
--- posts = postos fixos dos seguranças. `slot` liga ao gov_staff.slot do motor (papel
---         seguranca_residencia): 1 portão, 2 porta, 3 e 4 jardim.
+-- posts = postos fixos dos seguranças, em dados: acrescentar um posto é acrescentar uma linha (e um
+--         segurança no seed do motor, com o mesmo slot). `slot` liga ao gov_staff.slot do motor (papel
+--         seguranca_residencia, 1 a 9); `name` é o posto devolvido por GET /v1/bridge/residence.
+--         patrol = pontos da ronda (o segurança anda entre eles e para um instante em cada).
 -- police = viatura da PM parada na porta, com 2 policiais.
 M.RESIDENCES = {
     michael = {
@@ -25,20 +27,29 @@ M.RESIDENCES = {
         label = 'Casa do Michael (Rockford Hills)',
         min_build = 0,
         interior_id = 166657, -- ref
-        door = v4(-816.72, 179.10, 72.15, 270.0), -- est (porta da frente, lado oeste)
+        door = v4(-818.2, 178.6, 72.2, 290.0), -- est (alpendre, fora da folha da porta; a dobradiça fica em -816.72, 179.10)
         inside = v4(-802.31, 175.06, 72.84, 110.0), -- ref (sala; comentário do bob74_ipl)
         posts = {
-            { slot = 1, name = 'portao', label = 'Portão', pos = v4(-844.5, 157.5, 66.0, 20.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
-            { slot = 2, name = 'porta', label = 'Porta', pos = v4(-818.4, 176.6, 72.2, 280.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
-            { slot = 3, name = 'jardim_1', label = 'Jardim (frente)', pos = v4(-808.0, 190.5, 72.5, 200.0), scenario = 'WORLD_HUMAN_GUARD_PATROL' }, -- est
-            { slot = 4, name = 'jardim_2', label = 'Jardim (fundos)', pos = v4(-795.5, 168.0, 72.5, 90.0), scenario = 'WORLD_HUMAN_GUARD_PATROL' }, -- est
+            -- portão (pivô em -844.05, 155.96): dentro, ao lado da pista que o comboio usa, nunca no vão
+            { slot = 1, name = 'portao_1', label = 'Portão (esquerda)', pos = v4(-842.7, 162.2, 66.0, 165.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 2, name = 'portao_2', label = 'Portão (direita)', pos = v4(-837.7, 156.0, 66.0, 90.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 3, name = 'porta_1', label = 'Porta (norte)', pos = v4(-818.3, 175.4, 72.2, 285.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 4, name = 'porta_2', label = 'Porta (sul)', pos = v4(-817.8, 181.8, 72.2, 285.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 5, name = 'jardim', label = 'Jardim da frente', pos = v4(-822.5, 170.0, 72.2, 0.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est
+                patrol = { v4(-822.5, 170.0, 72.2), v4(-826.0, 162.0, 71.6) } },
+            { slot = 6, name = 'fundos', label = 'Fundos (piscina)', pos = v4(-790.0, 181.0, 72.4, 270.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est
+                patrol = { v4(-790.0, 181.0, 72.4), v4(-788.5, 170.0, 72.4) } },
+            -- a garagem fica a leste-nordeste da porta (-811.65, 187.49): o posto fica na saída, fora dela
+            { slot = 7, name = 'garagem', label = 'Garagem', pos = v4(-815.0, 190.0, 72.3, 150.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 8, name = 'lateral', label = 'Lateral da casa', pos = v4(-812.0, 166.5, 72.3, 10.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est
+                patrol = { v4(-812.0, 166.5, 72.3), v4(-803.0, 163.0, 72.4) } },
         },
         police = {
             car = v4(-823.5, 181.5, 71.9, 20.0), -- est
             model = 'police',
             officers = {
                 { pos = v4(-825.8, 180.2, 72.0, 110.0), scenario = 'WORLD_HUMAN_COP_IDLES' }, -- est
-                { pos = v4(-821.4, 183.2, 72.0, 200.0), scenario = 'WORLD_HUMAN_STAND_IMPATIENT' }, -- est
+                { pos = v4(-821.4, 183.2, 72.0, 200.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
             },
         },
     },
@@ -49,18 +60,26 @@ M.RESIDENCES = {
         interior_id = 302593, -- ref
         door = v4(-1630.43, 470.85, 128.0, 180.0), -- ref (ponto de referência da mansão do bob74_ipl)
         inside = v4(-1630.43, 470.85, 128.0, 180.0), -- ref
+        -- Tudo abaixo é est e SÓ vale com o build 3717 (decisão do dono do servidor); calibrar com /lwpos.
         posts = {
-            { slot = 1, name = 'portao', label = 'Portão', pos = v4(-1598.0, 505.0, 117.0, 135.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
-            { slot = 2, name = 'porta', label = 'Porta', pos = v4(-1633.5, 466.0, 128.0, 0.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
-            { slot = 3, name = 'jardim_1', label = 'Jardim (frente)', pos = v4(-1618.0, 478.0, 127.5, 270.0), scenario = 'WORLD_HUMAN_GUARD_PATROL' }, -- est
-            { slot = 4, name = 'jardim_2', label = 'Jardim (fundos)', pos = v4(-1642.0, 489.0, 127.5, 90.0), scenario = 'WORLD_HUMAN_GUARD_PATROL' }, -- est
+            { slot = 1, name = 'portao_1', label = 'Portão (esquerda)', pos = v4(-1598.0, 505.0, 117.0, 135.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 2, name = 'portao_2', label = 'Portão (direita)', pos = v4(-1593.5, 499.5, 117.0, 135.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 3, name = 'porta_1', label = 'Porta (esquerda)', pos = v4(-1633.5, 466.0, 128.0, 0.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 4, name = 'porta_2', label = 'Porta (direita)', pos = v4(-1627.0, 466.0, 128.0, 0.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 5, name = 'jardim', label = 'Jardim da frente', pos = v4(-1618.0, 478.0, 127.5, 270.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est
+                patrol = { v4(-1618.0, 478.0, 127.5), v4(-1612.0, 486.0, 127.5) } },
+            { slot = 6, name = 'fundos', label = 'Fundos', pos = v4(-1642.0, 489.0, 127.5, 90.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est
+                patrol = { v4(-1642.0, 489.0, 127.5), v4(-1646.0, 497.0, 127.5) } },
+            { slot = 7, name = 'garagem', label = 'Garagem', pos = v4(-1650.0, 462.0, 127.5, 90.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
+            { slot = 8, name = 'lateral', label = 'Lateral', pos = v4(-1615.0, 455.0, 127.5, 0.0), scenario = 'WORLD_HUMAN_GUARD_STAND', -- est
+                patrol = { v4(-1615.0, 455.0, 127.5), v4(-1608.0, 448.0, 127.5) } },
         },
         police = {
             car = v4(-1624.0, 455.0, 127.0, 0.0), -- est
             model = 'police',
             officers = {
                 { pos = v4(-1626.2, 453.4, 127.2, 270.0), scenario = 'WORLD_HUMAN_COP_IDLES' }, -- est
-                { pos = v4(-1621.8, 457.0, 127.2, 90.0), scenario = 'WORLD_HUMAN_STAND_IMPATIENT' }, -- est
+                { pos = v4(-1621.8, 457.0, 127.2, 90.0), scenario = 'WORLD_HUMAN_GUARD_STAND' }, -- est
             },
         },
     },
@@ -99,16 +118,14 @@ end
 ---------------------------------------------------------------------------
 -- Palácio: fachada (entrada) e gabinete (escritório executivo)
 ---------------------------------------------------------------------------
+-- Uma fachada só: a prefeitura de Rockford Hills. A coordenada é a mesma do lugar `palacio` do motor
+-- (engine/src/domain/government/palace.ts; um teste confere que as duas batem) e do fim do prólogo. A delegacia
+-- de Davis NÃO serve de palácio (não é tribunal) e foi removida.
 M.FACADES = {
     rockford = {
         key = 'rockford',
         label = 'Palácio do Governo (Prefeitura de Rockford Hills)',
         pos = v4(-544.9, -204.4, 38.2, 210.0), -- est (degraus da prefeitura; perto do spawn padrão do qbx_core)
-    },
-    davis = {
-        key = 'davis',
-        label = 'Palácio do Governo (Tribunal de Davis)',
-        pos = v4(360.9, -1584.7, 29.3, 320.0), -- est (aproximação: delegacia de Davis; sem interior vanilla)
     },
 }
 M.FALLBACK_FACADE = 'rockford'
@@ -122,11 +139,13 @@ M.OFFICES = {
         export = 'GetFinanceOffice1Object',
         theme = 'classical',
         entry = v4(-141.20, -620.91, 168.82, 270.0), -- ref (comentário do bob74_ipl)
-        desk = v4(-139.1, -631.4, 168.82, 90.0), -- est
-        reception = v4(-143.6, -623.2, 168.82, 270.0), -- est
+        -- Mesa, recepção e assessor pelo eixo entrada -> cofre do bob74_ipl (Safe.Position -124.25, -641.30):
+        -- a mesa do governador fica na sala do cofre; a recepção, perto da entrada.
+        desk = v4(-126.2, -639.0, 168.82, 40.0), -- est
+        reception = v4(-140.5, -624.9, 168.82, 10.0), -- est
         staff = {
-            { name = 'recepcionista', label = 'Recepcionista', model = 'a_f_y_business_02', pos = v4(-143.6, -623.2, 168.82, 270.0), scenario = 'WORLD_HUMAN_CLIPBOARD' }, -- est
-            { name = 'assessor', label = 'Assessor', model = 'a_m_m_business_01', pos = v4(-141.0, -628.4, 168.82, 0.0), scenario = 'WORLD_HUMAN_STAND_MOBILE' }, -- est
+            { name = 'recepcionista', label = 'Recepcionista', model = 'a_f_y_business_02', pos = v4(-140.5, -624.9, 168.82, 10.0), scenario = 'WORLD_HUMAN_CLIPBOARD' }, -- est
+            { name = 'assessor', label = 'Assessor', model = 'a_m_m_business_01', pos = v4(-127.7, -632.5, 168.82, 193.0), scenario = 'WORLD_HUMAN_STAND_MOBILE' }, -- est
         },
     },
     maze = {
@@ -135,11 +154,12 @@ M.OFFICES = {
         export = 'GetFinanceOffice2Object',
         theme = 'conservative',
         entry = v4(-75.85, -826.99, 243.39, 70.0), -- ref (comentário do bob74_ipl)
-        desk = v4(-78.5, -811.9, 243.39, 160.0), -- est
-        reception = v4(-72.8, -824.0, 243.39, 70.0), -- est
+        -- Pelo eixo entrada -> cofre (Safe.Position -82.59, -801.0), como no Arcadius.
+        desk = v4(-81.8, -803.9, 243.39, 195.0), -- est
+        reception = v4(-74.8, -823.1, 243.39, 165.0), -- est
         staff = {
-            { name = 'recepcionista', label = 'Recepcionista', model = 'a_f_y_business_02', pos = v4(-72.8, -824.0, 243.39, 70.0), scenario = 'WORLD_HUMAN_CLIPBOARD' }, -- est
-            { name = 'assessor', label = 'Assessor', model = 'a_m_m_business_01', pos = v4(-77.0, -815.5, 243.39, 160.0), scenario = 'WORLD_HUMAN_STAND_MOBILE' }, -- est
+            { name = 'recepcionista', label = 'Recepcionista', model = 'a_f_y_business_02', pos = v4(-74.8, -823.1, 243.39, 165.0), scenario = 'WORLD_HUMAN_CLIPBOARD' }, -- est
+            { name = 'assessor', label = 'Assessor', model = 'a_m_m_business_01', pos = v4(-83.2, -810.5, 243.39, 348.0), scenario = 'WORLD_HUMAN_STAND_MOBILE' }, -- est
         },
     },
 }
@@ -160,7 +180,7 @@ function M.pick_office(wanted) return pick(M.OFFICES, M.FALLBACK_OFFICE, wanted)
 ---Seguranças da residência por slot, para ligar a lista do motor (guards: { slot, citizen_id, name }) aos postos.
 ---@param residence table uma entrada de M.RESIDENCES
 ---@param guards table[]? lista do motor; nil/vazia = postos sem identidade (seguranças anônimos)
----@return table[] posts { id, slot, name, label, pos, scenario, citizen_id?, display_name? }
+---@return table[] posts { id, slot, name, label, pos, scenario, patrol?, citizen_id?, display_name? }
 function M.assign_posts(residence, guards)
     local by_slot = {}
     for _, g in ipairs(guards or {}) do
@@ -172,7 +192,7 @@ function M.assign_posts(residence, guards)
         local g = by_slot[p.slot]
         out[#out + 1] = {
             id = ('%s:%s'):format(residence.key, p.name),
-            slot = p.slot, name = p.name, label = p.label, pos = p.pos, scenario = p.scenario,
+            slot = p.slot, name = p.name, label = p.label, pos = p.pos, scenario = p.scenario, patrol = p.patrol,
             citizen_id = g and g.citizen_id or nil,
             display_name = g and g.name or nil,
         }

@@ -5,13 +5,13 @@ import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../p
 import { GOVERNOR_OFFICE } from './staff.js';
 
 /**
- * Residência oficial do governador: seguranças de posto fixo (portão, porta e jardim).
+ * Residência oficial do governador: seguranças de posto fixo (portão, porta, jardim, fundos, garagem e lateral).
  *
  * Quem fica nos postos NÃO é a equipe da escolta: os seguranças do comboio (`gov_staff.role =
  * 'seguranca'`, staff.ts) ficam com a escolta (escort.ts), e estes têm o papel próprio
  * `seguranca_residencia` (migração 0055). O comboio só escolhe `role = 'seguranca'`, então os dois
  * grupos nunca se misturam: ninguém da residência vira motorista de comboio e ninguém da escolta
- * fica parado num posto. O slot (1 a 4) é o posto: a ponte (lw_bridge, módulo de locais do governo)
+ * fica parado num posto. O slot (1 a 8) é o posto: a ponte (lw_bridge, módulo de locais do governo)
  * liga o slot ao posto fixo da residência e materializa o ped perto do governador.
  *
  * Idempotente como o seed da equipe: UUIDs fixos e ON CONFLICT DO NOTHING; rodar de novo não duplica
@@ -26,25 +26,16 @@ export const RESIDENCE_PLACE_ID = '30000000-0000-4000-8000-000000000021';
 /** Ped dos seguranças da residência (já liberado na ponte, junto do segurança da escolta). */
 export const RESIDENCE_GUARD_PED_MODEL = 's_m_m_highsec_01';
 
-export const RESIDENCE_GUARD_IDS = {
-  gate: '10000000-0000-4000-8000-000000000021',
-  door: '10000000-0000-4000-8000-000000000022',
-  garden1: '10000000-0000-4000-8000-000000000023',
-  garden2: '10000000-0000-4000-8000-000000000024',
-} as const;
-
-const OCCUPATION_IDS: Record<keyof typeof RESIDENCE_GUARD_IDS, string> = {
-  gate: '50000000-0000-4000-8000-000000000021',
-  door: '50000000-0000-4000-8000-000000000022',
-  garden1: '50000000-0000-4000-8000-000000000023',
-  garden2: '50000000-0000-4000-8000-000000000024',
-};
-
-/** Nomes dos postos (iguais aos do módulo Lua `modules.places.config`: o slot é a ligação). */
-export type ResidencePost = 'portao' | 'porta' | 'jardim_1' | 'jardim_2';
+/**
+ * Os postos da residência (slot 1 a 8; o esquema aceita até 9). O slot liga o segurança ao posto da
+ * ponte (`modules/places/config.lua`, que descreve as coordenadas): portão (2), porta (2), jardim,
+ * fundos, garagem e lateral. Mais postos = acrescentar uma linha aqui e uma linha na ponte (e rodar o
+ * seed: o que já existe não muda).
+ */
+export type ResidencePost = 'portao_1' | 'portao_2' | 'porta_1' | 'porta_2' | 'jardim' | 'fundos' | 'garagem' | 'lateral';
 
 interface ResidenceGuardSeed {
-  key: keyof typeof RESIDENCE_GUARD_IDS;
+  key: string;
   id: string;
   first_name: string;
   last_name: string;
@@ -61,48 +52,31 @@ const SCHEDULE: WeeklySchedule = {
   ],
 };
 
-export const RESIDENCE_GUARDS: readonly ResidenceGuardSeed[] = [
-  {
-    key: 'gate',
-    id: RESIDENCE_GUARD_IDS.gate,
-    first_name: 'Marcos',
-    last_name: 'Teixeira',
-    birth_date: '1985-02-14',
-    traits: { tags: ['segurança', 'posto do portão', 'residência oficial'], values: ['disciplina'] },
-    slot: 1,
-    post: 'portao',
-  },
-  {
-    key: 'door',
-    id: RESIDENCE_GUARD_IDS.door,
-    first_name: 'Rafael',
-    last_name: 'Bittencourt',
-    birth_date: '1988-08-30',
-    traits: { tags: ['segurança', 'posto da porta', 'residência oficial'], values: ['lealdade'] },
-    slot: 2,
-    post: 'porta',
-  },
-  {
-    key: 'garden1',
-    id: RESIDENCE_GUARD_IDS.garden1,
-    first_name: 'Caio',
-    last_name: 'Furtado',
-    birth_date: '1992-04-05',
-    traits: { tags: ['segurança', 'ronda do jardim', 'residência oficial'], values: ['atenção'] },
-    slot: 3,
-    post: 'jardim_1',
-  },
-  {
-    key: 'garden2',
-    id: RESIDENCE_GUARD_IDS.garden2,
-    first_name: 'Anderson',
-    last_name: 'Pacheco',
-    birth_date: '1990-12-19',
-    traits: { tags: ['segurança', 'ronda do jardim', 'residência oficial'], values: ['disciplina'] },
-    slot: 4,
-    post: 'jardim_2',
-  },
+const guardId = (i: number): string => `10000000-0000-4000-8000-0000000000${21 + i}`;
+const occupationId = (i: number): string => `50000000-0000-4000-8000-0000000000${21 + i}`;
+
+const GUARD_DEFS: ReadonlyArray<{ post: ResidencePost; label: string; first: string; last: string; born: string; value: string }> = [
+  { post: 'portao_1', label: 'posto do portão', first: 'Marcos', last: 'Teixeira', born: '1985-02-14', value: 'disciplina' },
+  { post: 'portao_2', label: 'posto do portão', first: 'Vinícius', last: 'Albuquerque', born: '1991-07-21', value: 'atenção' },
+  { post: 'porta_1', label: 'posto da porta', first: 'Rafael', last: 'Bittencourt', born: '1988-08-30', value: 'lealdade' },
+  { post: 'porta_2', label: 'posto da porta', first: 'Gustavo', last: 'Menezes', born: '1986-11-09', value: 'disciplina' },
+  { post: 'jardim', label: 'ronda do jardim', first: 'Caio', last: 'Furtado', born: '1992-04-05', value: 'atenção' },
+  { post: 'fundos', label: 'ronda dos fundos', first: 'Anderson', last: 'Pacheco', born: '1990-12-19', value: 'disciplina' },
+  { post: 'garagem', label: 'posto da garagem', first: 'Leandro', last: 'Cavalcante', born: '1989-03-27', value: 'lealdade' },
+  { post: 'lateral', label: 'ronda da lateral', first: 'Fábio', last: 'Nogueira', born: '1993-09-15', value: 'atenção' },
 ];
+
+/** Seguranças da residência com UUID fixo (…0021 a …0028); os postos vêm na ordem de GUARD_DEFS (slot 1 a 8). */
+export const RESIDENCE_GUARDS: readonly ResidenceGuardSeed[] = GUARD_DEFS.map((g, i) => ({
+  key: g.post,
+  id: guardId(i),
+  first_name: g.first,
+  last_name: g.last,
+  birth_date: g.born,
+  traits: { tags: ['segurança', g.label, 'residência oficial'], values: [g.value] },
+  slot: i + 1,
+  post: g.post,
+}));
 
 /**
  * Onde a residência fica no motor (posição lógica dos seguranças). É a casa do Michael, o padrão do
@@ -128,6 +102,7 @@ function validateSeed(): void {
   weeklyScheduleSchema.parse(SCHEDULE);
   const slots = new Set(RESIDENCE_GUARDS.map((g) => g.slot));
   if (slots.size !== RESIDENCE_GUARDS.length) throw new Error('residência: slots repetidos');
+  if (RESIDENCE_GUARDS.some((g) => g.slot < 1 || g.slot > 9)) throw new Error('residência: slot fora de 1 a 9 (gov_staff)');
 }
 
 export async function seedResidenceGuards(pool: Pool): Promise<ResidenceSeedReport> {
@@ -162,7 +137,7 @@ export async function seedResidenceGuards(pool: Pool): Promise<ResidenceSeedRepo
         `INSERT INTO occupations (id, citizen_id, title, employment_type, available_for_hire, salary_cents, pay_period, schedule, valid_from, caused_by)
          VALUES ($1, $2, 'Segurança da residência oficial', 'employee', false, 0, 'weekly', $3::jsonb, $4, $5)
          ON CONFLICT (id) DO NOTHING`,
-        [OCCUPATION_IDS[g.key], g.id, JSON.stringify(SCHEDULE), vt, RESIDENCE_CAUSE],
+        [occupationId(RESIDENCE_GUARDS.indexOf(g)), g.id, JSON.stringify(SCHEDULE), vt, RESIDENCE_CAUSE],
       );
       report.inserted.occupations += o.rowCount ?? 0;
       const st = await client.query(
@@ -210,4 +185,27 @@ export async function isSittingGovernor(db: Pick<PoolClient, 'query'>, qboxCitiz
     [GOVERNOR_OFFICE, qboxCitizenid],
   );
   return rows.length > 0;
+}
+
+/**
+ * O governador está numa história em curso (ou a história de abertura ainda vai começar para ele)? Então a
+ * ponte NÃO o leva para casa nem grava a "primeira vez" (`lw_home_set`): o prólogo "A Posse" posiciona o
+ * personagem e termina com a entrada no gabinete; a residência vale a partir do login seguinte.
+ * Verdadeiro com uma `story_runs` ativa, ou com o prólogo ligado e a história ainda sem corrida e sem a flag
+ * `prologo_concluido` (o primeiro login, antes de o motor abrir a corrida).
+ */
+export async function homeSpawnHold(db: Pick<PoolClient, 'query'>, qboxCitizenid: string, prologueEnabled: boolean): Promise<boolean> {
+  const { rows } = await db.query<{ id: string; active: boolean; any_run: boolean; done: boolean }>(
+    `SELECT c.id,
+            EXISTS (SELECT 1 FROM story_runs r WHERE r.citizen_id = c.id AND r.status = 'active') AS active,
+            EXISTS (SELECT 1 FROM story_runs r WHERE r.citizen_id = c.id AND r.story = 'prologo') AS any_run,
+            COALESCE((SELECT f.value = 'true'::jsonb FROM story_flags f WHERE f.citizen_id = c.id AND f.key = 'prologo_concluido'
+                       ORDER BY f.id DESC LIMIT 1), false) AS done
+       FROM citizens c WHERE c.qbox_citizenid = $1 LIMIT 1`,
+    [qboxCitizenid],
+  );
+  const r = rows[0];
+  if (!r) return false;
+  if (r.active) return true;
+  return prologueEnabled && !r.any_run && !r.done;
 }

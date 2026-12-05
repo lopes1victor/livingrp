@@ -2,18 +2,17 @@
 -- forçados por convar (teste sem motor). Lógica pura.
 local M = {}
 
-M.POSTS = { portao = true, porta = true, jardim_1 = true, jardim_2 = true }
 M.CACHE_MS = 30000
 M.HTTP_TIMEOUT_MS = 5000
 
 ---Valida o corpo do motor. Qualquer coisa fora do formato = não é governador (conservador).
 ---@param status integer
 ---@param body any
----@return table state { ok, governor, guards = { { slot, citizen_id, name } } }
+---@return table state { ok, governor, home_spawn_hold, guards = { { slot, citizen_id, name } } }
 function M.parse(status, body)
-    local none = { ok = false, governor = false, guards = {} }
+    local none = { ok = false, governor = false, home_spawn_hold = false, guards = {} }
     if status ~= 200 or type(body) ~= 'table' or type(body.governor) ~= 'boolean' then return none end
-    local out = { ok = true, governor = body.governor, guards = {} }
+    local out = { ok = true, governor = body.governor, home_spawn_hold = body.home_spawn_hold == true, guards = {} }
     if not body.governor or type(body.guards) ~= 'table' then return out end
     local seen = {}
     for _, g in ipairs(body.guards) do

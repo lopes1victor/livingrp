@@ -3,6 +3,7 @@
 local Config = require 'modules.places.config'
 local Home = require 'modules.places.home'
 local Materializer = require 'modules.places.materialize'
+local Rules = require 'modules.places.rules'
 
 describe('residência: escolha pelo build', function()
     it('auto: Richman Villa a partir do build 3717; abaixo, a casa do Michael', function()
@@ -26,13 +27,13 @@ describe('residência: escolha pelo build', function()
         assert.are.same({ 'richman', 'unknown' }, { Config.pick_residence(3717, 'palacete') })
     end)
 
-    it('cada residência tem 4 postos (portão, porta, 2 jardins), viatura e 2 policiais', function()
+    it('cada residência tem 8 postos (2 portão, 2 porta, jardim, fundos, garagem, lateral), viatura e 2 policiais', function()
         for key, r in pairs(Config.RESIDENCES) do
             assert.are.equal(key, r.key)
             local names, slots = {}, {}
             for _, p in ipairs(r.posts) do names[#names + 1] = p.name; slots[#slots + 1] = p.slot end
-            assert.are.same({ 'portao', 'porta', 'jardim_1', 'jardim_2' }, names)
-            assert.are.same({ 1, 2, 3, 4 }, slots)
+            assert.are.same({ 'portao_1', 'portao_2', 'porta_1', 'porta_2', 'jardim', 'fundos', 'garagem', 'lateral' }, names)
+            assert.are.same({ 1, 2, 3, 4, 5, 6, 7, 8 }, slots)
             assert.are.equal('police', r.police.model)
             assert.are.equal(2, #r.police.officers)
             assert.is_number(r.door.x)
@@ -46,9 +47,9 @@ describe('residência: escolha pelo build', function()
 end)
 
 describe('palácio: fachada e gabinete', function()
-    it('fachada: Rockford Hills por padrão, Davis se pedido, desconhecida cai no padrão', function()
+    it('fachada: só Rockford Hills (a opção Davis saiu); qualquer pedido cai nela', function()
         assert.are.equal('rockford', select(2, Config.pick_facade(nil)))
-        assert.are.equal('davis', select(2, Config.pick_facade('davis')))
+        assert.are.equal('rockford', select(2, Config.pick_facade('davis')))
         assert.are.equal('rockford', select(2, Config.pick_facade('xyz')))
     end)
 
@@ -78,8 +79,8 @@ describe('postos: ligação com os seguranças do motor', function()
             { citizen_id = 'c-porta', slot = 2, name = 'Rafael Bittencourt' },
             { citizen_id = 'c-portao', slot = 1, name = 'Marcos Teixeira' },
         })
-        assert.are.equal(4, #posts)
-        assert.are.equal('michael:portao', posts[1].id)
+        assert.are.equal(8, #posts)
+        assert.are.equal('michael:portao_1', posts[1].id)
         assert.are.equal('c-portao', posts[1].citizen_id)
         assert.are.equal('Rafael Bittencourt', posts[2].display_name)
         assert.is_nil(posts[3].citizen_id) -- sem gente no slot: segurança anônimo no posto
@@ -88,7 +89,7 @@ describe('postos: ligação com os seguranças do motor', function()
     it('sem lista do motor, os postos existem do mesmo jeito (anônimos)', function()
         for _, g in ipairs({ nil, {} }) do
             local posts = Config.assign_posts(r, g)
-            assert.are.equal(4, #posts)
+            assert.are.equal(8, #posts)
             assert.is_nil(posts[1].citizen_id)
         end
     end)
@@ -220,7 +221,7 @@ describe('resposta do motor para a residência', function()
     end)
 
     it('não governador, erro e corpo torto: nunca governador e sem seguranças', function()
-        assert.are.same({ ok = true, governor = false, guards = {} }, Remote.parse(200, { governor = false, guards = { { slot = 1, citizen_id = 'x' } } }))
+        assert.are.same({ ok = true, governor = false, home_spawn_hold = false, guards = {} }, Remote.parse(200, { governor = false, guards = { { slot = 1, citizen_id = 'x' } } }))
         for _, args in ipairs({ { 404 }, { 401 }, { 0 }, { 500, { governor = true } }, { 200, 'x' }, { 200, { governor = 'true' } } }) do
             local s = Remote.parse(args[1], args[2])
             assert.is_false(s.governor)
@@ -245,5 +246,39 @@ describe('resposta do motor para a residência', function()
         assert.is_false(Remote.forced('', 'QBX1'))
         assert.is_false(Remote.forced(nil, 'QBX1'))
         assert.is_false(Remote.forced('QBX1', nil))
+    end)
+end)
+
+describe('regras do cliente dos locais', function()
+    it('sai do palácio por outro caminho: só desfaz se estava dentro e passou do limite', function()
+        assert.is_false(Rules.left_palace(false, 500))
+        assert.is_false(Rules.left_palace(true, 10))
+        assert.is_false(Rules.left_palace(true, nil))
+        assert.is_true(Rules.left_palace(true, 61))
+        assert.is_true(Rules.left_palace(true, 30, 20))
+    end)
+
+    it('ronda volta ao primeiro ponto', function()
+        assert.are.equal(2, Rules.patrol_next(1, 3))
+        assert.are.equal(1, Rules.patrol_next(3, 3))
+        assert.are.equal(1, Rules.patrol_next(1, 1))
+    end)
+
+    it('TextUI: só esconde o que mostrou e não repete o show', function()
+        local t = Rules.text_ui()
+        assert.is_nil(t:want(nil)) -- nada mostrado: não esconde (não apaga o objetivo do prólogo)
+        assert.are.same({ 'show', '[E] x' }, { t:want('[E] x') })
+        assert.is_nil(t:want('[E] x'))
+        assert.are.equal('hide', (t:want(nil)))
+        assert.is_false(t:release())
+    end)
+
+    it('motor fora do ar mantém o último estado bom', function()
+        local good = { ok = true, governor = true, guards = { { slot = 1 } } }
+        assert.are.equal(good, Rules.keep_last_good(good, { ok = false, governor = false, guards = {} }))
+        local novo = { ok = true, governor = false, guards = {} }
+        assert.are.equal(novo, Rules.keep_last_good(good, novo))
+        local fail = { ok = false, governor = false, guards = {} }
+        assert.are.equal(fail, Rules.keep_last_good(nil, fail))
     end)
 end)

@@ -9,7 +9,9 @@
 --     `hard_m` (longe demais para ser percebido);
 --   * `despawn_m` > `spawn_m`: a histerese evita criar e apagar na fronteira;
 --   * no máximo `max_spawn_per_step` criações por passo (não pesa um frame);
---   * posto cuja entidade morreu/sumiu só volta depois de `respawn_s` (ninguém renasce na cara do jogador).
+--   * posto cuja entidade morreu/sumiu só volta depois de `respawn_s` (ninguém renasce na cara do jogador);
+--   * corpo (`dead`) fica onde caiu e só é apagado pelas mesmas regras de apagar (longe e escondido, tela
+--     apagada ou além de `hard_m`); enquanto o corpo existe, o posto não cria outro segurança.
 local M = {}
 
 M.DEFAULTS = {
@@ -36,7 +38,8 @@ local function dist(a, b)
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 end
 
----@param s table { now_ms, pos?, faded?, posts = { { id, pos, present, hidden = fun(): boolean } } }
+---@param s table { now_ms, pos?, faded?, posts = { { id, pos, present, dead?, hidden = fun(): boolean } } }
+---  present = a entidade existe; dead = existe, mas morta (corpo).
 ---  pos nil = governador ausente (morto, sem personagem): nada nasce e o que existe é apagado quando escondido.
 ---@return table[] ações { 'spawn'|'despawn', post_id }
 function Materializer:step(s)
@@ -45,13 +48,18 @@ function Materializer:step(s)
     local spawned = 0
     for _, p in ipairs(s.posts) do
         -- Entidade que existia e sumiu (morreu, foi apagada por outro recurso): espera respawn_s.
+        -- Morreu agora: conta como perda (cooldown do respawn) sem apagar o corpo.
+        if p.present and p.dead and self.had[p.id] then
+            self.had[p.id] = nil
+            self.lost_at[p.id] = s.now_ms
+        end
         if self.had[p.id] and not p.present then
             self.had[p.id] = nil
             self.lost_at[p.id] = s.now_ms
         end
         local d = s.pos and dist(s.pos, p.pos) or nil
         if p.present then
-            self.had[p.id] = true
+            if not p.dead then self.had[p.id] = true end
             local gone = false
             if d and d > c.hard_m then
                 gone = true
@@ -61,6 +69,7 @@ function Materializer:step(s)
             if gone then
                 out[#out + 1] = { 'despawn', p.id }
                 self.had[p.id] = nil -- apagado por nós: não é perda (sem espera para voltar)
+                if p.dead then self.lost_at[p.id] = self.lost_at[p.id] or s.now_ms end
             end
         elseif d and d <= c.spawn_m and spawned < c.max_spawn_per_step then
             local lost = self.lost_at[p.id]

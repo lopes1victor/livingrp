@@ -628,6 +628,9 @@ export const sceneOpSchema = z.discriminatedUnion('op', [
     ahead_m: z.number().min(40).max(400).optional(),
     say: z.object({ name: sceneLine(64), text: bridgeText(300), tone: z.enum(SPEECH_TONES) }).optional(),
   }),
+  // Entra no gabinete do palácio (lw_bridge, locais do governo: fade, teleporte e equipe). Sem `lw_places_enabled`
+  // na ponte, a operação é ignorada.
+  z.object({ op: z.literal('enter_palace') }),
   // Densidade do ambiente (multiplicadores 0..1 por quadro) até a próxima ambient; 1 e 1 devolvem ao normal.
   // clear: apaga pedestres e carros comuns (não os da cena nem os dos NPCs) num raio.
   z.object({
