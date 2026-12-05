@@ -42,6 +42,11 @@ interface Candidate {
 }
 
 const DAY_MS = 86_400_000;
+/**
+ * Por quantos dias VIRTUAIS um compromisso fica fixado no contexto. Depois disso ele disputa espaço
+ * como qualquer memória (importância, recência, relevância) e sai sozinho conforme envelhece.
+ */
+export const COMMITMENT_PIN_DAYS = 7;
 /** Mesmo limite do CHECK memories_content_len (0011). */
 const MAX_MEMORY_CHARS = 500;
 
@@ -71,39 +76,11 @@ export class ContextAssembler {
       this.memories.active(this.cfg.candidateLimit),
       this.dialogue.recent(input.requester_citizen_id, this.cfg.dialogueLimit),
     ]);
-    const seen = new Set<string>();
-    const records = [...about, ...recent].filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)));
-
-    // Percepção: só o que é do NPC, com fonte e importância > 0. Defesa em profundidade:
-    // um leitor que devolvesse memória alheia não contamina o contexto.
-    const own = records.filter((r) => r.citizen_id === npcId && hasValidSource(r.source) && r.importance > 0);
-
-    const facts = own.filter((r) => r.kind === 'fact' && r.subject_ref === requesterRef);
+    const { candidates, facts } = rankMemories([...about, ...recent], { npcId, requesterRef, message: input.message.text, now: input.now_virtual });
     // Texto vindo do jogador (nome salvo, relação, memórias, diálogo) é dado: sem delimitadores.
     const knownAs = neutralize(factValue(facts, 'contact_name') ?? 'contato desconhecido');
     const relationRaw = factValue(facts, 'relation');
     const relationship = relationRaw ? neutralize(relationRaw) : undefined;
-
-    const msgTerms = terms(input.message.text);
-    const now = Date.parse(input.now_virtual);
-    const importantAboutRequester = new Set(
-      own
-        .filter((r) => r.subject_ref === requesterRef && r.importance >= 8 && r.kind !== 'fact')
-        .sort((a, b) => b.importance - a.importance)
-        .slice(0, 3)
-        .map((r) => r.id),
-    );
-    const pinnedFacts = new Set(facts.slice(0, 8).map((r) => r.id));
-    const candidates: Candidate[] = own.map((rec) => {
-      const pinned = pinnedFacts.has(rec.id) || rec.kind === 'commitment' || importantAboutRequester.has(rec.id);
-      const ageDays = Math.max(0, (now - Date.parse(rec.virtual_time)) / DAY_MS);
-      const recency = Math.exp(-ageDays / 7);
-      const relevance = overlap(msgTerms, terms(rec.content)) + (rec.subject_ref === requesterRef ? 0.5 : 0);
-      const score = 0.5 * (rec.importance / 10) + 0.3 * recency + 0.2 * Math.min(1, relevance);
-      return { rec, score, pinned, short: false };
-    });
-    // Fatos sobre OUTROS contatos não fixados disputam como qualquer memória.
-    candidates.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.score - a.score);
 
     const ctx: AgentContext = {
       npc: { citizen_id: npcId, display_name: self.display_name, persona: self.persona },
@@ -148,6 +125,85 @@ export class ContextAssembler {
     }
     return ctx;
   }
+}
+
+/**
+ * Ranking das memórias (ADR §4.2, §9.4): só as do próprio NPC, com fonte válida e importância > 0;
+ * fixadas primeiro (fatos sobre o solicitante, compromissos dos últimos COMMITMENT_PIN_DAYS dias e as
+ * 3 mais importantes sobre ele),
+ * depois por score (importância, recência e relevância para a mensagem). Puro.
+ */
+export function rankMemories(
+  records: readonly MemoryRecord[],
+  args: { npcId: string; requesterRef: string; message: string; now: string },
+): { candidates: Candidate[]; facts: MemoryRecord[] } {
+  const { npcId, requesterRef } = args;
+  const seen = new Set<string>();
+  const unique = records.filter((r) => (seen.has(r.id) ? false : (seen.add(r.id), true)));
+  // Percepção: só o que é do NPC, com fonte e importância > 0. Defesa em profundidade:
+  // um leitor que devolvesse memória alheia não contamina o contexto.
+  const own = unique.filter((r) => r.citizen_id === npcId && hasValidSource(r.source) && r.importance > 0);
+  const facts = own.filter((r) => r.kind === 'fact' && r.subject_ref === requesterRef);
+  const msgTerms = terms(args.message);
+  const now = Date.parse(args.now);
+  const importantAboutRequester = new Set(
+    own
+      .filter((r) => r.subject_ref === requesterRef && r.importance >= 8 && r.kind !== 'fact')
+      .sort((a, b) => b.importance - a.importance)
+      .slice(0, 3)
+      .map((r) => r.id),
+  );
+  const pinnedFacts = new Set(facts.slice(0, 8).map((r) => r.id));
+  const candidates: Candidate[] = own.map((rec) => {
+    const ageDays = Math.max(0, (now - Date.parse(rec.virtual_time)) / DAY_MS);
+    const pinned = pinnedFacts.has(rec.id) || (rec.kind === 'commitment' && ageDays <= COMMITMENT_PIN_DAYS) || importantAboutRequester.has(rec.id);
+    const recency = Math.exp(-ageDays / 7);
+    const relevance = overlap(msgTerms, terms(rec.content)) + (rec.subject_ref === requesterRef ? 0.5 : 0);
+    const score = 0.5 * (rec.importance / 10) + 0.3 * recency + 0.2 * Math.min(1, relevance);
+    return { rec, score, pinned, short: false };
+  });
+  // Fatos sobre OUTROS contatos não fixados disputam como qualquer memória.
+  candidates.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.score - a.score);
+  return { candidates, facts };
+}
+
+/** Orçamento das memórias quando entram sozinhas no contexto (motor: LW_AGENT_MEMORY_TOKENS). */
+export interface MemoryBudget {
+  maxTokens: number;
+  maxItems: number;
+}
+
+/**
+ * As memórias que entram no contexto, na ordem do ranking, até o orçamento: a que não cabe inteira
+ * entra pela versão curta (summary), se couber; senão fica de fora e a próxima tenta. Puro.
+ * Diferente do `assemble`, não disputa espaço com o diálogo (o motor lê o diálogo à parte).
+ */
+export function selectMemories(
+  records: readonly MemoryRecord[],
+  args: { npcId: string; requesterId: string; message: string; now: string; budget: MemoryBudget },
+): MemorySnippet[] {
+  const requesterRef = `citizen:${args.requesterId}`;
+  const { candidates } = rankMemories(records, { npcId: args.npcId, requesterRef, message: args.message, now: args.now });
+  const out: MemorySnippet[] = [];
+  let used = 0;
+  for (const c of candidates) {
+    if (out.length >= args.budget.maxItems) break;
+    const full = snippet(c, requesterRef);
+    const cost = estimateTokens(full.text) + 1;
+    if (used + cost <= args.budget.maxTokens) {
+      out.push(full);
+      used += cost;
+      continue;
+    }
+    if (!c.rec.summary) continue;
+    const short = snippet({ ...c, short: true }, requesterRef);
+    const shortCost = estimateTokens(short.text) + 1;
+    if (used + shortCost <= args.budget.maxTokens) {
+      out.push(short);
+      used += shortCost;
+    }
+  }
+  return out;
 }
 
 function factValue(facts: MemoryRecord[], predicate: string): string | undefined {

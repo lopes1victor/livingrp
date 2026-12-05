@@ -44,7 +44,13 @@ export interface PendingOfferSummary {
 }
 
 export interface AgentContext {
-  npc: { citizen_id: string; display_name: string; persona: PersonaCard };
+  npc: {
+    citizen_id: string;
+    display_name: string;
+    persona: PersonaCard;
+    /** Cargo ou ocupação da própria pessoa, em pt-BR ("secretária estadual de Infraestrutura"). */
+    role?: string;
+  };
   /** Instante virtual ISO-8601 (UTC). */
   now_virtual: string;
   self_state: {

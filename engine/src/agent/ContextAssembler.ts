@@ -1,7 +1,57 @@
-// ContextAssembler (ADR 0004 §4.2). Interface do C3; a implementação completa (memórias
-// com fonte, diálogo recente, corte por orçamento de tokens) é do C1 (migração 0007).
-import type { AgentContext, DialogueTurn, PendingOfferSummary } from '../domain/agent/context.js';
+// ContextAssembler (ADR 0004 §4.2). Interface do C3; a percepção completa (memórias com fonte,
+// ranking e orçamento) é a do domínio (domain/agent/perception), ligada aqui pelo PgMemoryRetriever.
+import type { AgentContext, DialogueTurn, MemorySnippet, PendingOfferSummary } from '../domain/agent/context.js';
+import { selectMemories, type MemoryBudget } from '../domain/agent/perception/ContextAssembler.js';
+import { PgMemoryRetriever } from '../domain/memory/repository.js';
 import type { PoolClient } from '../db.js';
+
+/** Memórias no contexto do turno: orçamento (LW_AGENT_MEMORY_TOKENS) e quantas ler antes de escolher. */
+export interface MemoryContextConfig extends MemoryBudget {
+  candidateLimit: number;
+}
+
+export const DEFAULT_MEMORY_CONTEXT: MemoryContextConfig = { maxTokens: 200, maxItems: 8, candidateLimit: 60 };
+
+/**
+ * Memórias do próprio NPC para o contexto (parser e compositor), já escolhidas pelo ranking da
+ * percepção e cortadas pelo orçamento. `excludeSource` tira as da própria conversa (o compositor
+ * não precisa ler de novo a mensagem e a decisão que ele vai descrever).
+ */
+/** Predicado do compromisso de pedido político sobre um projeto (politicalTurn.ts): `commitment_bill_<n>`. */
+export const COMMITMENT_BILL_RE = /^commitment_bill_(\d+)$/;
+
+export async function readMemorySnippets(
+  client: PoolClient,
+  args: { npcId: string; requesterId: string; message: string; now: string; cfg: MemoryContextConfig; excludeSource?: string },
+): Promise<MemorySnippet[]> {
+  if (args.cfg.maxTokens <= 0 || args.cfg.maxItems <= 0) return [];
+  const retriever = new PgMemoryRetriever(client, args.npcId);
+  const about = await retriever.aboutRequester(`citizen:${args.requesterId}`, 8);
+  const recent = await retriever.active(args.cfg.candidateLimit);
+  const records = [...about, ...recent].filter((r) => r.source !== args.excludeSource);
+  // Privacidade entre jogadores: o que a pessoa sabe de OUTRO jogador (conversa, pedido, promessa) não
+  // vai para a conversa com este. Fica o que é sobre quem fala, sobre NPCs, lugares e o mundo.
+  const others = [...new Set(records.flatMap((r) => (r.subject_ref?.startsWith('citizen:') && r.subject_ref !== `citizen:${args.requesterId}` ? [r.subject_ref.slice(8)] : [])))];
+  const players = others.length
+    ? new Set((await client.query<{ id: string }>(`SELECT id FROM citizens WHERE id = ANY($1::uuid[]) AND kind = 'player'`, [others])).rows.map((r) => `citizen:${r.id}`))
+    : new Set<string>();
+  const visible = players.size ? records.filter((r) => !r.subject_ref || !players.has(r.subject_ref)) : records;
+  // Compromisso ligado a um projeto (pedido político) acaba quando a votação dele fecha: sai do contexto.
+  const billOf = (r: (typeof records)[number]) => (r.kind === 'commitment' ? COMMITMENT_BILL_RE.exec(r.predicate ?? '')?.[1] : undefined);
+  const billNumbers = [...new Set(visible.flatMap((r) => billOf(r) ?? []))].map(Number);
+  const open = billNumbers.length
+    ? new Set(
+        (
+          await client.query<{ number: number }>(
+            `SELECT number FROM bills WHERE number = ANY($1::int[]) AND status = 'voting' AND voting_deadline_virtual > $2`,
+            [billNumbers, args.now],
+          )
+        ).rows.map((r) => String(r.number)),
+      )
+    : new Set<string>();
+  const current = billNumbers.length ? visible.filter((r) => billOf(r) === undefined || open.has(billOf(r)!)) : visible;
+  return selectMemories(current, { npcId: args.npcId, requesterId: args.requesterId, message: args.message, now: args.now, budget: args.cfg });
+}
 
 export interface AssembleInput {
   npc_citizen_id: string;
@@ -16,6 +66,8 @@ export interface AssembleInput {
   requester_relationship?: string;
   /** Proposta viva do NPC para este solicitante (a mais recente), lida pelo motor. */
   pending_offer?: PendingOfferSummary;
+  /** Cargo ou ocupação do NPC, em pt-BR (civic.ts). */
+  npc_role?: string;
 }
 
 /** Trocas recentes do par lidas para o contexto (mensagem do contato + resposta do NPC). */
@@ -87,6 +139,9 @@ export interface ContextAssembler {
  * a mensagem.
  */
 export class BasicContextAssembler implements ContextAssembler {
+  /** Sem `memory`, o contexto sai sem memórias (comportamento anterior, usado nos testes). */
+  constructor(private readonly memory?: MemoryContextConfig) {}
+
   async assemble(client: PoolClient, input: AssembleInput): Promise<AgentContext> {
     const { rows } = await client.query<{ first_name: string; last_name: string; tags: string[] | null }>(
       `SELECT first_name, last_name,
@@ -97,17 +152,27 @@ export class BasicContextAssembler implements ContextAssembler {
     );
     const npc = rows[0];
     if (!npc) throw new Error(`NPC ${input.npc_citizen_id} não encontrado`);
+    const memories = this.memory
+      ? await readMemorySnippets(client, {
+          npcId: input.npc_citizen_id,
+          requesterId: input.requester_citizen_id,
+          message: input.message_text,
+          now: input.now_virtual,
+          cfg: this.memory,
+        })
+      : [];
     return {
       npc: {
         citizen_id: input.npc_citizen_id,
         display_name: npc.first_name,
         persona: { summary: `${npc.first_name} ${npc.last_name}`.trim(), ...(npc.tags ? { traits: npc.tags } : {}) },
+        ...(input.npc_role ? { role: input.npc_role } : {}),
       },
       now_virtual: input.now_virtual,
       self_state: input.self_state,
       active_tasks: [],
       requester: { known_as: input.requester_label, ...(input.requester_relationship ? { relationship: input.requester_relationship } : {}) },
-      memories: [],
+      memories,
       recent_dialogue: await readRecentDialogue(client, input.npc_citizen_id, input.requester_citizen_id, input.now_virtual),
       ...(input.pending_offer ? { pending_offer: input.pending_offer } : {}),
       message: { text: input.message_text.slice(0, 500), received_at: input.received_at },

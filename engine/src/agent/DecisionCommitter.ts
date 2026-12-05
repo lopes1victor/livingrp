@@ -27,6 +27,8 @@ import { isRetryableTxError, withTransaction, type Pool, type PoolClient } from 
 import {
   DEFAULT_VALIDATOR_CONFIG,
   RuleBasedIntentParser,
+  politicalDecisionWords,
+  reasonWords,
   selectReply,
   safeLabel,
   splitMeta,
@@ -44,6 +46,8 @@ import {
   type ReplyMetricsSink,
   type ReplySpeaker,
   type ReplyTextComposer,
+  type PoliticalChoice,
+  type PoliticalChooser,
 } from '../domain/agent/index.js';
 import type { NpcSnapshot } from '../domain/agent/validate/types.js';
 import { publicRelationship } from '../domain/government/fame.js';
@@ -53,9 +57,17 @@ import { DEFAULT_REL_CONFIG, type RelConfig } from '../domain/relations/config.j
 import type { PoliticsPort } from '../domain/relations/politics.js';
 import { SocialActRules, type ProvocationHook } from '../domain/relations/SocialActRules.js';
 import { eventDelta } from '../domain/relations/math.js';
-import { writeEntry } from '../domain/relations/repository.js';
+import { readTone, writeEntry } from '../domain/relations/repository.js';
+import { NEUTRAL_TONE } from '../domain/agent/social/tone.js';
 import type { TaskEngine } from '../tasks/TaskEngine.js';
-import { BasicContextAssembler, type ContextAssembler } from './ContextAssembler.js';
+import { readCivic, regardOf, type CivicRead } from './civic.js';
+import { applyPoliticalEffects, choiceInput, messageRegard, withPoliticalStance } from './politicalTurn.js';
+import {
+  BasicContextAssembler,
+  DEFAULT_MEMORY_CONTEXT,
+  type ContextAssembler,
+  type MemoryContextConfig,
+} from './ContextAssembler.js';
 import { IntentResolver } from './IntentResolver.js';
 import { readReplyContext } from './ReplyContext.js';
 import type { TurnDelegate, TurnDelegation } from './delegation.js';
@@ -96,6 +108,16 @@ export interface AgentConfig {
    * `npc.say`; sem ela volta pelo SMS normal.
    */
   talkEnabled: boolean;
+  /**
+   * Governo ligado (LW_GOV_ENABLED): o turno lê o cargo público do NPC (civic.ts) para o contexto do
+   * parser e do compositor e para a regra do pedido político.
+   */
+  civic: boolean;
+  /**
+   * LW_AGENT_MEMORY_TOKENS: orçamento das memórias do NPC no contexto do parser e do compositor
+   * (ranking da percepção). 0 = sem memórias no contexto.
+   */
+  memoryTokens: number;
 }
 
 export const DEFAULT_AGENT_CONFIG: AgentConfig = {
@@ -105,6 +127,8 @@ export const DEFAULT_AGENT_CONFIG: AgentConfig = {
   turnTimeoutMs: 20_000,
   inboundMaxAgeS: 3600,
   talkEnabled: false,
+  civic: false,
+  memoryTokens: 0,
 };
 
 /** Resposta neutra quando o turno falha por erro de domínio (nada é decidido nem executado). */
@@ -201,6 +225,11 @@ export interface AgentDeps {
    * LW_LLM_REPLY_ENABLED e teto global. Ausente: a resposta é só o template, como antes.
    */
   replyComposer?: ReplyTextComposer | null;
+  /**
+   * Pedido político (governo ligado): a IA que escolhe a resposta dentro das opções válidas da regra
+   * (createPoliticalChooser, mesmo orçamento do parser). Ausente: o escore determinístico escolhe.
+   */
+  politicalChooser?: PoliticalChooser | null;
   /** reply_guard_rejections_total e reply_compose_total. */
   replyMetrics?: ReplyMetricsSink;
   /** Gatilho de provocação da agressão autônoma (ADR 0013 §4.2). Sem ele (agressão desligada), nada acontece. */
@@ -282,6 +311,10 @@ interface ReplyTarget {
   composed?: ComposedReplyRecord;
   /** Composição em andamento (instante do banco): reivindicação com expiração (composeClaimS). */
   composing_at?: string;
+  /** Cargo público da pessoa (governo ligado), lido uma vez no turno, para o compositor. */
+  persona_role?: string;
+  /** O que a pessoa lembrava ao ler a mensagem (o mesmo corte do contexto do parser), para o compositor. */
+  memories?: string[];
 }
 
 type InboundMsg = EventPayload<'phone.message.inbound'>;
@@ -297,7 +330,8 @@ type Routed =
   | { kind: 'done'; result: InboundOutcome }
   | { kind: 'turn'; msg: InboundMsg; npcId: string; ingestSeq: string; receivedAt: Date };
 
-type Prepared = Extract<Routed, { kind: 'turn' }> & { context: AgentContext };
+/** Contexto do parser e o cargo lido uma vez no turno (reaproveitado na decisão e na resposta). */
+type Prepared = Extract<Routed, { kind: 'turn' }> & { context: AgentContext; civic: CivicRead | null; requesterId: string };
 
 /** Texto do contato sem as frases meta (ADR 0013 §3.2); vazio se só havia pergunta meta. */
 function spokenText(text: string): string {
@@ -419,14 +453,16 @@ export class AgentService {
   private readonly resolver: IntentResolver;
   private readonly social: SocialActRules;
   private readonly relCfg: RelConfig;
+  private readonly memoryCfg: MemoryContextConfig | null;
 
   constructor(private readonly deps: AgentDeps) {
     // Com o worker de turno, o parse roda fora de qualquer transação: o adaptador LLM é aceito
     // (construído por createIntentParser, que exige o teto global, e sempre sob o orçamento).
     this.rules = deps.rulesParser ?? new RuleBasedIntentParser();
     this.parser = deps.parser ?? this.rules;
-    this.assembler = deps.assembler ?? new BasicContextAssembler();
     this.cfg = { ...DEFAULT_AGENT_CONFIG, ...deps.config };
+    this.memoryCfg = this.cfg.memoryTokens > 0 ? { ...DEFAULT_MEMORY_CONTEXT, maxTokens: this.cfg.memoryTokens } : null;
+    this.assembler = deps.assembler ?? new BasicContextAssembler(this.memoryCfg ?? undefined);
     this.resolver = new IntentResolver({ positionMaxAgeS: this.cfg.positionMaxAgeS });
     this.relCfg = deps.relations ?? DEFAULT_REL_CONFIG;
     this.social = new SocialActRules(this.relCfg, deps.provocation, deps.politics);
@@ -478,8 +514,16 @@ export class AgentService {
       if (isTransientError(err)) throw err;
       return this.fail(eventId, prep.msg, prep.npcId, err);
     }
+    // Pedido político: a IA escolhe a resposta dentro das opções da regra (fora de transação, como o parse).
+    let choice: PoliticalChoice | undefined;
     try {
-      return await withTransaction(this.deps.pool, (c) => this.commit(c, eventId, prep, turn));
+      choice = await this.deliberate(prep, turn, eventId);
+    } catch (err) {
+      if (isTransientError(err)) throw err;
+      this.deps.logger.warn({ err, event_id: eventId }, 'agente: escolha política pela IA falhou; vale a regra');
+    }
+    try {
+      return await withTransaction(this.deps.pool, (c) => this.commit(c, eventId, prep, turn, choice));
     } catch (err) {
       if (isTransientError(err)) throw err;
       return this.fail(eventId, prep.msg, prep.npcId, err);
@@ -638,7 +682,10 @@ export class AgentService {
           });
           if (role) rc.speaker.public_role = role;
         }
-        return { ...rc, message: msg.rows[0]?.text ?? '' };
+        const message = msg.rows[0]?.text ?? '';
+        // Cargo público e o que a pessoa lembrava: lidos uma vez no turno e gravados com a decisão.
+        const persona = t.persona_role ? { ...rc.persona, role: t.persona_role } : rc.persona;
+        return { ...rc, persona, message, memories: t.memories ?? [] };
       });
       const candidate = await composer.compose(
         {
@@ -653,6 +700,7 @@ export class AgentService {
           speaker: data.speaker,
           dialogue: data.dialogue,
           message: data.message,
+          ...(data.memories.length > 0 ? { memories: data.memories } : {}),
         },
         AbortSignal.timeout(this.cfg.turnTimeoutMs),
       );
@@ -693,6 +741,50 @@ export class AgentService {
    */
   get composeClaimS(): number {
     return Math.ceil(this.cfg.turnTimeoutMs / 1000) * 2 + 5;
+  }
+
+  /** Relação para o pedido político: o tom do par e os atos desta mensagem (ofensa junto do pedido). */
+  private async politicalRegard(client: PoolClient, npcId: string, requesterId: string, vt: Date, turn: ParsedTurn, text: string) {
+    const tone = await this.toneOf(client, npcId, requesterId, vt);
+    return messageRegard(regardOf(tone), turn.social_acts, spokenText(text), this.deps.politics !== undefined);
+  }
+
+  /** Tom do NPC com quem fala (relações desligadas: neutro). */
+  private async toneOf(client: PoolClient, npcId: string, requesterId: string, vt: Date) {
+    return this.relCfg.enabled ? readTone(client, this.relCfg, npcId, requesterId, vt) : NEUTRAL_TONE;
+  }
+
+  /**
+   * Fase 2b (só pedido político, governo ligado e IA disponível): numa transação só de leitura, monta as
+   * opções válidas da regra para a pessoa e pede à IA que escolha uma. A decisão (fase 3) relê tudo na
+   * própria transação e só aceita a escolha se ela ainda estiver entre as válidas.
+   */
+  private async deliberate(prep: Prepared, turn: ParsedTurn, eventId: string): Promise<PoliticalChoice | undefined> {
+    const chooser = this.deps.politicalChooser;
+    if (!chooser || !this.cfg.civic || !prep.civic || !turn.intents.some((i) => i.kind === 'POLITICAL_REQUEST')) return undefined;
+    const civicRead = prep.civic;
+    const input = await withTransaction(this.deps.pool, async (client) => {
+      await client.query('SET TRANSACTION READ ONLY');
+      const requesterId = prep.requesterId;
+      const vt = await this.deps.clock.peek(client);
+      const civic = { ...civicRead.civic, regard: await this.politicalRegard(client, prep.npcId, requesterId, vt, turn, prep.msg.text) };
+      const politicalIntents = turn.intents.filter((i) => i.kind === 'POLITICAL_REQUEST');
+      const resolved = await this.resolver.resolve(client, politicalIntents.slice(0, 1), { npc_citizen_id: prep.npcId, requester_citizen_id: requesterId, requester_qbox_citizenid: prep.msg.from_citizenid ?? null });
+      const withStance = await withPoliticalStance(client, resolved, { npcId: prep.npcId, civic, at: vt, relCfg: this.relCfg, politics: this.deps.politics });
+      const ri = withStance[0];
+      if (!ri) return null;
+      return choiceInput(ri, civic, civicRead.requesterIsGovernor, {
+        npc_citizen_id: prep.npcId,
+        inbound_event_id: eventId,
+        now_virtual: vt.toISOString(),
+        persona: { name: prep.context.npc.display_name, summary: prep.context.npc.persona.summary, ...(civicRead.title ? { role: civicRead.title } : {}) },
+        message: spokenText(prep.msg.text),
+        ...(prep.context.memories.length > 0 ? { memories: prep.context.memories.map((m) => m.text) } : {}),
+      });
+    });
+    if (!input) return undefined;
+    const choice = await chooser.choose(input, AbortSignal.timeout(this.cfg.turnTimeoutMs));
+    return choice ?? undefined;
   }
 
   /** Fase 1a: roteamento, deduplicação, destinatário e ordem por NPC (transação curta). */
@@ -807,10 +899,13 @@ export class AgentService {
       !served && !req.has_active_contract && this.deps.publicRole
         ? await this.deps.publicRole(client, { npcId, requesterId, at: vt, channel: this.channelOf(msg) === 'presencial' ? 'presencial' : 'sms' })
         : null;
+    // Cargo público ou ocupação da pessoa (governo ligado): o parser sabe o que ela é na política.
+    const civic = this.cfg.civic ? await readCivic(client, npcId, requesterId, vt) : null;
     const context = await this.assembler.assemble(client, {
       npc_citizen_id: npcId,
       requester_citizen_id: requesterId,
       requester_label: req.label,
+      ...(civic?.title ? { npc_role: civic.title } : {}),
       // Equipe do governo: o parser sabe que quem escreve é o governador que a pessoa serve.
       ...(served
         ? { requester_relationship: principalRelationship(req.label) }
@@ -841,7 +936,7 @@ export class AgentService {
           }
         : {}),
     });
-    return { ...route, context };
+    return { ...route, context, civic, requesterId };
   }
 
   /**
@@ -854,6 +949,7 @@ export class AgentService {
     eventId: string,
     prep: Prepared,
     turn: ParsedTurn,
+    choice?: PoliticalChoice,
   ): Promise<InboundOutcome> {
     const { msg, npcId } = prep;
     if (!(await this.lockInbound(client, eventId))) return { status: 'missing' };
@@ -882,11 +978,21 @@ export class AgentService {
     const executorId = delegate?.executorId ?? npcId;
     const standby = this.deps.standby ? await this.deps.standby.forRequest(client, executorId, requesterId) : null;
     if (standby) validationSnap = { ...validationSnap, standby };
-    const resolved = await this.resolver.resolve(client, turn.intents, {
+    let resolved = await this.resolver.resolve(client, turn.intents, {
       npc_citizen_id: executorId,
       requester_citizen_id: requesterId,
       requester_qbox_citizenid: req.qbox_citizenid,
     });
+    // Cargo público do NPC endereçado (governo ligado, lido uma vez no contexto): registro da resposta e
+    // regra do pedido político. O tom só é lido quando há pedido político (é ele que decide a relação),
+    // junto com o que pesa para a pessoa (interesse, persona, conta do voto) e a escolha da IA.
+    const political = turn.intents.some((i) => i.kind === 'POLITICAL_REQUEST');
+    if (this.cfg.civic && prep.civic) {
+      const civic = political ? { ...prep.civic.civic, regard: await this.politicalRegard(client, npcId, requesterId, vt, turn, msg.text) } : prep.civic.civic;
+      validationSnap = { ...validationSnap, civic };
+      req.governor = prep.civic.requesterIsGovernor;
+      if (political) resolved = await withPoliticalStance(client, resolved, { npcId, civic, at: vt, relCfg: this.relCfg, politics: this.deps.politics, choice });
+    }
     const validated = validate(resolved, validationSnap, req, { now: vt.toISOString() }, this.cfg.validator, {
       message_text: spokenText(msg.text),
       inbound_event_id: eventId,
@@ -905,6 +1011,8 @@ export class AgentService {
       requester_label: req.label,
       npc_name: snapshot.display_name,
       ...(delegate?.voice ? { voice: delegate.voice } : {}),
+      ...(prep.civic?.title && prep.civic.civic.role !== 'civil' ? { persona_role: prep.civic.title } : {}),
+      ...(prep.context.memories.length > 0 ? { memories: prep.context.memories.map((m) => m.text) } : {}),
     };
     // ADR 0010 §8.1: atos sociais (social_acts → par → carma → memórias), faixas do tom em
     // decision.reply_facts.tone, R-REL-01 e a pergunta/resposta social. Antes de compor e
@@ -983,6 +1091,22 @@ export class AgentService {
 
     // 2) Memórias do próprio NPC (mensagem lida e decisão), idempotentes por caused_by.
     await this.memories(client, npcId, requesterId, eventId, decisionId, msg.text, decision, req.label, vt);
+    // 2b) Pedido político: o efeito da opção escolhida (compromisso de voto, compromisso da pessoa, aviso à bancada).
+    if (this.cfg.civic && decision.reply_facts.political?.option) {
+      await applyPoliticalEffects(client, {
+        decision,
+        decisionId,
+        eventId,
+        npcId,
+        npcName: snapshot.display_name,
+        npcTitle: prep.civic?.title,
+        requesterId,
+        label: req.label,
+        at: vt,
+        relCfg: this.relCfg,
+        politics: this.deps.politics,
+      });
+    }
 
     // 3) Tarefas (só aceite) e cancelamentos validados. Comandos físicos saem do TaskEngine.
     let taskIds: string[] = [];
@@ -1230,12 +1354,16 @@ export class AgentService {
     const meta = split.hadMeta && split.empty;
     const spoken = split.hadMeta ? split.rest : text;
     const clipped = spoken.length > 160 ? `${spoken.slice(0, 157)}...` : spoken;
-    const decided =
-      d.outcome === 'accept'
+    // Em palavras (nunca o código da regra): a memória volta ao contexto do parser e do compositor.
+    const pol = d.reply_facts.political;
+    const why = reasonWords(d.reasons, d.reply_facts);
+    const decided = pol && d.primary_intent === 'POLITICAL_REQUEST'
+      ? politicalDecisionWords(pol, label)
+      : d.outcome === 'accept'
         ? `Aceitei o pedido de ${label}${d.reply_facts.place_label ? ` (${safeLabel(d.reply_facts.place_label, 'um lugar')})` : ''}.`
         : d.outcome === 'decline'
-          ? `Recusei o pedido de ${label} (${d.reasons[0] ?? 'sem motivo'}).`
-          : `Respondi a ${label} (${d.outcome}).`;
+          ? `Recusei o pedido de ${label}${why ? ` (${why})` : ''}.`
+          : `Respondi a ${label}.`;
     const rows: [string, string, number, string][] = [
       [meta ? `${label} falou umas coisas sem sentido.` : `${label} pediu: «${clipped}»`, `event:${eventId}`, smallTalk ? 2 : 3, `conversation:${eventId}`],
       [decided, `decision:${decisionId}`, d.outcome === 'accept' ? 4 : 5, `conversation:${eventId}`],
