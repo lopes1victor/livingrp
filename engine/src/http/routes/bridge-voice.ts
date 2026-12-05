@@ -1,14 +1,28 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { CONFIDENT, PLAUSIBLE, classifyConfirm, isCancel, matchOption, spokenLabel, type OptionJudge, type PromptOption } from '../../voice/match.js';
+import {
+  CONFIDENT,
+  ORDINAL_MIXED,
+  PLAUSIBLE,
+  classifyConfirm,
+  isCancel,
+  matchOption,
+  ordinalChoice,
+  spokenLabel,
+  withoutCancel,
+  type OptionJudge,
+  type OptionMatch,
+  type PromptOption,
+} from '../../voice/match.js';
 import type { VoiceService } from '../../voice/tts.js';
+import { wavInfo } from '../../voice/wav.js';
 import type { WhisperClient } from '../../voice/whisper.js';
 import { requireBridgeToken } from '../plugins/bridge-auth.js';
 
 /** Capacidade da ponte para a voz no jogo (LW_BRIDGE_CAPABILITIES). */
 export const VOICE_CAPABILITY = 'voice';
 
-/** O corpo de uma fala gravada (20 s de WAV 16 kHz mono em base64 ≈ 0,85 MB) passa do 1 MB padrão. */
+/** O corpo de uma fala gravada (WAV 16 kHz mono 16 bits, até ~35 s em base64) pode passar do 1 MB padrão. */
 export const VOICE_BODY_LIMIT = 2 * 1024 * 1024;
 
 export interface VoiceDeps {
@@ -62,28 +76,56 @@ export async function interpretUtterance(
   const prompt = b.prompt;
   if (!prompt) return { kind: 'say', text };
   const options: PromptOption[] = prompt.options;
-  if (isCancel(text)) return { kind: 'cancel', text, prompt_id: prompt.prompt_id };
+  const pid = prompt.prompt_id;
+  const mctx = { ...ctx, ...(prompt.title ? { title: prompt.title } : {}) };
+  const decide = (m: OptionMatch): UtteranceResult => {
+    if (m.option && m.confidence >= CONFIDENT) return { kind: 'choice', text, prompt_id: pid, option: m.option, confidence: m.confidence, by: m.by };
+    if (m.option && m.confidence >= PLAUSIBLE) {
+      const label = options.find((o) => o.id === m.option)!.label;
+      return { kind: 'confirm', text, prompt_id: pid, option: m.option, confidence: m.confidence, line: confirmLine(label) };
+    }
+    return { kind: 'unclear', text, reason: 'no_match', line: REPEAT_LINE };
+  };
 
-  const confirming = b.confirming && b.confirming.prompt_id === prompt.prompt_id && options.some((o) => o.id === b.confirming!.option) ? b.confirming : null;
+  if (isCancel(text)) {
+    // "Esquece a primeira, quero vetar": o que vem junto do "esquece" pode ser outra escolha. A opção
+    // apontada pelo ordinal é a descartada; o resto casa por palavras (revisão do PR 118).
+    const rest = withoutCancel(text);
+    const dropped = ordinalChoice(rest, options.length);
+    const others = dropped ? options.filter((_, i) => i !== dropped.index) : options;
+    if (rest !== '' && others.length > 0) {
+      const m = await matchOption(rest, others, { ...mctx, ordinals: false });
+      if (m.option && m.confidence >= PLAUSIBLE) return decide(m);
+    }
+    return { kind: 'cancel', text, prompt_id: pid };
+  }
+
+  const confirming = b.confirming && b.confirming.prompt_id === pid && options.some((o) => o.id === b.confirming!.option) ? b.confirming : null;
   if (confirming) {
     const answer = classifyConfirm(text);
-    if (answer === 'yes') return { kind: 'choice', text, prompt_id: prompt.prompt_id, option: confirming.option, confidence: 1, by: 'confirm' };
+    // O ordinal se resolve sobre a lista ORIGINAL (a da tela), não sobre a lista sem a opção negada
+    // (revisão do PR 118, B2): "Não, a segunda" é a segunda da tela.
+    const ord = ordinalChoice(text, options.length);
+    if (ord) {
+      const picked = options[ord.index]!.id;
+      if (picked === confirming.option) {
+        // "pode ser a segunda?" com a segunda pendente é sim; "não, a segunda" com ela pendente não é nada claro.
+        if (answer === 'no') return { kind: 'unclear', text, reason: 'confirm_denied', line: 'Então qual é a sua escolha?' };
+        return { kind: 'choice', text, prompt_id: pid, option: picked, confidence: 1, by: 'confirm' };
+      }
+      return decide({ option: picked, confidence: ord.pure ? 0.95 : ORDINAL_MIXED, by: 'rules' });
+    }
+    if (answer === 'yes') return { kind: 'choice', text, prompt_id: pid, option: confirming.option, confidence: 1, by: 'confirm' };
     if (answer === 'no') {
-      // "Não, a segunda": vale a outra opção, se for clara; senão pede de novo.
-      const other = await matchOption(text, options.filter((o) => o.id !== confirming.option), { ...ctx, ...(prompt.title ? { title: prompt.title } : {}) });
-      if (other.option && other.confidence >= CONFIDENT) return { kind: 'choice', text, prompt_id: prompt.prompt_id, option: other.option, confidence: other.confidence, by: other.by };
+      // "Não, a de segurança": vale a outra opção, se for clara pelas palavras; senão pede de novo.
+      const other = await matchOption(text, options.filter((o) => o.id !== confirming.option), { ...mctx, ordinals: false });
+      if (other.option && other.confidence >= CONFIDENT) return { kind: 'choice', text, prompt_id: pid, option: other.option, confidence: other.confidence, by: other.by };
       return { kind: 'unclear', text, reason: 'confirm_denied', line: 'Então qual é a sua escolha?' };
     }
     // Nem sim nem não: a fala vale como nova tentativa.
   }
 
-  const m = await matchOption(text, options, { ...ctx, ...(prompt.title ? { title: prompt.title } : {}) });
-  if (m.option && m.confidence >= CONFIDENT) return { kind: 'choice', text, prompt_id: prompt.prompt_id, option: m.option, confidence: m.confidence, by: m.by };
-  if (m.option && m.confidence >= PLAUSIBLE) {
-    const label = options.find((o) => o.id === m.option)!.label;
-    return { kind: 'confirm', text, prompt_id: prompt.prompt_id, option: m.option, confidence: m.confidence, line: confirmLine(label) };
-  }
-  return { kind: 'unclear', text, reason: 'no_match', line: REPEAT_LINE };
+  return decide(await matchOption(text, options, mctx));
 }
 
 /**
@@ -99,7 +141,7 @@ export async function bridgeVoiceRoutes(app: FastifyInstance, opts: { token: str
     const b = renderBody.safeParse(request.body);
     if (!b.success) return reply.code(400).send({ error: 'invalid_body' });
     const r = await opts.deps.tts.render(b.data.speaker, b.data.text);
-    if (!r.ok) return { audio: null, reason: r.reason, ...(r.id ? { id: r.id } : {}) };
+    if (!r.ok) return { audio: null, reason: r.reason, ...(r.id ? { id: r.id } : {}), ...(r.retry_ms ? { retry_ms: r.retry_ms } : {}) };
     return { id: r.id, ms: Math.round(r.ms), mime: 'audio/wav', audio_b64: r.wav.toString('base64'), source: r.source };
   });
 
@@ -107,6 +149,13 @@ export async function bridgeVoiceRoutes(app: FastifyInstance, opts: { token: str
     const b = utteranceBody.safeParse(request.body);
     if (!b.success) return reply.code(400).send({ error: 'invalid_body' });
     const wav = Buffer.from(b.data.audio_b64, 'base64');
+    // O gravador da NUI manda WAV 16 kHz mono 16 bits (o que o Whisper espera): outro formato é recusado.
+    const info = wavInfo(wav);
+    if (!info) return { kind: 'unclear', text: null, reason: 'bad_audio' } satisfies UtteranceResult;
+    if (info.sampleRate !== 16_000 || info.channels !== 1 || info.bitsPerSample !== 16) {
+      request.log.warn({ citizenid: b.data.citizenid, rate: info.sampleRate, channels: info.channels, bits: info.bitsPerSample }, 'voz: fala em formato inesperado');
+      return { kind: 'unclear', text: null, reason: 'bad_format' } satisfies UtteranceResult;
+    }
     const t = await opts.deps.stt.transcribe(wav);
     if (!t.ok) return { kind: 'unclear', text: null, reason: t.reason } satisfies UtteranceResult;
     const citizenId = b.data.prompt && opts.deps.judge && opts.deps.playerCitizenId ? await opts.deps.playerCitizenId(b.data.citizenid).catch(() => null) : null;

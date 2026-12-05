@@ -6,34 +6,61 @@
 --    cliente: o áudio passa pela ponte. As falas de um jogador saem na ordem em que chegaram (Serial).
 --  * Microfone (push-to-talk no recurso lw_voice): a fala gravada chega aqui, vai ao motor, e o
 --    resultado vira conversa presencial (o mesmo caminho do /falar), escolha da história (evento
---    lw_voice:choice no cliente), ou a pergunta de um NPC da cena ("O senhor quer dizer: X?").
+--    lw_voice:choice no cliente), ou a pergunta de um NPC da cena ("O senhor quer dizer: X?"), sempre
+--    fala com nome (o NPC da cena, o mais perto, ou FALLBACK_SPEAKER), nunca pop-up. Uma fala gravada
+--    por jogador de cada vez (Busy).
+--  * Voz do Kokoro em síntese no motor ('pending'): a legenda sai na hora, e o áudio chega depois
+--    (lw_bridge:talk:audio), com a mesma voz; nunca outra voz no lugar.
 local Voice = require 'modules.voice.voice'
 local Speech = require 'modules.talk.speech'
 local Throttle = require 'modules.throttle'
 
 local M = {}
 
----@param deps { http: table, log: fun(level: string, msg: string), get_citizenid: fun(src: integer): string?, speak: fun(src: integer, text: string, cam: table?): boolean }
+---@param deps { http: table, log: fun(level: string, msg: string), get_citizenid: fun(src: integer): string?, speak: fun(src: integer, text: string, cam: table?): boolean, nearest?: fun(src: integer): table? }
 ---@return { enabled: boolean, deliver: fun(src: integer, data: table, speaker: table, text: string) }
 function M.start(deps)
     local enabled = GetConvarInt('lw_voice_enabled', 0) == 1
     local serial = Voice.Serial.new(12)
     local pending = Voice.Pending.new(Voice.CONFIRM_TTL_MS)
     local throttle = Throttle.new(Voice.UTTERANCE_RATE_MS)
+    local busy = Voice.Busy.new()
     local warned = false
 
     local function render(speaker, text)
         local status, body = deps.http:request('POST', '/v1/bridge/voice/render', Voice.render_request(speaker, text),
             { timeout_ms = Voice.RENDER_TIMEOUT_MS })
-        local audio, reason = Voice.parse_render(status, body)
+        local audio, reason, pending = Voice.parse_render(status, body)
         if not audio and (status == 0 or status == 404 or status >= 500) and not warned then
             warned = true
             deps.log('warn', ('voz: motor respondeu %s ao pedir áudio (%s); falas seguem só com legenda')
                 :format(tostring(status), tostring(reason)))
-        elseif audio then
+        elseif audio or pending then
             warned = false
         end
-        return audio
+        return audio, pending
+    end
+
+    ---O áudio que o motor ainda sintetiza (Kokoro): pede de novo até chegar ou vencer PENDING_MAX_MS, e
+    ---manda ao cliente para tocar no ped de quem falou (a legenda já saiu).
+    local function late_audio(src, job, pending)
+        CreateThread(function()
+            local deadline = GetGameTimer() + Voice.PENDING_MAX_MS
+            local wait_ms = pending.retry_ms
+            while GetGameTimer() + wait_ms <= deadline do
+                Wait(wait_ms)
+                if not GetPlayerName(src) then return end
+                local ok, audio, again = pcall(render, job.speaker, job.text)
+                if not ok then return end
+                if audio then
+                    TriggerLatentClientEvent('lw_bridge:talk:audio', src, Voice.LATENT_BPS,
+                        { name = job.data.name, ped_net_id = job.data.ped_net_id, audio = audio })
+                    return
+                end
+                if not again then return end
+                wait_ms = again.retry_ms
+            end
+        end)
     end
 
     local function drain(src)
@@ -41,11 +68,12 @@ function M.start(deps)
             while true do
                 local job = serial:next(src)
                 if not job then return end
-                local ok, audio = pcall(render, job.speaker, job.text)
+                local ok, audio, pending = pcall(render, job.speaker, job.text)
                 local data = job.data
                 if ok and audio then data.audio = audio end
                 -- Sempre latente (com ou sem áudio): mantém a ordem entre as falas do mesmo jogador.
                 TriggerLatentClientEvent('lw_bridge:talk:say', src, Voice.LATENT_BPS, data)
+                if ok and not audio and pending then late_audio(src, job, pending) end
             end
         end)
     end
@@ -64,12 +92,15 @@ function M.start(deps)
         if start then drain(src) end
     end
 
-    ---Um NPC da cena fala com o jogador (pergunta de confirmação, "não entendi").
-    local function scene_line(src, who, line)
-        if type(who) ~= 'table' or not who.name then
-            lib.notify(src, { title = 'Voz', description = line, type = 'inform' })
-            return
+    ---Um NPC da cena fala com o jogador (pergunta de confirmação, "não entendi"): sempre legenda com
+    ---nome (o da cena; sem ele, o NPC mais perto; sem nenhum, FALLBACK_SPEAKER).
+    local function scene_line(src, confirm_by, line)
+        local nearest = nil
+        if not (type(confirm_by) == 'table' and confirm_by.name) and deps.nearest then
+            local ok, n = pcall(deps.nearest, src)
+            nearest = ok and n or nil
         end
+        local who = Voice.confirm_speaker(confirm_by, nearest)
         local plan = Speech.plan({ text = Speech.sanitize(line), tone = 'neutro' }, who.name)
         deliver(src, { ped_net_id = who.ped_net_id, name = who.name, parts = plan.parts, speech = plan.speech, tone = 'neutro' },
             { name = who.name }, line)
@@ -81,12 +112,19 @@ function M.start(deps)
         if not throttle:allow(src, GetGameTimer()) then return end
         local citizenid = deps.get_citizenid(src)
         if not citizenid or not Voice.valid_utterance_audio(msg.audio_b64) then return end
+        -- Uma fala por vez: a anterior ainda no motor, esta cai (o cliente mostra que não ouviu).
+        if not busy:take(src) then
+            TriggerClientEvent('lw_bridge:voice:heard', src, { kind = 'busy' })
+            return
+        end
         local prompt = Voice.clean_prompt(msg.prompt)
         local confirming = prompt and pending:get(src, prompt.prompt_id, GetGameTimer()) or nil
         CreateThread(function()
-            local status, body = deps.http:request('POST', '/v1/bridge/voice/utterance',
+            local okr, status, body = pcall(deps.http.request, deps.http, 'POST', '/v1/bridge/voice/utterance',
                 Voice.utterance_request(citizenid, msg.audio_b64, prompt, confirming),
                 { timeout_ms = Voice.UTTERANCE_TIMEOUT_MS })
+            busy:release(src)
+            if not okr then status, body = 0, nil end
             local r, why = Voice.parse_utterance(status, body)
             if not r then
                 deps.log('debug', 'voz: fala do jogador sem resultado (' .. tostring(why) .. ')')
@@ -115,6 +153,7 @@ function M.start(deps)
         serial:forget(src)
         pending:clear(src)
         throttle:forget(src)
+        busy:release(src)
     end)
 
     deps.log('info', ('voz no jogo: %s'):format(enabled and 'ligada' or 'desligada'))

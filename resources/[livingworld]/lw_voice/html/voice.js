@@ -251,6 +251,7 @@ let heardTimer = null;
 function heard(m) {
   let text = null;
   if (m.kind === 'error') text = 'Não deu para ouvir. Tente de novo.';
+  else if (m.kind === 'busy') text = 'Espere a resposta da fala anterior.';
   else if (typeof m.text === 'string' && m.text !== '') text = `Você: ${m.text}`;
   else if (m.kind === 'unclear') text = 'Não entendi.';
   if (!text) return;

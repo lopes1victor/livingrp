@@ -1,20 +1,21 @@
-import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { VoiceService } from './tts.js';
-import { audioId, speakerKey, spokenText, voiceFor, type KokoroVoice, type Speaker } from './voices.js';
-import { wavInfo } from './wav.js';
+import { kokoroSynth } from './kokoro.js';
+import { audioId, speakerKey, spokenText, voiceFor, type Speaker } from './voices.js';
+
+export { kokoroArgv } from './kokoro.js';
 
 /**
- * Lote de falas pré-geradas (voz no jogo): prólogo, diálogos de rua e falas fixas. As vozes
- * femininas (Dora) saem do Kokoro, que leva 2 a 4 s por frase na CPU e por isso só roda aqui; as
- * vozes Piper saem do mesmo VoiceService do motor. Tudo vai para LW_VOICE_PREGEN_DIR/<id>.wav, o
+ * Lote de falas pré-geradas (voz no jogo): prólogo, diálogos de rua e falas fixas. As vozes do
+ * Kokoro (Dora, Alex, Santa) levam 2 a 4 s por frase na CPU: pré-geradas, saem na hora junto da
+ * legenda (sem elas, o motor gera em segundo plano e o áudio chega depois); as vozes Piper saem do
+ * mesmo VoiceService do motor. Tudo vai para LW_VOICE_PREGEN_DIR/<id>.wav, o
  * mesmo id que o motor calcula na hora (hash de voz + texto): a fala de roteiro acha o arquivo.
  *
- * O Kokoro roda por um comando configurável (LW_VOICE_KOKORO_CMD), com os marcadores {voice},
- * {text_file} e {out}; ex.: `node D:/LivingWorld/tts/kokoro/gen.mjs --voice {voice} --text-file {text_file} --out {out}`.
+ * O Kokoro roda pelo comando de LW_VOICE_KOKORO_CMD (kokoro.ts). O nome de personagem de roteiro vira o
+ * id do cidadão quando ele existe (resolveSpeaker): o lote e o motor chegam ao mesmo id.
  */
 
 export const ManifestLine = z.object({
@@ -41,34 +42,6 @@ export function parseManifest(raw: string): ManifestLine[] {
     const r = ManifestLine.safeParse(it);
     if (!r.success) throw new Error(`manifesto: linha ${i + 1} inválida: ${r.error.issues.map((x) => x.message).join('; ')}`);
     return r.data;
-  });
-}
-
-/** Divide o modelo do comando em argumentos (aspas duplas agrupam) e troca os marcadores. */
-export function kokoroArgv(template: string, vars: { voice: string; text_file: string; out: string }): string[] {
-  const parts = template.match(/"[^"]*"|\S+/g) ?? [];
-  return parts.map((p) => (p.startsWith('"') && p.endsWith('"') ? p.slice(1, -1) : p).replace(/\{(voice|text_file|out)\}/g, (_m, k: keyof typeof vars) => vars[k]));
-}
-
-function run(argv: string[], timeoutMs: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const [cmd, ...args] = argv;
-    if (!cmd) return reject(new Error('LW_VOICE_KOKORO_CMD vazio'));
-    const child = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
-    let err = '';
-    child.stderr.on('data', (d: Buffer) => {
-      err = (err + d.toString('utf8')).slice(-600);
-    });
-    const timer = setTimeout(() => child.kill(), timeoutMs);
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      reject(e);
-    });
-    child.on('exit', (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`kokoro saiu com ${code}: ${err.trim()}`));
-    });
   });
 }
 
@@ -108,7 +81,7 @@ export async function runPregen(opts: {
       continue;
     }
     try {
-      if (voice.engine === 'kokoro') await kokoro(voice, text, final, opts);
+      if (voice.engine === 'kokoro') await kokoroSynth(opts.kokoroCmd, voice, text, final, opts.pregenDir, opts.kokoroTimeoutMs ?? 120_000);
       else {
         const r = await opts.service.render(speaker, text);
         if (!r.ok) throw new Error(r.reason);
@@ -122,21 +95,4 @@ export async function runPregen(opts: {
     }
   }
   return report;
-}
-
-async function kokoro(voice: KokoroVoice, text: string, final: string, opts: { pregenDir: string; kokoroCmd?: string | undefined; kokoroTimeoutMs?: number }): Promise<void> {
-  if (!opts.kokoroCmd) throw new Error('sem LW_VOICE_KOKORO_CMD');
-  const tag = randomBytes(4).toString('hex');
-  const textFile = join(opts.pregenDir, `.${tag}.txt`);
-  const tmp = join(opts.pregenDir, `.${tag}.tmp.wav`);
-  await writeFile(textFile, text, 'utf8');
-  try {
-    await run(kokoroArgv(opts.kokoroCmd, { voice: voice.voice, text_file: textFile, out: tmp }), opts.kokoroTimeoutMs ?? 120_000);
-    const info = wavInfo(await readFile(tmp));
-    if (!info || info.dataBytes === 0) throw new Error('kokoro: WAV inválido');
-    await rename(tmp, final);
-  } finally {
-    await rm(textFile, { force: true });
-    await rm(tmp, { force: true });
-  }
 }

@@ -100,7 +100,12 @@ export class LlmOptionJudge {
       await this.budget.commit(reservation, res.usage);
       committed = true;
       const out = res.parsed_output;
-      if (!out || !out.ok) return null;
+      if (!out || !out.ok) {
+        // Resposta fora do formato conta como falha do LLM (revisão do PR 118): o circuito abre também por isso.
+        this.breaker.failure();
+        this.log.warn({}, 'voz: juiz LLM respondeu fora do formato; fica a regra');
+        return null;
+      }
       this.breaker.success();
       const option = out.value.option && input.options.some((o) => o.id === out.value.option) ? out.value.option : null;
       return { option, confidence: option ? out.value.confidence : 0, by: 'llm' };

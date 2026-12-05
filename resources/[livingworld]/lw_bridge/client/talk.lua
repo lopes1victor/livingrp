@@ -55,7 +55,9 @@ end
 local queue = Expression.Lines.new(Expression.TALK_QUEUE_MAX, Expression.TALK_STALE_MS)
 local running = false
 
-local function play(data)
+---O ped de quem fala: pelo net id (no alcance) ou, para um NPC da cena sem ped em rede (ex.: a
+---confirmação de uma escolha por voz), pelo nome da legenda.
+local function speaker_ped(data)
     local ped
     if math.tointeger(data.ped_net_id) and NetworkDoesEntityExistWithNetworkId(data.ped_net_id) then
         ped = NetworkGetEntityFromNetworkId(data.ped_net_id)
@@ -63,11 +65,15 @@ local function play(data)
             ped = nil
         end
     end
-    -- Fala de um NPC da cena sem ped em rede (ex.: a confirmação de uma escolha por voz).
     if not ped then
         local local_ped = Scene.ped_for(data.name)
         if local_ped and DoesEntityExist(local_ped) then ped = local_ped end
     end
+    return ped
+end
+
+local function play(data)
+    local ped = speaker_ped(data)
     -- O áudio começa junto com a primeira parte da legenda.
     if type(data.audio) == 'table' then TriggerEvent('lw_bridge:voice:play', data.audio, ped) end
     -- Começa junto com a primeira parte da legenda e dura a soma das partes.
@@ -97,6 +103,13 @@ local function pump()
         running = false
     end)
 end
+
+-- O áudio que chegou depois da legenda (voz do Kokoro sintetizada na hora no motor): toca no ped de
+-- quem falou, com a mesma voz; a legenda já saiu.
+RegisterNetEvent('lw_bridge:talk:audio', function(data)
+    if type(data) ~= 'table' or type(data.audio) ~= 'table' then return end
+    TriggerEvent('lw_bridge:voice:play', data.audio, speaker_ped(data))
+end)
 
 RegisterNetEvent('lw_bridge:talk:say', function(data)
     if type(data) ~= 'table' or type(data.parts) ~= 'table' then return end

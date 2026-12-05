@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { configFields } from '../config.js';
+import { createPool } from '../db.js';
 import { loadDotEnv } from '../env.js';
 import { createLogger } from '../logger.js';
 import { createVoiceService } from '../voice/index.js';
@@ -13,8 +14,9 @@ import { parseManifest, runPregen } from '../voice/pregen.js';
  * Gera as falas de roteiro em LW_VOICE_PREGEN_DIR (voz no jogo): Dora pelo Kokoro
  * (LW_VOICE_KOKORO_CMD) e as vozes Piper pelo Piper persistente (LW_VOICE_PIPER_EXE). Cada linha do
  * manifesto: { "speaker": { "name": "Helena", "sex": "f" }, "text": "Bom dia, governador." }.
- * Falas que já existem são puladas. Sai com 1 se alguma falhar. Não usa o banco: o sexo vem do
- * manifesto ou do nome do elenco.
+ * Falas que já existem são puladas. Sai com 1 se alguma falhar. Com LW_DATABASE_URL, o nome de roteiro
+ * que existe no banco vira o id do cidadão (a mesma chave da fala na hora) e o papel decide o elenco;
+ * sem banco, o sexo vem do manifesto ou do nome do elenco.
  */
 const cliConfig = configFields.pick({
   LW_LOG_LEVEL: true,
@@ -24,7 +26,8 @@ const cliConfig = configFields.pick({
   LW_VOICE_PIPER_MAX_PROCS: true,
   LW_VOICE_CACHE_DIR: true,
   LW_VOICE_PREGEN_DIR: true,
-  LW_VOICE_FEMALE_FALLBACK: true,
+  LW_VOICE_CACHE_MAX_MB: true,
+  LW_VOICE_CACHE_MAX_DAYS: true,
   LW_VOICE_WHISPER_URL: true,
   LW_VOICE_WHISPER_TIMEOUT_MS: true,
   LW_VOICE_KOKORO_CMD: true,
@@ -40,8 +43,9 @@ async function main(): Promise<void> {
   const config = cliConfig.parse(process.env);
   const logger = createLogger(config.LW_LOG_LEVEL);
   const lines = parseManifest(await readFile(resolve(values.manifest), 'utf8'));
-  // Sem queda para o Piper: no lote, voz de mulher é Dora ou nada.
-  const service = createVoiceService({ ...config, LW_VOICE_FEMALE_FALLBACK: 'none' }, { logger });
+  const pool = process.env['LW_DATABASE_URL'] ? createPool(process.env['LW_DATABASE_URL']) : null;
+  // O Kokoro roda direto no lote (runPregen), não em segundo plano.
+  const service = createVoiceService(config, { logger, liveKokoro: false, ...(pool ? { pool } : {}) });
   try {
     const report = await runPregen({
       lines,
@@ -55,6 +59,7 @@ async function main(): Promise<void> {
     if (report.failed.length > 0) process.exitCode = 1;
   } finally {
     service.close();
+    await pool?.end();
   }
 }
 

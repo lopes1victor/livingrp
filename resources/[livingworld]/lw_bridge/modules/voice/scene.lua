@@ -4,8 +4,12 @@
 local M = { current = nil }
 
 ---Abre (ou troca) a escolha atual. `confirm_by.ped` é o ped local do NPC da cena (pode não estar em rede).
+---Sem `confirm_by.name` a escolha não abre para a voz: a dúvida tem de ser fala de um NPC com nome
+---(revisão do PR 118, B1); a escolha segue no clique.
 function M.open(p)
     if type(p) ~= 'table' or type(p.prompt_id) ~= 'string' then return false end
+    local c = p.confirm_by
+    if type(c) ~= 'table' or type(c.name) ~= 'string' or c.name == '' then return false end
     M.current = p
     return true
 end

@@ -52,6 +52,7 @@ export class PiperProcess {
     private readonly cmd: PiperCommand,
     readonly voice: PiperVoice,
     private readonly log: Pick<Logger, 'warn' | 'info' | 'debug'>,
+    private readonly timeoutMs = PIPER_LINE_TIMEOUT_MS,
   ) {}
 
   private ensure(): ChildProcessWithoutNullStreams {
@@ -66,15 +67,19 @@ export class PiperProcess {
     });
     // O Piper loga no stderr a cada fala: só no debug.
     child.stderr.on('data', (d: Buffer) => this.log.debug({ piper: this.voice.model, msg: d.toString('utf8').trim().slice(0, 300) }, 'voz: piper'));
+    // Só o processo atual derruba a fala em curso: o que foi fechado (prazo, teto) sai depois, quando
+    // outro já pode estar falando.
     child.on('exit', (code) => {
-      if (this.child === child) this.child = null;
-      this.onExit?.();
+      const current = this.child === child;
+      if (current) this.child = null;
+      if (current) this.onExit?.();
       this.log.warn({ piper: this.voice.model, code }, 'voz: processo do Piper saiu');
     });
     child.on('error', (err) => {
-      if (this.child === child) this.child = null;
+      const current = this.child === child;
+      if (current) this.child = null;
       this.log.warn({ err, piper: this.voice.model }, 'voz: Piper não abriu');
-      this.onExit?.();
+      if (current) this.onExit?.();
     });
     this.child = child;
     return child;
@@ -98,8 +103,11 @@ export class PiperProcess {
       const timer = setTimeout(() => {
         settled = true;
         this.waiting.delete(outPath);
+        // Processo travado não fica preso na fila: fecha, e a próxima fala abre outro (revisão do PR 118).
+        this.log.warn({ piper: this.voice.model }, 'voz: Piper passou do prazo; processo fechado');
+        this.close();
         reject(new Error('piper_timeout'));
-      }, PIPER_LINE_TIMEOUT_MS);
+      }, this.timeoutMs);
       const ok = () => {
         if (settled) return;
         settled = true;
@@ -144,6 +152,7 @@ export class PiperPool {
     private readonly cmd: PiperCommand,
     private readonly maxProcs: number,
     private readonly log: Pick<Logger, 'warn' | 'info' | 'debug'>,
+    private readonly timeoutMs = PIPER_LINE_TIMEOUT_MS,
   ) {}
 
   get size(): number {
@@ -162,7 +171,7 @@ export class PiperPool {
           this.procs.delete(idle[0]);
         }
       }
-      p = new PiperProcess(this.cmd, v, this.log);
+      p = new PiperProcess(this.cmd, v, this.log, this.timeoutMs);
       this.procs.set(key, p);
     }
     return p.synth(text, outPath);

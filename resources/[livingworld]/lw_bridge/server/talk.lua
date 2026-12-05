@@ -24,7 +24,7 @@ local SESSION_TTL_MS = 60000
 local MIN_RATE_MS = 500
 
 ---@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), directory: table, get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, npcs: fun(): table[], ped_net_of: fun(citizen_id: string): integer?, deliver?: fun(src: integer, data: table, speaker: table, text: string) }
----@return { speak: fun(src: integer, text: string, cam: table?): boolean }
+---@return { speak: fun(src: integer, text: string, cam: table?): boolean, nearest: fun(src: integer): table? }
 function M.start(deps)
     local enabled = GetConvarInt('lw_talk_enabled', 0) == 1
     local range_m = tonumber(GetConvar('lw_talk_range_m', tostring(Talk.DEFAULT_RANGE_M))) or Talk.DEFAULT_RANGE_M
@@ -179,6 +179,14 @@ function M.start(deps)
                 return false
             end
             return send_to(src, target, text)
+        end,
+        ---O NPC mais perto do jogador, com nome (server/voice.lua: quem fala a confirmação quando a cena
+        ---não disse). nil se não há ninguém no alcance.
+        nearest = function(src)
+            local target = target_for(src, range_m)
+            local name = target and target.entry and target.entry.display_name or nil
+            if not name then return nil end
+            return { name = name, ped_net_id = deps.ped_net_of(target.citizen_id) }
         end,
     }
 end

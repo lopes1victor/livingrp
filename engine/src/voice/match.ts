@@ -16,12 +16,16 @@ export interface OptionMatch {
   /** 0 a 1. */
   confidence: number;
   by: 'rules' | 'llm';
+  /** Veio de um ordinal ("a segunda"): pure = só a escolha; mixed = com mais coisa dita junto. */
+  ordinal?: 'pure' | 'mixed';
 }
 
 /** A partir daqui a escolha vale sem confirmação. */
 export const CONFIDENT = 0.7;
 /** Entre isso e CONFIDENT, o NPC pergunta se é a opção mais provável. Abaixo, pede para repetir. */
 export const PLAUSIBLE = 0.34;
+/** Ordinal na forma de escolha, mas com mais coisa dita junto: o NPC pergunta (revisão do PR 118, B2). */
+export const ORDINAL_MIXED = 0.5;
 
 /** Minúsculas, sem acento nem pontuação. */
 export function normalize(s: string): string {
@@ -46,21 +50,54 @@ const tokens = (s: string) => normalize(s).split(' ').filter((t) => t.length > 1
 /** Mesmo radical: igual, ou os 5 primeiros caracteres iguais (construir/construção, segurança/seguro não). */
 const sameStem = (a: string, b: string) => a === b || (a.length >= 5 && b.length >= 5 && a.slice(0, 5) === b.slice(0, 5));
 
-const ORDINALS: readonly (readonly string[])[] = [
-  ['primeira', 'primeiro', 'opcao um', 'opcao 1', 'numero um', 'numero 1'],
-  ['segunda', 'segundo', 'opcao dois', 'opcao 2', 'numero dois', 'numero 2'],
-  ['terceira', 'terceiro', 'ultima', 'ultimo', 'opcao tres', 'opcao 3', 'numero tres', 'numero 3'],
-];
+/**
+ * Ordinal só na FORMA DE ESCOLHA (revisão do PR 118, B2): com artigo ("a segunda", "o primeiro", "fico com a
+ * última"), seguido de "opção" ("primeira opção") ou "opção/número N". "Um segundo" (tempo) e "Primeiro, eu
+ * quero..." (advérbio, sem artigo) não contam.
+ */
+const ORD_WORDS = [
+  ['primeira', 'primeiro'],
+  ['segunda', 'segundo'],
+  ['terceira', 'terceiro'],
+] as const;
+const ORD_NUMS = [
+  ['um', '1'],
+  ['dois', '2'],
+  ['tres', '3'],
+] as const;
+const ART = '(?:a|o|da|do|na|no|pela|pelo|com a|com o)';
 
-/** "a primeira", "opção dois", "a última": o índice da opção. */
-export function ordinalOf(text: string, count: number): number | null {
-  const t = ` ${normalize(text)} `;
-  for (let i = 0; i < Math.min(count, ORDINALS.length); i++) {
-    if (ORDINALS[i]!.some((w) => t.includes(` ${w} `))) return i;
+function ordinalPatterns(i: number | 'last'): RegExp[] {
+  const words = i === 'last' ? ['ultima', 'ultimo'] : [...ORD_WORDS[i]!];
+  const w = `(?:${words.join('|')})`;
+  const out = [new RegExp(`(?:^| )${ART} ${w}(?: opcao)?(?= |$)`), new RegExp(`(?:^| )${w} opcao(?= |$)`)];
+  if (i !== 'last') out.push(new RegExp(`(?:^| )(?:opcao|numero)(?: numero)? (?:${ORD_NUMS[i]!.join('|')})(?= |$)`));
+  return out;
+}
+
+/** O que pode sobrar numa fala que é só a escolha ("não, a segunda", "pode ser a primeira", "quero a última"). */
+const CHOICE_FILLER = new Set(
+  'a o e eu quero queria fico escolho prefiro vou com essa esse pode ser entao acho melhor ok ta bom sim nao isso mesmo por favor opcao numero agora governador senhor seria vai la'.split(' '),
+);
+
+/** "a segunda", "opção dois", "a última": o índice da opção e se a fala é só isso (pure). */
+export function ordinalChoice(text: string, count: number): { index: number; pure: boolean } | null {
+  const t = normalize(text);
+  if (t === '' || count === 0) return null;
+  const tries: { i: number; re: RegExp }[] = [];
+  for (let i = 0; i < Math.min(count, ORD_WORDS.length); i++) for (const re of ordinalPatterns(i)) tries.push({ i, re });
+  for (const re of ordinalPatterns('last')) tries.push({ i: count - 1, re });
+  for (const { i, re } of tries) {
+    const m = re.exec(t);
+    if (!m) continue;
+    const rest = (t.slice(0, m.index) + ' ' + t.slice(m.index + m[0].length)).split(' ').filter((w) => w !== '');
+    return { index: i, pure: rest.every((w) => CHOICE_FILLER.has(w)) };
   }
-  if ((t.includes(' ultima ') || t.includes(' ultimo ')) && count > 0) return count - 1;
   return null;
 }
+
+/** O índice do ordinal na forma de escolha (ou null). */
+export const ordinalOf = (text: string, count: number): number | null => ordinalChoice(text, count)?.index ?? null;
 
 const YES = ['sim', 'isso', 'isso mesmo', 'exato', 'exatamente', 'certo', 'correto', 'claro', 'pode ser', 'pode', 'uhum', 'positivo', 'confirmo', 'afirmativo', 'e isso', 'essa mesma', 'isso ai'];
 const NO = ['nao', 'negativo', 'errado', 'nada disso', 'nem', 'outra', 'outro', 'nao e isso', 'de jeito nenhum'];
@@ -85,11 +122,23 @@ export function classifyConfirm(text: string): 'yes' | 'no' | null {
 
 export const isCancel = (text: string) => hasPhrase(normalize(text), CANCEL);
 
-/** Casamento por regras. */
-export function matchRules(text: string, options: readonly PromptOption[]): OptionMatch {
+/** A fala sem as palavras de cancelar ("esquece a primeira, quero vetar" -> "a primeira quero vetar"). */
+export function withoutCancel(text: string): string {
+  let t = ` ${normalize(text)} `;
+  for (const w of [...CANCEL].sort((a, b) => b.length - a.length)) t = t.split(` ${w} `).join(' ');
+  return t.trim().replace(/ +/g, ' ');
+}
+
+/**
+ * Casamento por regras. ordinals: false ignora os ordinais (a lista não é a da tela, ex.: sem a opção
+ * negada na confirmação; o ordinal se resolve sobre a lista original, em bridge-voice).
+ */
+export function matchRules(text: string, options: readonly PromptOption[], opts: { ordinals?: boolean } = {}): OptionMatch {
   if (options.length === 0) return { option: null, confidence: 0, by: 'rules' };
-  const ord = ordinalOf(text, options.length);
-  if (ord !== null) return { option: options[ord]!.id, confidence: 0.95, by: 'rules' };
+  if (opts.ordinals !== false) {
+    const ord = ordinalChoice(text, options.length);
+    if (ord) return { option: options[ord.index]!.id, confidence: ord.pure ? 0.95 : ORDINAL_MIXED, by: 'rules', ordinal: ord.pure ? 'pure' : 'mixed' };
+  }
 
   const said = tokens(text);
   const saidNorm = ` ${normalize(text)} `;
@@ -120,10 +169,11 @@ export interface OptionJudge {
 export async function matchOption(
   text: string,
   options: readonly PromptOption[],
-  ctx: { judge?: OptionJudge | null; citizenId?: string | null; title?: string } = {},
+  ctx: { judge?: OptionJudge | null; citizenId?: string | null; title?: string; ordinals?: boolean } = {},
 ): Promise<OptionMatch> {
-  const rules = matchRules(text, options);
-  if (rules.confidence >= CONFIDENT || !ctx.judge) return rules;
+  const rules = matchRules(text, options, { ordinals: ctx.ordinals !== false });
+  // Ordinal com mais coisa junto: o NPC pergunta (o LLM não sobe a confiança de uma escolha irreversível).
+  if (rules.confidence >= CONFIDENT || !ctx.judge || rules.ordinal === 'mixed') return rules;
   const llm = await ctx.judge.judge({ text, options, citizenId: ctx.citizenId ?? null, ...(ctx.title ? { title: ctx.title } : {}) }).catch(() => null);
   if (!llm || llm.confidence <= rules.confidence) return rules;
   return llm;

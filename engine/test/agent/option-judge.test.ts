@@ -87,4 +87,11 @@ describe('juiz da escolha por voz (LLM)', () => {
     expect(await broken.judge.judge({ text: 'obras', options: OPTIONS, citizenId: CITIZEN })).toBeNull();
     expect(log.warn).toHaveBeenCalled();
   });
+
+  it('JSON inválido repetido abre o circuito: o LLM para de ser chamado', async () => {
+    const bad = setup(async () => response({ ok: false }));
+    for (let i = 0; i < 12; i++) expect(await bad.judge.judge({ text: 'obras', options: OPTIONS, citizenId: CITIZEN })).toBeNull();
+    expect(bad.parse.mock.calls.length).toBeGreaterThan(0);
+    expect(bad.parse.mock.calls.length).toBeLessThan(12);
+  });
 });

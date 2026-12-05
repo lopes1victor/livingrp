@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, utimes, writeFile, mkdir } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,11 +10,12 @@ import type { CommandOutbox } from '../src/commands/outbox.js';
 import type { Pool } from '../src/db.js';
 import { buildApp } from '../src/http/app.js';
 import { confirmLine, interpretUtterance, type VoiceDeps } from '../src/http/routes/bridge-voice.js';
-import { classifyConfirm, isCancel, matchOption, matchRules, normalize, ordinalOf, spokenLabel, type OptionJudge } from '../src/voice/match.js';
+import { classifyConfirm, isCancel, matchOption, matchRules, normalize, ordinalChoice, ordinalOf, spokenLabel, withoutCancel, type OptionJudge } from '../src/voice/match.js';
 import { PiperPool, type PiperCommand } from '../src/voice/piper.js';
+import { KOKORO_FAIL_TTL_MS, KokoroLive } from '../src/voice/kokoro.js';
 import { kokoroArgv, parseManifest, runPregen } from '../src/voice/pregen.js';
-import { VoiceService } from '../src/voice/tts.js';
-import { audioId, FABER_LENGTH, FABER_NOISE, FABER_NOISE_W, liveFallbackFor, piperVoiceFor, sexOf, voiceFor, type PiperVoice } from '../src/voice/voices.js';
+import { VoiceService, type CastInfo } from '../src/voice/tts.js';
+import { audioId, FABER_VARIANTS, faberVoices, piperVoiceFor, sexOf, speakerKey, voiceFor, type PiperVoice } from '../src/voice/voices.js';
 import { silenceWav, wavInfo } from '../src/voice/wav.js';
 import { WhisperClient, cleanTranscript } from '../src/voice/whisper.js';
 
@@ -32,6 +33,12 @@ const PC = [
   { id: 'obras', label: 'Vamos construir obras nas três regiões. (+2 em Sandy Shores; a pressão das obras cresce)' },
   { id: 'seguranca', label: 'A segurança do cidadão vem primeiro. (+2 em Paleto Bay; a conta da polícia cresce)' },
   { id: 'contas', label: 'Primeiro, arrumar as contas do estado. (o mercado gosta; as ruas esperam)' },
+];
+/** Decisão do gabinete (revisão do PR 118, B2). */
+const PD = [
+  { id: 'aprovar', label: 'Aprovar. (a obra começa)' },
+  { id: 'adiar', label: 'Adiar. (a decisão volta na semana que vem)' },
+  { id: 'vetar', label: 'Vetar. (a Assembleia reage)' },
 ];
 
 let dir: string;
@@ -93,9 +100,7 @@ describe('vozes', () => {
     for (const name of ['Roberto', 'Carlos', 'Ademar Sudré', 'Otávio Lessa', 'Juvenal Ramos', 'Rafa Dutra']) {
       const v = faber(name);
       expect(v).toMatchObject({ engine: 'piper', model: 'pt_BR-faber-medium-v1' });
-      expect(FABER_LENGTH).toContain(v.length_scale);
-      expect(FABER_NOISE).toContain(v.noise_scale);
-      expect(FABER_NOISE_W).toContain(v.noise_w);
+      expect(FABER_VARIANTS).toContainEqual({ length_scale: v.length_scale, noise_scale: v.noise_scale, noise_w: v.noise_w });
       expect(voiceFor({ name: `${name} (telefone)` }, MODELS)).toEqual(v);
     }
     // ...mas não a mesma voz para todos: a variação muda entre personagens.
@@ -103,7 +108,8 @@ describe('vozes', () => {
       const v = faber(n);
       return `${v.length_scale}|${v.noise_scale}|${v.noise_w}`;
     });
-    expect(new Set(cast).size).toBeGreaterThanOrEqual(5);
+    expect(new Set(cast).size).toBeGreaterThanOrEqual(3);
+    expect(faberVoices(MODELS)).toHaveLength(FABER_VARIANTS.length);
     // As mulheres do elenco, a Dora.
     for (const name of ['Helena Prado', 'Denise Amorim', 'Lívia Canto', 'Nair Bastos', 'Fátima Rezende']) {
       expect(voiceFor({ name }, MODELS)).toEqual({ engine: 'kokoro', voice: 'pf_dora' });
@@ -116,10 +122,24 @@ describe('vozes', () => {
     }
     expect([...street].sort()).toEqual(['pm_alex', 'pm_santa', 'pt_BR-cadu-medium-v1']);
     for (const name of ['Tavares', 'Segurança']) expect(voiceFor({ name }, MODELS)).not.toMatchObject({ model: 'pt_BR-faber-medium-v1' });
-    // Na hora, sem a fala pronta: homem com o Faber (com a variação dele); mulher só com a configuração.
-    expect(liveFallbackFor({ name: 'Tavares' }, 'name:tavares', MODELS, 'none')).toMatchObject({ engine: 'piper', model: 'pt_BR-faber-medium-v1' });
-    expect(liveFallbackFor({ name: 'Helena' }, 'name:helena', MODELS, 'none')).toBeNull();
-    expect(liveFallbackFor({ name: 'Helena' }, 'name:helena', MODELS, 'piper')?.engine).toBe('piper');
+  });
+
+  it('elenco pelo papel no banco, não pelo primeiro nome (B3)', () => {
+    const ID = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const isFaber = (v: unknown) => (v as PiperVoice).model === 'pt_BR-faber-medium-v1';
+    // Assessor com nome gerado (secretário, vice): Faber pelo papel, seja qual for o nome.
+    for (let i = 0; i < 30; i++) expect(isFaber(voiceFor({ citizen_id: ID(i), name: 'Wanderley Souza', sex: 'm', main: true }, MODELS))).toBe(true);
+    // "Otávio" ou "Rafael" da rua (cidadão sem papel): rua, nunca o Faber do elenco.
+    for (let i = 0; i < 30; i++) {
+      for (const name of ['Otávio Rocha', 'Rafael Lima']) {
+        expect(isFaber(voiceFor({ citizen_id: ID(100 + i), name, sex: 'm', main: false }, MODELS))).toBe(false);
+        expect(isFaber(voiceFor({ citizen_id: ID(100 + i), name, sex: 'm' }, MODELS))).toBe(false);
+      }
+    }
+    // A lista de nomes só vale para personagem de roteiro sem cidadão.
+    expect(isFaber(voiceFor({ name: 'Otávio' }, MODELS))).toBe(true);
+    // Mulher do elenco: Dora, com ou sem papel.
+    expect(voiceFor({ citizen_id: ID(7), sex: 'f', main: true }, MODELS)).toEqual({ engine: 'kokoro', voice: 'pf_dora' });
   });
 });
 
@@ -165,6 +185,21 @@ describe('Piper persistente', () => {
     }
   });
 
+  it('fala que passa do prazo fecha o processo travado; a próxima abre outro', async () => {
+    const plog = join(dir, 'piper.log');
+    const pool = new PiperPool(fakePiper({ FAKE_PIPER_LOG: plog, FAKE_PIPER_MODE: 'hang' }), 2, log, 400);
+    const v = piperVoiceFor('citizen:h', MODELS)!;
+    try {
+      await expect(pool.synth(v, 'Travou.', join(dir, 'h.wav'))).rejects.toThrow('piper_timeout');
+      delete process.env.FAKE_PIPER_MODE;
+      await pool.synth(v, 'Voltou.', join(dir, 'h2.wav'));
+      expect(wavInfo(await readFile(join(dir, 'h2.wav')))?.ms).toBe(7 * 40);
+      expect((await logLines(plog)).filter((l) => l.startsWith('spawn'))).toHaveLength(2);
+    } finally {
+      pool.close();
+    }
+  });
+
   it('no teto, fecha o ocioso usado há mais tempo', async () => {
     const plog = join(dir, 'piper.log');
     const pool = new PiperPool(fakePiper({ FAKE_PIPER_LOG: plog }), 1, log);
@@ -180,23 +215,34 @@ describe('Piper persistente', () => {
 });
 
 describe('VoiceService', () => {
-  function service(opts: { piper?: PiperCommand | null; female?: 'none' | 'piper'; sex?: Record<string, 'm' | 'f'> } = {}) {
+  const KOKORO_CMD = () => `"${process.execPath}" "${join(FIXTURES, 'fake-kokoro.cjs')}" {voice} {text_file} {out}`;
+  function service(
+    opts: { piper?: PiperCommand | null; kokoro?: boolean; sex?: Record<string, 'm' | 'f'>; cast?: Record<string, CastInfo>; script?: Record<string, string> } = {},
+  ) {
     const cmd = opts.piper === undefined ? fakePiper({ FAKE_PIPER_LOG: join(dir, 'piper.log') }) : opts.piper;
     return new VoiceService({
       piper: cmd ? new PiperPool(cmd, 4, log) : null,
       models: MODELS,
       cacheDir: join(dir, 'cache'),
       pregenDir: join(dir, 'pregen'),
-      femaleFallback: opts.female ?? 'none',
-      sexOfCitizen: async (id) => opts.sex?.[id] ?? null,
+      kokoro: opts.kokoro ? new KokoroLive({ cmd: KOKORO_CMD(), cacheDir: join(dir, 'cache'), log }) : null,
+      castOf: async (id) => opts.cast?.[id] ?? (opts.sex?.[id] ? { sex: opts.sex[id]!, main: false } : null),
+      scriptCitizen: async (first) => opts.script?.[first] ?? null,
       log,
     });
   }
+  const waitFor = async (check: () => Promise<boolean>, ms = 5000) => {
+    const end = Date.now() + ms;
+    while (!(await check())) {
+      if (Date.now() > end) throw new Error('waitFor: tempo esgotado');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
 
   it('sintetiza, guarda no cache e reaproveita; pedidos iguais ao mesmo tempo sintetizam uma vez', async () => {
     const s = service();
     try {
-      const sp = { citizen_id: 'c1' };
+      const sp = { citizen_id: 'c1', main: true };
       const [a, b] = await Promise.all([s.render(sp, 'Bom dia, governador.'), s.render(sp, 'Bom  dia, governador.')]);
       expect(a.ok && a.source).toBe('synth');
       expect(b.ok && b.id).toBe(a.ok && a.id);
@@ -211,23 +257,99 @@ describe('VoiceService', () => {
     }
   });
 
-  it('mulher: Dora pré-gerada; sem ela, legenda só ou Piper conforme a configuração', async () => {
-    const none = service({ sex: { c2: 'f' } });
-    const piper = service({ female: 'piper', sex: { c2: 'f' } });
+  it('mulher: Dora pré-gerada; sem ela, a Dora na hora em segundo plano, nunca o Faber', async () => {
+    const off = service({ sex: { c2: 'f' } });
+    const live = service({ kokoro: true, sex: { c2: 'f' } });
     try {
-      const miss = await none.render({ citizen_id: 'c2' }, 'Bom dia.');
-      expect(miss).toMatchObject({ ok: false, reason: 'female_not_pregen' });
-      const fb = await piper.render({ citizen_id: 'c2' }, 'Bom dia.');
-      expect(fb.ok && fb.voice.engine).toBe('piper');
+      const id = audioId({ engine: 'kokoro', voice: 'pf_dora' }, 'Bom dia.');
+      // Sem o Kokoro: nada (nunca o Faber no lugar).
+      expect(await off.render({ citizen_id: 'c2' }, 'Bom dia.')).toEqual({ ok: false, reason: 'kokoro_unavailable', id });
+      // Com o Kokoro: pending (a ponte mostra a legenda e pede de novo), e o WAV cai no cache com o mesmo id.
+      const first = await live.render({ citizen_id: 'c2' }, 'Bom dia.');
+      expect(first).toMatchObject({ ok: false, reason: 'pending', id, retry_ms: 1000 });
+      expect(await live.render({ citizen_id: 'c2' }, 'Bom  dia.')).toMatchObject({ reason: 'pending', id });
+      let hit: Awaited<ReturnType<VoiceService['render']>> | null = null;
+      await waitFor(async () => {
+        hit = await live.render({ citizen_id: 'c2' }, 'Bom dia.');
+        return hit.ok;
+      });
+      expect(hit).toMatchObject({ ok: true, source: 'cache', id, voice: { engine: 'kokoro', voice: 'pf_dora' } });
       // Pré-gerada: o id que o lote grava é o mesmo que o motor procura.
       await mkdir(join(dir, 'pregen'), { recursive: true });
-      const id = audioId({ engine: 'kokoro', voice: 'pf_dora' }, 'Bom dia.');
-      await writeFile(join(dir, 'pregen', `${id}.wav`), silenceWav(700, 24000));
-      const hit = await none.render({ citizen_id: 'c2' }, 'Bom dia.');
-      expect(hit).toMatchObject({ ok: true, source: 'pregen', ms: 700, id });
+      const id2 = audioId({ engine: 'kokoro', voice: 'pf_dora' }, 'Boa noite.');
+      await writeFile(join(dir, 'pregen', `${id2}.wav`), silenceWav(700, 24000));
+      expect(await off.render({ citizen_id: 'c2' }, 'Boa noite.')).toMatchObject({ ok: true, source: 'pregen', ms: 700, id: id2 });
+      expect((await readdir(join(dir, 'cache'))).filter((f) => f.startsWith('.'))).toEqual([]);
     } finally {
-      none.close();
-      piper.close();
+      off.close();
+      live.close();
+    }
+  });
+
+  it('Kokoro na hora: uma fala que falha não é tentada de novo por um tempo; fila cheia não espera', async () => {
+    let now = 1_000;
+    const k = new KokoroLive({ cmd: KOKORO_CMD(), cacheDir: join(dir, 'k'), log, maxQueue: 1, now: () => now });
+    try {
+      const v = { engine: 'kokoro' as const, voice: 'pm_alex' };
+      expect(k.request('falha', v, 'FALHA')).toBe('pending');
+      expect(k.request('outra', v, 'Outra.')).toBe('full');
+      await waitFor(async () => k.size === 0);
+      expect(k.request('falha', v, 'FALHA')).toBe('failed');
+      now += KOKORO_FAIL_TTL_MS + 1;
+      expect(k.request('falha', v, 'FALHA')).toBe('pending');
+      await waitFor(async () => k.size === 0);
+    } finally {
+      k.close();
+    }
+  });
+
+  it('chave canônica: "Roberto" do roteiro e o cidadão Roberto Siqueira são a mesma voz (B3)', async () => {
+    const ROBERTO = '20000000-0000-4000-8000-000000000001';
+    const STREET = '20000000-0000-4000-8000-000000000002';
+    const s = service({ script: { roberto: ROBERTO }, cast: { [ROBERTO]: { sex: 'm', main: true }, [STREET]: { sex: 'm', main: false } } });
+    try {
+      const byName = await s.resolveSpeaker({ name: 'Roberto' });
+      const byId = await s.resolveSpeaker({ citizen_id: ROBERTO, name: 'Roberto Siqueira' });
+      expect(speakerKey(byName)).toBe(`citizen:${ROBERTO}`);
+      expect(speakerKey(byId)).toBe(`citizen:${ROBERTO}`);
+      expect(voiceFor(byName, MODELS)).toEqual(voiceFor(byId, MODELS));
+      expect((voiceFor(byName, MODELS) as PiperVoice).model).toBe('pt_BR-faber-medium-v1');
+      const a = await s.render({ name: 'Roberto (telefone)' }, 'Tudo pronto, senhor.');
+      const b = await s.render({ citizen_id: ROBERTO }, 'Tudo pronto, senhor.');
+      expect(a.ok && b.ok && a.id === b.id).toBe(true);
+      // Otávio da rua com id: rua (o banco diz que não é do elenco).
+      const street = await s.resolveSpeaker({ citizen_id: STREET, name: 'Otávio Prado' });
+      expect(street.main).toBe(false);
+      expect((voiceFor(street, MODELS) as PiperVoice).model).not.toBe('pt_BR-faber-medium-v1');
+    } finally {
+      s.close();
+    }
+  });
+
+  it('aquece o Faber do elenco e limpa o cache por idade e tamanho', async () => {
+    const s = service();
+    try {
+      expect(await s.warm()).toBe(FABER_VARIANTS.length);
+      expect((await logLines(join(dir, 'piper.log'))).filter((l) => l.startsWith('spawn'))).toHaveLength(FABER_VARIANTS.length);
+      const cache = join(dir, 'cache');
+      expect((await readdir(cache)).filter((f) => f.includes('warm'))).toEqual([]);
+      const now = Date.now();
+      const put = async (name: string, kb: number, ageMs: number) => {
+        await writeFile(join(cache, name), Buffer.alloc(kb * 1024));
+        const t = new Date(now - ageMs);
+        await utimes(join(cache, name), t, t);
+      };
+      await put('velho.wav', 1, 40 * 86_400_000);
+      await put('a.wav', 300, 3_000);
+      await put('b.wav', 300, 2_000);
+      await put('c.wav', 300, 1_000);
+      await put('x.1234.tmp.wav', 1, 2 * 3_600_000);
+      await put('y.5678.tmp.wav', 1, 1_000);
+      const r = await s.pruneCache({ maxBytes: 700 * 1024, maxAgeMs: 30 * 86_400_000 }, now);
+      expect(r.removed).toBe(3);
+      expect((await readdir(cache)).sort()).toEqual(['b.wav', 'c.wav', 'y.5678.tmp.wav']);
+    } finally {
+      s.close();
     }
   });
 
@@ -252,7 +374,7 @@ describe('VoiceService', () => {
           '{"speaker":{"name":"Denise"},"text":"FALHA aqui."}',
         ].join('\n'),
       );
-      const cmd = `"${process.execPath}" "${join(FIXTURES, 'fake-kokoro.cjs')}" {voice} {text_file} {out}`;
+      const cmd = KOKORO_CMD();
       const r1 = await runPregen({ lines, service: s, models: MODELS, pregenDir: join(dir, 'pregen'), kokoroCmd: cmd });
       expect(r1).toMatchObject({ total: 3, generated: 2, skipped: 0 });
       expect(r1.failed).toEqual([{ line: 3, reason: expect.stringContaining('kokoro saiu com 2') }]);
@@ -352,6 +474,48 @@ describe('fala casada com as opções', () => {
     expect(matchRules('qual é o tempo amanhã', PC)).toEqual({ option: null, confidence: 0, by: 'rules' });
   });
 
+  it('ordinal só na forma de escolha: "um segundo" e "Primeiro, eu quero..." não escolhem (B2)', async () => {
+    expect(ordinalChoice('a segunda', 3)).toEqual({ index: 1, pure: true });
+    expect(ordinalChoice('o segundo', 3)).toEqual({ index: 1, pure: true });
+    expect(ordinalChoice('opção dois', 3)).toEqual({ index: 1, pure: true });
+    expect(ordinalChoice('opção número 3', 3)).toEqual({ index: 2, pure: true });
+    expect(ordinalChoice('a primeira opção', 3)).toEqual({ index: 0, pure: true });
+    expect(ordinalChoice('segunda opção', 3)).toEqual({ index: 1, pure: true });
+    expect(ordinalChoice('fico com a última', 3)).toEqual({ index: 2, pure: true });
+    expect(ordinalChoice('Não, a segunda', 3)).toEqual({ index: 1, pure: true });
+    expect(ordinalChoice('pode ser a segunda?', 3)).toEqual({ index: 1, pure: true });
+    expect(ordinalChoice('a terceira', 2)).toBeNull();
+    for (const t of ['Me dá um segundo para pensar', 'Primeiro, eu quero ouvir o secretário', 'Calma, deixa eu pensar um segundo', 'segundo o secretário']) {
+      expect(ordinalChoice(t, 3)).toBeNull();
+      const r = await interpretUtterance(t, { prompt: { prompt_id: 'gabinete', options: PD } }, {});
+      expect(r.kind).not.toBe('choice');
+    }
+    // Ordinal com mais coisa junto: o NPC pergunta (faixa PLAUSIBLE), nem com o juiz LLM vira escolha direta.
+    const judge: OptionJudge = { judge: async () => ({ option: 'vetar', confidence: 0.99, by: 'llm' }) };
+    expect(ordinalChoice('a segunda, porque a obra pode esperar o orçamento', 3)).toEqual({ index: 1, pure: false });
+    expect(await matchOption('a segunda, porque a obra pode esperar o orçamento', PD, { judge })).toMatchObject({ option: 'adiar', confidence: 0.5, ordinal: 'mixed', by: 'rules' });
+    expect(await interpretUtterance('a segunda, porque a obra pode esperar o orçamento', { prompt: { prompt_id: 'gabinete', options: PD } }, { judge })).toMatchObject({ kind: 'confirm', option: 'adiar' });
+  });
+
+  it('confirmação: o ordinal vale sobre a lista original, e "esquece a primeira, quero vetar" escolhe (B2)', async () => {
+    const prompt = { prompt_id: 'gabinete', options: PD };
+    const pending = (option: string) => ({ prompt, confirming: { prompt_id: 'gabinete', option } });
+    // "Não, a segunda" = a segunda da TELA (adiar), seja qual for a pendente
+    expect(await interpretUtterance('Não, a segunda', pending('aprovar'), {})).toMatchObject({ kind: 'choice', option: 'adiar' });
+    expect(await interpretUtterance('Não, a segunda', pending('vetar'), {})).toMatchObject({ kind: 'choice', option: 'adiar' });
+    // ...e se a segunda é justamente a negada, não é nada claro
+    expect(await interpretUtterance('Não, a segunda', pending('adiar'), {})).toMatchObject({ kind: 'unclear', reason: 'confirm_denied' });
+    // "pode ser a segunda?" com a segunda pendente é sim; com outra pendente é a segunda
+    expect(await interpretUtterance('pode ser a segunda?', pending('adiar'), {})).toMatchObject({ kind: 'choice', option: 'adiar', by: 'confirm' });
+    expect(await interpretUtterance('pode ser a segunda?', pending('aprovar'), {})).toMatchObject({ kind: 'choice', option: 'adiar' });
+    // cancelar com outra escolha junto
+    expect(withoutCancel('Esquece a primeira, quero vetar')).toBe('a primeira quero vetar');
+    expect(await interpretUtterance('Esquece a primeira, quero vetar', { prompt }, {})).toMatchObject({ kind: 'choice', option: 'vetar' });
+    expect(await interpretUtterance('Esquece a primeira, quero vetar', pending('aprovar'), {})).toMatchObject({ kind: 'choice', option: 'vetar' });
+    expect(await interpretUtterance('esquece a primeira', { prompt }, {})).toMatchObject({ kind: 'cancel' });
+    expect(await interpretUtterance('deixa pra lá', pending('vetar'), {})).toMatchObject({ kind: 'cancel' });
+  });
+
   it('confirmação: sim, não e cancelar', () => {
     expect(classifyConfirm('Sim, essa')).toBe('yes');
     expect(classifyConfirm('isso mesmo')).toBe('yes');
@@ -411,7 +575,7 @@ describe('rotas /v1/bridge/voice', () => {
   }
 
   it('render devolve o áudio em base64 com a duração; utterance transcreve e casa', async () => {
-    const tts = new VoiceService({ piper: new PiperPool(fakePiper(), 2, log), models: MODELS, cacheDir: join(dir, 'c'), pregenDir: join(dir, 'p'), femaleFallback: 'none', log });
+    const tts = new VoiceService({ piper: new PiperPool(fakePiper(), 2, log), models: MODELS, cacheDir: join(dir, 'c'), pregenDir: join(dir, 'p'), log });
     const stt = { transcribe: async (wav: Buffer) => (wavInfo(wav) ? { ok: true as const, text: 'a segunda', audio_ms: 900 } : { ok: false as const, reason: 'bad_audio' as const }) };
     const a = await app({ tts, stt: stt as unknown as WhisperClient });
     try {
@@ -423,11 +587,11 @@ describe('rotas /v1/bridge/voice', () => {
       expect(body).toMatchObject({ ms: 15 * 40, mime: 'audio/wav', source: 'synth' });
       expect(wavInfo(Buffer.from(body.audio_b64, 'base64'))?.ms).toBe(600);
       const f = await a.inject({ method: 'POST', url: '/v1/bridge/voice/render', headers: auth, payload: { speaker: { name: 'Helena' }, text: 'Oi.' } });
-      expect(f.json()).toMatchObject({ audio: null, reason: 'female_not_pregen' });
+      expect(f.json()).toMatchObject({ audio: null, reason: 'kokoro_unavailable' });
       expect((await a.inject({ method: 'POST', url: '/v1/bridge/voice/render', headers: auth, payload: { speaker: { citizen_id: 'não-uuid' }, text: 'Oi.' } })).statusCode).toBe(400);
 
-      // Áudio de ~1,2 MB em base64: passa do limite padrão de 1 MB, cabe no da rota.
-      const big = silenceWav(19_000, 22050).toString('base64');
+      // Áudio de ~1,4 MB em base64 (32 s a 16 kHz): passa do limite padrão de 1 MB, cabe no da rota.
+      const big = silenceWav(32_000, 16000).toString('base64');
       expect(big.length).toBeGreaterThan(1024 * 1024);
       const u = await a.inject({
         method: 'POST',
@@ -439,6 +603,14 @@ describe('rotas /v1/bridge/voice', () => {
       expect(u.json()).toMatchObject({ kind: 'choice', option: 'duvida', prompt_id: 'porto_promessa' });
       const bad = await a.inject({ method: 'POST', url: '/v1/bridge/voice/utterance', headers: auth, payload: { citizenid: 'ABC12345', audio_b64: 'bGl4byBsaXhv' } });
       expect(bad.json()).toMatchObject({ kind: 'unclear', text: null, reason: 'bad_audio' });
+      // Fora de 16 kHz mono 16 bits: recusado antes do Whisper.
+      const wrong = await a.inject({
+        method: 'POST',
+        url: '/v1/bridge/voice/utterance',
+        headers: auth,
+        payload: { citizenid: 'ABC12345', audio_b64: silenceWav(900, 22050).toString('base64') },
+      });
+      expect(wrong.json()).toMatchObject({ kind: 'unclear', text: null, reason: 'bad_format' });
     } finally {
       tts.close();
     }

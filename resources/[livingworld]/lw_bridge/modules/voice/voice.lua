@@ -11,6 +11,13 @@ local M = {}
 M.CAPABILITY = 'voice'
 -- O motor tem até isto para devolver o áudio de uma fala; depois, a fala sai só com legenda.
 M.RENDER_TIMEOUT_MS = 3000
+-- Voz do Kokoro em síntese no motor (reason 'pending'): a legenda sai na hora e a ponte pede o áudio de
+-- novo a cada retry_ms (entre os limites abaixo) até PENDING_MAX_MS; chegou, toca no ped (talk:audio).
+M.PENDING_MAX_MS = 10000
+M.PENDING_RETRY_MIN_MS, M.PENDING_RETRY_MAX_MS = 250, 3000
+-- Quem fala a confirmação quando a cena não disse (não deveria acontecer: clean_prompt e Scene.open
+-- exigem o nome) e não há NPC por perto: a legenda sai com este nome, nunca um pop-up.
+M.FALLBACK_SPEAKER = 'Assessoria'
 -- Transcrição (Whisper ~0,9 s) + casamento (regras; LLM opcional).
 M.UTTERANCE_TIMEOUT_MS = 20000
 -- Áudio de uma fala em base64 (WAV 22 kHz mono: ~59 KB/s; 400 caracteres ≈ 30 s ≈ 2,4 MB).
@@ -60,13 +67,21 @@ function M.render_request(speaker, text)
 end
 
 ---Resposta do /voice/render. Dado não confiável (vem do motor).
----@return table? audio { id, ms, b64 }, string? reason
+---@return table? audio { id, ms, b64 }, string? reason, table? pending { id, retry_ms } (reason 'pending')
 function M.parse_render(status, body)
     if status ~= 200 then return nil, 'http_' .. tostring(status) end
     if type(body) ~= 'table' then return nil, 'body_invalid' end
     -- {audio: null, reason} chega sem audio_b64 (o null do JSON vira nil).
     if body.audio_b64 == nil then
-        return nil, type(body.reason) == 'string' and body.reason or 'no_audio'
+        local reason = type(body.reason) == 'string' and body.reason or 'no_audio'
+        if reason == 'pending' then
+            if not is_id(body.id, 64) then return nil, 'id_invalid' end
+            local retry = math.tointeger(body.retry_ms) or 1000
+            if retry < M.PENDING_RETRY_MIN_MS then retry = M.PENDING_RETRY_MIN_MS end
+            if retry > M.PENDING_RETRY_MAX_MS then retry = M.PENDING_RETRY_MAX_MS end
+            return nil, reason, { id = body.id, retry_ms = retry }
+        end
+        return nil, reason
     end
     local ms = math.tointeger(body.ms)
     if not ms or ms < M.MIN_AUDIO_MS or ms > M.MAX_AUDIO_MS then return nil, 'ms_invalid' end
@@ -142,8 +157,9 @@ function M.spatial(listener, forward, source)
 end
 
 ---Contexto de escolha que o cliente manda junto da fala (não confiável: o servidor da história ainda
----confere a escolha). Devolve a cópia limpa ou nil.
----@return table? prompt { prompt_id, title?, options: {id,label}[], run_id?, confirm_by? }
+---confere a escolha). Devolve a cópia limpa ou nil. Sem quem confirma (confirm_by.name), não vale: a
+---dúvida sempre vira fala de um NPC com nome, nunca pop-up (revisão do PR 118, B1).
+---@return table? prompt { prompt_id, title?, options: {id,label}[], run_id?, confirm_by }
 function M.clean_prompt(p)
     if type(p) ~= 'table' or not is_id(p.prompt_id) or type(p.options) ~= 'table' then return nil end
     local options = {}
@@ -156,13 +172,25 @@ function M.clean_prompt(p)
     local out = { prompt_id = p.prompt_id, options = options }
     if type(p.title) == 'string' then out.title = p.title:sub(1, 120) end
     if is_id(p.run_id, 64) then out.run_id = p.run_id end
-    if type(p.confirm_by) == 'table' then
-        local c = {}
-        if type(p.confirm_by.name) == 'string' and p.confirm_by.name ~= '' then c.name = p.confirm_by.name:sub(1, 64) end
-        if math.tointeger(p.confirm_by.ped_net_id) then c.ped_net_id = math.tointeger(p.confirm_by.ped_net_id) end
-        if c.name then out.confirm_by = c end
-    end
+    if type(p.confirm_by) ~= 'table' or type(p.confirm_by.name) ~= 'string' or p.confirm_by.name == '' then return nil end
+    out.confirm_by = { name = p.confirm_by.name:sub(1, 64) }
+    if math.tointeger(p.confirm_by.ped_net_id) then out.confirm_by.ped_net_id = math.tointeger(p.confirm_by.ped_net_id) end
     return out
+end
+
+---Quem fala a pergunta de confirmação ("O senhor quer dizer: X?"): o NPC da cena; sem ele, o NPC mais
+---perto do jogador; sem nenhum, uma legenda com nome (FALLBACK_SPEAKER). Nunca nil.
+---@param who table? confirm_by do prompt
+---@param nearest table? { name, ped_net_id? } do NPC mais perto
+---@return { name: string, ped_net_id?: integer }
+function M.confirm_speaker(who, nearest)
+    for i = 1, 2 do
+        local c = i == 1 and who or nearest
+        if type(c) == 'table' and type(c.name) == 'string' and c.name ~= '' then
+            return { name = c.name:sub(1, 64), ped_net_id = math.tointeger(c.ped_net_id) }
+        end
+    end
+    return { name = M.FALLBACK_SPEAKER }
 end
 
 ---Corpo do /voice/utterance.
@@ -207,6 +235,23 @@ function M.parse_utterance(status, body)
     end
     return r
 end
+
+---Uma fala gravada por jogador de cada vez: a próxima só depois da resposta do motor (a transcrição
+---leva ~1 s; sem isso, falas em sequência chegariam fora de ordem e cada uma prenderia o Whisper).
+local Busy = {}
+Busy.__index = Busy
+M.Busy = Busy
+
+function Busy.new() return setmetatable({ keys = {} }, Busy) end
+
+---Ocupa a chave; false se já estava ocupada.
+function Busy:take(key)
+    if self.keys[key] then return false end
+    self.keys[key] = true
+    return true
+end
+
+function Busy:release(key) self.keys[key] = nil end
 
 ---Pendências de confirmação por jogador ("O senhor quer dizer: X?").
 local Pending = {}

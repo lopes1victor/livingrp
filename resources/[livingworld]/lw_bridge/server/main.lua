@@ -291,6 +291,7 @@ local voice = require('server.voice').start({
     http = http, log = log,
     get_citizenid = function(src) return online[tonumber(src)] end,
     speak = function(src, text, cam) return talk_api ~= nil and talk_api.speak(src, text, cam) end,
+    nearest = function(src) return talk_api ~= nil and talk_api.nearest(src) or nil end,
 })
 talk_api = require('server.talk').start({
     emit = emit, dispatcher = dispatcher, log = log, directory = phone.directory,

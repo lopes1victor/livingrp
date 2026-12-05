@@ -2,7 +2,8 @@
 // silêncio no output_file, com 40 ms por caractere. Modos por FAKE_PIPER_MODE:
 //  - (vazio) imprime o caminho no stdout, como o Piper;
 //  - quiet: não imprime (o motor tem de perceber pelo tamanho parado do arquivo);
-//  - die: sai no meio da primeira fala.
+//  - die: sai no meio da primeira fala;
+//  - hang: lê a fala e não responde nem escreve (processo travado).
 // FAKE_PIPER_LOG: arquivo onde cada processo anota "spawn <args>" e cada fala "line <texto>".
 const fs = require('node:fs');
 const readline = require('node:readline');
@@ -25,6 +26,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   const { text, output_file } = JSON.parse(line);
   note('line ' + text);
   if (mode === 'die') process.exit(3);
+  if (mode === 'hang') return;
   fs.writeFileSync(output_file, silence(text.length * 40));
   if (mode !== 'quiet') process.stdout.write(output_file + '\n');
 });
