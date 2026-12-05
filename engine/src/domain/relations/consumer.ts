@@ -11,7 +11,7 @@
 // (subject_id, object_id) (a escrita de cada um, já ordenada). Nunca um par antes de um cidadão.
 //
 // Medidas do governo (fonte `politics`, emenda 3 do ADR 0011): com a porta do governo ligada, cada
-// lei que entra em vigor, decreto, mudança fiscal (contingenciamento) ou veto vira, para cada
+// lei que entra em vigor, decreto (inclusive o contingenciamento) ou veto vira, para cada
 // personagem político com interesses, gratidão ou rancor pelo governador, proporcional ao impacto.
 // A fila é a das medidas sem linha em gov_policy_reactions; a linha grava inclusive "nada sentiu".
 //

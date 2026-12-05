@@ -1,7 +1,8 @@
 import type { PoolClient } from '../../db.js';
 import type { PolicyEffect, PolicyMeasure, PolicyReaction, PolicyReactionsPort } from '../relations/politics.js';
 import { ensureNpcInterests, interestTermStates, type Interest } from './interests.js';
-import type { GovOptions } from './options.js';
+import { freezeOf, type FreezeBps } from './freeze.js';
+import { AREAS, type GovOptions } from './options.js';
 import { applyEffects, billEffectsSchema, type FiscalState } from './vote.js';
 
 /**
@@ -12,8 +13,12 @@ import { applyEffects, billEffectsSchema, type FiscalState } from './vote.js';
  * Medidas (a fila são as que ainda não têm linha em gov_policy_reactions):
  * - `fiscal:<id>`: uma linha nova de fiscal_params que não é do seed, no instante em que passa a
  *   valer (segunda-feira 00:00 da semana `valid_from_week`): lei sancionada (`bill:...`), decreto
- *   (`decree:...`) ou qualquer outra mudança fiscal, como um contingenciamento. O antes é a linha
- *   anterior (maior id menor); o impacto é o I da pessoa entre as duas.
+ *   (`decree:...`) ou outra mudança fiscal. O antes é a linha anterior (maior id menor); o impacto
+ *   é o I da pessoa entre as duas.
+ * - `freeze:<id>`: um decreto de contingenciamento (gov_budget_freezes, 0052; measure `decree`), no
+ *   instante em que passa a valer. Antes e depois são a linha fiscal vigente nessa semana, com o
+ *   congelamento anterior e com o novo: o gasto de cada área cai nos bps congelados (o dinheiro
+ *   fica no tesouro). Descongelar é outra linha, e quem perdeu a verba sente a volta.
  * - `bill:<id>:vetoed`: o veto, no instante do evento. O impacto é o I do projeto contra a linha
  *   fiscal vigente no veto, com o sinal trocado (quem ganharia com a lei perde com o veto).
  *
@@ -28,18 +33,30 @@ export class GovPolicyReactions implements PolicyReactionsPort {
 
   async pending(client: PoolClient, at: Date, limit: number): Promise<{ causes: number; reactions: PolicyReaction[] }> {
     // Primeiro as causas pendentes (R3): sem medida na fila, nada de semear nem de ler os interesses.
-    const { rows } = await client.query<{ cause: string; fiscal_id: string | null; bill_id: string | null; src: string; at: Date }>(
+    const { rows } = await client.query<{
+      cause: string;
+      fiscal_id: string | null;
+      bill_id: string | null;
+      freeze_id: string | null;
+      src: string;
+      at: Date;
+    }>(
       `SELECT * FROM (
-         SELECT 'fiscal:' || f.id AS cause, f.id::text AS fiscal_id, NULL::uuid AS bill_id, f.caused_by AS src,
+         SELECT 'fiscal:' || f.id AS cause, f.id::text AS fiscal_id, NULL::uuid AS bill_id, NULL::text AS freeze_id, f.caused_by AS src,
                 (to_date(f.valid_from_week || '-1', 'IYYY-"W"IW-ID')::timestamp AT TIME ZONE 'UTC') AS at
            FROM fiscal_params f
           WHERE f.caused_by NOT LIKE 'seed:%'
             AND NOT EXISTS (SELECT 1 FROM gov_policy_reactions r WHERE r.cause = 'fiscal:' || f.id)
          UNION ALL
-         SELECT 'bill:' || e.bill_id || ':vetoed', NULL, e.bill_id, e.caused_by, e.virtual_time
+         SELECT 'bill:' || e.bill_id || ':vetoed', NULL, e.bill_id, NULL, e.caused_by, e.virtual_time
            FROM bill_events e
           WHERE e.status = 'vetoed'
             AND NOT EXISTS (SELECT 1 FROM gov_policy_reactions r WHERE r.cause = 'bill:' || e.bill_id || ':vetoed')
+         UNION ALL
+         SELECT 'freeze:' || z.id, NULL, NULL, z.id::text, z.caused_by,
+                (to_date(z.valid_from_week || '-1', 'IYYY-"W"IW-ID')::timestamp AT TIME ZONE 'UTC')
+           FROM gov_budget_freezes z
+          WHERE NOT EXISTS (SELECT 1 FROM gov_policy_reactions r WHERE r.cause = 'freeze:' || z.id)
        ) q
        WHERE q.at <= $1
        ORDER BY q.at, q.cause
@@ -55,8 +72,18 @@ export class GovPolicyReactions implements PolicyReactionsPort {
     for (const r of rows) {
       const when = new Date(r.at);
       const object = await governorAt(client, when);
-      const states = r.fiscal_id ? await fiscalChange(client, Number(r.fiscal_id)) : await vetoChange(client, r.bill_id!);
-      const measure: PolicyMeasure = r.bill_id ? 'veto' : r.src.startsWith('bill:') ? 'law' : r.src.startsWith('decree:') ? 'decree' : 'fiscal';
+      const states = r.fiscal_id
+        ? await fiscalChange(client, Number(r.fiscal_id))
+        : r.freeze_id
+          ? await freezeChange(client, Number(r.freeze_id))
+          : await vetoChange(client, r.bill_id!);
+      const measure: PolicyMeasure = r.bill_id
+        ? 'veto'
+        : r.freeze_id || r.src.startsWith('decree:')
+          ? 'decree'
+          : r.src.startsWith('bill:')
+            ? 'law'
+            : 'fiscal';
       for (const [subject, interests] of subjects) {
         if (subject === object) continue;
         const impact = states ? interestTermStates(states.before, states.after, interests) * (r.bill_id ? -1 : 1) : 0;
@@ -129,6 +156,33 @@ async function fiscalChange(client: Pick<PoolClient, 'query'>, id: number): Prom
   const after = rows.find((r) => Number(r.id) === id);
   const before = rows.find((r) => Number(r.id) !== id);
   return after && before ? { before: stateOf(before), after: stateOf(after) } : null;
+}
+
+/**
+ * O estado fiscal com um congelamento aplicado: a fatia de cada área vezes (10000 − bps). As fatias
+ * deixam de somar 10000, mas o I só usa a razão entre antes e depois (relativeBps), então o gasto de
+ * cada área fica proporcional ao que sobra depois do congelamento. Os impostos não mudam.
+ */
+export function withFreeze(state: FiscalState, freeze: FreezeBps): FiscalState {
+  const shares = { ...state.shares_bps };
+  for (const a of AREAS) shares[a] = state.shares_bps[a] * (10_000 - freeze[a]);
+  return { ...state, shares_bps: shares };
+}
+
+/** O decreto de contingenciamento `id`: a linha fiscal vigente na semana dele, com o congelamento anterior e com o novo. */
+async function freezeChange(client: Pick<PoolClient, 'query'>, id: number): Promise<{ before: FiscalState; after: FiscalState } | null> {
+  const { rows } = await client.query<FiscalRow & { frozen: Record<string, unknown>; previous: Record<string, unknown> | null }>(
+    `SELECT f.id, f.income_tax_bps, f.consumption_tax_bps, f.spending_weekly_cents, f.shares_bps, z.frozen_bps AS frozen,
+            (SELECT p.frozen_bps FROM gov_budget_freezes p WHERE p.id < z.id ORDER BY p.id DESC LIMIT 1) AS previous
+       FROM gov_budget_freezes z
+       JOIN LATERAL (SELECT ${FISCAL_COLUMNS} FROM fiscal_params WHERE valid_from_week <= z.valid_from_week ORDER BY id DESC LIMIT 1) f ON true
+      WHERE z.id = $1`,
+    [id],
+  );
+  const r = rows[0];
+  if (!r) return null;
+  const base = stateOf(r);
+  return { before: withFreeze(base, freezeOf(r.previous)), after: withFreeze(base, freezeOf(r.frozen)) };
 }
 
 /** O projeto vetado contra a linha fiscal vigente no veto (a de maior id gravada até ele). */

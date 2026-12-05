@@ -35,6 +35,8 @@ import {
   SEED_SHARES_BPS,
   sqlInterestTerm,
   voteScore,
+  withFreeze,
+  NO_FREEZE,
   type BillEffect,
   type FiscalState,
   type GovOptions,
@@ -615,5 +617,82 @@ describe('medidas do governo nas relações (fonte politics)', () => {
     // as duas coisas: 361. O Mercado perde no imposto e nas áreas que quer menores: −163.
     expect(rs.find((x) => x.subject_id === popularDeputy)).toMatchObject({ impact: 361, effect: 'benefit' });
     expect(rs.find((x) => x.subject_id === mercadoDeputy)).toMatchObject({ impact: -163, effect: 'harm' });
+  });
+
+  async function freezeDecree(week: string, frozen: Record<string, number>): Promise<string> {
+    return (
+      await pool.query<{ id: string }>(
+        `INSERT INTO gov_budget_freezes (valid_from_week, frozen_bps, detail, event_id, created_virtual, caused_by)
+         VALUES ($1, $2::jsonb, '{}'::jsonb, $3, $4, $5) RETURNING id`,
+        [week, JSON.stringify({ security: 0, health: 0, education: 0, infrastructure: 0, ...frozen }), randomUUID(), now, `decree:${randomUUID()}`],
+      )
+    ).rows[0]!.id;
+  }
+
+  it('B4: contingenciamento (gov_budget_freezes) entra como decreto; quem perde a verba sente o corte, e a volta no descongelamento', async () => {
+    const w1 = nextWeek(weekOf(now));
+    const w2 = nextWeek(w1);
+    const frozen = await freezeDecree(w1.period, { health: 3000 });
+    // Antes de valer, nada.
+    now = plus(w1.start, -1);
+    await consumer.drain({ prune: false });
+    expect(await reactions(`freeze:${frozen}`)).toEqual([]);
+    now = plus(w1.start, HOUR);
+    await consumer.drain({ prune: false });
+    const rf = await reactions(`freeze:${frozen}`);
+    // Um por personagem político (24: o suplente do R5 entrou).
+    expect(rf.length).toBe(24);
+    expect(rf.every((r) => r.measure === 'decree')).toBe(true);
+    const health = await holder('state.secretary.health');
+    const security = await holder('state.secretary.security');
+    const base = (await withTransaction(pool, (c) => latestFiscal(c)))!;
+    const hi = await interestsOf(pool, health);
+    // A saúde perde 30%: d = −3000, quadrática −360 na pasta (peso 900) e infraestrutura (600) parada:
+    // I = trunc(−360 × 900 / 1500) = −216.
+    const cut = interestTermStates(withFreeze(base, NO_FREEZE), withFreeze(base, { ...NO_FREEZE, health: 3000 }), hi);
+    expect(cut).toBe(-216);
+    expect(rf.find((r) => r.subject_id === health)).toMatchObject({ impact: cut, effect: 'harm' });
+    // A segurança não muda: nada.
+    expect(rf.find((r) => r.subject_id === security)).toMatchObject({ impact: 0, effect: 'none' });
+    const ef = (await entries(`freeze:${frozen}`)).find((e) => e.subject_id === health)!;
+    expect(ef).toMatchObject({ kind: 'policy_harm', object_id: player });
+    expect([ef.d_trust < 0, ef.d_anger > 0]).toEqual([true, true]);
+
+    // Descongela na semana seguinte: a volta da verba é +42,85% sobre o que sobrou (d = 4285, 734 na
+    // pasta): I = trunc(734 × 900 / 1500) = 440, gratidão. A volta pesa mais que o corte porque a
+    // mudança é relativa ao antes, como em toda medida fiscal (o I do voto usa a mesma régua).
+    const thawed = await freezeDecree(w2.period, {});
+    now = plus(w2.start, HOUR);
+    await consumer.drain({ prune: false });
+    const rt = await reactions(`freeze:${thawed}`);
+    expect(rt.length).toBe(rf.length);
+    const back = interestTermStates(withFreeze(base, { ...NO_FREEZE, health: 3000 }), withFreeze(base, NO_FREEZE), hi);
+    expect(back).toBe(440);
+    expect(rt.find((r) => r.subject_id === health)).toMatchObject({ measure: 'decree', impact: back, effect: 'benefit' });
+    expect((await entries(`freeze:${thawed}`)).find((e) => e.subject_id === health)).toMatchObject({ kind: 'policy_benefit', object_id: player });
+    // Reprocessar não grava de novo.
+    expect((await consumer.drain({ prune: false })).applied).toBe(0);
+  });
+
+  it('R8: medida cujo antes e depois não se reconstrói (contingenciamento sem linha fiscal vigente) sai com impacto 0', async () => {
+    const c = await pool.connect();
+    try {
+      await c.query('BEGIN');
+      const id = (
+        await c.query<{ id: string }>(
+          `INSERT INTO gov_budget_freezes (valid_from_week, frozen_bps, detail, event_id, created_virtual, caused_by)
+           VALUES ('2020-W01', '{"security":0,"health":3000,"education":0,"infrastructure":0}'::jsonb, '{}'::jsonb, $1, $2, $3) RETURNING id`,
+          [randomUUID(), now, `decree:${randomUUID()}`],
+        )
+      ).rows[0]!.id;
+      const { causes, reactions: rs } = await new GovPolicyReactions(GOV).pending(c, now, 10);
+      expect(causes).toBe(1);
+      const mine = rs.filter((r) => r.cause === `freeze:${id}`);
+      expect(mine.length).toBe(24);
+      expect(mine.every((r) => r.impact === 0 && r.measure === 'decree')).toBe(true);
+    } finally {
+      await c.query('ROLLBACK');
+      c.release();
+    }
   });
 });
