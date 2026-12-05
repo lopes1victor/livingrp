@@ -1,9 +1,9 @@
 -- 0062: diretor político, DIR-05 (ADR 0015 §6.3, a parte da DIR-05 na migração B): o atentado.
 --
--- - activity_jobs.kind: o CHECK reescrito com a lista INTEIRA (regra 3 do MIGRATIONS.md). A 0056
---   (aplicada depois da 0059 em bancos que já tinham a agressão) deixou o CHECK sem
---   `agr_restitution`; esta recria a lista unida: a da 0059 (com `pol_strike` e `dir_contract_pay`,
---   os jobs do atentado) e `agr_restitution`;
+-- - activity_jobs.kind: o CHECK reescrito com a lista INTEIRA (regra 3 do MIGRATIONS.md), no mesmo
+--   texto da 0056 e da 0059 (a lista unida, com `pol_strike` e `dir_contract_pay`, os jobs do
+--   atentado, terminando em `agr_restitution`). Nenhum valor novo: só garante a lista do atentado
+--   qualquer que seja a ordem em que as três chegaram;
 -- - aggression_triggers.kind e aggression_evaluations.trigger: aceitam `contract` (o gatilho do executor
 --   contratado, P = LW_DIR_CONTRACT_P); os CHECKs da 0035 nasceram sem nome e o PostgreSQL os chamou
 --   `aggression_triggers_kind_check` e `aggression_evaluations_trigger_check`;
