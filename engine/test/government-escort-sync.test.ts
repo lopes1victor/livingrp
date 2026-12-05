@@ -53,6 +53,7 @@ const CARLOS = SEED_IDS.citizens.carlos;
 /** LW_TIME_SCALE=1 (o do servidor do usuário). */
 const SCALE = 1;
 
+const probes = { total: 0, held: [] as string[] };
 let db: TestDatabase;
 let pool: Pool;
 let clock: VirtualClock;
@@ -197,6 +198,18 @@ beforeAll(async () => {
   engine.register({ events, outbox, ticks });
   escort = new GovEscort({ clock, logger, capabilities: ['escort', 'guards'], guards: true });
   escort.register({ ticks, outbox, tasks: engine });
+  // Sonda (revisão da fase A): depois de todos os handlers de resultado, a trava de `seq`
+  // (advisory 4100000002 do trigger de bridge_commands) ainda não foi pega; os comandos de
+  // tarefas e escolta saem no fim da transação, depois das travas da comitiva.
+  for (const type of ['npc.materialize', 'npc.drive_to', 'npc.wait_for_player', 'npc.escort_follow', 'npc.dematerialize'] as const) {
+    outbox.onResult(type, 'teste.sonda_seq', async (ctx) => {
+      probes.total++;
+      const held = await ctx.client.query(
+        `SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND classid = 0 AND objid = 4100000002 AND objsubid = 1`,
+      );
+      if (held.rowCount) probes.held.push(`${ctx.command.type}:${ctx.command.id}`);
+    });
+  }
   const standby = new GovDriverStandby({ cfg: { enabled: true, maxEtaS: 60, timeScale: SCALE }, logger });
   standby.register({ ticks, tasks: engine });
   const agent = new AgentService({ pool, clock, engine, logger, delegation: escort, standby, config: { talkEnabled: true } });
@@ -227,6 +240,12 @@ afterAll(async () => {
 });
 
 describe('escolta em comboio com o motorista de prontidão (sem esperar o tick)', () => {
+  afterAll(() => {
+    // nenhum handler de resultado segurou a trava de seq (rodou em todos os resultados acima)
+    expect(probes.total).toBeGreaterThan(0);
+    expect(probes.held).toEqual([]);
+  });
+
   it('pedido ao Roberto: o Carlos nasce, as viaturas nascem atrás dele e seguem em fila no próprio resultado', async () => {
     const d = await sms(CHIEF_PHONE, 'me busca aqui');
     expect(d).toMatchObject({ outcome: 'accept' });

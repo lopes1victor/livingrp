@@ -9,11 +9,19 @@
 -- Ritmo: o relógio é o da fila do cliente. Um diálogo de várias linhas é enviado de uma vez, em ordem (um
 -- talk:say por linha, sem SetTimeout no servidor); o cliente toca uma por vez com pausa entre elas.
 -- A lógica fica em modules/talk/*.lua; aqui só natives e net events.
--- Convars: lw_talk_enabled (0), lw_talk_range_m (5.0), lw_talk_rate_ms (2000).
+-- Sem NPC materializado no alcance, com lw_talk_ambient_enabled 1 (capacidade ambient_talk no motor), o alvo é o
+-- pedestre ambiente mais perto (vivo, humano, a pé, sem dono: nem jogador, nem de missão, nem de outro recurso):
+-- o motor devolve a fala de um diálogo de roteiro de 3 a 4 falas (sem IA, sem adoção). A legenda vai para todo
+-- jogador a até 60 m do ped (talk:say com tom; a fila do cliente dá o ritmo e toca boca e gesto, captioned = 'all').
+-- As falas seguintes vêm nas respostas do jogador (estado por jogador + ped) ou, depois de uma janela de silêncio,
+-- entram sozinhas na fila.
+-- Convars: lw_talk_enabled (0), lw_talk_range_m (5.0), lw_talk_rate_ms (2000), lw_talk_ambient_enabled (0).
 local Speech = require 'modules.talk.speech'
 local Expression = require 'modules.talk.expression'
 local Express = require 'server.expression'
 local Talk = require 'modules.talk.service'
+local Ambient = require 'modules.talk.ambient'
+local Text = require 'modules.phone.text'
 local Throttle = require 'modules.throttle'
 local Qbox = require 'server.qbox'
 local uuid = require 'modules.uuid'
@@ -23,7 +31,7 @@ local M = {}
 local SESSION_TTL_MS = 60000
 local MIN_RATE_MS = 500
 
----@param deps { emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), directory: table, get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, npcs: fun(): table[], ped_net_of: fun(citizen_id: string): integer?, deliver?: fun(src: integer, data: table, speaker: table, text: string) }
+---@param deps { http?: table, emit: fun(type: string, payload: table), dispatcher: table, log: fun(level: string, msg: string), directory: table, get_citizenid: fun(src: integer): string?, get_source: fun(citizenid: string): integer?, npcs: fun(): table[], ped_net_of: fun(citizen_id: string): integer?, deliver?: fun(src: integer, data: table, speaker: table, text: string) }
 ---@return { speak: fun(src: integer, text: string, cam: table?): boolean, nearest: fun(src: integer): table? }
 function M.start(deps)
     local enabled = GetConvarInt('lw_talk_enabled', 0) == 1
@@ -31,6 +39,10 @@ function M.start(deps)
     if range_m < 1.0 then range_m = 1.0 elseif range_m > 15.0 then range_m = 15.0 end
     -- Piso de 500 ms: 0 desligaria o throttle (o R11 do motor e o orçamento de IA ainda seguram o custo).
     local rate_ms = math.max(MIN_RATE_MS, GetConvarInt('lw_talk_rate_ms', 2000))
+    local ambient_on = GetConvarInt('lw_talk_ambient_enabled', 0) == 1 and deps.http ~= nil
+    local ambient_hold = {}   -- [src] = até quando (ms) não chama o motor por este jogador
+    local convos = Ambient.Convos.new()
+    local animal_groups = ambient_on and Ambient.animal_groups(joaat) or {}
 
     -- NPC -> jogador: legenda + fala ambiente. Sempre registrado (o motor só manda se o jogador falou).
     deps.dispatcher:register('npc.say', function(cmd)
@@ -106,6 +118,131 @@ function M.start(deps)
         lib.notify(src, { title = 'Conversa', description = text, type = 'inform' })
     end
 
+    ---Pedestres ambientes perto do jogador, lidos no servidor (OneSync). Nada vem do cliente.
+    local function ambient_target(src)
+        if not ambient_on then return nil end
+        local me_ped = GetPlayerPed(src)
+        if not me_ped or me_ped == 0 then return nil end
+        local me = GetEntityCoords(me_ped)
+        local bucket = GetPlayerRoutingBucket(src)
+        local cands = {}
+        for _, ped in ipairs(GetAllPeds()) do
+            if ped ~= me_ped and DoesEntityExist(ped) and GetEntityRoutingBucket(ped) == bucket then
+                local d = #(GetEntityCoords(ped) - me)
+                if d <= range_m then
+                    local pop = GetEntityPopulationType(ped)
+                    local okg, group = pcall(GetPedRelationshipGroupHash, ped)
+                    cands[#cands + 1] = {
+                        net = NetworkGetNetworkIdFromEntity(ped), dist = d,
+                        alive = GetEntityHealth(ped) > 0,
+                        human = okg and not Ambient.is_animal_group(group, animal_groups), -- cão, pombo etc. ficam de fora
+                        ambient = pop ~= nil and pop >= 1 and pop <= 5,                    -- 6/7 = permanente/missão
+                        script_free = GetEntityScript(ped) == nil,                          -- criado por outro recurso: fora
+                        in_vehicle = GetVehiclePedIsIn(ped, false) ~= 0,
+                        player = IsPedAPlayer(ped),
+                    }
+                end
+            end
+        end
+        return Ambient.pick(cands, range_m)
+    end
+
+    ---Apresenta a fala do pedestre: a legenda vai para todo jogador a até 60 m do ped (a fila do cliente
+    ---dá o ritmo e toca boca e gesto com cada legenda; captioned = 'all'), sem boca ou gesto em dobro.
+    local function present_ambient(src, net, reply, ped)
+        local plan = Speech.plan({ text = reply.line, tone = reply.tone }, Ambient.LABEL)
+        local expressed = Express.express(net, {
+            tone = reply.tone, speech = plan.speech, target_src = src,
+            duration_ms = plan.total_ms + Expression.TAIL_MS, talking = true, captioned = 'all',
+        }) or false
+        local c = GetEntityCoords(ped)
+        local bucket = GetEntityRoutingBucket(ped)
+        local players = {}
+        for _, id in ipairs(GetPlayers()) do
+            local pped = GetPlayerPed(id)
+            -- Só no mesmo routing bucket do ped (como server/physical/main.lua).
+            if pped and pped ~= 0 and DoesEntityExist(pped) and GetPlayerRoutingBucket(id) == bucket then
+                local pc = GetEntityCoords(pped)
+                players[#players + 1] = { src = tonumber(id), coords = { x = pc.x, y = pc.y, z = pc.z } }
+            end
+        end
+        for _, to in ipairs(Ambient.neighbors({ x = c.x, y = c.y, z = c.z }, players, Ambient.SPEECH_RANGE_M, src)) do
+            TriggerClientEvent('lw_bridge:talk:say', to, {
+                ped_net_id = net, name = Ambient.LABEL, parts = plan.parts, speech = plan.speech, tone = reply.tone, expressed = expressed,
+            })
+        end
+        return plan
+    end
+
+    ---Pede a fala ao motor e apresenta. text vazio = encadeamento sem o jogador.
+    local function ambient_say(src, net, text, chained)
+        local ped = NetworkGetEntityFromNetworkId(net)
+        local me = player_coords(src)
+        if not ped or ped == 0 or not DoesEntityExist(ped) or not me then return end
+        local c = GetEntityCoords(ped)
+        if #(vector3(c.x, c.y, c.z) - vector3(me.x, me.y, me.z)) > range_m + Talk.SEND_SLACK_M then
+            convos:forget(src, net)
+            if not chained then notify(src, 'Você se afastou, a conversa não foi enviada.') end
+            return
+        end
+        local citizenid = deps.get_citizenid(src)
+        if not citizenid or GetGameTimer() < (ambient_hold[src] or 0) then return end
+        -- Um pedido por vez por par jogador + ped: o encadeamento automático e a resposta do jogador não
+        -- saem juntos com o mesmo passo (o segundo disparo é descartado).
+        if not convos:try_begin(src, net, GetGameTimer()) then return end
+        local body = { citizenid = citizenid, coords = me, text = text }
+        body.dialogue = convos:next_ref(src, net, GetGameTimer())
+        CreateThread(function()
+            local status, resp = deps.http:request('POST', '/v1/bridge/ambient-talk', body, { timeout_ms = Ambient.HTTP_TIMEOUT_MS })
+            convos:finish(src, net)
+            local hold = Ambient.hold_for(status)
+            if hold > 0 then ambient_hold[src] = GetGameTimer() + hold end
+            if status ~= 200 then
+                if not chained then notify(src, 'A pessoa não quer conversar agora.') end
+                return
+            end
+            local reply, why = Ambient.parse_reply(resp)
+            if not reply then
+                if why == 'dialogue_unknown' then
+                    convos:forget(src, net) -- a próxima fala abre um diálogo novo (nada de ped mudo até o TTL)
+                elseif why == 'rate_limited' then
+                    ambient_hold[src] = GetGameTimer() + math.max(1, math.floor(tonumber(type(resp) == 'table' and resp.retry_after_s) or 5)) * 1000
+                    if not chained then notify(src, 'A pessoa não quer conversar agora.') end
+                end
+                return
+            end
+            if not DoesEntityExist(ped) then return end
+            local plan = present_ambient(src, net, reply, ped)
+            local ver = convos:record(src, net, reply, GetGameTimer())
+            if ver then
+                -- Jogador calado: a próxima fala do mesmo diálogo entra na fila do cliente depois da
+                -- janela de silêncio (o timer só decide se o jogador falou; quem dá o ritmo é a fila).
+                SetTimeout(plan.total_ms + Ambient.CHAIN_MS, function()
+                    if convos:chain_valid(src, net, ver) then ambient_say(src, net, '', true) end
+                end)
+            end
+        end)
+    end
+
+    ---Reserva: sem NPC materializado, abre a conversa com o pedestre ambiente mais perto (false = nenhum).
+    local function open_ambient(src)
+        if not ambient_on then return false end
+        -- Motor sem a capacidade (404/401) ou limite de falas: nada de caixa de texto muda; o ped dispensa na hora.
+        if GetGameTimer() < (ambient_hold[src] or 0) then
+            if ambient_target(src) then
+                notify(src, 'A pessoa não quer conversar agora.')
+                return true
+            end
+            return false
+        end
+        local amb = ambient_target(src)
+        if not amb then return false end
+        local token = sessions:open(src, Ambient.key(amb.net), GetGameTimer())
+        Express.express(amb.net, { kind = 'listen', target_src = src })
+        TriggerClientEvent('lw_bridge:talk:prompt', src, token, Ambient.LABEL)
+        return true
+    end
+
     -- Passo 1: o cliente pediu para falar. O servidor escolhe o NPC (nunca o cliente).
     RegisterNetEvent('lw_bridge:talk:open', function(cam)
         local src = source
@@ -113,6 +250,7 @@ function M.start(deps)
         if not open_throttle:allow(src, GetGameTimer()) then return end
         local target = target_for(src, range_m, cam)
         if not target then
+            if open_ambient(src) then return end
             notify(src, 'Não tem ninguém por perto para conversar.')
             return
         end
@@ -149,6 +287,12 @@ function M.start(deps)
         if not send_throttle:allow(src, GetGameTimer()) then return end
         local citizenid = deps.get_citizenid(src)
         if not citizenid then return end
+        local amb_net = Ambient.net_of_key(citizen_id)
+        if amb_net then
+            local clean = Text.check(text, Talk.MAX_TEXT_CHARS)
+            if clean then ambient_say(src, amb_net, Text.trim(clean), false) end
+            return
+        end
         -- Só a distância até o NPC da sessão (outro NPC mais perto não invalida a conversa aberta).
         local me = player_coords(src)
         local target = me and Talk.session_target(me, deps.npcs(), entry_of, citizen_id, range_m + Talk.SEND_SLACK_M) or nil
@@ -162,6 +306,8 @@ function M.start(deps)
     AddEventHandler('playerDropped', function()
         local src = source
         sessions:forget(src)
+        ambient_hold[src] = nil
+        convos:forget_player(src)
         open_throttle:forget(src)
         send_throttle:forget(src)
     end)

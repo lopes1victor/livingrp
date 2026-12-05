@@ -69,7 +69,7 @@ async function makeWorld(o: Opts = {}): Promise<World> {
   await db.pool.query('UPDATE world_clock SET virtual_time = $1', [VT0]);
   const clock = { t: VT0, now() { return this.t; } };
   const real = { t: Date.now() };
-  const env = { LW_AGR_ENABLED: 'true', LW_BRIDGE_CONTRACT_VERSION: '0.7', ...o.env };
+  const env = { LW_AGR_ENABLED: 'true', LW_BRIDGE_CAPABILITIES: 'patrol,confront', ...o.env };
   const agr: AggressionConfig = { ...loadAggressionConfig(env), realNowMs: () => real.t };
   const cfg: ActivityConfig = { ...loadActivityConfig({}), instanceId: 'agr-1', bEnabled: false, workers: { A: 4, B: 0, C: 4 }, agr };
   const emitted: World['emitted'] = [];
@@ -167,6 +167,13 @@ async function oldScene(w: World, o: { closedAt: Date; maxStep: number; npc?: st
   );
 }
 
+/** Passam os 10 s reais sem queda (AGR-04): o fechamento reagendado roda já. */
+async function quiet(w: World): Promise<void> {
+  w.real.t += 10_001;
+  await w.db.pool.query(`UPDATE activity_jobs SET not_before = now() WHERE kind = 'agr_close' AND status = 'pending'`);
+  await w.worker.drain();
+}
+
 async function startScene(w: World, event?: string): Promise<string> {
   const ev = event ?? `msg:start-${randomUUID().slice(0, 8)}`;
   await trigger(w, { event: ev });
@@ -189,7 +196,7 @@ describe('AGR-02: desligado por padrão', () => {
   it('o CHECK de activity_jobs.kind traz a lista inteira, com agr_eval e agr_close', async () => {
     const w = await makeWorld();
     const { rows: r } = await w.db.pool.query<{ def: string }>(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'activity_jobs_kind_check'`);
-    for (const k of ['layer_a', 'layer_b_plan', 'layer_c_step', 'relevance', 'agr_eval', 'agr_close']) expect(r[0]!.def).toContain(`'${k}'`);
+    for (const k of ['layer_a', 'layer_b_plan', 'layer_c_step', 'relevance', 'agr_eval', 'agr_close', 'agr_restitution']) expect(r[0]!.def).toContain(`'${k}'`);
   });
 });
 
@@ -583,8 +590,8 @@ describe('AGR-02: gatilhos ligados ao mundo', () => {
 });
 
 describe('AGR-02: ponte, CONFRONT e fechamento', () => {
-  it('AGR-T17: com o contrato abaixo da v0.7 (ou sem emissor) nenhuma cena nasce; um alerta, uma vez', async () => {
-    for (const w of [await makeWorld({ env: { LW_BRIDGE_CONTRACT_VERSION: '0.6' } }), await makeWorld({ noEmitter: true })]) {
+  it('AGR-T17: sem a capacidade `confront` na ponte (ou sem emissor) nenhuma cena nasce; um alerta, uma vez', async () => {
+    for (const w of [await makeWorld({ env: { LW_BRIDGE_CAPABILITIES: 'patrol,talk' } }), await makeWorld({ noEmitter: true })]) {
       await trigger(w);
       await w.worker.drain();
       await trigger(w);
@@ -597,6 +604,14 @@ describe('AGR-02: ponte, CONFRONT e fechamento', () => {
       expect((await rows(w, `SELECT 1 FROM world_events WHERE type = 'agr.bridge_unsupported'`)).length).toBe(1);
       expect(w.logs.filter((l) => l.includes('agr.bridge_unsupported')).length).toBe(1);
     }
+  });
+
+  it('portão da capacidade: `confront` na lista de LW_BRIDGE_CAPABILITIES liga; versão do contrato não conta', () => {
+    expect(loadAggressionConfig({ LW_BRIDGE_CAPABILITIES: 'confront' }).bridgeConfront).toBe(true);
+    expect(loadAggressionConfig({ LW_BRIDGE_CAPABILITIES: ' talk , confront ' }).bridgeConfront).toBe(true);
+    expect(loadAggressionConfig({}).bridgeConfront).toBe(false);
+    expect(loadAggressionConfig({ LW_BRIDGE_CAPABILITIES: 'confronto,patrol' }).bridgeConfront).toBe(false);
+    expect(loadAggressionConfig({ LW_BRIDGE_CONTRACT_VERSION: '0.7' }).bridgeConfront).toBe(false);
   });
 
   it('AGR-T21: o NPC a pé com um DRIVE_TO da rotina (sem o jogador): a tarefa falha com interrupted_by_confront, na mesma transação', async () => {
@@ -632,11 +647,16 @@ describe('AGR-02: ponte, CONFRONT e fechamento', () => {
     await w.worker.drain();
     expect((await scenes(w))[0]!.step).toBe(2);
     const before = (await rows<{ anger: number }>(w, `SELECT anger FROM relationship_state WHERE subject_id = $1 AND object_id = $2`, [w.npc, w.player]))[0]!.anger;
-    await withTransaction(w.db.pool, (c) => recordSceneResult(c, { sceneId: id, outcome: 'target_left', hitsDealt: 0, hitsTaken: 0, firstHitBy: null }));
+    await withTransaction(w.db.pool, (c) => recordSceneResult(c, { sceneId: id, outcome: 'target_left', hitsDealt: 0, hitsTaken: 0, firstHitBy: null, realAt: new Date(w.real.t) }));
+    // AGR-04 (§5.1): o fechamento espera 10 s reais sem queda do alvo; antes disso, reagenda.
     await w.worker.drain();
+    expect((await scenes(w))[0]!.status).toBe('closing');
+    await quiet(w);
     const s = (await scenes(w))[0]!;
     expect(s).toMatchObject({ status: 'closed', outcome: 'target_left', max_step: 2 });
     expect((await rows(w, `SELECT 1 FROM incidents`)).length).toBe(0);
+    // Sem contato, sem carma (§5.1): o D2 sem golpe não grava aggression_d2.
+    expect((await rows(w, `SELECT 1 FROM karma_entries WHERE caused_by = $1`, [`agr:${id}`])).length).toBe(0);
     const mem = await rows<{ content: string; source: string; predicate: string }>(w, `SELECT content, source, predicate FROM memories WHERE citizen_id = $1`, [w.npc]);
     expect(mem).toHaveLength(1);
     expect(mem[0]).toMatchObject({ predicate: 'aggression_scene', source: `witnessed:agr:${id}` });
@@ -674,8 +694,8 @@ describe('AGR-02: ponte, CONFRONT e fechamento', () => {
     w.real.t += 10_000;
     await trigger(w);
     await w.worker.drain();
-    await withTransaction(w.db.pool, (c) => recordSceneResult(c, { sceneId: id, outcome: 'done', hitsDealt: 1, hitsTaken: 0, firstHitBy: 'npc' }));
-    await w.worker.drain();
+    await withTransaction(w.db.pool, (c) => recordSceneResult(c, { sceneId: id, outcome: 'done', hitsDealt: 1, hitsTaken: 0, firstHitBy: 'npc', realAt: new Date(w.real.t) }));
+    await quiet(w);
     await trigger(w); // bloqueado por cooldown: gera uma avaliação blocked_limit
     await w.worker.drain();
     // Logs da agressão: só scene_id, task_id e códigos. (Os logs genéricos do motor de tarefas já

@@ -7,7 +7,7 @@ import { stableUuid } from '../population/random.js';
 import { GOVERNOR_OFFICE } from '../government/staff.js';
 import type { SpeechTone } from '../agent/reply/speech.js';
 import { along, arrivalOf, at, castActors, crowdActors, curbOfPosse, deputyActors, DEPUTIES_MAX, LEGION, stepsFootOf, vanOf, type Deputy } from './legionSquare.js';
-import { SEED_IDS } from '../../seed/carlos.js';
+import { ensurePalacePlace, PALACE_PLACE_ID } from '../government/palace.js';
 import { choiceOf, choose, flagOf, openDecision, promptOp, setFlag, skipPendingEffects, type DecisionDef } from './decisions.js';
 import { basicTransitionReport } from './report.js';
 import { sceneDoneSeq, type Next, type StepDef, type StepEnv, type StoryDef, type Vec3 } from './types.js';
@@ -873,15 +873,17 @@ const p6Jurado: StepDef = {
   },
 };
 
-/** O Palácio Estadual (o gabinete do governador fica no prédio da prefeitura do seed). */
+/** O Palácio Estadual: o lugar único `palacio` (fachada de Rockford Hills, palace.ts), o mesmo da escolta e da ponte. */
 async function palace(client: PoolClient): Promise<Place> {
-  const { rows } = await client.query<{ id: string; code: string | null; name: string; x: number; y: number; z: number; heading: number | null }>(
-    'SELECT id, code, name, x, y, z, heading FROM places WHERE id = $1',
-    [SEED_IDS.places.cityHall],
-  );
-  const r = rows[0];
-  if (!r) throw new Error('prólogo: Palácio Estadual (places.cityHall) ausente (seed)');
-  return { id: r.id, code: r.code ?? 'city_hall', name: 'Palácio Estadual', coords: { x: r.x, y: r.y, z: r.z }, heading: r.heading ?? 0 };
+  const sql = 'SELECT id, code, name, x, y, z, heading FROM places WHERE id = $1';
+  type Row = { id: string; code: string | null; name: string; x: number; y: number; z: number; heading: number | null };
+  let r = (await client.query<Row>(sql, [PALACE_PLACE_ID])).rows[0];
+  if (!r) {
+    await ensurePalacePlace(client);
+    r = (await client.query<Row>(sql, [PALACE_PLACE_ID])).rows[0];
+  }
+  if (!r) throw new Error('prólogo: Palácio Estadual (places.palacio) ausente');
+  return { id: r.id, code: r.code ?? 'palacio', name: 'Palácio Estadual', coords: { x: r.x, y: r.y, z: r.z }, heading: r.heading ?? 0 };
 }
 
 /** Sem embarque em 4 min reais, o relatório vem por telefone e o governador vai por conta própria. */
@@ -990,6 +992,8 @@ export const PROLOGUE_DEF: StoryDef = {
       { op: 'clear', mode: status === 'skipped' ? 'now' : 'when_hidden' },
       { op: 'objective', text: null },
       { op: 'ambient', peds: 1, vehicles: 1 },
+      // O P7 termina com a entrada no gabinete (a ponte leva pela fachada, com fade; sem a ponte de locais, não faz nada).
+      ...(status === 'completed' ? [{ op: 'enter_palace' as const }] : []),
       { op: 'fade', dir: 'in', ms: 500 },
     );
   },

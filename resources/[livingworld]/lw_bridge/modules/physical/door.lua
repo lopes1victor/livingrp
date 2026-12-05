@@ -11,6 +11,10 @@
 --   closing   governador sentado: fecha a porta (SetVehicleDoorShut) depois de CLOSE_MS.
 --   done      terminou (liberar o segurança para voltar ao carro/posição); 'failed' no estado = fallback.
 -- Ações: { 'go' } { 'open' } { 'close' } { 'release', reason = 'ok'|'timeout'|'gave_up'|'no_door' }
+--
+-- Modo 'alight' (comboio em formação, fase C): a mesma cerimônia para o governador DESCER no destino.
+-- O segurança do banco do passageiro desce, abre a porta traseira do lado do governador, espera ele
+-- sair do carro e fecha (ALIGHT_CLOSE_MS depois, para não fechar a porta nele).
 local M = {}
 M.__index = M
 
@@ -32,6 +36,7 @@ end
 M.OPEN_MS = 700          -- virar + anim antes de abrir a porta
 M.WAIT_TIMEOUT_MS = 12000 -- governador não entrou: fecha e sai da frente
 M.CLOSE_MS = 600         -- depois de sentado, antes de fechar
+M.ALIGHT_CLOSE_MS = 1500 -- desembarque: depois de ele sair, antes de fechar (sai da frente da porta)
 M.GAVE_UP_M = 12.0       -- governador se afastou do carro: desiste
 M.COOLDOWN_MS = 30000    -- depois de uma cerimônia (ok ou não), nenhuma outra por este tempo
 M.STAND_OFFSET_M = 0.9   -- ponto do segurança: a tanto da porta, para fora do carro
@@ -112,9 +117,10 @@ end
 ---@param now integer
 ---@param has_door boolean a porta existe (osso encontrado e válida)
 ---@param dist? number distância do segurança ao ponto da porta (dimensiona o timeout da aproximação)
-function M.new(now, has_door, dist)
+---@param mode? 'board'|'alight' embarque (padrão: espera o governador sentar) ou desembarque (espera sair)
+function M.new(now, has_door, dist, mode)
     local self = setmetatable({ state = M.S.APPROACH, since = now, open = false, reason = nil,
-        approach_ms = M.approach_timeout(dist) }, M)
+        approach_ms = M.approach_timeout(dist), mode = mode == 'alight' and 'alight' or 'board' }, M)
     if not has_door then self.state, self.reason = M.S.DONE, 'no_door' end
     return self
 end
@@ -145,9 +151,11 @@ function M:step(s)
         return out
     end
     local far = type(s.gov_dist_veh) == 'number' and s.gov_dist_veh > M.GAVE_UP_M
+    -- embarque: o governador sentou; desembarque: ele saiu do carro
+    local done = (self.mode == 'alight') ~= (s.gov_in_veh == true)
     if st == M.S.APPROACH then
-        if s.gov_in_veh then
-            self:finish(now, 'ok', out) -- embarcou sozinho: não atrapalha
+        if done then
+            self:finish(now, 'ok', out) -- embarcou (ou desceu) sozinho: não atrapalha
         elseif far then
             self:finish(now, 'gave_up', out)
         elseif type(s.guard_dist_stand) == 'number' and s.guard_dist_stand <= M.REACH_M then
@@ -160,7 +168,7 @@ function M:step(s)
             out[#out + 1] = { 'go' }
         end
     elseif st == M.S.OPENING then
-        if s.gov_in_veh then
+        if done then
             self:finish(now, 'ok', out)
         elseif not self.open and now - self.since >= M.OPEN_MS then
             self.open = true
@@ -168,7 +176,7 @@ function M:step(s)
             out[#out + 1] = { 'open' }
         end
     elseif st == M.S.WAITING then
-        if s.gov_in_veh then
+        if done then
             self:to(M.S.CLOSING, now)
         elseif far or (now - self.since >= M.WAIT_TIMEOUT_MS and not s.gov_entering) then
             self:finish(now, far and 'gave_up' or 'timeout', out)
@@ -176,7 +184,7 @@ function M:step(s)
             table.insert(out, 1, { 'close' })
         end
     elseif st == M.S.CLOSING then
-        if now - self.since >= M.CLOSE_MS then
+        if now - self.since >= (self.mode == 'alight' and M.ALIGHT_CLOSE_MS or M.CLOSE_MS) then
             self.closed = true
             out[#out + 1] = { 'close' }
             self:finish(now, 'ok', out)

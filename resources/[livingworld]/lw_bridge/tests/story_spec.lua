@@ -303,6 +303,11 @@ describe('cenários montados e ambiente', function()
         end
     end)
 
+    it('enter_palace: operação sem parâmetros (fim do prólogo)', function()
+        local s = assert(Scene.parse(scene({ { op = 'enter_palace' } })))
+        assert.are.equal('enter_palace', s.ops[1].op)
+    end)
+
     it('ambient: multiplicadores 0..1 e limpeza num raio', function()
         local s = assert(Scene.parse(scene({ { op = 'ambient', peds = 0.15, vehicles = 0.25, clear = { coords = { x = 1, y = 2, z = 3 }, radius_m = 70 } } })))
         assert.are.equal(0.15, s.ops[1].peds)

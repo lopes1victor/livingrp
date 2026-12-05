@@ -15,6 +15,7 @@ M.FLAG_OFF_ROAD = 1
 M.FLAG_SWITCHED_OFF = 8
 M.FLAG_TUNNEL = 16
 M.FLAG_HIGHWAY = 64
+M.FLAG_JUNCTION = 128
 M.FLAG_WATER = 1024
 
 -- Destino: nó mais que isto acima/abaixo do ponto pedido é outro nível (viaduto, via elevada, túnel).
@@ -37,6 +38,25 @@ end
 ---Nó de rodovia/via expressa (HIGHWAY, ou túnel de via expressa)?
 function M.is_highway(flags)
     return M.has(flags, M.FLAG_HIGHWAY)
+end
+
+---Cruzamento (JUNCTION)?
+function M.is_junction(flags)
+    return M.has(flags, M.FLAG_JUNCTION)
+end
+
+---Fila dupla fora do cruzamento (revisão do #129, R6): entre as amostras ao longo da direção do
+---carro (em ordem: onde ele está, depois à frente), a primeira cujo nó não é cruzamento.
+---@param samples { along: number, node?: table }[] node = { x, y, z, heading, flags }
+---@return table? { x, y, z, heading, along }
+function M.first_clear(samples)
+    for _, s in ipairs(type(samples) == 'table' and samples or {}) do
+        local n = s.node
+        if type(n) == 'table' and int(n.flags) ~= nil and not M.is_junction(n.flags) then
+            return { x = n.x, y = n.y, z = n.z, heading = n.heading, along = s.along }
+        end
+    end
+    return nil
 end
 
 ---Escolhe o nó de destino entre os mais próximos do ponto pedido (em ordem de proximidade):

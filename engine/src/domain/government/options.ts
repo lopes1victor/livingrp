@@ -49,16 +49,18 @@ export interface VoteWeights {
   party: number;
   gov: number;
   base: number;
+  /** Interesses do deputado (termo I, emenda 3 do ADR 0011). */
+  interest: number;
   deal: number;
   theta: number;
   epsilon: number;
 }
 
-export const DEFAULT_VOTE_WEIGHTS: VoteWeights = { party: 400, gov: 300, base: 300, deal: 250, theta: 100, epsilon: 20 };
+export const DEFAULT_VOTE_WEIGHTS: VoteWeights = { party: 400, gov: 300, base: 300, interest: 250, deal: 250, theta: 100, epsilon: 20 };
 
 const milli = z.number().int().min(0).max(10_000);
 export const govVoteWeightsOverrideSchema = z
-  .object({ party: milli, gov: milli, base: milli, deal: milli, theta: milli, epsilon: z.number().int().min(0).max(1000) })
+  .object({ party: milli, gov: milli, base: milli, interest: milli, deal: milli, theta: milli, epsilon: z.number().int().min(0).max(1000) })
   .partial()
   .strict();
 export type VoteWeightsOverride = z.infer<typeof govVoteWeightsOverrideSchema>;

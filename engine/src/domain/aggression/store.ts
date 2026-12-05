@@ -78,12 +78,14 @@ export interface SceneRow {
   started_real: Date;
   step_since_real: Date;
   contact_real: Date | null;
+  /** Hora REAL em que o resultado do `npc.confront` chegou (0059; o fechamento espera 10 s sem queda). */
+  result_real: Date | null;
   caused_by: string;
   rules_version: number;
 }
 
 const SCENE_COLS = `id, npc_citizen_id, target_ref, task_id, status, step, max_step, unrestrained, rolls, outcome, first_hit_by,
-  hits_dealt, hits_taken, incident_id, started_virtual, closed_virtual, started_real, step_since_real, contact_real, caused_by, rules_version`;
+  hits_dealt, hits_taken, incident_id, started_virtual, closed_virtual, started_real, step_since_real, contact_real, result_real, caused_by, rules_version`;
 
 /** Cena aberta (ativa ou em fechamento) do NPC, travada. */
 export async function openSceneOf(client: Q, npcId: string, forUpdate = true): Promise<SceneRow | null> {

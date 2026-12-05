@@ -2,13 +2,20 @@ import { withTransaction, type Pool, type PoolClient } from '../../db.js';
 import { npcPhoneSchema } from '../citizens/phone.js';
 import { traitsSchema, weeklyScheduleSchema, type Traits, type WeeklySchedule } from '../citizens/schemas.js';
 import { moveCitizen as moveIndividual, openEvent, worldVirtualTime } from '../population/ledger.js';
+import { CitizenInvariantError, moveCitizen } from '../citizens/repository.js';
+import { pgRoutineGuards } from '../routine/guards.js';
+import type { Logger } from 'pino';
 import { SEED_IDS } from '../../seed/carlos.js';
+import { ensurePalacePlace, PALACE_PLACE_ID } from './palace.js';
 import type { GuardTemperament } from '../agent/reply/voice.js';
 
 /**
  * Equipe pessoal do governador (BACKLOG, Fase 5, Onda 1; F5-18 etapa 2): o chefe da segurança, que
  * atende o telefone e monta a comitiva, dois seguranças, que dirigem os carros de escolta, e o
  * motorista, que é o Carlos do slice (o fluxo de corrida dele não muda: o chefe só delega).
+ * Comboio em formação (fase B): mais cinco seguranças sem carro (slots 3 a 7: dois em cada SUV e
+ * um no banco do passageiro do carro oficial) e dois PMs fixos da escolta (`policial_escolta`: o
+ * sargento dirige a viatura, a cabo vai ao lado). O chefe continua no telefone, fora dos carros.
  *
  * Idempotente como o seed do Carlos: UUIDs fixos e ON CONFLICT DO NOTHING; rodar de novo não
  * duplica nem sobrescreve o que o mundo mudou. A regra da escolta (gov_escort_rules) ganha linha
@@ -27,7 +34,27 @@ export const STAFF_IDS = {
   chiefOccupation: '50000000-0000-4000-8000-000000000010',
   guard1Occupation: '50000000-0000-4000-8000-000000000011',
   guard2Occupation: '50000000-0000-4000-8000-000000000012',
+  // fase B: seguranças sem carro (ocupantes das SUVs e o do carro oficial) e os PMs da viatura
+  guard3: '10000000-0000-4000-8000-000000000013',
+  guard4: '10000000-0000-4000-8000-000000000014',
+  guard5: '10000000-0000-4000-8000-000000000015',
+  guard6: '10000000-0000-4000-8000-000000000016',
+  guard7: '10000000-0000-4000-8000-000000000017',
+  pm1: '10000000-0000-4000-8000-000000000018',
+  pm2: '10000000-0000-4000-8000-000000000019',
+  pm1Vehicle: '40000000-0000-4000-8000-000000000018',
+  guard3Occupation: '50000000-0000-4000-8000-000000000013',
+  guard4Occupation: '50000000-0000-4000-8000-000000000014',
+  guard5Occupation: '50000000-0000-4000-8000-000000000015',
+  guard6Occupation: '50000000-0000-4000-8000-000000000016',
+  guard7Occupation: '50000000-0000-4000-8000-000000000017',
+  pm1Occupation: '50000000-0000-4000-8000-000000000018',
+  pm2Occupation: '50000000-0000-4000-8000-000000000019',
 } as const;
+
+/** Viatura da PM no comboio: o mesmo modelo e o mesmo ped da patrulha (lista da ponte e do qbx). */
+export const ESCORT_POLICE_VEHICLE_MODEL = 'police';
+export const ESCORT_POLICE_PED_MODEL = 'csb_cop';
 
 /** Número npwd do chefe da segurança (faixa dos NPCs, CONTRACT §4). */
 export const CHIEF_PHONE = '5550100010';
@@ -53,7 +80,8 @@ export interface GuardPersona {
 }
 
 const REGION = 'los_santos';
-const CITY_HALL = SEED_IDS.places.cityHall;
+/** De plantão no Palácio Estadual (fachada de Rockford Hills; palace.ts), o mesmo lugar do prólogo e da ponte. */
+const CITY_HALL = PALACE_PLACE_ID;
 const WEEKDAYS = [1, 2, 3, 4, 5];
 const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
 
@@ -81,10 +109,22 @@ interface StaffSeed {
   phone_number: string | null;
   occupation_id: string;
   title: string;
-  role: 'chefe_seguranca' | 'seguranca';
+  role: 'chefe_seguranca' | 'seguranca' | 'policial_escolta';
   slot: number;
-  vehicle?: { id: string; plate: string };
+  vehicle?: { id: string; plate: string; model?: string; color?: string };
 }
+
+const GUARD_CREW_TRAITS = (values: string[]): Traits => ({ tags: ['segurança', 'escolta do governador'], values });
+const PM_SCHEDULE = GUARD_SCHEDULE;
+
+/** Seguranças sem carro (fase B): slots 3 a 7. Nomes fora do elenco e da patrulha. */
+const CREW_SEED: Array<Pick<StaffSeed, 'id' | 'first_name' | 'last_name' | 'birth_date' | 'sex' | 'occupation_id'> & { values: string[] }> = [
+  { id: STAFF_IDS.guard3, first_name: 'Wagner', last_name: 'Brito', birth_date: '1985-02-14', sex: 'm', occupation_id: STAFF_IDS.guard3Occupation, values: ['lealdade'] },
+  { id: STAFF_IDS.guard4, first_name: 'Cíntia', last_name: 'Fontes', birth_date: '1993-07-08', sex: 'f', occupation_id: STAFF_IDS.guard4Occupation, values: ['atenção'] },
+  { id: STAFF_IDS.guard5, first_name: 'Fábio', last_name: 'Arruda', birth_date: '1989-10-21', sex: 'm', occupation_id: STAFF_IDS.guard5Occupation, values: ['disciplina'] },
+  { id: STAFF_IDS.guard6, first_name: 'Jéssica', last_name: 'Lacerda', birth_date: '1995-04-03', sex: 'f', occupation_id: STAFF_IDS.guard6Occupation, values: ['coragem'] },
+  { id: STAFF_IDS.guard7, first_name: 'Rogério', last_name: 'Dantas', birth_date: '1982-12-30', sex: 'm', occupation_id: STAFF_IDS.guard7Occupation, values: ['sigilo'] },
+];
 
 export const STAFF_SEED: StaffSeed[] = [
   {
@@ -136,6 +176,49 @@ export const STAFF_SEED: StaffSeed[] = [
     role: 'seguranca',
     slot: 2,
     vehicle: { id: STAFF_IDS.guard2Vehicle, plate: 'SEG 0002' },
+  },
+  ...CREW_SEED.map((g, i): StaffSeed => ({
+    id: g.id,
+    first_name: g.first_name,
+    last_name: g.last_name,
+    birth_date: g.birth_date,
+    sex: g.sex,
+    traits: GUARD_CREW_TRAITS(g.values),
+    schedule: GUARD_SCHEDULE,
+    phone_number: null,
+    occupation_id: g.occupation_id,
+    title: 'Segurança do governador',
+    role: 'seguranca',
+    slot: 3 + i,
+  })),
+  {
+    id: STAFF_IDS.pm1,
+    first_name: 'Edson',
+    last_name: 'Quintela',
+    birth_date: '1980-09-17',
+    sex: 'm',
+    traits: { tags: ['policial militar', 'sargento', 'escolta do governador'], values: ['ordem', 'disciplina'] },
+    schedule: PM_SCHEDULE,
+    phone_number: null,
+    occupation_id: STAFF_IDS.pm1Occupation,
+    title: 'Sargento da PM',
+    role: 'policial_escolta',
+    slot: 1,
+    vehicle: { id: STAFF_IDS.pm1Vehicle, plate: 'PM 0018', model: ESCORT_POLICE_VEHICLE_MODEL, color: 'branco' },
+  },
+  {
+    id: STAFF_IDS.pm2,
+    first_name: 'Tânia',
+    last_name: 'Mourão',
+    birth_date: '1991-01-25',
+    sex: 'f',
+    traits: { tags: ['policial militar', 'cabo', 'escolta do governador'], values: ['atenção'] },
+    schedule: PM_SCHEDULE,
+    phone_number: null,
+    occupation_id: STAFF_IDS.pm2Occupation,
+    title: 'Cabo da PM',
+    role: 'policial_escolta',
+    slot: 2,
   },
 ];
 
@@ -219,6 +302,8 @@ export interface StaffSeedReport {
   inserted: { citizens: number; vehicles: number; occupations: number; staff: number };
   rules_id: number;
   rules_inserted: boolean;
+  /** Equipe movida do City Services para o palácio neste seed (só quem estava livre). */
+  moved_to_palace?: string[];
   /** Task E: só com `guards` (LW_GOV_GUARDS_ENABLED). */
   guards?: GuardPersonaReport;
 }
@@ -260,13 +345,17 @@ async function ensureEscortRules(client: PoolClient, r: EscortRulesInput): Promi
  * Semeia a equipe do governador. Exige o seed do Carlos (motorista e prefeitura) e o do governo
  * (o cargo `state.governor` em `offices`).
  */
-export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opts: { guards?: boolean } = {}): Promise<StaffSeedReport> {
+export async function seedGovernorStaff(
+  pool: Pool,
+  rules: EscortRulesInput,
+  opts: { guards?: boolean; logger?: Pick<Logger, 'info' | 'warn'> } = {},
+): Promise<StaffSeedReport> {
   validateStaffSeed(rules);
-  return withTransaction(pool, async (client) => {
+  const report = await withTransaction(pool, async (client) => {
     const report: StaffSeedReport = { inserted: { citizens: 0, vehicles: 0, occupations: 0, staff: 0 }, rules_id: 0, rules_inserted: false };
     const vt = await worldVirtualTime(client);
+    await ensurePalacePlace(client);
     const atCityHall = JSON.stringify({ kind: 'at_place', place_id: CITY_HALL });
-
     for (const s of STAFF_SEED) {
       const c = await client.query(
         `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, status, traits, schedule, region,
@@ -278,6 +367,18 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
       );
       const inserted = c.rowCount ?? 0;
       report.inserted.citizens += inserted;
+      // Mundo já semeado: a agenda nasceu com o City Services; troca só o id do lugar e preserva o resto
+      // (o que o admin personalizou fica). A posição só muda depois do commit, para quem está livre (movePalaceStaff).
+      if (inserted === 0) {
+        await client.query(
+          `UPDATE citizens SET schedule = replace(schedule::text, $2, $3)::jsonb WHERE id = $1 AND schedule::text LIKE '%' || $2 || '%'`,
+          [s.id, SEED_IDS.places.cityHall, CITY_HALL],
+        );
+        await client.query(
+          `UPDATE occupations SET schedule = replace(schedule::text, $2, $3)::jsonb WHERE id = $1 AND schedule::text LIKE '%' || $2 || '%'`,
+          [s.occupation_id, SEED_IDS.places.cityHall, CITY_HALL],
+        );
+      }
       // Livro demográfico (ADR 0006 §4.4): npc novo só junto de um evento 'seed' (+1 na região).
       if (inserted > 0) {
         const ev = await openEvent(client, { idempotency_key: `seed:gov_staff:${s.id}`, type: 'seed', caused_by: STAFF_CAUSE, virtual_time: vt });
@@ -286,9 +387,9 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
       if (s.vehicle) {
         const v = await client.query(
           `INSERT INTO vehicles (id, owner_citizen_id, model, plate, color, state, logical_position, position_caused_by, position_updated_at)
-           VALUES ($1, $2, $3, $4, 'preto', 'ok', $5::jsonb, $6, clock_timestamp())
+           VALUES ($1, $2, $3, $4, $5, 'ok', $6::jsonb, $7, clock_timestamp())
            ON CONFLICT (id) DO NOTHING`,
-          [s.vehicle.id, s.id, GUARD_VEHICLE_MODEL, s.vehicle.plate, atCityHall, STAFF_CAUSE],
+          [s.vehicle.id, s.id, s.vehicle.model ?? GUARD_VEHICLE_MODEL, s.vehicle.plate, s.vehicle.color ?? 'preto', atCityHall, STAFF_CAUSE],
         );
         report.inserted.vehicles += v.rowCount ?? 0;
       }
@@ -321,4 +422,64 @@ export async function seedGovernorStaff(pool: Pool, rules: EscortRulesInput, opt
     if (opts.guards) report.guards = await applyGuardPersonas(client);
     return report;
   });
+  report.moved_to_palace = await movePalaceStaff(pool, opts.logger ?? { info: () => undefined, warn: () => undefined });
+  return report;
+}
+
+/**
+ * Mundo já semeado: a equipe nasceu com o plantão no City Services (cityHall); passa para o palácio, mas só
+ * quem está LIVRE agora (como o standby.reposition): sem tarefa de movimento ativa, sem entidade no mundo e
+ * fora de comitiva viva. Quem está em serviço fica onde está e muda no próximo seed. A posição é do motor
+ * (sem a ponte atualizar a do ped em jogo), então um salto no meio da escolta descolaria o motor do jogo.
+ * Salto direto autorizado pela causa `seed:` (a regra do ledger de posição não admite at_place → at_place);
+ * `expectedFrom` garante que só sai de quem ainda está no City Services. Devolve os ids movidos.
+ */
+/** Quem está ocupado agora (tarefa de movimento, entidade no mundo ou comitiva viva). */
+async function busyStaff(client: PoolClient, ids: string[]): Promise<Set<string>> {
+  const busy = await pgRoutineGuards.withActiveMovementTask(client, ids);
+  const present = await pgRoutineGuards.materialized(client, ids);
+  const convoy = await client.query<{ id: string }>(
+    `SELECT DISTINCT mm.citizen_id AS id FROM motorcade_members mm JOIN motorcades m ON m.id = mm.motorcade_id
+      WHERE m.state IN ('planned', 'forming', 'following', 'dissolving') AND mm.citizen_id = ANY($1::uuid[])`,
+    [ids],
+  );
+  return new Set([...busy, ...present, ...convoy.rows.map((r) => r.id)]);
+}
+
+async function movePalaceStaff(pool: Pool, logger: Pick<Logger, 'info' | 'warn'>): Promise<string[]> {
+  const ids = STAFF_SEED.map((s) => s.id);
+  const oldHall = { kind: 'at_place' as const, place_id: SEED_IDS.places.cityHall };
+  const target = { kind: 'at_place' as const, place_id: CITY_HALL };
+  const free = await withTransaction(pool, async (client) => {
+    const busy = await busyStaff(client, ids);
+    return ids.filter((id) => !busy.has(id));
+  });
+  const moved: string[] = [];
+  for (const id of free) {
+    const seed = STAFF_SEED.find((s) => s.id === id);
+    try {
+      // Re-checagem de ocupado e carro na MESMA transação do dono (inTransaction): se o processo morrer no meio,
+      // nada fica pela metade; se ficou ocupado desde a primeira consulta, desfaz tudo (rollback) e fica para depois.
+      const r = await moveCitizen(
+        pool,
+        { citizenId: id, to: target, causedBy: STAFF_CAUSE, expectedFrom: oldHall, directJump: { authorizedBy: STAFF_CAUSE, logger } },
+        {
+          inTransaction: async (client, res) => {
+            if (!res.changed) return;
+            if ((await busyStaff(client, [id])).has(id)) throw new CitizenInvariantError('position_conflict', 'ficou ocupado durante o seed');
+            if (seed?.vehicle) {
+              await client.query(`SELECT lw_set_cause('position_cause', $1)`, [STAFF_CAUSE]);
+              await client.query(`UPDATE vehicles SET logical_position = $2::jsonb WHERE id = $1 AND logical_position = $3::jsonb`, [seed.vehicle.id, JSON.stringify(target), JSON.stringify(oldHall)]);
+            }
+          },
+        },
+      );
+      if (r.changed) moved.push(id);
+    } catch (e) {
+      // Não estava mais no City Services, ou ficou ocupado: fica para o próximo seed.
+      if (!(e instanceof CitizenInvariantError)) throw e;
+    }
+  }
+  if (moved.length > 0) logger.info({ moved }, 'equipe do governador movida do City Services para o palácio');
+  return moved;
 }

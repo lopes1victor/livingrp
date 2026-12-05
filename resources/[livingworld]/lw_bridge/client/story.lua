@@ -561,6 +561,8 @@ local RUN = {
         end)
     end,
     ambient = function(_, op) set_ambient(op) end,
+    -- Fim do prólogo: entra no gabinete pelo fluxo de client/places.lua (recurso opcional; sem ele, nada).
+    enter_palace = function() if LwPlacesEnterPalace then LwPlacesEnterPalace() end end,
 }
 
 -- Espera a criação do personagem e a tela livre; false se a cena ficou velha enquanto esperava.
@@ -574,6 +576,11 @@ end
 
 local function play(scene)
     if not wait_ready(scene) then return end
+    -- Um fade/teleporte de client/places.lua em curso termina antes (dois fades juntos deixam a tela presa).
+    local t = GetGameTimer() + 15000
+    while LwPlacesBusy and LwPlacesBusy() and GetGameTimer() < t do Wait(100) end
+    -- Avisa client/places.lua: enquanto a cena posiciona o jogador, nenhum teleporte de lar por cima dela.
+    LocalPlayer.state:set('lwStoryScene', true, false)
     local cut = false
     if speaker and speaker.run_id ~= scene.run_id then speaker = nil end
     for i, op in ipairs(scene.ops) do
@@ -590,6 +597,7 @@ local function play(scene)
     end
     -- Nenhuma cena deixa a tela escura.
     if IsScreenFadedOut() or IsScreenFadingOut() then DoScreenFadeIn(500) end
+    LocalPlayer.state:set('lwStoryScene', false, false)
     if not cut then TriggerServerEvent('lw_bridge:story:done', scene.run_id, scene.seq) end
 end
 
@@ -616,8 +624,12 @@ RegisterNetEvent('apartments:client:setupSpawnUI', function() creating(true) end
 RegisterNetEvent('qb-clothes:client:CreateFirstCharacter', function() creating(true) end)
 RegisterNetEvent('lw_bridge:story:creating', function(on) creating(on == true) end)
 
+-- O state bag é do jogador e sobrevive ao restart do recurso: quem sobe zera o que a cena anterior deixou.
+LocalPlayer.state:set('lwStoryScene', false, false)
+
 AddEventHandler('onResourceStop', function(name)
     if name ~= GetCurrentResourceName() then return end
+    LocalPlayer.state:set('lwStoryScene', false, false)
     for id in pairs(actors) do delete_ped(id) end
     for id in pairs(pieces) do delete_piece(id) end
     ambient.peds, ambient.vehicles = 1.0, 1.0

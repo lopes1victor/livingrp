@@ -112,6 +112,13 @@ export const configFields = z
     LW_AGENT_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(64).default(4),
     LW_AGENT_INBOUND_MAX_AGE_S: z.coerce.number().int().min(60).max(7 * 86_400).default(3600),
     LW_AGENT_TURN_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(20_000),
+    // Memórias do NPC no contexto do parser e do compositor (ranking da percepção): teto em tokens
+    // estimados (chars/3.5). 0 = sem memórias no contexto. ~200 = umas 5 memórias curtas (o mesmo bloco vai ao parser e ao compositor).
+    LW_AGENT_MEMORY_TOKENS: z.coerce.number().int().min(0).max(2000).default(200),
+    // Resumo do mundo por cargo (world_brief, emenda ao ADR 0004 §4.2) no parser e no compositor:
+    // teto em caracteres (6 linhas de até 180: o máximo que dá para atingir é 1080). 0 = sem resumo.
+    // Só com LW_GOV_ENABLED.
+    LW_AGENT_BRIEF_CHARS: z.coerce.number().int().min(0).max(1080).default(600),
     // Semente dos fluxos demográficos (nascimentos, óbitos, envelhecimento; F3-03) e do gerador.
     LW_POP_SEED: z.string().min(1).max(64).default('mvp'),
     // Taxas anuais dos fluxos (JSON parcial sobre os padrões de src/domain/population/rates.ts),
@@ -236,7 +243,7 @@ export const configFields = z
     // Projetos de lei e votação (ADR 0011 §4): prazos em dias virtuais, pesos em milésimos.
     LW_GOV_VOTING_DAYS: z.coerce.number().int().min(1).max(60).default(2),
     LW_GOV_SANCTION_DAYS: z.coerce.number().int().min(1).max(60).default(2),
-    // JSON parcial sobre {"party":400,"gov":300,"base":300,"deal":250,"theta":100,"epsilon":20}.
+    // JSON parcial sobre {"party":400,"gov":300,"base":300,"interest":250,"deal":250,"theta":100,"epsilon":20}.
     LW_GOV_VOTE_WEIGHTS: z
       .string()
       .default('{}')
@@ -244,7 +251,7 @@ export const configFields = z
         try {
           return govVoteWeightsOverrideSchema.parse(JSON.parse(value));
         } catch {
-          ctx.addIssue({ code: 'custom', message: 'JSON de LW_GOV_VOTE_WEIGHTS inválido (party, gov, base, deal, theta, epsilon em milésimos inteiros)' });
+          ctx.addIssue({ code: 'custom', message: 'JSON de LW_GOV_VOTE_WEIGHTS inválido (party, gov, base, interest, deal, theta, epsilon em milésimos inteiros)' });
           return z.NEVER;
         }
       }),
@@ -324,6 +331,22 @@ export const configFields = z
     LW_GOV_GUARDS_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Residência oficial do governador (docs/residencia-palacio.md): semeia quatro seguranças de posto
+    // fixo (papel gov_staff `seguranca_residencia`, fora da escolta) e liga GET /v1/bridge/residence,
+    // que a ponte consulta para saber quem é o governador e quem guarda a casa. DESLIGADO por padrão;
+    // exige LW_GOV_ENABLED. Independe da escolta.
+    LW_GOV_RESIDENCE_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('false')
+      .transform((v) => v === 'true' || v === '1'),
+    // Comboio do governador em formação (fase B): viatura da PM à frente (giroflex, sirene muda), SUV da
+    // frente, carro oficial e SUV de trás, ocupantes sentados desde o nascimento e um segurança no banco do
+    // passageiro do carro oficial. LIGADO por padrão, mas só vale com `convoy` em LW_BRIDGE_CAPABILITIES
+    // (ponte que entende position/lights/crew/board_citizen_id); sem ela, a escolta de antes (SUVs atrás).
+    LW_GOV_CONVOY_FORMATION_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
       .transform((v) => v === 'true' || v === '1'),
     // Motorista do governador de prontidão (Task F). LIGADO por padrão e só para o staff do governador
     // (motorista e seguranças da escolta), com o governador em exercício pedindo: no serviço e sem tarefa,
@@ -412,7 +435,7 @@ export const configFields = z
     // Extensões ADITIVAS da ponte, por nome (não são versões do contrato: a numeração v0.x segue só os
     // marcos do contrato). `rush` = a ponte entende driving_style "rush" (docs/CONTRACT.md, extensões).
     // `escort` = npc.escort_follow (escolta do governador); `patrol` = npc.patrol e npc.stop_target
-    // (polícia física); `talk` = conversa presencial (npc.say). Vazio = nenhuma; ponte antiga recusaria o
+    // (polícia física); `talk` = conversa presencial (npc.say); `ambient_talk` = fala de roteiro de pedestre ambiente (POST /v1/bridge/ambient-talk). Vazio = nenhuma; ponte antiga recusaria o
     // estilo com invalid_driving_style.
     LW_BRIDGE_CAPABILITIES: z
       .string()

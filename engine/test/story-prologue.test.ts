@@ -35,6 +35,7 @@ import { registerReplayableHandlers } from '../src/events/replay-check.js';
 import { runMigrations } from '../src/migrate.js';
 import { SEED_IDS, seedCarlos } from '../src/seed/carlos.js';
 import { seedSlicePlaces } from '../src/seed/slice-places.js';
+import { PALACE_PLACE_ID } from '../src/domain/government/palace.js';
 import { TaskEngine } from '../src/tasks/TaskEngine.js';
 import { createTestDatabase, type TestDatabase } from './helpers/db.js';
 
@@ -763,7 +764,7 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
         [[r.data['pickup_task_id'], r.data['drive_task_id']]],
       )
     ).rows;
-    const hall = (await b.pool.query<Xyz>('SELECT x, y, z FROM places WHERE id = $1', [SEED_IDS.places.cityHall])).rows[0]!;
+    const hall = (await b.pool.query<Xyz>('SELECT x, y, z FROM places WHERE id = $1', [PALACE_PLACE_ID])).rows[0]!;
     expect(legs).toEqual([
       { type: 'PICKUP_PLAYER', at: curbOfPosse(posse) },
       { type: 'DRIVE_TO', at: { x: hall.x, y: hall.y, z: hall.z } },
@@ -786,6 +787,8 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     await tick(b);
     expect((await run(GOVERNOR, b))!.status).toBe('completed');
     expect(await flags(b, 'capitulo')).toEqual([1]);
+    // chegou ao gabinete: a cena final leva o governador para dentro (a ponte tira do carro e faz o fade)
+    expect((await last()).ops.map((o) => o.op)).toEqual(['clear', 'objective', 'ambient', 'enter_palace', 'fade']);
     const tr = (await b.pool.query<{ to_step: string; checkpoint: string | null }>('SELECT to_step, checkpoint FROM story_transitions WHERE run_id = $1 ORDER BY step_seq', [runId])).rows;
     expect(tr.map((t) => t.to_step)).toEqual([
       'p1_estacionamento',
@@ -885,7 +888,7 @@ describe('prólogo A Posse (b) e (c): comboio, Legion Square, escadaria, juramen
     expect(rep.at(-1)!.name).toBe(DENISE_PHONE);
     // pular não aplica a escolha não feita
     expect((await b.pool.query(`SELECT 1 FROM story_decisions WHERE run_id = $1 AND key = 'p_c' AND choice IS NOT NULL`, [runId])).rowCount).toBe(0);
-    const hall = (await b.pool.query<Xyz>('SELECT x, y, z FROM places WHERE id = $1', [SEED_IDS.places.cityHall])).rows[0]!;
+    const hall = (await b.pool.query<Xyz>('SELECT x, y, z FROM places WHERE id = $1', [PALACE_PLACE_ID])).rows[0]!;
     await pos({ x: hall.x + 300, y: hall.y, z: hall.z });
     expect((await run(GOVERNOR, b))!.status).toBe('active');
     await pos({ x: hall.x + 5, y: hall.y, z: hall.z });

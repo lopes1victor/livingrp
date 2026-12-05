@@ -6,7 +6,7 @@ import { currentCellOf } from './cells.js';
 import { populationConfig } from './config.js';
 import { birthDate, FIRST_F, FIRST_M, JOBS, LAST, regionState, WEEKLY_WAGE, type Cell } from './generator.js';
 import { AGE_BANDS, INCOME_BANDS, moveCell, moveCitizen, openEvent, SEXES, WORK_STATUSES, worldVirtualTime } from './ledger.js';
-import { prng, weightedPick } from './random.js';
+import { prng, stableUuid, weightedPick } from './random.js';
 
 /**
  * Promoção por importância (ADR 0006 §7, F3-06).
@@ -46,6 +46,8 @@ export const PROMOTION_POINTS: Record<TriggerKind, number> = {
 };
 
 export interface PromotionConfig {
+  /** Semente do mundo (LW_POP_SEED): o id, o nome e o resto do sorteio do promovido saem dela. */
+  seed: string;
   threshold: number;
   mandatoryPoints: number;
   windowDays: number;
@@ -58,6 +60,7 @@ export interface PromotionConfig {
 export function promotionDefaults(): PromotionConfig {
   const c = populationConfig();
   return {
+    seed: c.seed,
     threshold: c.threshold,
     mandatoryPoints: c.mandatoryPoints,
     windowDays: c.windowDays,
@@ -128,6 +131,8 @@ class PromotionFailure extends Error {
 
 interface ReqRow {
   id: string;
+  /** Chave estável do pedido (`req:<caused_by>:<subject_key>`...), ao contrário do id. */
+  idempotency_key: string;
   points: number;
   region_code: string;
   cell_filter: CellFilter;
@@ -213,7 +218,7 @@ async function promoteTx(client: PoolClient, subjectKey: string, cfg: PromotionC
     [subjectKey, vt, cfg.windowDays],
   );
   const { rows: reqs } = await client.query<ReqRow>(
-    `SELECT id, points, region_code, cell_filter, caused_by FROM promotion_requests
+    `SELECT id, idempotency_key, points, region_code, cell_filter, caused_by FROM promotion_requests
       WHERE subject_key = $1 AND status IN ('open', 'deferred')
       ORDER BY virtual_time, id FOR UPDATE`,
     [subjectKey],
@@ -320,18 +325,36 @@ async function promoteTx(client: PoolClient, subjectKey: string, cfg: PromotionC
     return { outcome: 'repromoted', subject_key: subjectKey, citizen_id: prior.id, event_id: ev };
   }
 
-  const rnd = prng(`promote|${subjectKey}|${crossing.id}`);
+  // Tudo do promovido novo sai da semente e da chave estável do pedido que cruzou (o id do pedido é
+  // aleatório por banco): dois bancos com a mesma LW_POP_SEED promovem a mesma pessoa, com o mesmo
+  // id e, portanto, o mesmo temperamento (ADR 0010 §3). Chave por pedido: a mesma pessoa promovida de
+  // novo depois de morrer vem de outro pedido, e cargos diferentes têm subject_key diferente.
+  const basis = `promote|${cfg.seed}|${subjectKey}|${crossing.idempotency_key}`;
+  const rnd = prng(basis);
   const cell = await pickFilteredCell(client, region, crossing.cell_filter, rnd);
   if (!cell) throw new PromotionFailure('no_cohort_member', `sem pessoa na coorte para ${subjectKey} em ${region}`);
   const names = cell.sex === 'f' ? FIRST_F : FIRST_M;
   const first = names[Math.floor(rnd() * names.length)]!;
   const last = LAST[Math.floor(rnd() * LAST.length)]!;
-  const c = await client.query<{ id: string }>(
-    `INSERT INTO citizens (kind, first_name, last_name, birth_date, sex, region, population_tier, traits)
-     VALUES ('npc', $1, $2, $3, $4, $5, 'individual', '{}'::jsonb) RETURNING id`,
-    [first, last, birthDate(cell.age_band, vt, rnd), cell.sex, region],
-  );
-  const citizenId = c.rows[0]!.id;
+  const born = birthDate(cell.age_band, vt, rnd);
+  // ON CONFLICT: um id estável já usado (banco antigo, ou um caso que a chave não previu) não derruba
+  // a promoção; o promovido nasce com id aleatório, como antes.
+  const c =
+    (
+      await client.query<{ id: string }>(
+        `INSERT INTO citizens (id, kind, first_name, last_name, birth_date, sex, region, population_tier, traits)
+         VALUES ($6, 'npc', $1, $2, $3, $4, $5, 'individual', '{}'::jsonb) ON CONFLICT (id) DO NOTHING RETURNING id`,
+        [first, last, born, cell.sex, region, stableUuid(`${basis}|citizen`)],
+      )
+    ).rows[0] ??
+    (
+      await client.query<{ id: string }>(
+        `INSERT INTO citizens (kind, first_name, last_name, birth_date, sex, region, population_tier, traits)
+         VALUES ('npc', $1, $2, $3, $4, $5, 'individual', '{}'::jsonb) RETURNING id`,
+        [first, last, born, cell.sex, region],
+      )
+    ).rows[0]!;
+  const citizenId = c.id;
   if (cell.work_status === 'employed') {
     const jobs = JOBS[cell.income_band];
     await client.query(

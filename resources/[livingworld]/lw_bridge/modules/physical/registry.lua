@@ -38,18 +38,26 @@ end
 
 ---Plano de limpeza no start: quais entidades marcadas com lw:citizen_id apagar.
 ---Só apaga se o citizen_id está no registro do SERVIDOR **e** o net id da entidade é um dos
----net ids gravados para ele (ped_net/veh_net). Marca fora do registro (ou com net id que não
+---net ids gravados para ele (ped_net/veh_net/crew_nets: os ocupantes do carro). Marca fora do registro (ou com net id que não
 ---bate) é IGNORADA: um cliente pode marcar qualquer entidade que controla (inclusive o carro de
 ---outro jogador) e a ponte não pode apagar por isso.
 ---@param tagged { ent: integer, cid: any, net: integer? }[]
 ---@param items table<string, table> registro drenado
 ---@return integer[] to_delete, integer ignored
+local function listed(list, net)
+    if type(list) ~= 'table' then return false end
+    for _, n in ipairs(list) do
+        if n == net then return true end
+    end
+    return false
+end
+
 function Registry.cleanup_plan(tagged, items)
     local del, ignored = {}, 0
     for _, t in ipairs(tagged or {}) do
         local k = type(t.cid) == 'string' and items and items[t.cid] or nil
         local net = math.tointeger(t.net)
-        if type(k) == 'table' and net and net > 0 and (net == k.ped_net or net == k.veh_net) then
+        if type(k) == 'table' and net and net > 0 and (net == k.ped_net or net == k.veh_net or listed(k.crew_nets, net)) then
             del[#del + 1] = t.ent
         else
             ignored = ignored + 1
