@@ -30,7 +30,7 @@ function walk(dir: string): string[] {
 /** Sem linhas de comentário: a menção num comentário não é leitura. */
 const code = (s: string) => s.replace(/^[ \t]*\/\*[\s\S]*?\*\//gm, '').replace(/^[ \t]*\/\/.*$/gm, '');
 const files = walk(SRC).map((p) => ({ rel: relative(SRC, p).split(sep).join('/'), src: code(readFileSync(p, 'utf8')) }));
-const IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
+const IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 function importsKarma(rel: string, src: string): boolean {
   for (const m of src.matchAll(IMPORT_RE)) {

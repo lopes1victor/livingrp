@@ -177,6 +177,9 @@ async function pendingTrigger(client: PoolClient, citizenId: string): Promise<Pe
 /** Intervalo do heartbeat do lease durante a chamada ao LLM. */
 const LLM_HEARTBEAT_MS = 5_000;
 
+/** O ato cujo texto é o próprio fato público (POL_LEAK e o segredo do POL_BETRAY): só template. */
+const publicFactAct = (o: DirOption) => o.kind === 'POL_LEAK' || (o.kind === 'POL_BETRAY' && o.params.variant === 'secret');
+
 /** A primeira passada achou uma escolha para o LLM: desfaz a transação e leva a entrada para fora. */
 class NeedChoice extends Error {
   constructor(readonly input: DirectorChoiceInput) {
@@ -207,23 +210,45 @@ interface ChooserTrace {
   text_rejected?: LlmTextViolation[];
 }
 
-/** O LLM fora de transação, com prazo e heartbeat do lease; nunca lança. */
+/**
+ * O lease do job passou para outro worker durante a chamada ao LLM (heartbeat false). Tem o nome
+ * `LeaseLost`: o `guarded` devolve 'lease_lost', sem contar falha nem rodar a segunda passada (R6).
+ */
+class LlmLeaseLost extends Error {
+  override readonly name = 'LeaseLost';
+}
+
+/**
+ * O LLM fora de transação, com prazo e heartbeat do lease. Não lança, exceto LlmLeaseLost: o
+ * heartbeat que devolve false não é erro do LLM (não conta api_error) e a segunda passada não roda,
+ * porque o job já é de outro worker (R6 da revisão da #134). O heartbeat que lança (banco fora) é
+ * ignorado: o finish da segunda passada confere o lease de novo.
+ */
 async function askLlm(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, llm: DirectorChooser, input: DirectorChoiceInput): Promise<DirectorChoice> {
+  if (worker.heartbeat && !(await worker.heartbeat(job.id))) throw new LlmLeaseLost(`lease do job ${job.id} perdido antes do LLM`);
   const ctl = new AbortController();
   const timeoutMs = deps.politics.cfg.llmTimeoutMs;
   let timer: NodeJS.Timeout | undefined;
+  let lost = false;
+  let onLost: (() => void) | undefined;
+  const lostSignal = new Promise<'lease_lost'>((resolve) => {
+    onLost = () => resolve('lease_lost');
+  });
   const beat = worker.heartbeat
     ? setInterval(() => {
         worker.heartbeat!(job.id).then(
           (ok) => {
-            if (!ok) ctl.abort();
+            if (ok || lost) return;
+            lost = true;
+            ctl.abort();
+            onLost!();
           },
           () => {},
         );
       }, LLM_HEARTBEAT_MS)
     : null;
+  let result: DirectorChoice | 'lease_lost';
   try {
-    if (worker.heartbeat && !(await worker.heartbeat(job.id))) return { ok: false, reason: 'api_error' };
     // O prazo vale mesmo que o escolhedor ignore o signal.
     const deadline = new Promise<DirectorChoice>((resolve) => {
       timer = setTimeout(() => {
@@ -231,14 +256,18 @@ async function askLlm(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, ll
         resolve({ ok: false, reason: 'timeout' });
       }, timeoutMs);
     });
-    return await Promise.race([llm.choose(input, ctl.signal), deadline]);
+    result = await Promise.race([llm.choose(input, ctl.signal), deadline, lostSignal]);
   } catch (err) {
-    deps.log.warn({ err, job_id: job.id }, 'diretor: escolhedor LLM falhou; escolha pela regra');
-    return { ok: false, reason: 'api_error' };
+    if (!lost) {
+      deps.log.warn({ err, job_id: job.id }, 'diretor: escolhedor LLM falhou; escolha pela regra');
+      result = { ok: false, reason: 'api_error' };
+    } else result = 'lease_lost';
   } finally {
     if (timer) clearTimeout(timer);
     if (beat) clearInterval(beat);
   }
+  if (lost || result === 'lease_lost') throw new LlmLeaseLost(`lease do job ${job.id} perdido durante o LLM`);
+  return result;
 }
 
 export async function runPolEval(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps): Promise<JobResult> {
@@ -565,11 +594,25 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
     // O texto sai antes da avaliação (só acréscimo): o rastro do escolhedor diz se o do LLM valeu.
     const ctx = acting ? { client, deps: deps.politics, option: chosen!, actor, facts, contact, at } : null;
     let text = '';
+    let template = '';
     if (ctx) {
-      const template = await actText(ctx);
+      template = await actText(ctx);
       text = template;
-      if (trace?.by === 'llm') {
-        const g = guardDirectorText({ candidate: llmText, template, option: ctx.option, actor, facts, ...(deps.politics.metrics ? { metrics: deps.politics.metrics } : {}) });
+      if (trace?.by === 'llm' && publicFactAct(ctx.option)) {
+        // O vazamento e o segredo do POL_BETRAY são o fato público (imprensa, assessoria, memórias):
+        // o texto é sempre o do template, e o do LLM não tem onde ir (R1 da revisão da #134).
+        trace.text = 'template';
+      } else if (trace?.by === 'llm') {
+        const worldNames = (await politicalHolders(client)).map((h) => h.name);
+        const g = guardDirectorText({
+          candidate: llmText,
+          template,
+          option: ctx.option,
+          actor,
+          facts,
+          worldNames,
+          ...(deps.politics.metrics ? { metrics: deps.politics.metrics } : {}),
+        });
         text = g.text;
         trace.text = g.source;
         if (g.rejected.length > 0) {
@@ -605,7 +648,7 @@ function evalOnce(worker: WorkerLike, job: JobRow, deps: PoliticsJobDeps, starte
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $14, $12, $13)`,
       [actId, `dir:${seq}:act`, seq, citizen, chosen.kind, chosen.stance, chosen.tier, chosen.target_ref, chosen.bill_id, JSON.stringify(chosen), text, at, causedBy, parser],
     );
-    const effects = await applyAct({ ...ctx, actId, eventId, now }, text);
+    const effects = await applyAct({ ...ctx, actId, eventId, now }, text, template);
     const cs = await conspiracySteps(seq);
     // A outbox por último: o INSERT segura a advisory da ordem até o COMMIT.
     if (effects.sms) await enqueueCommand(client, effects.sms);

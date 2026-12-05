@@ -47,7 +47,7 @@ function walk(dir: string): string[] {
 }
 
 const IMPORT_RE =
-  /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)|\brequire\(\s*['"]([^'"]+)['"]\s*\)/g;
+  /\b(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)|\brequire\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 /**
  * Remove só comentários que COMEÇAM a linha (// ou bloco). Um "/*" dentro de string não esconde
@@ -140,6 +140,11 @@ describe('ARC-01: lista de permitidos para o agente e para quem fala com o LLM',
     expect(llmFiles).toContain(`${AGENT}plan/llm/LlmDirectorChooser.ts`);
     expect(llmFiles).toContain(`${AGENT}plan/factory.ts`);
     expect(subjects.length).toBeGreaterThan(10);
+  });
+
+  it('R8 da #134: o parser pega o import de efeito colateral seguido de outro import', () => {
+    const src = "import './efeito.js';\nimport { a } from './a.js';\nimport type { B } from '../b.js';\nexport * from './c.js';\nrequire('./d.js');";
+    expect([...src.matchAll(IMPORT_RE)].map((m) => m[1] ?? m[2] ?? m[3])).toEqual(['./efeito.js', './a.js', '../b.js', './c.js', './d.js']);
   });
 
   it('não há .js/.cjs/.mjs em domain/agent', () => {

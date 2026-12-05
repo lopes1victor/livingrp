@@ -5,6 +5,7 @@ import type { DirectorBands, DirectorChoiceInput, DirectorFallback } from '../ag
 import { checkDirectorText, type DirectorTextViolation } from '../agent/plan/DirectorTextGuard.js';
 import { isImmersionOk, type ImmersionMetricsSink } from '../agent/reply/ImmersionGuard.js';
 import type { AngerBand, GrudgeBand } from '../agent/social/tone.js';
+import { FIRST_F, FIRST_M, LAST } from '../population/generator.js';
 import { DIR_FORMULA } from './config.js';
 import type { DirOption } from './options.js';
 import type { Holder, TriggerFacts } from './select.js';
@@ -27,9 +28,12 @@ export function directorBands(b: { net: number; supportLevel: number; grudge: Gr
   };
 }
 
-/** O fato que moveu o NPC, numa frase sem número além do projeto. */
+/**
+ * O fato que moveu o NPC, numa frase sem número além do projeto. O título do projeto não entra na
+ * frase: vai num bloco próprio do prompt, sanitizado (R3 da revisão da #134).
+ */
 export function factSentence(f: TriggerFacts): string {
-  const bill = f.bill ? `o PL ${f.bill.number} ("${f.bill.title}")` : null;
+  const bill = f.bill ? `o PL ${f.bill.number}` : null;
   switch (f.trigger.kind) {
     case 'bill_event':
       return bill ? `Houve novidade sobre ${bill} na Assembleia.` : 'Houve novidade sobre um projeto na Assembleia.';
@@ -63,6 +67,7 @@ export function directorChoiceInput(a: {
     persona: { name: a.actor.name, office: roleOf(a.actor).replace(/^(o|a) /, ''), party: a.actor.party.code },
     bands: a.bands,
     fact: factSentence(a.facts),
+    ...(a.facts.bill ? { bill: { number: a.facts.bill.number, title: a.facts.bill.title } } : {}),
     options: a.options.map((o) => ({ id: o.id, kind: o.kind, level: o.level, stance: o.stance, summary: o.summary })),
   };
 }
@@ -99,6 +104,8 @@ export function guardDirectorText(a: {
   option: DirOption;
   actor: Holder;
   facts: TriggerFacts;
+  /** Nomes de pessoas do mundo (os titulares de cargo); a lista da população é somada aqui. */
+  worldNames?: readonly string[];
   metrics?: ImmersionMetricsSink;
 }): LlmTextResult {
   const cand = a.candidate?.trim();
@@ -109,14 +116,14 @@ export function guardDirectorText(a: {
     if (n !== undefined && n !== null && Number.isFinite(Number(n))) numbers.add(Number(n));
   }
   for (const m of a.option.summary.matchAll(/\d+/g)) numbers.add(Number(m[0]));
-  // Nomes que o texto pode citar: o do ator, os do resumo e dos parâmetros da opção, o título do projeto.
+  // Nomes que o texto pode citar: o do ator e os do resumo e dos parâmetros da opção. O título do
+  // projeto (escrito por outra pessoa) não entra: o texto cita o projeto pelo número (R3 da #134).
   const names = [a.actor.name, a.option.summary, ...((p.target_names as string[] | undefined) ?? [])];
-  if (a.facts.bill) names.push(a.facts.bill.title);
-  if (typeof p.title === 'string') names.push(p.title);
-  if (typeof p.bill_title === 'string') names.push(p.bill_title);
+  // Nomes de pessoa conhecidos, para pegar o nome escrito em minúsculas (R2 da #134).
+  const knownNames = [...FIRST_F, ...FIRST_M, ...LAST, ...(a.worldNames ?? [])];
   const rejected: LlmTextViolation[] = [];
   if (!isImmersionOk(cand, 'output')) rejected.push('immersion');
-  rejected.push(...checkDirectorText({ text: cand, kind: a.option.kind, numbers: [...numbers], names }));
+  rejected.push(...checkDirectorText({ text: cand, kind: a.option.kind, numbers: [...numbers], names, knownNames }));
   if (rejected.length === 0) return { text: cand, source: 'llm', rejected };
   a.metrics?.recordImmersionRejection('director');
   return { text: a.template, source: 'template', rejected };

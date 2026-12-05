@@ -369,7 +369,7 @@ A DIR-03 liga o escolhedor com LLM atrás de `LW_DIR_USE_LLM` (desligado por pad
   - `by` é `rules` ou `llm`. `outcome` é `llm`, `llm_rejected`, `llm_timeout`, `budget`, `llm_error` ou nulo (LLM não pedido).
   - O mapeamento do fallback: tempo esgotado vira `llm_timeout`; orçamento vira `budget`; recusa do modelo, JSON fora do esquema e corte por tamanho viram `llm_rejected`; erro de API e circuito aberto viram `llm_error`.
   - `agent_decisions` grava `parser = 'llm'` quando o LLM escolheu e `fallback_reason` com o motivo quando a regra escolheu. `political_acts.chosen_by` é o mesmo `parser`.
-- **Métrica.** `dir_chooser_total{by}` soma o `chosen_by` dos atos com o `inputs.chooser.outcome` das avaliações em fallback. O rótulo `llm_error` é novo em relação ao §11, e separa a falha da API da resposta rejeitada.
+- **Métrica.** `dir_chooser_total{by}` conta cada avaliação uma vez, com um rótulo só (R7 da #134): a queda do LLM (`llm_rejected`, `llm_timeout`, `budget`, `llm_error`) vale sobre o ato que a regra fez no lugar; o LLM que escolheu conta como `llm`, com ato ou com `NOOP`; sem LLM, o ato conta como `rules`. O texto do LLM reprovado conta como `llm_rejected`. O rótulo `llm_error` é novo em relação ao §11, e separa a falha da API da resposta rejeitada.
 - **Orçamento.** A reserva é do propósito `plan` com escopo `director`. O teto `director:global` é `min(LW_AI_DIRECTOR_MONTHLY_BUDGET_USD, LW_AI_PLAN_MONTHLY_BUDGET_USD)`, dentro do global. Sem orçamento, não há chamada (`budget`), e uma chamada com erro devolve a reserva (DIR-T09).
 - **Determinismo (DIR-T09, DIR-T10).** Com o LLM desligado, sem orçamento ou com erro, o ato é igual ao do mundo só com regras. Com uma escada já no N2, o LLM pode escolher a opção de nível menor (desescalar) sem mudar a campanha.
 - **Revisão do #130 (o que ficou para cá):**
@@ -377,13 +377,20 @@ A DIR-03 liga o escolhedor com LLM atrás de `LW_DIR_USE_LLM` (desligado por pad
   - R6: o `knownFacts` roda uma vez por avaliação (cache por entrada; o segredo filtra `conversation` da mesma lista), e a 0061 cria `memories_caused_by_idx` para o "já é público".
   - R7: a ameaça de obstrução só é oferecida com o ator contra o projeto (direção < 0) e sem `vote yes` aberto com o governador no mesmo projeto, porque o SMS fala de "os meus" votos.
   - R11: o texto do LLM passa pelo `ImmersionGuard` em todo ato, as ameaças incluídas. Os templates (os SMS de ameaça incluídos) são conferidos no guard por teste.
+- **Revisão da #134:**
+  - R1: o texto do LLM vai só na fala (`political_acts.text` da posição, do lobby, da dica, do convite) e no SMS. As memórias (a fala pública do `POL_POSITION`, o vazamento, o segredo) saem sempre do template (`applyAct(c, text, template)`). No `POL_LEAK` e no segredo do `POL_BETRAY`, o próprio texto do ato é o fato público que a imprensa e a assessoria leem: ali o texto é sempre o template, e o do LLM é descartado sem contar como rejeição. Mantém o R4 da #130.
+  - R2: o `DirectorTextGuard` (agora `director_text_guard_v2`) pega número por extenso ("treze", "dois mil e quinhentos"; "um" e "uma" só contam dentro de um número) e nome de pessoa conhecido em qualquer caixa (os prenomes e sobrenomes da população e os titulares de cargo). Sobrenome que é palavra comum ("dias", "reis", "vale") só conta com maiúscula.
+  - R3: o título do projeto sai da frase do fato e vai num bloco `<projeto>` próprio, sanitizado (sem controle, quebra de linha, delimitador, crase ou chaves; no máximo 120 caracteres). O prompt diz que o bloco é dado e que o projeto se cita pelo número. O título não entra mais na lista de nomes que o texto pode citar.
+  - R4: `LW_AI_DIRECTOR_MONTHLY_BUDGET_USD` passa a ter padrão 1 (§8.1).
+  - R5 e R6: o heartbeat que devolve false durante a chamada (ou antes dela) não conta `api_error` nem roda a segunda passada: o job sai como `lease_lost` e o worker que tem o lease refaz. Testes da segunda passada: opção sumida (R19), stale e heartbeat false.
+  - R8: o parser de imports dos testes de arquitetura não atravessa `;` nem aspas, e pega o `import '…'` de efeito colateral seguido de outro import.
 - **Forma.** O corpo do `runPolEval` virou `evalOnce(..., mode)` para as duas passadas. A indentação mudou e o diff do `politicsJob.ts` fica grande, mas a lógica da avaliação é a mesma da DIR-04 fora do ponto de escolha.
 
 ## 8. Orçamento, latência e limites
 
 ### 8.1 Orçamento
 
-- **Teto global: US$ 20/mês** (decisão do usuário, §19 item 1): 15 para conversa, 2 para planejamento (camada B) e 3 para voz. O padrão de `LW_AI_MONTHLY_BUDGET_USD` em `domain/ai/config.ts` passa de 10 para 20 na DIR-01. O diretor vive **dentro dos 2 do planejamento** (`LW_AI_PLAN_MONTHLY_BUDGET_USD`), com escopo próprio `director:global` (`LW_AI_DIRECTOR_MONTHLY_BUDGET_USD`, padrão 2, nunca acima do teto do planejamento), sem mudar o global e sem comer a conversa (o mesmo raciocínio do plano no ADR 0007 §4.5). Se a calibração (DIR-06) mostrar que não cabe, o ADR registra o número medido e a decisão de aumentar fica com o usuário.
+- **Teto global: US$ 20/mês** (decisão do usuário, §19 item 1): 15 para conversa, 2 para planejamento (camada B) e 3 para voz. O padrão de `LW_AI_MONTHLY_BUDGET_USD` em `domain/ai/config.ts` passa de 10 para 20 na DIR-01. O diretor vive **dentro dos 2 do planejamento** (`LW_AI_PLAN_MONTHLY_BUDGET_USD`), com escopo próprio `director:global` (`LW_AI_DIRECTOR_MONTHLY_BUDGET_USD`, padrão 1, nunca acima do teto do planejamento), sem mudar o global e sem comer a conversa (o mesmo raciocínio do plano no ADR 0007 §4.5). O padrão é 1 (R4 da revisão da #134): metade dos 2 do planejamento, para o diretor nunca deixar a camada B sem orçamento dentro do mesmo escopo `plan:global`. Se a calibração (DIR-06) mostrar que não cabe, o ADR registra o número medido e a decisão de aumentar fica com o usuário.
 - **Escopos**, na ordem fixa da reserva: `global:<YYYY-MM>` → `plan:global:<YYYY-MM>` → `director:global:<YYYY-MM>` (novo) → `npc:<id>:<YYYY-MM-DD>`. O `purpose` continua `plan` (o diretor é um plano sem solicitante), e o índice `ai_usage_one_open_plan_per_event` já impede reserva dobrada por evento. O CHECK de `ai_budget_counters.scope` ganha o padrão `director:global` (migração, §13).
 - **Limite suave:** o ADR 0004 prevê `LW_AI_SOFT_LIMIT_PCT` (80% do global), mas ele ainda não existe no código (`domain/ai/` não o lê). Quando existir, o diretor vai para regras acima dele, como o plano. Até lá, valem só os tetos duros dos escopos.
 - **Só chama o LLM quando há escolha:** avaliação com uma única opção além de `NOOP` usa a regra e o template. Com os tetos do §8.3, isso limita as chamadas a no máximo `LW_DIR_MAX_ACTS_PER_DAY` por dia virtual.
@@ -458,7 +465,7 @@ A DIR-03 liga o escolhedor com LLM atrás de `LW_DIR_USE_LLM` (desligado por pad
 |---|---|---|
 | `LW_DIR_ENABLED` | `false` | liga o diretor |
 | `LW_DIR_USE_LLM` | `false` | `false` = só regras e templates |
-| `LW_AI_DIRECTOR_MONTHLY_BUDGET_USD` | `2` | subteto mensal (§8.1) |
+| `LW_AI_DIRECTOR_MONTHLY_BUDGET_USD` | `1` | subteto mensal (§8.1) |
 | `LW_DIR_LLM_TIMEOUT_MS` | `8000` | tempo máximo da chamada |
 | `LW_DIR_TRIGGER_BATCH` | `50` | gatilhos lidos por fonte e tick médio |
 | `LW_DIR_MIN_STAKE` | `250` | participação mínima (§4.2) |

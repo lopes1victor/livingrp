@@ -17,7 +17,9 @@ const schema = z.object({
   LW_AI_PLAN_MONTHLY_BUDGET_USD: num(2),
   LW_AI_PLAN_MONTHLY_TOKENS: int(0),
   // ADR 0015 §8.1: subteto do diretor político (director:global), dentro do teto do planejamento.
-  LW_AI_DIRECTOR_MONTHLY_BUDGET_USD: num(2),
+  // Padrão 1 (R4 da revisão da #134): metade dos 2 do planejamento, para o diretor nunca deixar a
+  // camada B sem orçamento.
+  LW_AI_DIRECTOR_MONTHLY_BUDGET_USD: num(1),
   LW_VOICE_MONTHLY_BUDGET_USD: num(3),
   LW_VOICE_PLAYER_DAILY_USD: num(0.25),
   LW_LLM_PRICE_IN_PER_MTOK_USD: num(0),
