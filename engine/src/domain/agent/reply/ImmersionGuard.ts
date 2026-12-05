@@ -20,7 +20,7 @@ export interface ImmersionViolation {
 }
 
 /** Superfícies que contam rejeições (`immersion_guard_rejections_total{surface}`). */
-export type ImmersionSurface = 'reply' | 'bark' | 'summary' | 'voice' | 'news' | 'notice' | 'memory';
+export type ImmersionSurface = 'reply' | 'bark' | 'summary' | 'voice' | 'news' | 'notice' | 'memory' | 'director';
 
 /** Contador injetado por quem tem métricas; o módulo puro não guarda estado. */
 export interface ImmersionMetricsSink {

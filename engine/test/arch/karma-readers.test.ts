@@ -30,7 +30,7 @@ function walk(dir: string): string[] {
 /** Sem linhas de comentário: a menção num comentário não é leitura. */
 const code = (s: string) => s.replace(/^[ \t]*\/\*[\s\S]*?\*\//gm, '').replace(/^[ \t]*\/\/.*$/gm, '');
 const files = walk(SRC).map((p) => ({ rel: relative(SRC, p).split(sep).join('/'), src: code(readFileSync(p, 'utf8')) }));
-const IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
+const IMPORT_RE = /\b(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
 
 function importsKarma(rel: string, src: string): boolean {
   for (const m of src.matchAll(IMPORT_RE)) {
@@ -71,5 +71,14 @@ describe('REL-27: leitores do carma', () => {
     const decisionFiles = files.filter((f) => f.rel.startsWith('domain/agent/') || NO_KARMA_READ.has(f.rel) || f.rel.startsWith('agent/'));
     expect(decisionFiles.filter((f) => NO_KARMA_READ.has(f.rel))).toHaveLength(NO_KARMA_READ.size);
     for (const f of decisionFiles) expect(f.src, f.rel).not.toMatch(/readKarma|FROM\s+karma_entries/);
+  });
+
+  it('DIR-T23: o diretor político (domain/politics/) escreve carma, nunca lê', () => {
+    const politics = files.filter((f) => f.rel.startsWith('domain/politics/'));
+    expect(politics.length).toBeGreaterThanOrEqual(8);
+    for (const f of politics) {
+      expect(f.src, f.rel).not.toMatch(/readKarma|FROM\s+karma_entries|JOIN\s+karma_entries/);
+      expect(importsKarma(f.rel, f.src), f.rel).toBe(false);
+    }
   });
 });

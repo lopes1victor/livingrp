@@ -20,6 +20,11 @@ export interface AiReservationRequest {
   voiceSessionId?: string;
   /** Voz: jogador do escopo diário `voice:player`. */
   playerCitizenid?: string;
+  /**
+   * Subescopo do plano: 'director' debita também `director:global:<YYYY-MM>` (ADR 0015 §8.1), entre o
+   * `plan:global` e o `npc:`. Só vale com purpose 'plan'.
+   */
+  scope?: 'director';
   /** Instante virtual ISO (clock.stamp quando o #10 entrar): só registra o dia virtual (o período do teto é o dia/mês REAL). */
   virtualAt?: string;
 }

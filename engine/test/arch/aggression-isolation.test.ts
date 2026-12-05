@@ -24,7 +24,7 @@ function walk(dir: string): string[] {
 }
 
 const IMPORT_RE =
-  /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
+  /\b(?:import|export)\s+(?:type\s+)?(?:[^'"`;]*?\s+from\s+)?['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
 const strip = (s: string) => s.replace(/^[ \t]*\/\*[\s\S]*?\*\//gm, '').replace(/^[ \t]*\/\/.*$/gm, '');
 
 function resolveSpec(fromRel: string, spec: string): string {
@@ -67,6 +67,11 @@ const agrFiles = [...files.keys()].filter((f) => f.startsWith(AGR));
 describe('AGR-T08: a IA não decide a agressão', () => {
   it('o teste não é vazio', () => {
     expect(agrFiles.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('R8 da #134: o parser pega o import de efeito colateral seguido de outro import', () => {
+    const src = "import './efeito.js';\nimport { a } from './a.js';\nimport type { B } from '../b.js';\nexport * from './c.js';";
+    expect([...src.matchAll(IMPORT_RE)].map((m) => m[1] ?? m[2])).toEqual(['./efeito.js', './a.js', '../b.js', './c.js']);
   });
 
   it('nenhum arquivo de domain/aggression alcança o SDK da Anthropic (direta ou transitivamente)', () => {

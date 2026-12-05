@@ -30,6 +30,7 @@ import {
   threatSms,
   tipText,
   type BillRef,
+  type FactVictim,
   type LeakFact,
 } from './templates.js';
 
@@ -47,6 +48,9 @@ export interface ActContext {
   /** Relógio real (intervalo dos SMS). */
   now: Date;
 }
+
+/** A vítima do fato da opção (R4); opção sem o campo é de antes da DIR-03: o próprio ator. */
+const victimOf = (p: Record<string, unknown>): FactVictim => (p.victim === 'third' ? 'third' : 'actor');
 
 const billRef = (f: TriggerFacts): BillRef | null => (f.bill ? { number: f.bill.number, title: f.bill.title } : null);
 
@@ -95,19 +99,19 @@ export async function actText(c: Omit<ActContext, 'actId' | 'eventId' | 'now'>):
       text = proposeText(c.actor, String(p.title), Number(p.against_bill));
       break;
     case 'POL_LEAK':
-      text = leakText(c.actor, p.fact as LeakFact, honorific);
+      text = leakText(c.actor, p.fact as LeakFact, honorific, victimOf(p));
       break;
     case 'POL_THREATEN':
       text =
         p.variant === 'obstruct'
           ? threatSms(c.actor, honorific, { variant: 'obstruct', bill: bill && bill.number === Number(p.bill_number) ? bill : { number: Number(p.bill_number), title: String(p.bill_title ?? '') } })
-          : threatSms(c.actor, honorific, { variant: 'cpi', fact: p.fact as LeakFact });
+          : threatSms(c.actor, honorific, { variant: 'cpi', fact: p.fact as LeakFact, victim: victimOf(p) });
       break;
     case 'POL_BETRAY':
       text =
         p.variant === 'vote'
           ? betrayVoteText(c.actor, p.position as 'yes' | 'no' | 'abstain', { number: Number(p.bill_number), title: String(p.bill_title) }, honorific)
-          : leakText(c.actor, p.fact as LeakFact, honorific);
+          : leakText(c.actor, p.fact as LeakFact, honorific, victimOf(p));
       break;
     default:
       throw new Error(`diretor: ato ${o.kind} fora das DIR-01, DIR-02 e DIR-04`);
@@ -242,8 +246,13 @@ async function smsToGovernor(c: ActContext, text: string, cause: string): Promis
 const karma = (c: ActContext, kind: string, weight: number, cause: string) =>
   c.deps.rel.enabled ? writeKarma(c.client, c.deps.rel, { actor: c.actor.citizen_id, kind, weight, idempotencyKey: `${cause}:karma`, causedBy: cause, at: c.at }) : Promise.resolve(false);
 
-/** Aplica o ato (o registro em political_acts já foi gravado pelo chamador). */
-export async function applyAct(c: ActContext, text: string): Promise<ActEffects> {
+/**
+ * Aplica o ato (o registro em political_acts já foi gravado pelo chamador).
+ * `text` é a fala ou o SMS do ato (o do LLM, quando aprovado); `template` é o texto do template.
+ * O fato público e as memórias (fala pública, vazamento, segredo) saem sempre do template (R1 da
+ * revisão da #134, que mantém o R4 da #130): o texto do LLM nunca vira memória nem fato do mundo.
+ */
+export async function applyAct(c: ActContext, text: string, template: string = text): Promise<ActEffects> {
   const out: ActEffects = { memories: 0, lobby: {}, sms: null };
   const cause = `dir:${c.actId}`;
   const o = c.option;
@@ -256,7 +265,7 @@ export async function applyAct(c: ActContext, text: string): Promise<ActEffects>
       const r = await writeMemory(c.client, {
         citizen_id: h.citizen_id,
         kind: 'episodic',
-        content: text,
+        content: template,
         source: `public:${cause}`,
         importance: 5,
         subject_ref: `citizen:${c.actor.citizen_id}`,
@@ -304,7 +313,7 @@ export async function applyAct(c: ActContext, text: string): Promise<ActEffects>
   }
 
   if (o.kind === 'POL_LEAK') {
-    out.memories = await publishFact(c, text, cause);
+    out.memories = await publishFact(c, template, cause);
     await karma(c, 'leak', DIR_FORMULA.karma.leak, cause);
     return out;
   }
@@ -332,7 +341,7 @@ export async function applyAct(c: ActContext, text: string): Promise<ActEffects>
       if (counterpart) await resolveCommitment(c.client, c.deps.rel, { commitmentId: counterpart, outcome: 'cancelled', verifiedBy: cause, at: c.at });
       return out;
     }
-    out.memories = await publishFact(c, text, cause);
+    out.memories = await publishFact(c, template, cause);
     await karma(c, 'broken', DIR_FORMULA.karma.broken, cause);
     return out;
   }

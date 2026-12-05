@@ -1208,3 +1208,49 @@ describe('DIR-A4 (aliado): o deputado do partido do governador barra o corte da 
     await effectsTraceToActs(w.pool);
   });
 });
+
+// ---------------------------------------------------------------------------------------------
+// R7 da revisão do #130 (DIR-03): a ameaça de obstrução e os votos do próprio ator
+// ---------------------------------------------------------------------------------------------
+
+describe('mundo R7: obstrução só com o ator contra e sem promessa de voto ao governador', () => {
+  let w: World;
+  let mercado: Deputy[];
+  let others: Deputy[];
+
+  beforeAll(async () => {
+    w = await makeWorld('dir03_r7');
+    mercado = await deputies(w.pool, 'mercado');
+    others = (await deputies(w.pool)).filter((d) => d.party_code !== 'mercado');
+    expect(mercado.length).toBeGreaterThanOrEqual(1);
+    expect(others.length).toBeGreaterThanOrEqual(2);
+  });
+
+  afterAll(async () => {
+    await w?.db.drop();
+  });
+
+  it('R7 do #130 (DIR-03): a ameaça de obstrução exige o ator contra o projeto e nenhum `vote yes` dele com o governador', async () => {
+    const actor = mercado[0]!;
+    // Contra (D < 0): consumo de 8% para 20%. Com dois `no` fechados de outros, a ameaça é oferecida.
+    const against = await govBill(w, [{ kind: 'set_tax_rate', tax: 'consumption', rate_bps: 2000 }], 'Imposto sobre consumo de 20%');
+    const tAgainst = await triggerOf(w, against.id);
+    await voteVow(w, actor.citizen_id, others[0]!.citizen_id, against, 'no', 'r7a1');
+    await voteVow(w, actor.citizen_id, others[1]!.citizen_id, against, 'no', 'r7a2');
+    const offered = await optionsFor(w, actor.citizen_id, tAgainst, { side: 'hostile', hostileLevel: 3 });
+    expect(offered.filter((o) => o.kind === 'POL_THREATEN' && o.params.variant === 'obstruct')).toHaveLength(1);
+    // "Os meus" votos: o ator prometeu `yes` ao governador neste projeto. A ameaça sai da lista.
+    await voteVow(w, w.governor, actor.citizen_id, against, 'yes', 'r7yes');
+    const promised = await optionsFor(w, actor.citizen_id, tAgainst, { side: 'hostile', hostileLevel: 3 });
+    expect(promised.filter((o) => o.kind === 'POL_THREATEN' && o.params.variant === 'obstruct')).toEqual([]);
+
+    // A favor (D > 0): o corte do imposto de renda ajuda o Mercado. Dois `no` fechados não bastam.
+    const favor = await govBill(w, [{ kind: 'set_tax_rate', tax: 'income', rate_bps: 500 }], 'Imposto de renda de 5%');
+    const tFavor = await triggerOf(w, favor.id);
+    await voteVow(w, actor.citizen_id, others[0]!.citizen_id, favor, 'no', 'r7f1');
+    await voteVow(w, actor.citizen_id, others[1]!.citizen_id, favor, 'no', 'r7f2');
+    const pro = await optionsFor(w, actor.citizen_id, tFavor, { side: 'hostile', hostileLevel: 3 });
+    expect(pro.filter((o) => o.kind === 'POL_THREATEN' && o.params.variant === 'obstruct')).toEqual([]);
+  });
+
+});
