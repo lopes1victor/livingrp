@@ -43,6 +43,70 @@ function M.nearest_intruder(gov_ped, gc)
     return { key = 'ped:' .. NetworkGetNetworkIdFromEntity(best), dist = best_d }
 end
 
+---Ocupantes vivos (fase B) sentados no carro do segurança? (sem ocupantes: true; quem ficou para
+---trás, c.left, não conta mais)
+function M.crew_seated(entry)
+    for _, c in ipairs(entry.crew or {}) do
+        if not c.left and Spawn.exists(c.ped) and GetEntityHealth(c.ped) > 0
+            and not (Spawn.exists(entry.veh) and GetVehiclePedIsIn(c.ped, false) == entry.veh) then
+            return false
+        end
+    end
+    return true
+end
+
+---Intenção para cada ocupante vivo do carro (fase C: descem, cercam o governador e voltam com o
+---motorista). `fn(c)` devolve a intenção do ocupante (ou nil para não mexer nele).
+function M.crew_drive(entry, fn)
+    for _, c in ipairs(entry.crew or {}) do
+        if not c.left and Spawn.exists(c.ped) and GetEntityHealth(c.ped) > 0 then
+            local intent = fn(c)
+            if intent then
+                entry.crew_rev = (entry.crew_rev or 0) + 1
+                Spawn.set_drive(c.ped, entry.veh, intent, entry.crew_rev)
+            end
+        end
+    end
+end
+
+---O carro partiu sem um ocupante (Guard.CREW_WAIT_MS vencido; revisão do #129, R2): ele sai do cerco e
+---da formação (c.left) e sai andando já (wander_foot, sem lw:seat), em vez de ficar parado na rua
+---tentando entrar num carro que foi embora. Some com o carro (o when_hidden também o espera fora da vista).
+function M.leave_behind(entry)
+    for _, c in ipairs(entry.crew or {}) do
+        if not c.left and Spawn.exists(c.ped) and GetEntityHealth(c.ped) > 0
+            and not (Spawn.exists(entry.veh) and GetVehiclePedIsIn(c.ped, false) == entry.veh) then
+            c.left = true
+            if Entity(c.ped).state['lw:seat'] ~= nil then Entity(c.ped).state:set('lw:seat', nil, true) end
+            entry.crew_rev = (entry.crew_rev or 0) + 1
+            Spawn.set_drive(c.ped, entry.veh, { op = 'wander_foot' }, entry.crew_rev)
+        end
+    end
+end
+
+M.CREW_RECALL_MS = 15000
+
+---Desfazer a comitiva com ocupantes a pé (npc.dematerialize when_hidden, fase C): voltam aos bancos
+---antes de o carro sair; quem não sentou no prazo sai andando (wander_foot) até ninguém ver. Nunca
+---teleporta. true = seguiu; nil = job encerrado de fora.
+function M.recall_crew(C, entry, job)
+    if not entry.crew or #entry.crew == 0 or M.crew_seated(entry) then return true end
+    M.crew_drive(entry, function(c)
+        return (Spawn.exists(entry.veh) and GetVehiclePedIsIn(c.ped, false) ~= entry.veh) and { op = 'enter', seat = c.seat } or nil
+    end)
+    local t0 = GetGameTimer()
+    while GetGameTimer() - t0 < M.CREW_RECALL_MS do
+        if C.stale(job) then return nil end
+        if M.crew_seated(entry) then return true end
+        Wait(500)
+    end
+    if C.stale(job) then return nil end
+    M.crew_drive(entry, function(c)
+        return (GetVehiclePedIsIn(c.ped, false) == 0) and { op = 'wander_foot' } or nil
+    end)
+    return true
+end
+
 ---Leitura do mundo para Guard:step.
 ---@param want_intruder boolean só a pé (a varredura de peds custa)
 function M.sense(C, entry, p, now, want_intruder)
@@ -55,6 +119,7 @@ function M.sense(C, entry, p, now, want_intruder)
         s.guard_in_other_vehicle = v ~= 0 and (not veh_ok or v ~= entry.veh)
         s.guard_in_car = veh_ok and GetPedInVehicleSeat(entry.veh, -1) == entry.ped
     end
+    if entry.crew and #entry.crew > 0 then s.crew_seated = M.crew_seated(entry) end
     local src = C.get_source(p.protect_citizenid)
     local gped = src and GetPlayerPed(src) or 0
     if gped and gped ~= 0 and DoesEntityExist(gped) then
@@ -95,35 +160,123 @@ function M.alert(entry, intruder)
     M.express(net, { kind = 'guard_alert', context = 'guarda', target_src = intruder and intruder.src or nil })
 end
 
+---Lado no cerco e porta (Guard.side_of), olhando os outros carros do comboio deste líder.
+function M.side_of(C, entry, p)
+    local guard_ahead, rider = false, false
+    for _, e in ipairs(C.convoy_of and C.convoy_of(p.leader_citizen_id) or {}) do
+        if e ~= entry and e.convoy then
+            if e.convoy.position == 'ahead' and e.convoy.protect then guard_ahead = true end
+            -- fase C: o segurança do banco do passageiro do carro oficial é quem abre a porta
+            if e.convoy.position == 'aboard' and e.convoy.protect then rider = true end
+        end
+    end
+    return Guard.side_of(p.position, p.follow_citizen_id == p.leader_citizen_id, guard_ahead, rider)
+end
+
+---O ped e o carro estão longe de jogadores e fora da vista de todos (o mesmo critério do apagamento)?
+---Sem as sondas no contexto (testes antigos), vale como livre.
+function M.unseen(C, entry)
+    if not (C.nobody_near and C.visible_to_someone) then return true end
+    for _, ent in ipairs({ entry.ped, entry.veh }) do
+        if Spawn.exists(ent) then
+            local pt = coords(ent)
+            if not C.nobody_near(entry, pt) or C.visible_to_someone(entry, pt) then return false end
+        end
+    end
+    return true
+end
+
+---Publica o bodyguard (motorista e ocupantes) com o lado e a porta de agora. Guarda a chave
+---lado/porta/carro oficial para o laço republicar quando ela mudar com o segurança a pé.
+---Modo embarque do cerco (Guard.boarding): o carro oficial espera o governador ou ele está perto dele.
+function M.boarding(C, entry, p, s)
+    local leader = C.entry_of and C.entry_of(p.leader_citizen_id) or nil
+    local waiting, dist = false, nil
+    if leader and Spawn.exists(leader.veh) then
+        local w = Entity(leader.veh).state['lw:waiting']
+        waiting = type(w) == 'table' and w.citizenid == p.protect_citizenid
+        if s.gov_ped then dist = geo.dist(coords(s.gov_ped), coords(leader.veh)) end
+    end
+    entry.boarding = Guard.boarding(entry.boarding, waiting, dist)
+    return entry.boarding
+end
+
+local function bodyguard_view(C, entry, p, s)
+    local side, door = M.side_of(C, entry, p)
+    local leader = C.entry_of and C.entry_of(p.leader_citizen_id) or nil
+    local door_veh = (door and leader and Spawn.exists(leader.veh)) and NetworkGetNetworkIdFromEntity(leader.veh) or nil
+    local gov_net = NetworkGetNetworkIdFromEntity(s.gov_ped)
+    local boarding = M.boarding(C, entry, p, s)
+    local key = side .. ':' .. tostring(door_veh) .. ':' .. tostring(gov_net) .. ':' .. tostring(boarding)
+    return side, door_veh, gov_net, boarding, key
+end
+
+function M.bodyguard(C, entry, p, s)
+    entry.on_foot = true
+    local side, door_veh, gov_net, boarding, key = bodyguard_view(C, entry, p, s)
+    entry.bodyguard_key = key
+    C.set_drive(entry, {
+        op = 'bodyguard', target = gov_net, side = side, ring = Guard.ring_of(side), boarding = boarding or nil,
+        gov_cid = p.protect_citizenid, -- o cliente compara com o citizenid de lw:waiting do carro
+        -- carro oficial (líder do comboio): um segurança só abre a porta dele (Guard.side_of)
+        door_veh = door_veh,
+    })
+    M.crew_drive(entry, function(c)
+        return { op = 'bodyguard', target = gov_net, side = side, ring = Guard.ring_of(side, c.seat),
+            boarding = boarding or nil, gov_cid = p.protect_citizenid }
+    end)
+end
+
+---A pé, o lado e a porta mudam com o comboio: a SUV da frente sai (a de trás passa a abrir) ou volta
+---por reagrupamento e o segurança dela desce na mesma parada (a de trás passa para o lado 2, sem a
+---porta). O cerco também muda no embarque (Guard.boarding). Republica só quando a chave muda.
+function M.refresh_side(C, entry, p, s)
+    if not entry.bodyguard_key or not s.gov_ped then return false end
+    local key = select(5, bodyguard_view(C, entry, p, s))
+    if key == entry.bodyguard_key then return false end
+    M.bodyguard(C, entry, p, s)
+    return true
+end
+
 ---Aplica as ações de Guard:step. true = voltou ao volante (o laço republica o comboio).
 function M.apply(C, entry, p, actions, s)
-    local back = false
+    local back, deferred = false, false
     for _, a in ipairs(actions) do
         local k = a[1]
         if k == 'exit' then
             entry.on_foot = true -- o monitor não trata como "saiu do banco do motorista"
             C.set_drive(entry, { op = 'exit' })
+            -- os ocupantes descem junto (fase C: cercam o governador)
+            M.crew_drive(entry, function() return { op = 'exit' } end)
         elseif k == 'bodyguard' and s.gov_ped then
-            entry.on_foot = true
-            local first = p.follow_citizen_id == p.leader_citizen_id
-            local leader = C.entry_of and C.entry_of(p.leader_citizen_id) or nil
-            C.set_drive(entry, {
-                op = 'bodyguard', target = NetworkGetNetworkIdFromEntity(s.gov_ped),
-                side = first and 1 or 2,
-                gov_cid = p.protect_citizenid, -- o cliente compara com o citizenid de lw:waiting do carro
-                -- carro oficial (líder do comboio): só o segurança do 1º carro abre a porta dele
-                door_veh = (first and leader and Spawn.exists(leader.veh)) and NetworkGetNetworkIdFromEntity(leader.veh) or nil,
-            })
+            M.bodyguard(C, entry, p, s)
         elseif k == 'enter' then
             entry.on_foot = true
+            entry.bodyguard_key = nil
             C.set_drive(entry, { op = 'enter' })
+            M.crew_drive(entry, function(c) return { op = 'enter', seat = c.seat } end)
         elseif k == 'seat' and Spawn.exists(entry.ped) and Spawn.exists(entry.veh) then
-            Entity(entry.ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(entry.veh), seat = -1 }, true)
+            if M.unseen(C, entry) then
+                Entity(entry.ped).state:set('lw:seat', { veh = NetworkGetNetworkIdFromEntity(entry.veh), seat = -1 }, true)
+            else
+                deferred = true -- alguém perto ou vendo: o salto para o banco espera (Guard:defer_seat)
+                -- e o enter vale de novo (o cliente não recomeça se ele já está entrando)
+                C.set_drive(entry, { op = 'enter' })
+            end
+            -- plano B só do motorista: os ocupantes nunca são teleportados (tentam entrar de novo)
+            M.crew_drive(entry, function(c)
+                return (Spawn.exists(entry.veh) and GetVehiclePedIsIn(c.ped, false) ~= entry.veh) and { op = 'enter', seat = c.seat } or nil
+            end)
         elseif k == 'escort' then
             entry.on_foot = nil
+            entry.bodyguard_key = nil
             if Spawn.exists(entry.ped) and Entity(entry.ped).state['lw:seat'] ~= nil then
                 Entity(entry.ped).state:set('lw:seat', nil, true)
             end
+            if a.left_crew then M.leave_behind(entry) end -- quem não sentou no prazo fica para trás (R2)
+            M.crew_drive(entry, function(c)
+                return (Spawn.exists(entry.veh) and GetVehiclePedIsIn(c.ped, false) == entry.veh) and { op = 'hold' } or nil
+            end)
             back = true
         elseif k == 'warn' then
             M.warn(C, entry, s)
@@ -131,14 +284,17 @@ function M.apply(C, entry, p, actions, s)
             M.alert(entry, a.intruder)
         end
     end
-    return back
+    return back, deferred
 end
 
 ---Um passo: lê, decide e aplica.
 ---@return boolean back voltou ao volante
 function M.tick(C, entry, p, guard, now)
     local s = M.sense(C, entry, p, now, guard.state == Guard.S.ON_FOOT)
-    return M.apply(C, entry, p, guard:step(s), s)
+    local back, deferred = M.apply(C, entry, p, guard:step(s), s)
+    if deferred then guard:defer_seat(now) end
+    if guard.state == Guard.S.ON_FOOT then M.refresh_side(C, entry, p, s) end
+    return back
 end
 
 return M

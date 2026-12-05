@@ -36,6 +36,56 @@ function M.curb_point(node, offset_m)
     return { x = c.x + r.x * off, y = c.y + r.y * off, z = c.z, heading = h }
 end
 
+-- Carro deixado na faixa (R4, fase C): o segurança desistiu de voltar ao volante (wander_foot) e a
+-- SUV ficou parada onde ele desceu. Se ela está na faixa (longe do ponto de encosto do nó mais
+-- próximo) e o ponto está livre de jogadores, vai para o acostamento num salto, só fora da vista
+-- (quem chama confere). Perto do ponto: já está encostada. Longe demais: fora da via (pátio, calçada).
+M.ABANDON_AT_CURB_M = 1.5
+M.ABANDON_MAX_M = 12.0
+M.ABANDON_CLEAR_M = 5.0
+
+---@param car table coords do carro
+---@param curb? table ponto de encosto (M.curb_point) ou nil
+---@param people? table[] coords dos jogadores
+---@return table? target, string? why 'no_curb' | 'at_curb' | 'off_road' | 'occupied'
+function M.abandoned_target(car, curb, people)
+    if type(car) ~= 'table' or type(curb) ~= 'table' then return nil, 'no_curb' end
+    local d = geo.dist2d(car, curb)
+    if d < M.ABANDON_AT_CURB_M then return nil, 'at_curb' end
+    if d > M.ABANDON_MAX_M then return nil, 'off_road' end
+    for _, p in ipairs(people or {}) do
+        if geo.dist2d(p, curb) < M.ABANDON_CLEAR_M then return nil, 'occupied' end
+    end
+    return curb
+end
+
+-- Lado do acostamento (revisão do #129, B1): o nó de estrada mais próximo pode ser o da mão contrária
+-- (via de mão dupla), e "3 m à direita do nó" cairia na calçada oposta. O encosto é sempre à direita
+-- da direção de referência (o carro que encosta, ou o carro oficial para a fila inteira): o heading do
+-- nó que difere mais de 90° dela é girado 180° antes do curb_point.
+
+---Diferença angular (graus, 0..180) entre dois headings.
+function M.heading_diff(a, b)
+    local d = math.abs((geo.normalize_heading(a) - geo.normalize_heading(b)) % 360)
+    return d > 180 and 360 - d or d
+end
+
+---O nó com o heading alinhado à referência (cópia; nil se o nó não serve).
+---@param node any { x, y, z, heading }
+---@param ref_heading? number sem referência, o nó como veio
+function M.aligned(node, ref_heading)
+    if type(node) ~= 'table' then return nil end
+    local h = geo.normalize_heading(node.heading)
+    if type(ref_heading) == 'number' and M.heading_diff(h, ref_heading) > 90 then h = geo.normalize_heading(h + 180) end
+    return { x = node.x, y = node.y, z = node.z, heading = h }
+end
+
+---Deslocamento lateral (m) de `pt` em relação à reta de `ref` no heading dado: positivo = à direita.
+function M.lateral(ref, heading, pt)
+    local r = M.right_vector(heading)
+    return (pt.x - ref.x) * r.x + (pt.y - ref.y) * r.y
+end
+
 ---@param now_ms integer início da fase de estacionar
 ---@param opts? table sobrescreve M.DEFAULTS
 function M.new(now_ms, opts)

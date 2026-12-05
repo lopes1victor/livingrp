@@ -350,6 +350,7 @@ Executada por um worker, na hora (pedido obrigatório) ou no tick (`deferred`):
 2. `set_config('lw.demographic_event', <id>, true)`.
 3. Escolhe a célula (filtro do pedido, `size > 0`, proporcional, `FOR UPDATE` em ordem de `id`). Nenhuma ⇒ rollback inteiro; pedidos `failed` com `no_cohort_member` e `system_alerts` `warning`.
 4. Materializa o cidadão (§6 passo 5), `population_tier = 'individual'`.
+   - O id, o nome e o resto do sorteio saem da semente (`LW_POP_SEED`), do `subject_key` e da **chave estável** do pedido que cruzou (`idempotency_key`, não o `request_id`, que é aleatório): id = `stableUuid("promote|<semente>|<subject_key>|<idempotency_key>|citizen")`. Dois bancos com a mesma semente promovem a mesma pessoa, com o mesmo temperamento (ADR 0010 §3), como o gerador (§6). Se o id já estiver tomado (banco antigo), o cidadão nasce com id aleatório e a promoção segue.
 5. Movimentos: célula −1, cidadão +1 (mesma região).
 6. Pedidos do `subject_key` na janela ⇒ `promoted`, `citizen_id`.
 7. COMMIT (R2/R3 conferidos).

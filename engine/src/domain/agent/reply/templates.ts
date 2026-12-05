@@ -5,6 +5,20 @@ import type { Decision, NotifyTopic, ReasonCode, SocialAnswer } from '../validat
 import { safeLabel, type ImmersionMetricsSink } from './ImmersionGuard.js';
 import { checkReply, formatBrl, type ReplyViolation } from './ReplyGuard.js';
 import { allGuardTexts, GUARD_FIXED, GUARD_SMALL_TALK, principalRef, type ReplyVoice } from './voice.js';
+import {
+  ACCEPT_GOV,
+  billRef,
+  CLARIFY_GOV,
+  DECLINE_GOV,
+  MISC_GOV,
+  PERSONA_DECLINE,
+  politicalTemplate,
+  registerTexts,
+  SMALL_TALK_GOV,
+  type Register,
+  type Template,
+  type Vars,
+} from './registers.js';
 
 export interface ReplyContext {
   /** Semente das variantes: hash(decision_id) → resultado determinístico e reprodutível. */
@@ -20,8 +34,6 @@ export interface ReplyComposer {
   compose(d: Decision, ctx: ReplyContext): Promise<string>;
 }
 
-type Vars = Record<string, string | number | undefined>;
-type Template = string | ((v: Vars) => string);
 
 const ACCEPT: Partial<Record<IntentKind, Template[]>> = {
   PICKUP_PLAYER: [
@@ -178,8 +190,19 @@ export function templateReply(d: Decision, ctx: ReplyContext): string {
   const reason = d.reasons.find((r) => r !== 'R15_NOTIFY_CONTENT') ?? d.reasons[0];
   // ADR 0013 §3.2: pergunta meta do jogador, sem ato social: a pessoa não entende.
   if (f.deflect) return fill(pick(DEFLECT, seed)!, v);
-  // ADR 0010 §5.3: pergunta de confirmação de um ato e resposta a ato confirmado.
   const social = f.social;
+  // Pedido político: a resposta dele vem primeiro; o suborno ou a pressão confirmados no mesmo turno
+  // ganham a recusa no fim (o turno político nunca abre pergunta de confirmação).
+  const political = f.political;
+  if (political && !d.reasons.includes('R11_RATE_LIMITED')) {
+    const pv = { ...v, bill: billRef(political) };
+    const own = fill(politicalTemplate(political, registerOf(d, ctx.voice)), pv);
+    const refusal = social?.answer === 'bribe_refused' || social?.answer === 'pressure_refused' ? ` ${fill(SOCIAL_ANSWER[social.answer], v)}` : '';
+    if (d.primary_intent === 'POLITICAL_REQUEST') return own + refusal;
+    // Pedido político junto de outro pedido (a corrida, o recado): o outro responde, e o político vai junto.
+    return `${baseReply(d, v, seed, reason, ctx.voice)} ${own}${refusal}`;
+  }
+  // ADR 0010 §5.3: pergunta de confirmação de um ato e resposta a ato confirmado.
   if (social?.question && (d.outcome === 'clarify' || d.outcome === 'reply_only')) return social.question;
   if (social?.answer && d.outcome === 'reply_only' && !d.reasons.includes('R11_RATE_LIMITED')) return fill(SOCIAL_ANSWER[social.answer], v);
   const text = baseReply(d, v, seed, reason, ctx.voice);
@@ -206,24 +229,43 @@ function guardSmallTalk(voice: ReplyVoice | undefined, seed: number): Template |
 }
 
 /** Variante de conversa pelo tom (ADR 0010 §8.2): só faixas, nunca números. */
-function toneSmallTalk(d: Decision): Template | undefined {
+function toneSmallTalk(d: Decision, m: Misc): Template | undefined {
   const tone = d.reply_facts.tone;
   if (!tone) return undefined;
-  if (tone.anger === 'furious') return MISC.tone_furious;
-  if (tone.anger === 'irritated' || tone.affection === 'hostile') return MISC.tone_irritated;
-  if (tone.affection === 'close' || tone.affection === 'warm') return MISC.tone_warm;
+  if (tone.anger === 'furious') return m.tone_furious;
+  if (tone.anger === 'irritated' || tone.affection === 'hostile') return m.tone_irritated;
+  if (tone.affection === 'close' || tone.affection === 'warm') return m.tone_warm;
   return undefined;
+}
+
+type Misc = { [K in keyof typeof MISC]: string };
+
+/** Registro da resposta: o do governo só sem voz própria (a equipe de segurança tem banco de frases). */
+function registerOf(d: Decision, voice?: ReplyVoice): Register {
+  return d.reply_facts.register === 'governo' && !voice ? 'governo' : 'civil';
+}
+
+/** Lista do registro do governo, se houver para a chave; senão a de sempre. */
+function byRegister<K extends string>(r: Register, gov: Partial<Record<K, Template[]>>, civil: Partial<Record<K, Template[]>>, key: K): Template[] | undefined {
+  return (r === 'governo' ? gov[key] : undefined) ?? civil[key];
+}
+
+/** Recusa de persona (R12) pelo motivo que a pessoa deu, no registro dela. */
+function personaDecline(d: Decision, r: Register): Template {
+  return PERSONA_DECLINE[r][d.reply_facts.decline_reason ?? 'other'] ?? PERSONA_DECLINE[r].other!;
 }
 
 function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | undefined, voice?: ReplyVoice): string {
   let t: Template | undefined;
+  const r = registerOf(d, voice);
+  const MISC_R: Misc = r === 'governo' ? { ...MISC, ...MISC_GOV } : MISC;
   switch (d.outcome) {
     case 'accept': {
       const isChained = d.plan.length > 0 && d.plan.every((p) => !p.is_movement || p.initial_status === 'pending');
       if (d.primary_intent === 'DRIVE_TO' && isChained) {
-        t = MISC.drive_chained;
+        t = MISC_R.drive_chained;
       } else if (d.primary_intent === 'PICKUP_PLAYER' && isChained) {
-        t = MISC.pickup_chained;
+        t = MISC_R.pickup_chained;
       } else if (d.primary_intent === 'PICKUP_PLAYER' && d.reply_facts.standby_eta) {
         t =
           d.reply_facts.standby_eta === 'arriving'
@@ -232,9 +274,9 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
               ? MISC.standby_one_minute
               : MISC.standby_minutes;
       } else if (d.primary_intent === 'CONFIRM_OFFER' && d.job_action?.kind !== 'accept_job') {
-        t = MISC.confirm_plain;
+        t = MISC_R.confirm_plain;
       } else {
-        t = pick(ACCEPT[d.primary_intent], seed) ?? MISC.accept_default;
+        t = pick(byRegister(r, ACCEPT_GOV, ACCEPT, d.primary_intent), seed) ?? MISC_R.accept_default;
       }
       let text = fill(t, v);
       if (d.primary_intent === 'CONFIRM_OFFER' && d.job_action?.kind === 'accept_job') {
@@ -243,12 +285,12 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
         if (move) text += fill(move.initial_status === 'accepted' && v.eta !== undefined ? MISC.hired_go_now : MISC.hired_go_later, v);
         const fu = d.followup;
         if (fu) {
-          const r = fu.reasons[0];
+          const rc = fu.reasons[0];
           const extra =
             fu.outcome === 'clarify'
               ? pick(CLARIFY[fu.clarify?.[0] ?? 'intent'], seed)
-              : fu.outcome === 'decline' && r
-                ? pick(DECLINE[r], seed)
+              : fu.outcome === 'decline' && rc
+                ? pick(DECLINE[rc], seed)
                 : undefined;
           text += extra ? ` ${fill(extra, v)}` : fill(MISC.hired_followup_retry, v);
         }
@@ -263,10 +305,11 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
       return text;
     }
     case 'decline':
-      t = (reason && pick(DECLINE[reason], seed)) || MISC.decline_default;
+      if (reason === 'R12_PERSONA_DECLINE') return fill(personaDecline(d, r), v);
+      t = (reason && pick(byRegister(r, DECLINE_GOV, DECLINE, reason), seed)) || MISC_R.decline_default;
       return fill(t, v);
     case 'clarify':
-      t = pick(CLARIFY[d.clarify?.[0] ?? 'intent'], seed) ?? MISC.clarify_default;
+      t = pick(byRegister(r, CLARIFY_GOV, CLARIFY, d.clarify?.[0] ?? 'intent'), seed) ?? MISC_R.clarify_default;
       return fill(t, v);
     case 'negotiate': {
       const topic = d.counter_offer?.topic ?? 'overtime_fee';
@@ -276,15 +319,15 @@ function baseReply(d: Decision, v: Vars, seed: number, reason: ReasonCode | unde
       return fill(t, v);
     }
     case 'reply_only':
-      if (d.reasons.includes('R11_RATE_LIMITED')) return fill(MISC.rate_limited, v);
+      if (d.reasons.includes('R11_RATE_LIMITED')) return fill(MISC_R.rate_limited, v);
       if (v.status && (d.primary_intent === 'STATUS_QUERY' || d.primary_intent === 'CANCEL_TASK' || d.primary_intent === 'CONFIRM_OFFER' || d.reasons.includes('R05_MOVEMENT_TASK_ACTIVE'))) {
         // Pedido de nova corrida com uma em andamento: o status e a dica de como trocar (B10).
         return d.reasons.includes('R05_MOVEMENT_TASK_ACTIVE') ? `${String(v.status)}${MISC.r05_hint}` : String(v.status);
       }
       t =
-        (d.primary_intent === 'SMALL_TALK' ? (toneSmallTalk(d) ?? guardSmallTalk(voice, seed)) : undefined) ??
+        (d.primary_intent === 'SMALL_TALK' ? (toneSmallTalk(d, MISC_R) ?? guardSmallTalk(voice, seed) ?? (r === 'governo' ? pick(SMALL_TALK_GOV, seed) : undefined)) : undefined) ??
         pick(REPLY_ONLY[d.primary_intent], seed) ??
-        MISC.reply_default;
+        MISC_R.reply_default;
       return fill(t, v);
   }
 }
@@ -353,6 +396,11 @@ export function allTemplateTexts(): string[] {
   for (const ref of ['a senhora', 'o governador', 'a governadora']) out.push(fill(GUARD_FIXED.stay_on_post, { ...vars, principal_ref: ref }));
   for (const t of Object.values(MISC)) out.push(fill(t, vars));
   for (const t of Object.values(SOCIAL_ANSWER)) out.push(fill(t, vars));
+  // Registro do governo e respostas a pedido político (com e sem projeto achado).
+  for (const t of registerTexts()) {
+    out.push(fill(t, { ...vars, bill: billRef({ bill_number: 2, bill_title: 'Alívio no imposto de renda' }) }));
+    out.push(fill(t, { ...vars, bill: billRef({ bill_theme: 'redução de imposto' }) }));
+  }
   for (const n of Object.values(NOTIFY)) {
     out.push(fill(n.plain, vars));
     if (n.withEta) out.push(fill(n.withEta, vars));

@@ -269,6 +269,51 @@ Motor: `LW_GOV_ENABLED=true`; `LW_GOV_DRIVER_STANDBY_ENABLED` já vem `true` e `
 9. **Escolta a corrida inteira:** embarque e peça "agora me leva pra prefeitura" (ou outro destino). As SUVs seguem até o destino e só saem quando você desce do carro do Carlos e a corrida termina; aí saem dirigindo e somem fora da vista. Uma SUV que ficou para trás (preso no trânsito) sai da vista e nasce de novo atrás do Carlos. Banco: em `motorcade_transitions`, nenhum `dissolving` antes de você descer; `rejoin` quando uma SUV renasce.
 10. **Segurança não some à vista:** desça perto dos carros, deixe os seguranças virem para o seu lado e entre no carro do Carlos. Nenhum segurança entra no carro oficial (eles ficam ao seu lado sem entrar no grupo do jogador e depois voltam às SUVs). Se algum ficar sentado em outro carro, ele desce dele a pé; nunca é apagado nem teleportado à sua vista.
 
+### 3.u Comboio do governador em formação (capacidade convoy)
+
+Motor: o mesmo de 3.v item 8 (`LW_GOV_ENABLED`, `LW_GOV_ESCORT_ENABLED`, `LW_GOV_GUARDS_ENABLED`) mais `convoy` em `LW_BRIDGE_CAPABILITIES` (`escort,guards,convoy`); `LW_GOV_CONVOY_FORMATION_ENABLED` já vem `true`. Rode `npm run seed -- --gov` de novo: entram 5 seguranças sem carro (Wagner Brito, Cíntia Fontes, Fábio Arruda, Jéssica Lacerda, Rogério Dantas) e os 2 PMs da escolta (sargento Edson Quintela, com a viatura `PM 0018`, e a cabo Tânia Mourão). Os modelos `police` e `csb_cop` são os da patrulha (já na lista padrão da ponte). Sem `convoy` na lista, a escolta é a de antes (as SUVs em fila atrás do Carlos).
+
+1. **Formação na busca** (pelo chefe, verba para 2 carros): longe do ponto de táxi, mande "me busca aqui" para 5550100010. No instante em que o carro do Carlos surge, nascem fora da vista, em fila na direção dele: a viatura da PM uns 40 m à frente (giroflex ligado, **sirene muda**), a SUV da frente uns 20 m à frente e a SUV de trás uns 20 m atrás. Cada SUV já vem com o motorista e **dois seguranças sentados atrás**; a viatura com o sargento ao volante e a cabo ao lado; ninguém corre a pé até um carro. No carro do Carlos, um segurança já está sentado no **banco do passageiro** (ele nasce lá com o carro fora da vista; se o carro estiver na sua vista, o motor tenta de novo a cada 30 s até o carro sair da vista).
+2. **Chegada em bloco:** o comboio chega junto: viatura, SUV da frente, Carlos, SUV de trás, sem ninguém ultrapassar o Carlos nem ficar para trás. Parado, os carros da frente esperam no lugar deles (sem pisca-alerta).
+3. **Saída junta:** embarque e peça "agora me leva pra prefeitura". O Carlos só arranca com os quatro carros nos lugares (no máximo uns 20 s de espera; no log da ponte, "comboio montado; partindo"). No caminho, se um carro fica para trás o Carlos alivia (60% da velocidade; com mais de 80 m de atraso, 35%) até ele voltar ao lugar; os carros da frente aceleram ou aliviam para manter o vão (viatura a 24 m, SUV da frente a 12 m) e os de trás nunca ultrapassam o Carlos.
+4. **Porta (#106):** quando o Carlos para, os seguranças das SUVs descem e ficam ao seu lado; o da SUV da frente abre a porta traseira do carro oficial. A viatura não desce ninguém.
+5. **Verba para 1 SUV** (ou chamada direta ao Carlos com a mesma verba): o comboio sai com a viatura na frente, o Carlos e **uma** SUV atrás, mais o segurança no banco do passageiro.
+6. **Sem verba para SUVs:** a comitiva sai mesmo assim com a viatura na frente e o segurança no banco do passageiro do Carlos. Banco: `motorcades.cars = 0` com `state` passando de `planned` para `following`.
+7. **Fim da corrida:** desça com a corrida encerrada: todos os carros saem dirigindo e somem fora da vista, com os ocupantes (nenhum segurança fica a pé na rua; o do banco do passageiro some com o carro do Carlos fora da vista).
+8. **Patrulha:** com a patrulha ligada, os PMs da escolta nunca aparecem numa viatura de patrulha nem numa operação da justiça.
+9. **Segurança a pé na dissolução:** com um segurança a pé ao seu lado, encerre a corrida ("pode ir embora") e fique olhando para ele: ele volta ao carro (pede de novo a cada 10 s); se você desviar o olhar dele e do carro, ele aparece sentado; se continuar olhando e ele não conseguir entrar em 60 s, sai andando pela calçada e o carro fica estacionado até sumir fora da vista. Em nenhum momento ele fica parado ao seu lado sem motivo. No log da ponte nada de `forced` antes de 600 s.
+10. **Reagrupamento espaçado:** um carro que ficou para trás (`escort_lost`) sai da vista e só nasce de novo depois de uns 10 s (20 s na 2ª vez, 30 s nas seguintes). Banco: `motorcade_members.retry_at` preenchido logo depois do `rejoin` em `motorcade_transitions`.
+11. **Banco:** `motorcade_members` com `kind` (`police` no slot 0, `suv` nos slots 1 e 2, `rider` no slot 3) e `motorcade_crew` com os ocupantes de cada carro (bancos 1 e 2, os traseiros, nas SUVs, com o carona da frente vazio; banco 0 na viatura); `motorcade_transitions` com `police:crew:1`, `suv:crew:2`, `rider:crew:0`.
+
+### 3.t Comboio: parada em fila, embarque e desembarque com ritual (capacidade convoy, fase C)
+
+Motor e ponte: o mesmo de 3.u (`escort,guards,convoy` em `LW_BRIDGE_CAPABILITIES`). Faça nos dois fluxos: pedido ao chefe (5550100010) e chamada direta ao Carlos.
+
+1. **Parada em fila na busca:** peça "me busca aqui". Quando o Carlos chega e encosta, a viatura para uns 24 m à frente dele, a SUV da frente uns 12 m à frente e a SUV de trás uns 12 m atrás, **todas encostadas no meio-fio**, em fila e **do mesmo lado do Carlos** (numa via de mão dupla, nenhum carro atravessa para a outra calçada). Sem acostamento perto (ou com o Carlos em fila dupla), cada carro para onde está, em fila dupla curta, com o pisca-alerta.
+   - Se a viatura ou a SUV da frente tinham passado do lugar, param onde estão, encostadas; nenhum carro faz retorno ou dá a volta no quarteirão para achar o lugar. O mesmo vale para a SUV de trás parada colada no Carlos.
+   - Com o Carlos em fila dupla perto de um cruzamento, os carros da frente não param no cruzamento: avançam até o trecho reto seguinte.
+2. **Embarque com ritual:** caminhe até o carro do Carlos.
+   - O segurança do banco do passageiro desce, fica ao seu lado e abre a porta traseira do seu lado.
+   - Os seguranças das SUVs (o motorista e os dois de trás de cada uma) descem e te cercam, cada um num lugar (lados, frente e trás), sem empurrar.
+   - Perto do carro (a 6 m, ou com o Carlos esperando), ninguém fica entre você e a porta: o cerco vai para trás e para os lados.
+   - Nenhum segurança de SUV abre a porta.
+   - Entre: a porta fecha, o segurança volta ao banco do passageiro e os das SUVs voltam aos seus bancos.
+   - O Carlos só arranca com todos sentados (no máximo uns 20 s).
+3. **Trajeto:** peça "agora me leva pra prefeitura". O comboio sai da fila e anda em bloco, como em 3.u.
+4. **Desembarque com ritual:** na chegada, todos param em fila no meio-fio, como no item 1.
+   - Com o carro parado, o segurança do banco do passageiro desce, abre a porta traseira do seu lado e espera você sair. Ele fecha a porta uns 1,5 s depois.
+   - Desça: ele fica ao seu lado, e os das SUVs descem e te cercam.
+   - Uma cerimônia por chegada: se você ficar no carro, ele fecha a porta, volta ao banco e não tenta de novo nessa parada.
+5. **Comboio se desfaz:** com a corrida encerrada, os seguranças voltam aos carros.
+   - O do banco do passageiro volta ao carro do Carlos se ele estiver parado ali.
+   - Os carros saem dirigindo e somem fora da vista.
+   - Quem não conseguiu sentar sai andando e some fora da vista.
+   - Nenhum segurança some ou é teleportado na sua frente.
+   - Com o Carlos parado ao seu lado, o segurança do banco do passageiro desce em uns 10 s e sai andando (não fica sentado lá até sumir à força).
+6. **Ficou no carro:** chegue a um destino e não desça. A porta abre e, uns 12 s depois, fecha. O segurança volta ao banco e o comboio segue no próximo pedido.
+7. **SUV deixada na faixa (R4):** desça com o comboio parado no meio da rua (fila dupla) e encerre a corrida com você colado no segurança da SUV, de modo que ele não consiga voltar ao volante em 60 s. Ele sai andando e a SUV fica com o pisca-alerta. Afaste-se e vire de costas para ela: ela aparece encostada no meio-fio do lado dela (sem salto à vista; com você perto da SUV, ou a menos de 5 m do ponto de encosto, ela espera). Já encostada, fica onde está até sumir.
+8. **Ocupante que fica para trás:** no embarque, prenda um ocupante de uma SUV (fique na frente da porta dele) até a SUV partir sem ele (uns 15 s). Ele sai andando na hora, sem ficar parado na rua, e a próxima partida não espera por ele.
+
 ### 3.z Reconhecimento do governador na rua (recognition)
 
 No motor: `LW_GOV_ENABLED=true`, `LW_STREET_RECOGNITION_ENABLED=true` e `recognition` em `LW_BRIDGE_CAPABILITIES` (sem a capacidade, o boot avisa `gov.recognition_unsupported`). Na ponte: `setr lw_recognition_enabled 1`. Precisa de uma pesquisa semanal já rodada (sem ela, nada acontece: `no_poll`).
